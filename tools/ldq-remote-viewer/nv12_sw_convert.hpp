@@ -34,7 +34,8 @@ inline void computeSoftwareBackBufferSize(
     uint32_t streamW,
     uint32_t streamH,
     uint32_t& outW,
-    uint32_t& outH) {
+    uint32_t& outH,
+    uint32_t bottomReservePx = 0) {
   const uint32_t cw = std::max<uint32_t>(1U, clientW);
   const uint32_t ch = std::max<uint32_t>(1U, clientH);
   outW = cw;
@@ -42,9 +43,11 @@ inline void computeSoftwareBackBufferSize(
   if (visibleW == 0 || visibleH == 0) {
     return;
   }
+  const uint32_t reserve = (ch > bottomReservePx + 1U) ? bottomReservePx : 0U;
+  const uint32_t availH = std::max<uint32_t>(1U, ch - reserve);
   const int sw = static_cast<int>(streamW > 0 ? streamW : visibleW);
   const int sh = static_cast<int>(streamH > 0 ? streamH : visibleH);
-  const AspectFitRect fit = computeAspectFitRect(static_cast<int>(cw), static_cast<int>(ch), sw, sh);
+  const AspectFitRect fit = computeAspectFitRect(static_cast<int>(cw), static_cast<int>(availH), sw, sh);
   if (fit.w > static_cast<int>(visibleW) && fit.h > static_cast<int>(visibleH)) {
     const double scale = std::min(
         static_cast<double>(visibleW) / static_cast<double>(fit.w),

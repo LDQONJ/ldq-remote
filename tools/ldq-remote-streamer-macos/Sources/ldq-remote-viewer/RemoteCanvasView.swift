@@ -866,6 +866,22 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
         return hudHitTest(pt)
     }
 
+    var bottomReservePoints: CGFloat = 0
+
+    func currentVideoFitRectTopDown() -> AspectFitRect {
+        let dims = streamClient?.currentStreamDimensions() ?? (width: 1920, height: 1080)
+        let cw = max(1.0, Double(bounds.width))
+        let ch = max(1.0, Double(bounds.height))
+        let reserve = max(0.0, Double(bottomReservePoints))
+        let availH = max(1.0, ch - (ch > reserve + 1.0 ? reserve : 0.0))
+        return computeAspectFitRect(
+            containerWidth: cw,
+            containerHeight: availH,
+            streamWidth: dims.width,
+            streamHeight: dims.height
+        )
+    }
+
     private func clientEventGeometry(_ event: NSEvent) -> (
         clientX: Double,
         clientY: Double,
@@ -875,14 +891,7 @@ final class RemoteCanvasView: MTKView, NSTextInputClient {
     ) {
         let pt = convert(event.locationInWindow, from: nil)
         let dims = streamClient?.currentStreamDimensions() ?? (width: 1920, height: 1080)
-        let cw = Double(bounds.width)
-        let ch = Double(bounds.height)
-        let fit = computeAspectFitRect(
-            containerWidth: cw,
-            containerHeight: ch,
-            streamWidth: dims.width,
-            streamHeight: dims.height
-        )
+        let fit = currentVideoFitRectTopDown()
         return (
             clientX: Double(pt.x),
             clientY: Double(bounds.height - pt.y),

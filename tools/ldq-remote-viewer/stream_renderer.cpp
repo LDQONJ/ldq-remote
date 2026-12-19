@@ -249,6 +249,12 @@ void StreamRenderer::shutdown() {
   swScaleScratch_ = {};
   swFrameBgra_.clear();
   swFrameStride_ = 0;
+  hasBottomNav_ = false;
+  bottomNavW_ = 0;
+  bottomNavH_ = 0;
+  bottomNavBgra_.clear();
+  bottomNavSrv_.Reset();
+  bottomNavTex_.Reset();
   cursorSrv_.Reset();
   cursorTex_.Reset();
   srvY_.Reset();
@@ -375,11 +381,16 @@ bool StreamRenderer::createDeviceAndSwapChain(HWND hwnd, uint32_t w, uint32_t h,
   scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
   scd.BufferCount = 2;
   scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-  scd.Scaling = DXGI_SCALING_STRETCH;
+  // Avoid DWM stretching stale frames vertically when the window height changes for the bottom nav bar.
+  scd.Scaling = DXGI_SCALING_NONE;
   scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
   scd.Flags = allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 
   hr = factory2->CreateSwapChainForHwnd(device_.Get(), hwnd, &scd, nullptr, nullptr, &swapChain_);
+  if (FAILED(hr) || !swapChain_) {
+    scd.Scaling = DXGI_SCALING_STRETCH;
+    hr = factory2->CreateSwapChainForHwnd(device_.Get(), hwnd, &scd, nullptr, nullptr, &swapChain_);
+  }
   if (FAILED(hr) || !swapChain_) {
     scd.Flags = 0;
     allowTearing_ = false;
@@ -523,8 +534,17 @@ void StreamRenderer::applySwCursorPatchLocked(uint8_t* base, UINT rowPitch) {
     return;
   }
 
+  const uint32_t swAvailH = (backBufH_ > 1U && clientH_ > 0U && bottomReservePx_ > 0U)
+      ? std::max<uint32_t>(
+            1U,
+            backBufH_ - std::min<uint32_t>(
+                backBufH_ - 1U,
+                static_cast<uint32_t>(std::lround(
+                    static_cast<double>(bottomReservePx_) * static_cast<double>(backBufH_) /
+                    static_cast<double>(clientH_)))))
+      : backBufH_;
   const AspectFitRect fit = computeAspectFitRect(
-      static_cast<int>(backBufW_), static_cast<int>(backBufH_),
+      static_cast<int>(backBufW_), static_cast<int>(swAvailH),
       static_cast<int>(streamW_), static_cast<int>(streamH_));
   const float sx = static_cast<float>(fit.w) / static_cast<float>(std::max<uint32_t>(1, streamW_));
   const float sy = static_cast<float>(fit.h) / static_cast<float>(std::max<uint32_t>(1, streamH_));
@@ -604,7 +624,7 @@ void StreamRenderer::resizeSwapChain(uint32_t clientW, uint32_t clientH) {
     uint32_t targetW = clientW_;
     uint32_t targetH = clientH_;
     if (hasFrame_) {
-      computeSoftwareBackBufferSize(clientW_, clientH_, visibleW_, visibleH_, streamW_, streamH_, targetW, targetH);
+      computeSoftwareBackBufferSize(clientW_, clientH_, visibleW_, visibleH_, streamW_, streamH_, targetW, targetH, bottomReservePx_);
     }
     if (resizeSoftwareBackBufferLocked(targetW, targetH)) {
       presentSwFrameLocked();
@@ -770,6 +790,99 @@ void StreamRenderer::updateCursorShape(const uint8_t* rgba, uint32_t w, uint32_t
   hasCursorShape_ = true;
 }
 
+void StreamRenderer::setBottomNavBgra(const uint8_t* bgra, uint32_t w, uint32_t h, bool repaint) {
+  bool shouldRepaint = false;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!device_ || !bgra || w == 0 || h == 0) {
+      shouldRepaint = repaint && hasBottomNav_ && device_ && ctx_ && swapChain_;
+      hasBottomNav_ = false;
+      bottomNavW_ = 0;
+      bottomNavH_ = 0;
+      bottomNavBgra_.clear();
+      bottomNavSrv_.Reset();
+      bottomNavTex_.Reset();
+    } else if (isSoftwareAdapter_) {
+      bottomNavW_ = w;
+      bottomNavH_ = h;
+      bottomNavBgra_.assign(bgra, bgra + static_cast<size_t>(w) * h * 4);
+      hasBottomNav_ = true;
+      shouldRepaint = repaint && ctx_ && swapChain_;
+    } else {
+      if (!bottomNavTex_ || bottomNavW_ != w || bottomNavH_ != h) {
+        bottomNavSrv_.Reset();
+        bottomNavTex_.Reset();
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device_->CreateTexture2D(&td, nullptr, &bottomNavTex_)) || !bottomNavTex_) return;
+        if (FAILED(device_->CreateShaderResourceView(bottomNavTex_.Get(), nullptr, &bottomNavSrv_)) || !bottomNavSrv_) return;
+        bottomNavW_ = w;
+        bottomNavH_ = h;
+      }
+      ctx_->UpdateSubresource(bottomNavTex_.Get(), 0, nullptr, bgra, w * 4U, 0);
+      hasBottomNav_ = true;
+      shouldRepaint = repaint && ctx_ && swapChain_;
+    }
+  }
+  if (shouldRepaint) {
+    presentCursorOrRepaint();
+  }
+}
+
+void StreamRenderer::applySwBottomNavLocked(
+    uint8_t* base,
+    UINT rowPitch,
+    const AspectFitRect& fit,
+    uint32_t swReserve) {
+  if (!base || !hasBottomNav_ || bottomNavBgra_.empty() ||
+      bottomNavW_ == 0 || bottomNavH_ == 0 || swReserve == 0 ||
+      fit.w <= 0 || backBufW_ == 0 || backBufH_ == 0) {
+    return;
+  }
+  const int dstX0 = std::clamp(fit.x, 0, static_cast<int>(backBufW_) - 1);
+  const int dstY0 = std::clamp(fit.y + fit.h, 0, static_cast<int>(backBufH_));
+  const int dstW = std::clamp(fit.w, 0, static_cast<int>(backBufW_) - dstX0);
+  const int rawEnd = dstY0 + static_cast<int>(swReserve);
+  const int dstY1 = (rawEnd >= static_cast<int>(backBufH_) - 2)
+      ? static_cast<int>(backBufH_)
+      : std::min<int>(static_cast<int>(backBufH_), rawEnd);
+  const int dstH = dstY1 - dstY0;
+  if (dstW <= 0 || dstH <= 0) return;
+
+  if (static_cast<uint32_t>(dstW) == bottomNavW_ && static_cast<uint32_t>(dstH) == bottomNavH_) {
+    const size_t rowBytes = static_cast<size_t>(dstW) * 4;
+    for (int y = 0; y < dstH; ++y) {
+      std::memcpy(
+          base + static_cast<size_t>(dstY0 + y) * rowPitch + static_cast<size_t>(dstX0) * 4,
+          bottomNavBgra_.data() + static_cast<size_t>(y) * rowBytes,
+          rowBytes);
+    }
+    return;
+  }
+
+  for (int y = 0; y < dstH; ++y) {
+    const uint32_t sy = std::min<uint32_t>(
+        bottomNavH_ - 1,
+        static_cast<uint32_t>((static_cast<uint64_t>(y) * bottomNavH_) / static_cast<uint32_t>(dstH)));
+    const uint32_t* srcRow = reinterpret_cast<const uint32_t*>(bottomNavBgra_.data()) +
+                             static_cast<size_t>(sy) * bottomNavW_;
+    uint32_t* dstRow = reinterpret_cast<uint32_t*>(base + static_cast<size_t>(dstY0 + y) * rowPitch) + dstX0;
+    for (int x = 0; x < dstW; ++x) {
+      const uint32_t sx = std::min<uint32_t>(
+          bottomNavW_ - 1,
+          static_cast<uint32_t>((static_cast<uint64_t>(x) * bottomNavW_) / static_cast<uint32_t>(dstW)));
+      dstRow[x] = srcRow[sx];
+    }
+  }
+}
+
 void StreamRenderer::setCursorState(
     int x,
     int y,
@@ -796,9 +909,31 @@ void StreamRenderer::setCursorState(
   }
 }
 
+void StreamRenderer::setBottomReservePx(uint32_t px, bool repaint) {
+  bool shouldRepaint = false;
+  {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (bottomReservePx_ == px) return;
+    bottomReservePx_ = px;
+    hasLastSwFit_ = false;
+    hasSwCursorPatch_ = false;
+    shouldRepaint = repaint && (device_ && ctx_ && swapChain_ && hasFrame_);
+  }
+  if (shouldRepaint) {
+    presentCursorOrRepaint();
+  }
+}
+
+uint32_t StreamRenderer::bottomReservePx() const {
+  std::lock_guard<std::mutex> lk(mu_);
+  return bottomReservePx_;
+}
+
 AspectFitRect StreamRenderer::currentFitRect() const {
   std::lock_guard<std::mutex> lk(mu_);
-  return computeAspectFitRect(static_cast<int>(clientW_), static_cast<int>(clientH_),
+  const uint32_t reserve = (clientH_ > bottomReservePx_ + 1U) ? bottomReservePx_ : 0U;
+  const uint32_t availH = std::max<uint32_t>(1U, clientH_ - reserve);
+  return computeAspectFitRect(static_cast<int>(clientW_), static_cast<int>(availH),
                               static_cast<int>(streamW_), static_cast<int>(streamH_));
 }
 
@@ -827,7 +962,7 @@ bool StreamRenderer::presentFrame(
 
     uint32_t targetW = clientW_;
     uint32_t targetH = clientH_;
-    computeSoftwareBackBufferSize(clientW_, clientH_, visibleW_, visibleH_, streamW_, streamH_, targetW, targetH);
+    computeSoftwareBackBufferSize(clientW_, clientH_, visibleW_, visibleH_, streamW_, streamH_, targetW, targetH, bottomReservePx_);
     if (swFrameBgra_.empty() || backBufW_ != targetW || backBufH_ != targetH) {
       if (!resizeSoftwareBackBufferLocked(targetW, targetH)) return false;
     }
@@ -840,8 +975,16 @@ bool StreamRenderer::presentFrame(
     uint8_t* dstBase = swFrameBgra_.data();
     restoreSwCursorPatchLocked(dstBase, swFrameStride_);
 
+    const uint32_t swReserve = (backBufH_ > 1U && clientH_ > 0U && bottomReservePx_ > 0U)
+        ? std::min<uint32_t>(
+              backBufH_ - 1U,
+              static_cast<uint32_t>(std::lround(
+                  static_cast<double>(bottomReservePx_) * static_cast<double>(backBufH_) /
+                  static_cast<double>(clientH_))))
+        : 0U;
+    const uint32_t swAvailH = std::max<uint32_t>(1U, backBufH_ - swReserve);
     AspectFitRect fit = computeAspectFitRect(
-        static_cast<int>(backBufW_), static_cast<int>(backBufH_),
+        static_cast<int>(backBufW_), static_cast<int>(swAvailH),
         static_cast<int>(streamW_), static_cast<int>(streamH_));
     fit.x = std::clamp(fit.x, 0, static_cast<int>(backBufW_) - 1);
     fit.y = std::clamp(fit.y, 0, static_cast<int>(backBufH_) - 1);
@@ -871,6 +1014,7 @@ bool StreamRenderer::presentFrame(
         static_cast<uint32_t>(fit.h),
         &swScaleScratch_);
 
+    applySwBottomNavLocked(dstBase, swFrameStride_, fit, swReserve);
     applySwCursorPatchLocked(dstBase, swFrameStride_);
     hasFrame_ = true;
     return presentSwFrameLocked();
@@ -891,6 +1035,18 @@ bool StreamRenderer::presentCursorOrRepaint() {
     }
     uint8_t* dstBase = swFrameBgra_.data();
     restoreSwCursorPatchLocked(dstBase, swFrameStride_);
+    const uint32_t swReserve = (backBufH_ > 1U && clientH_ > 0U && bottomReservePx_ > 0U)
+        ? std::min<uint32_t>(
+              backBufH_ - 1U,
+              static_cast<uint32_t>(std::lround(
+                  static_cast<double>(bottomReservePx_) * static_cast<double>(backBufH_) /
+                  static_cast<double>(clientH_))))
+        : 0U;
+    const uint32_t swAvailH = std::max<uint32_t>(1U, backBufH_ - swReserve);
+    AspectFitRect fit = computeAspectFitRect(
+        static_cast<int>(backBufW_), static_cast<int>(swAvailH),
+        static_cast<int>(streamW_), static_cast<int>(streamH_));
+    applySwBottomNavLocked(dstBase, swFrameStride_, fit, swReserve);
     applySwCursorPatchLocked(dstBase, swFrameStride_);
     return presentSwFrameLocked();
   }
@@ -923,7 +1079,9 @@ bool StreamRenderer::drawSceneLocked() {
   auto toNdcX = [&](float px) -> float { return (px / static_cast<float>(clientW_)) * 2.0f - 1.0f; };
   auto toNdcY = [&](float py) -> float { return 1.0f - (py / static_cast<float>(clientH_)) * 2.0f; };
 
-  AspectFitRect fit = computeAspectFitRect(static_cast<int>(clientW_), static_cast<int>(clientH_),
+  const uint32_t reserve = (clientH_ > bottomReservePx_ + 1U) ? bottomReservePx_ : 0U;
+  const uint32_t availH = std::max<uint32_t>(1U, clientH_ - reserve);
+  AspectFitRect fit = computeAspectFitRect(static_cast<int>(clientW_), static_cast<int>(availH),
                                            static_cast<int>(streamW_), static_cast<int>(streamH_));
 
   if (hasFrame_ && srvY_ && srvUV_ && nv12CodedW_ > 0 && nv12CodedH_ > 0) {
@@ -941,6 +1099,31 @@ bool StreamRenderer::drawSceneLocked() {
     ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
     ctx_->PSSetShader(nv12PS_.Get(), nullptr, 0);
     ID3D11ShaderResourceView* srvs[2] = {srvY_.Get(), srvUV_.Get()};
+    ctx_->PSSetShaderResources(0, 2, srvs);
+    ctx_->Draw(4, 0);
+  }
+
+  if (hasBottomNav_ && bottomNavSrv_ && bottomNavW_ > 0 && bottomNavH_ > 0 && reserve > 0U && fit.w > 0) {
+    const float navLeft = static_cast<float>(fit.x);
+    const float navRight = static_cast<float>(fit.x + fit.w);
+    const float navTop = static_cast<float>(fit.y + fit.h);
+    const float navBottom = (fit.y + fit.h + static_cast<int>(reserve) >= static_cast<int>(clientH_) - 2)
+        ? static_cast<float>(clientH_)
+        : (navTop + static_cast<float>(reserve));
+    QuadConstants nc{};
+    nc.posRect[0] = toNdcX(navLeft);
+    nc.posRect[1] = toNdcY(navTop);
+    nc.posRect[2] = toNdcX(navRight);
+    nc.posRect[3] = toNdcY(navBottom);
+    nc.uvRect[0] = 0.0f;
+    nc.uvRect[1] = 0.0f;
+    nc.uvRect[2] = 1.0f;
+    nc.uvRect[3] = 1.0f;
+
+    ctx_->UpdateSubresource(quadCB_.Get(), 0, nullptr, &nc, 0, 0);
+    ctx_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    ctx_->PSSetShader(rgbaPS_.Get(), nullptr, 0);
+    ID3D11ShaderResourceView* srvs[2] = {bottomNavSrv_.Get(), nullptr};
     ctx_->PSSetShaderResources(0, 2, srvs);
     ctx_->Draw(4, 0);
   }

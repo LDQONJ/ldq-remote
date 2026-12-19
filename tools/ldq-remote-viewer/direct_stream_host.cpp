@@ -1,4 +1,5 @@
 #include "direct_stream_host.hpp"
+#include "hud_format.hpp"
 #include "viewer_log.hpp"
 
 #include <ws2tcpip.h>
@@ -2209,6 +2210,53 @@ void DirectStreamHost::sendSpecialAction(uint8_t action) {
     if (!allowDisplayToggle) return;
   }
   enqueuePacket(stream::MSG_SPECIAL_ACTION, {action});
+}
+
+void DirectStreamHost::sendBottomNavSwipe(int phase, int downXPx, int downYPx, int curXPx, int curYPx) {
+  if (viewOnly_.load() || !cfg_.isAndroidHost() || !videoInfoReceived_.load()) return;
+  const auto fit = renderer_.currentFitRect();
+  const uint32_t sw = streamW_.load();
+  const uint32_t sh = streamH_.load();
+  if (fit.w <= 0 || fit.h <= 0 || sw == 0 || sh == 0) return;
+  double lx = 0.0, ly = 0.0;
+  hud_fmt::computeAndroidBottomNavCanvasSwipePoint(
+      phase == 0,
+      static_cast<double>(downXPx),
+      static_cast<double>(downYPx),
+      static_cast<double>(curXPx),
+      static_cast<double>(curYPx),
+      fit.w,
+      fit.h,
+      lx,
+      ly);
+  uint16_t sx = 0, sy = 0;
+  stream::mapClientFloatToStreamCoords(
+      static_cast<double>(fit.x) + lx,
+      static_cast<double>(fit.y) + ly,
+      fit,
+      sw,
+      sh,
+      sx,
+      sy);
+  if (phase == 0) {
+    enqueuePacket(stream::MSG_MOUSE_BUTTON, stream::encodeMouseButton(1, true, sx, sy));
+  } else if (phase == 1) {
+    enqueueMouseMove(sx, sy);
+  } else if (phase == 2 || phase == 3) {
+    enqueuePacket(stream::MSG_MOUSE_BUTTON, stream::encodeMouseButton(1, false, sx, sy));
+  }
+}
+
+void DirectStreamHost::setBottomReservePx(uint32_t px, bool repaint) {
+  renderer_.setBottomReservePx(px, repaint);
+}
+
+void DirectStreamHost::setBottomNavBgra(const uint8_t* bgra, uint32_t w, uint32_t h, bool repaint) {
+  renderer_.setBottomNavBgra(bgra, w, h, repaint);
+}
+
+stream::AspectFitRect DirectStreamHost::currentFitRect() const {
+  return renderer_.currentFitRect();
 }
 
 void DirectStreamHost::setViewOnly(bool viewOnly) {

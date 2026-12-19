@@ -206,7 +206,7 @@ struct D2DContext {
   bool ok = false;
   int ownerRefs = 0;
   std::wstring preferredUiFont;
-  std::array<ComPtr<ID2D1PathGeometry>, 20> svgIconCache;
+  std::array<ComPtr<ID2D1PathGeometry>, 24> svgIconCache;
 
   void clearSvgCache() {
     for (auto& g : svgIconCache) {
@@ -523,6 +523,34 @@ struct LayeredRenderSurface {
     DeleteDC(memDc);
     ReleaseDC(nullptr, screenDc);
   }
+
+  bool commitToBuffer(std::vector<uint8_t>& outBgra) {
+    outBgra.clear();
+    if (!rt || !wicBmp || width <= 0 || height <= 0) return false;
+    if (FAILED(rt->EndDraw())) return false;
+    rt.Reset();
+
+    WICRect lockRc{0, 0, width, height};
+    ComPtr<IWICBitmapLock> lock;
+    if (FAILED(wicBmp->Lock(&lockRc, WICBitmapLockRead, &lock)) || !lock) return false;
+    UINT stride = 0;
+    UINT bufSize = 0;
+    BYTE* src = nullptr;
+    if (FAILED(lock->GetStride(&stride)) || FAILED(lock->GetDataPointer(&bufSize, &src)) || !src) return false;
+
+    const UINT dstStride = static_cast<UINT>(width) * 4U;
+    outBgra.resize(static_cast<size_t>(dstStride) * static_cast<size_t>(height));
+    if (stride == dstStride) {
+      std::memcpy(outBgra.data(), src, outBgra.size());
+    } else {
+      for (int row = 0; row < height; ++row) {
+        std::memcpy(outBgra.data() + static_cast<size_t>(row) * dstStride,
+                    src + static_cast<size_t>(row) * stride,
+                    dstStride);
+      }
+    }
+    return true;
+  }
 };
 
 std::string queryActiveWindowsNetworkLabel() {
@@ -595,6 +623,9 @@ enum HeroIconId {
   kIconPip = 15,
   kIconRotateScreen = 16,
   kIconViewOnly = 17,
+  kIconAndroidNavRecents = 18,
+  kIconAndroidNavHome = 19,
+  kIconAndroidNavBack = 20,
 };
 
 constexpr UINT_PTR kTimerFloatingAutoHide = 41;
@@ -885,6 +916,18 @@ ID2D1PathGeometry* resolveHeroSvgGeometry(int iconId, float& outOptScale) {
       outOptScale = 1.00f;
       if (!cached) cached = buildCachedSvgGeometry(kSvgPathsViewOnly);
       return cached.Get();
+    case kIconAndroidNavRecents:
+      outOptScale = 1.40f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsAndroidNavRecents);
+      return cached.Get();
+    case kIconAndroidNavHome:
+      outOptScale = 0.70f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsAndroidNavHome);
+      return cached.Get();
+    case kIconAndroidNavBack:
+      outOptScale = 0.72f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsAndroidNavBack);
+      return cached.Get();
     default:
       return nullptr;
   }
@@ -900,12 +943,14 @@ void drawHeroIcon(ID2D1RenderTarget* rt, int iconId, float cx, float cy, float s
   if (!geom) return;
 
   const float s = (size / 1024.0f) * optScale;
-  const float half = 512.0f * s;
+  const float pivotX = 512.0f;
+  const float pivotY = (iconId == kIconAndroidNavRecents) ? 554.67f : 512.0f;
   D2D1::Matrix3x2F oldXf{};
   rt->GetTransform(&oldXf);
   rt->SetTransform(
+      D2D1::Matrix3x2F::Translation(-pivotX, -pivotY) *
       D2D1::Matrix3x2F::Scale(s, s) *
-      D2D1::Matrix3x2F::Translation(cx - half, cy - half) *
+      D2D1::Matrix3x2F::Translation(cx, cy) *
       oldXf);
   rt->FillGeometry(geom, br.Get());
   rt->SetTransform(oldXf);
@@ -1188,6 +1233,7 @@ void HudOverlay::destroy() {
     DestroyWindow(panelHwnd_);
     panelHwnd_ = nullptr;
   }
+  clearBottomNavSurface(false);
   if (imeSwitchHwnd_) {
     DestroyWindow(imeSwitchHwnd_);
     imeSwitchHwnd_ = nullptr;
@@ -1219,6 +1265,7 @@ void HudOverlay::syncVisibility() {
     if (imePillHwnd_) ShowWindow(imePillHwnd_, SW_HIDE);
     if (capsuleHwnd_) ShowWindow(capsuleHwnd_, SW_HIDE);
     if (imeSwitchHwnd_) ShowWindow(imeSwitchHwnd_, SW_HIDE);
+    clearBottomNavSurface(true);
     if (floatingOverlayHwnd_) ShowWindow(floatingOverlayHwnd_, SW_HIDE);
     if (panelHwnd_ && !panelOpen_) ShowWindow(panelHwnd_, SW_HIDE);
     if (waitHwnd_) ShowWindow(waitHwnd_, SW_HIDE);
@@ -1235,6 +1282,7 @@ void HudOverlay::syncVisibility() {
   if (imeSwitchHwnd_) {
     ShowWindow(imeSwitchHwnd_, shouldShowImeSwitchButton() ? SW_SHOWNOACTIVATE : SW_HIDE);
   }
+  syncBottomNavSurface(true);
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
   if (imePillHwnd_) {
     const bool showIme = !imeCompText_.empty() && !panelOpen_ && !isFloating_ && !waitActive;
@@ -1369,6 +1417,7 @@ void HudOverlay::setLightTheme(bool light) {
   if (waitHwnd_ && isWaitModalVisible() && !panelOpen_) {
     repositionWaitModal();
   }
+  syncBottomNavSurface(true);
 }
 
 void HudOverlay::setUiFont(const std::string& family) {
@@ -1646,9 +1695,11 @@ void HudOverlay::updateState(
   if (cfg_.isAndroidHost()) {
     androidKeepUnlocked_ = cfg_.androidKeepUnlocked;
     androidDimScreen_ = cfg_.androidDimScreen;
+    androidBottomNav_ = cfg_.androidBottomNav;
   } else {
     androidKeepUnlocked_ = false;
     androidDimScreen_ = false;
+    androidBottomNav_ = false;
   }
   if (isFloating_ != isFloating) {
     isFloating_ = isFloating;
@@ -2472,7 +2523,18 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           L"将被控端的屏幕显示亮度调到最低",
           androidDimScreen_);
       panelHits_.push_back(dimSw);
-      innerY = dimSw.rc.bottom + scalePx(4, dpi);
+      innerY = dimSw.rc.bottom;
+
+      panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+
+      HitItem bottomNavSw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, innerY, minRowH,
+          HitItem::Action::TOGGLE_ANDROID_BOTTOM_NAV,
+          L"底部导航按钮",
+          L"在画面底部显示安卓导航按钮",
+          androidBottomNav_);
+      panelHits_.push_back(bottomNavSw);
+      innerY = bottomNavSw.rc.bottom + scalePx(4, dpi);
 
       panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
       cy = innerY + scalePx(12, dpi);
@@ -3710,6 +3772,140 @@ void HudOverlay::repositionImeSwitchButton() {
   renderImeSwitchButton(btnRc.x, btnRc.y);
 }
 
+bool HudOverlay::queryBottomNavClientRect(RECT& outRc) const {
+  if (!ownerHwnd_ || !shouldShowBottomNavBar()) return false;
+  RECT cr{};
+  if (!GetClientRect(ownerHwnd_, &cr)) return false;
+  const int cw = static_cast<int>(cr.right - cr.left);
+  const int ch = static_cast<int>(cr.bottom - cr.top);
+  if (cw <= 0 || ch <= 0) return false;
+  const int dpi = currentDpi();
+  const int navH = hud_fmt::computeAndroidBottomNavBarHeightPx(dpi);
+  stream::AspectFitRect fit{};
+  if (callbacks_.onGetVideoFitRect) {
+    fit = callbacks_.onGetVideoFitRect();
+  } else {
+    const int availH = max(1, ch - navH);
+    fit = stream::computeAspectFitRect(cw, availH, max(1, actualW_), max(1, actualH_));
+  }
+  if (fit.w <= 0 || fit.h <= 0) return false;
+  const int topY = fit.y + fit.h;
+  const int rawBottom = topY + navH;
+  const int bottomY = (rawBottom >= ch - 2) ? ch : min(ch, rawBottom);
+  if (bottomY <= topY) return false;
+  outRc = RECT{fit.x, topY, fit.x + fit.w, bottomY};
+  return true;
+}
+
+void HudOverlay::clearBottomNavSurface(bool repaint) {
+  hoverBottomNavIdx_ = -1;
+  pressedBottomNavIdx_ = -1;
+  bottomNavDragging_ = false;
+  bottomNavCancelledClick_ = false;
+  bottomNavHandedOff_ = false;
+  if (lastBottomNavW_ == 0 && lastBottomNavH_ == 0) return;
+  lastBottomNavW_ = 0;
+  lastBottomNavH_ = 0;
+  lastBottomNavHover_ = -1;
+  lastBottomNavPress_ = -1;
+  if (callbacks_.onUpdateBottomNavSurface) {
+    callbacks_.onUpdateBottomNavSurface(nullptr, 0, 0, repaint);
+  }
+}
+
+void HudOverlay::prepareBottomNavForSize(int width, int height, bool repaint) {
+  if (!shouldShowBottomNavBar() || width <= 0 || height <= 0) {
+    clearBottomNavSurface(repaint);
+    return;
+  }
+  if (lastBottomNavW_ == width &&
+      lastBottomNavH_ == height &&
+      lastBottomNavLight_ == lightTheme_ &&
+      lastBottomNavViewOnly_ == isViewOnly_ &&
+      lastBottomNavHover_ == hoverBottomNavIdx_ &&
+      lastBottomNavPress_ == pressedBottomNavIdx_) {
+    return;
+  }
+  const int dpi = currentDpi();
+  LayeredRenderSurface surface;
+  if (!surface.begin(width, height)) return;
+  ID2D1RenderTarget* rt = surface.rt.Get();
+
+  const float wf = static_cast<float>(width);
+  const float hf = static_cast<float>(height);
+  const D2D1_COLOR_F bgColor = lightTheme_ ? rgba(248, 249, 251, 1.0f) : rgba(22, 24, 30, 1.0f);
+  const D2D1_COLOR_F borderColor = lightTheme_ ? rgba(226, 229, 235, 1.0f) : rgba(255, 255, 255, 0.12f);
+  ComPtr<ID2D1SolidColorBrush> bgBrush;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(bgColor, &bgBrush)) && bgBrush) {
+    rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, wf, hf), bgBrush.Get());
+  }
+  const float borderH = max(1.0f, static_cast<float>(scalePx(1, dpi)));
+  ComPtr<ID2D1SolidColorBrush> borderBrush;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(borderColor, &borderBrush)) && borderBrush) {
+    rt->FillRectangle(D2D1::RectF(0.0f, 0.0f, wf, borderH), borderBrush.Get());
+  }
+
+  const int icons[3] = {kIconAndroidNavRecents, kIconAndroidNavHome, kIconAndroidNavBack};
+  const float padX = static_cast<float>(scalePx(8, dpi));
+  const float padY = static_cast<float>(scalePx(4, dpi));
+  const float rad = static_cast<float>(scalePx(10, dpi));
+  const float baseIconSz = static_cast<float>(scalePx(18, dpi));
+  const float tabW = wf / 3.0f;
+
+  for (int i = 0; i < 3; ++i) {
+    const float x0 = tabW * static_cast<float>(i);
+    const float x1 = (i == 2) ? wf : (tabW * static_cast<float>(i + 1));
+    const bool isPressed = (!isViewOnly_ && pressedBottomNavIdx_ == i);
+    const bool isHovered = (!isViewOnly_ && !isPressed && hoverBottomNavIdx_ == i);
+    if (isPressed || isHovered) {
+      D2D1_RECT_F pillRc{x0 + padX, padY, max(x0 + padX + 2.0f, x1 - padX), max(padY + 2.0f, hf - padY)};
+      if (pillRc.right > pillRc.left && pillRc.bottom > pillRc.top) {
+        const D2D1_COLOR_F hiColor = lightTheme_
+            ? rgba(15, 23, 42, isPressed ? 0.12f : 0.06f)
+            : rgba(255, 255, 255, isPressed ? 0.14f : 0.08f);
+        ComPtr<ID2D1SolidColorBrush> hiBrush;
+        if (SUCCEEDED(rt->CreateSolidColorBrush(hiColor, &hiBrush)) && hiBrush) {
+          rt->FillRoundedRectangle(D2D1::RoundedRect(pillRc, rad, rad), hiBrush.Get());
+        }
+      }
+    }
+    const D2D1_COLOR_F iconColor = lightTheme_
+        ? (isViewOnly_
+            ? rgba(17, 24, 39, 0.32f)
+            : (isPressed ? rgba(9, 9, 11, 1.0f) : rgba(17, 24, 39, 0.86f)))
+        : (isViewOnly_
+            ? rgba(229, 231, 235, 0.36f)
+            : (isPressed ? rgba(255, 255, 255, 1.0f) : rgba(229, 231, 235, 0.90f)));
+    const float iconSz = isPressed ? (baseIconSz * 0.88f) : baseIconSz;
+    drawHeroIcon(rt, icons[i], (x0 + x1) * 0.5f, hf * 0.5f, iconSz, iconColor);
+  }
+
+  std::vector<uint8_t> bgra;
+  if (!surface.commitToBuffer(bgra)) return;
+  lastBottomNavW_ = width;
+  lastBottomNavH_ = height;
+  lastBottomNavLight_ = lightTheme_;
+  lastBottomNavViewOnly_ = isViewOnly_;
+  lastBottomNavHover_ = hoverBottomNavIdx_;
+  lastBottomNavPress_ = pressedBottomNavIdx_;
+  if (callbacks_.onUpdateBottomNavSurface) {
+    callbacks_.onUpdateBottomNavSurface(bgra.data(), width, height, repaint);
+  }
+}
+
+void HudOverlay::syncBottomNavSurface(bool repaint) {
+  if (!shouldShowBottomNavBar()) {
+    clearBottomNavSurface(repaint);
+    return;
+  }
+  RECT navRc{};
+  if (!queryBottomNavClientRect(navRc)) return;
+  prepareBottomNavForSize(
+      max(1, static_cast<int>(navRc.right - navRc.left)),
+      max(1, static_cast<int>(navRc.bottom - navRc.top)),
+      repaint);
+}
+
 void HudOverlay::repositionPanel() {
   int cx = 0, cy = 0, cw = 0, ch = 0;
   if (!panelHwnd_ || (!panelOpen_ && !(panelAnimActive_ && panelAnimClosing_))) return;
@@ -3785,6 +3981,7 @@ int HudOverlay::hitTestWaitModal(POINT pt) const {
 }
 
 void HudOverlay::reposition() {
+  syncBottomNavSurface(true);
   repositionNetHud();
   repositionImePill();
   repositionCapsule();
@@ -5150,6 +5347,17 @@ void HudOverlay::handlePanelClick(POINT pt) {
       rebuildPanelLayout(currentDpi());
       repositionPanel();
       return;
+    case HitItem::Action::TOGGLE_ANDROID_BOTTOM_NAV:
+      androidBottomNav_ = !androidBottomNav_;
+      cfg_.androidBottomNav = androidBottomNav_;
+      // Flip switch state immediately before window resize / swapchain repaint.
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      if (callbacks_.onToggleAndroidBottomNav) {
+        callbacks_.onToggleAndroidBottomNav(androidBottomNav_);
+      }
+      syncBottomNavSurface(true);
+      return;
     case HitItem::Action::TOGGLE_FULLSCREEN:
       closePanel();
       if (callbacks_.onToggleFullscreen) callbacks_.onToggleFullscreen();
@@ -5660,6 +5868,205 @@ LRESULT CALLBACK HudOverlay::imeSwitchWndProc(HWND hwnd, UINT msg, WPARAM wp, LP
       return MA_NOACTIVATE;
     default:
       return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+}
+
+bool HudOverlay::handleBottomNavMouseMessage(
+    HWND hwnd,
+    UINT msg,
+    WPARAM wp,
+    LPARAM lp,
+    LRESULT& outLres) {
+  if (!hwnd || (!shouldShowBottomNavBar() && !bottomNavDragging_)) {
+    return false;
+  }
+
+  if (msg == WM_CAPTURECHANGED) {
+    if (bottomNavDragging_) {
+      const bool wasHandedOff = bottomNavHandedOff_;
+      const POINT downPt = bottomNavDownPt_;
+      bottomNavDragging_ = false;
+      bottomNavHandedOff_ = false;
+      bottomNavCancelledClick_ = false;
+      pressedBottomNavIdx_ = -1;
+      if (wasHandedOff && callbacks_.onBottomNavSwipeEvent) {
+        callbacks_.onBottomNavSwipeEvent(3, downPt.x, downPt.y, downPt.x, downPt.y);
+      }
+      syncBottomNavSurface(true);
+    }
+    return false;
+  }
+
+  RECT navRc{};
+  const bool hasNavRc = queryBottomNavClientRect(navRc);
+
+  if (msg == WM_SETCURSOR) {
+    if (hasNavRc && LOWORD(lp) == HTCLIENT) {
+      POINT pt{};
+      GetCursorPos(&pt);
+      ScreenToClient(hwnd, &pt);
+      if (PtInRect(&navRc, pt) || bottomNavDragging_) {
+        ::SetCursor(::LoadCursorW(nullptr, isViewOnly_ ? IDC_ARROW : IDC_HAND));
+        outLres = TRUE;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (msg == WM_MOUSELEAVE) {
+    if (!bottomNavDragging_ && hoverBottomNavIdx_ != -1) {
+      hoverBottomNavIdx_ = -1;
+      syncBottomNavSurface(true);
+    }
+    return false;
+  }
+
+  const int clientX = static_cast<short>(LOWORD(lp));
+  const int clientY = static_cast<short>(HIWORD(lp));
+  const POINT pt{clientX, clientY};
+  const bool inside = hasNavRc && PtInRect(&navRc, pt);
+  const int barW = hasNavRc ? max(1, static_cast<int>(navRc.right - navRc.left)) : 1;
+  const int barH = hasNavRc ? max(1, static_cast<int>(navRc.bottom - navRc.top)) : 1;
+  const int relX = hasNavRc ? (clientX - navRc.left) : clientX;
+  const int relY = hasNavRc ? (clientY - navRc.top) : clientY;
+
+  switch (msg) {
+    case WM_MOUSEMOVE:
+      if (bottomNavDragging_) {
+        if (!isViewOnly_) {
+          if (!bottomNavHandedOff_) {
+            if (relY < 0) {
+              pressedBottomNavIdx_ = -1;
+              bottomNavCancelledClick_ = true;
+              bottomNavHandedOff_ = true;
+              if (callbacks_.onBottomNavSwipeEvent) {
+                callbacks_.onBottomNavSwipeEvent(
+                    0, bottomNavDownPt_.x, bottomNavDownPt_.y,
+                    bottomNavDownPt_.x, bottomNavDownPt_.y);
+                callbacks_.onBottomNavSwipeEvent(
+                    1, bottomNavDownPt_.x, bottomNavDownPt_.y, relX, relY);
+              }
+              syncBottomNavSurface(true);
+            } else {
+              const int downIdx = hud_fmt::resolveAndroidBottomNavTabIndex(
+                  static_cast<double>(bottomNavDownPt_.x), static_cast<double>(barW));
+              const int curIdx = hud_fmt::resolveAndroidBottomNavTabIndex(
+                  static_cast<double>(relX), static_cast<double>(barW));
+              const int slop = scalePx(8, currentDpi());
+              if (curIdx != downIdx || relY > barH || std::abs(relX - bottomNavDownPt_.x) > slop) {
+                if (pressedBottomNavIdx_ != -1) {
+                  pressedBottomNavIdx_ = -1;
+                  syncBottomNavSurface(true);
+                }
+                bottomNavCancelledClick_ = true;
+              }
+            }
+          } else if (callbacks_.onBottomNavSwipeEvent) {
+            callbacks_.onBottomNavSwipeEvent(
+                1, bottomNavDownPt_.x, bottomNavDownPt_.y, relX, relY);
+          }
+        }
+        outLres = 0;
+        return true;
+      }
+      if (inside) {
+        const int nextHover = isViewOnly_
+            ? -1
+            : hud_fmt::resolveAndroidBottomNavTabIndex(static_cast<double>(relX), static_cast<double>(barW));
+        if (nextHover != hoverBottomNavIdx_) {
+          hoverBottomNavIdx_ = nextHover;
+          syncBottomNavSurface(true);
+        }
+        if (!isViewOnly_) {
+          ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+        }
+        TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+        outLres = 0;
+        return true;
+      }
+      if (hoverBottomNavIdx_ != -1) {
+        hoverBottomNavIdx_ = -1;
+        syncBottomNavSurface(true);
+      }
+      return false;
+
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+      if (inside) {
+        if (!isViewOnly_) {
+          bottomNavDragging_ = true;
+          bottomNavCancelledClick_ = false;
+          bottomNavHandedOff_ = false;
+          bottomNavDownPt_ = {relX, relY};
+          pressedBottomNavIdx_ = hud_fmt::resolveAndroidBottomNavTabIndex(
+              static_cast<double>(relX), static_cast<double>(barW));
+          hoverBottomNavIdx_ = pressedBottomNavIdx_;
+          SetCapture(hwnd);
+          syncBottomNavSurface(true);
+        }
+        outLres = 0;
+        return true;
+      }
+      return false;
+
+    case WM_LBUTTONUP:
+      if (bottomNavDragging_) {
+        const bool wasHandedOff = bottomNavHandedOff_;
+        const bool wasCancelled = bottomNavCancelledClick_;
+        const POINT downPt = bottomNavDownPt_;
+        bottomNavDragging_ = false;
+        bottomNavHandedOff_ = false;
+        bottomNavCancelledClick_ = false;
+        pressedBottomNavIdx_ = -1;
+        if (GetCapture() == hwnd) {
+          ReleaseCapture();
+        }
+        if (wasHandedOff) {
+          if (callbacks_.onBottomNavSwipeEvent) {
+            callbacks_.onBottomNavSwipeEvent(2, downPt.x, downPt.y, relX, relY);
+          }
+        } else if (!wasCancelled && !isViewOnly_) {
+          const int downIdx = hud_fmt::resolveAndroidBottomNavTabIndex(
+              static_cast<double>(downPt.x), static_cast<double>(barW));
+          const int curIdx = hud_fmt::resolveAndroidBottomNavTabIndex(
+              static_cast<double>(relX), static_cast<double>(barW));
+          const double dist = std::hypot(static_cast<double>(relX - downPt.x), static_cast<double>(relY - downPt.y));
+          const double maxSlop = static_cast<double>(scalePx(12, currentDpi()));
+          if (relY >= 0 && relY <= barH && curIdx == downIdx && dist <= maxSlop && callbacks_.onSendSpecialAction) {
+            callbacks_.onSendSpecialAction(hud_fmt::androidBottomNavActionForTab(downIdx));
+          }
+        }
+        hoverBottomNavIdx_ = (!isViewOnly_ && inside)
+            ? hud_fmt::resolveAndroidBottomNavTabIndex(static_cast<double>(relX), static_cast<double>(barW))
+            : -1;
+        syncBottomNavSurface(true);
+        outLres = 0;
+        return true;
+      }
+      if (inside) {
+        outLres = 0;
+        return true;
+      }
+      return false;
+
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONDBLCLK:
+    case WM_MBUTTONUP:
+    case WM_XBUTTONDOWN:
+    case WM_XBUTTONUP:
+      if (inside) {
+        outLres = 0;
+        return true;
+      }
+      return false;
+
+    default:
+      return false;
   }
 }
 

@@ -146,6 +146,7 @@ type RemoteHostProfile struct {
 	BlockHostInput      bool                     `json:"blockHostInput"`
 	AndroidKeepUnlocked bool                             `json:"androidKeepUnlocked,omitempty"`
 	AndroidDimScreen    bool                             `json:"androidDimScreen,omitempty"`
+	AndroidBottomNav    bool                             `json:"androidBottomNav,omitempty"`
 	SelectedDisplayID   string                           `json:"selectedDisplayId,omitempty"`
 	DisplayOverrides    map[string]DisplayOverrideConfig `json:"displayOverrides,omitempty"`
 	OverlayHintIPs      []string                         `json:"overlayHintIps,omitempty"`
@@ -599,6 +600,7 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 	} else {
 		p.AndroidKeepUnlocked = false
 		p.AndroidDimScreen = false
+		p.AndroidBottomNav = false
 		if p.Width <= 0 || p.Height <= 0 {
 			p.Width = 0
 			p.Height = 0
@@ -910,6 +912,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			BlockHostInput:      prev.BlockHostInput,
 			AndroidKeepUnlocked: effOS == "android" && prev.AndroidKeepUnlocked,
 			AndroidDimScreen:    effOS == "android" && prev.AndroidDimScreen,
+			AndroidBottomNav:    effOS == "android" && prev.AndroidBottomNav,
 			OverlayHintIPs:      mergeOverlayHintIPLists(paired.OverlayIPs, prev.OverlayHintIPs),
 			PortForwards:        append([]tunnel.PortForwardRule(nil), prev.PortForwards...),
 			UpdatedAtMs:         nowMs,
@@ -2329,6 +2332,9 @@ func (a *App) applyViewerDisplayUpdateForSession(active *activeClientSession, cm
 	}
 	if cmd.AndroidDimScreen != nil {
 		updated.AndroidDimScreen = *cmd.AndroidDimScreen
+	}
+	if cmd.AndroidBottomNav != nil {
+		updated.AndroidBottomNav = *cmd.AndroidBottomNav
 	}
 	if cmd.SelectedDisplayID != nil {
 		updated.SelectedDisplayID = strings.TrimSpace(*cmd.SelectedDisplayID)

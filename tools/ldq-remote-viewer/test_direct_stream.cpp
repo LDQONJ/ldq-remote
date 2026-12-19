@@ -442,14 +442,14 @@ void testCoordinateMappingAndClipboard() {
 void testViewerJsonAndLoopbackFraming() {
   ViewerConfig cfg{};
   const std::string initJson =
-      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","profileId":"p1","hostOs":"android","hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"2560","sessionProtocol":"DIRECT_STREAM","host":"127.0.0.1","port":51000,"password":"ms-account-secret","unlockPassword":"pin-123456","streamFps":120,"targetBitrateMbps":30,"preferHevc":false,"useVirtualDisplay":true,"privacyScreen":true,"autoUnlockWindows":false,"lockOnDisconnect":true,"blockHostInput":true,"androidKeepUnlocked":true,"androidDimScreen":true})";
+      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","profileId":"p1","hostOs":"android","hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"2560","sessionProtocol":"DIRECT_STREAM","host":"127.0.0.1","port":51000,"password":"ms-account-secret","unlockPassword":"pin-123456","streamFps":120,"targetBitrateMbps":30,"preferHevc":false,"useVirtualDisplay":true,"privacyScreen":true,"autoUnlockWindows":false,"lockOnDisconnect":true,"blockHostInput":true,"androidKeepUnlocked":true,"androidDimScreen":true,"androidBottomNav":true})";
   assert(parseViewerConfigJson(initJson, cfg));
   assert(cfg.hostOs == "android" && cfg.hostScreenWidth == 1440 && cfg.hostScreenHeight == 3088 && cfg.androidResolutionMode == "2560");
   assert(cfg.sessionProtocol == "DIRECT_STREAM");
   assert(cfg.password == "ms-account-secret" && cfg.unlockPassword == "pin-123456");
   assert(cfg.port == 51000 && cfg.streamFps == 120 && cfg.targetBitrateMbps == 30);
   assert(!cfg.preferHevc && cfg.useVirtualDisplay && cfg.privacyScreen && !cfg.autoUnlockWindows && cfg.lockOnDisconnect && cfg.blockHostInput);
-  assert(cfg.androidKeepUnlocked && cfg.androidDimScreen);
+  assert(cfg.androidKeepUnlocked && cfg.androidDimScreen && cfg.androidBottomNav);
 
   ControlMessage statsMsg{};
   const std::string statsJson =
@@ -470,12 +470,12 @@ void testViewerJsonAndLoopbackFraming() {
 
   ControlMessage cm{};
   const std::string ctrlJson =
-      R"({"cmd":"stream_config","width":896,"height":1920,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"1920","scalePercent":125,"streamFps":90,"targetBitrateMbps":15,"preferHevc":true,"useVirtualDisplay":true,"privacyScreen":false,"redirectAudio":false,"muteWhenUnfocused":true,"redirectClipboard":true,"lockOnDisconnect":true,"blockHostInput":true,"androidKeepUnlocked":true,"androidDimScreen":false})";
+      R"({"cmd":"stream_config","width":896,"height":1920,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"1920","scalePercent":125,"streamFps":90,"targetBitrateMbps":15,"preferHevc":true,"useVirtualDisplay":true,"privacyScreen":false,"redirectAudio":false,"muteWhenUnfocused":true,"redirectClipboard":true,"lockOnDisconnect":true,"blockHostInput":true,"androidKeepUnlocked":true,"androidDimScreen":false,"androidBottomNav":true})";
   assert(parseControlMessageJson(ctrlJson, cm));
   assert(cm.cmd == "stream_config" && cm.width == 896 && cm.height == 1920 && cm.scalePercent == 125);
   assert(cm.hostScreenWidth == 1440 && cm.hostScreenHeight == 3088 && cm.androidResolutionMode == "1920");
   assert(cm.streamFps == 90 && cm.targetBitrateMbps == 15 && cm.preferHevc && !cm.redirectAudio && cm.hasMuteWhenUnfocused && cm.muteWhenUnfocused && cm.lockOnDisconnect && cm.blockHostInput);
-  assert(cm.hasAndroidKeepUnlocked && cm.androidKeepUnlocked && cm.hasAndroidDimScreen && !cm.androidDimScreen);
+  assert(cm.hasAndroidKeepUnlocked && cm.androidKeepUnlocked && cm.hasAndroidDimScreen && !cm.androidDimScreen && cm.hasAndroidBottomNav && cm.androidBottomNav);
 
   ViewerConfig themeCfg{};
   const std::string initThemeJson =
@@ -4032,6 +4032,114 @@ int main(int argc, char** argv) {
       ahud.setRemoteImeShown(false);
       assert(!ahud.isImeSwitchButtonVisible());
       assert(::IsWindowVisible(ahud.imeSwitchWindow()) == FALSE);
+
+      // Android bottom navigation bar geometry, swipe handoff math, visibility, and actions.
+      assert(hud_fmt::computeAndroidBottomNavBarHeightPx(96) == 40);
+      assert(hud_fmt::resolveAndroidBottomNavTabIndex(10.0, 360.0) == 0);
+      assert(hud_fmt::resolveAndroidBottomNavTabIndex(180.0, 360.0) == 1);
+      assert(hud_fmt::resolveAndroidBottomNavTabIndex(350.0, 360.0) == 2);
+      assert(hud_fmt::androidBottomNavActionForTab(0) == stream::SPECIAL_ANDROID_RECENTS);
+      assert(hud_fmt::androidBottomNavActionForTab(1) == stream::SPECIAL_ANDROID_HOME);
+      assert(hud_fmt::androidBottomNavActionForTab(2) == stream::SPECIAL_ANDROID_BACK);
+
+      double swX = 0.0, swY = 0.0;
+      hud_fmt::computeAndroidBottomNavCanvasSwipePoint(true, 180.0, 20.0, 180.0, 20.0, 360, 720, swX, swY);
+      assert(swX == 180.0 && swY == 719.0);
+      hud_fmt::computeAndroidBottomNavCanvasSwipePoint(false, 180.0, 20.0, 182.0, -40.0, 360, 720, swX, swY);
+      assert(swX == 182.0 && swY == 659.0);
+
+      AspectFitRect navFit = computeAspectFitRect(500, 960, 1080, 2160);
+      HudRect navRc = hud_fmt::computeAndroidBottomNavRect(10, 20, navFit, 40);
+      assert(navRc.x == 10 + navFit.x && navRc.y == 20 + navFit.y + navFit.h);
+      assert(navRc.w == navFit.w && navRc.h == 40);
+
+      int navSurfaceCalls = 0;
+      int navSurfaceW = 0;
+      int navSurfaceH = 0;
+      std::vector<uint8_t> navSurfaceBytes;
+      HudCallbacks navCb{};
+      navCb.onSendSpecialAction = [&](uint8_t act) {
+        sentSpecial = act;
+        specialCount++;
+      };
+      navCb.onUpdateBottomNavSurface = [&](const uint8_t* bgra, int w, int h, bool) {
+        navSurfaceCalls++;
+        navSurfaceW = w;
+        navSurfaceH = h;
+        if (bgra && w > 0 && h > 0) {
+          navSurfaceBytes.assign(bgra, bgra + static_cast<size_t>(w) * h * 4);
+        } else {
+          navSurfaceBytes.clear();
+        }
+      };
+
+      ahud.destroy();
+      assert(ahud.create(owner3, hInst3, std::move(navCb)));
+      assert(!ahud.isBottomNavVisible());
+      assert(navSurfaceBytes.empty());
+      acfg.androidBottomNav = true;
+      ahud.updateState(acfg, ViewerTelemetry{}, 1080, 1920, true, false, false, false, {}, false);
+      assert(ahud.isBottomNavVisible());
+      assert(navSurfaceCalls > 0 && navSurfaceW > 0 && navSurfaceH == 40 && navSurfaceBytes.size() == static_cast<size_t>(navSurfaceW) * navSurfaceH * 4);
+      assert(ahud.clickBottomNavForTest(0) && sentSpecial == stream::SPECIAL_ANDROID_RECENTS);
+      assert(ahud.clickBottomNavForTest(1) && sentSpecial == stream::SPECIAL_ANDROID_HOME);
+      assert(ahud.clickBottomNavForTest(2) && sentSpecial == stream::SPECIAL_ANDROID_BACK);
+
+      // Visible but non-clickable in view-only mode.
+      ahud.updateState(acfg, ViewerTelemetry{}, 1080, 1920, true, false, false, false, {}, false, false, false, 0, false, false, "", false, true);
+      assert(ahud.isBottomNavVisible());
+      assert(!ahud.clickBottomNavForTest(1));
+
+      // Cleared in floating mode.
+      ahud.updateState(acfg, ViewerTelemetry{}, 1080, 1920, true, false, false, false, {}, false, false, false, 0, false, false, "", true, false);
+      assert(!ahud.isBottomNavVisible());
+      assert(navSurfaceBytes.empty());
+
+      // StreamRenderer reserves bottom space and accepts bottom nav BGRA texture.
+      {
+        StreamRenderer navSr;
+        assert(navSr.initialize(owner3, 500, 1000, true));
+        navSr.setBottomReservePx(40, false);
+        assert(navSr.bottomReservePx() == 40);
+        AspectFitRect fullFit = computeAspectFitRect(500, 960, 1920, 1080);
+        navSr.setCursorState(0, 0, 0, 0, false, 1920, 1080, 1920, 1080);
+        AspectFitRect reservedFit = navSr.currentFitRect();
+        assert(reservedFit.x == fullFit.x && reservedFit.y == fullFit.y &&
+               reservedFit.w == fullFit.w && reservedFit.h == fullFit.h);
+        assert(reservedFit.y + reservedFit.h + 40 <= 1000);
+        std::vector<uint8_t> dummyBgra(static_cast<size_t>(fullFit.w) * 40 * 4, 0xFF);
+        navSr.setBottomNavBgra(dummyBgra.data(), static_cast<uint32_t>(fullFit.w), 40, true);
+        navSr.shutdown();
+      }
+
+      // Panel switch toggles androidBottomNav and invokes callback.
+      acfg.androidBottomNav = false;
+      ahud.destroy();
+      bool toggledBottomNavVal = false;
+      int toggledBottomNavCount = 0;
+      HudCallbacks bcb{};
+      bcb.onToggleAndroidBottomNav = [&](bool en) {
+        toggledBottomNavVal = en;
+        toggledBottomNavCount++;
+      };
+      bcb.onUpdateBottomNavSurface = [&](const uint8_t* bgra, int w, int h, bool) {
+        navSurfaceW = w;
+        navSurfaceH = h;
+        if (bgra && w > 0 && h > 0) {
+          navSurfaceBytes.assign(bgra, bgra + static_cast<size_t>(w) * h * 4);
+        } else {
+          navSurfaceBytes.clear();
+        }
+      };
+      assert(ahud.create(owner3, hInst3, std::move(bcb)));
+      ahud.updateState(acfg, ViewerTelemetry{}, 1080, 1920, true, false, false, false, {}, false);
+      ahud.openControlPanel();
+      assert(ahud.clickPanelItemForTest(L"底部导航按钮"));
+      assert(toggledBottomNavCount == 1 && toggledBottomNavVal);
+      assert(ahud.isBottomNavVisible());
+      ahud.setLightTheme(true);
+      ahud.reposition();
+      assert(!navSurfaceBytes.empty());
 
       ahud.destroy();
       ::DestroyWindow(owner3);

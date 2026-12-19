@@ -69,6 +69,7 @@ type viewerInitPayload struct {
 	BlockHostInput      bool                     `json:"blockHostInput"`
 	AndroidKeepUnlocked bool                             `json:"androidKeepUnlocked"`
 	AndroidDimScreen    bool                             `json:"androidDimScreen"`
+	AndroidBottomNav    bool                             `json:"androidBottomNav"`
 	SelectedDisplayID   string                           `json:"selectedDisplayId,omitempty"`
 	DisplayOverrides    map[string]DisplayOverrideConfig `json:"displayOverrides,omitempty"`
 	ThemeMode           string                           `json:"themeMode,omitempty"`
@@ -168,6 +169,7 @@ type viewerInboundCmd struct {
 	BlockHostInput      *bool                    `json:"blockHostInput,omitempty"`
 	AndroidKeepUnlocked *bool                             `json:"androidKeepUnlocked,omitempty"`
 	AndroidDimScreen    *bool                             `json:"androidDimScreen,omitempty"`
+	AndroidBottomNav    *bool                             `json:"androidBottomNav,omitempty"`
 	SelectedDisplayID   *string                           `json:"selectedDisplayId,omitempty"`
 	DisplayOverrides    *map[string]DisplayOverrideConfig `json:"displayOverrides,omitempty"`
 	PortForwards        []tunnel.PortForwardRule          `json:"portForwards,omitempty"`
@@ -586,6 +588,7 @@ func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 		"blockHostInput":      profile.BlockHostInput,
 		"androidKeepUnlocked": profile.HostOS == "android" && profile.AndroidKeepUnlocked,
 		"androidDimScreen":    profile.HostOS == "android" && profile.AndroidDimScreen,
+		"androidBottomNav":    profile.HostOS == "android" && profile.AndroidBottomNav,
 		"selectedDisplayId":   profile.SelectedDisplayID,
 		"displayOverrides":    cloneDisplayOverrides(profile.DisplayOverrides),
 	})
@@ -688,6 +691,7 @@ func buildViewerInitPayloadWithPrefsAndPool(profile RemoteHostProfile, targetHos
 		BlockHostInput:      profile.BlockHostInput,
 		AndroidKeepUnlocked: profile.HostOS == "android" && profile.AndroidKeepUnlocked,
 		AndroidDimScreen:    profile.HostOS == "android" && profile.AndroidDimScreen,
+		AndroidBottomNav:    profile.HostOS == "android" && profile.AndroidBottomNav,
 		SelectedDisplayID:   profile.SelectedDisplayID,
 		DisplayOverrides:    cloneDisplayOverrides(profile.DisplayOverrides),
 		ThemeMode:           normalizeUIThemeMode(themeMode),

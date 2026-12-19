@@ -2554,4 +2554,53 @@ final class ViewerCoreTests: XCTestCase {
             XCTFail("Expected streamConfig message")
         }
     }
+
+    func testAndroidBottomNavProtocolAndGeometry() {
+        let initJSON = Data("""
+        {"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","hostOs":"android","sessionProtocol":"DIRECT_STREAM","androidBottomNav":true}
+        """.utf8)
+        let decoded = try? JSONDecoder().decode(ViewerConfig.self, from: initJSON)
+        XCTAssertEqual(decoded?.androidBottomNav, true)
+
+        var nonAndroid = ViewerConfig()
+        nonAndroid.hostOs = "windows"
+        nonAndroid.androidBottomNav = true
+        nonAndroid.applyInitDefaultsIfNeeded()
+        XCTAssertFalse(nonAndroid.androidBottomNav)
+
+        if case let .streamConfig(sc)? = ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"stream_config","androidBottomNav":true}"#) {
+            XCTAssertEqual(sc.androidBottomNav, true)
+        } else {
+            XCTFail("Expected streamConfig message")
+        }
+
+        XCTAssertEqual(hudResolveAndroidBottomNavTabIndex(x: 10, barWidth: 360), 0)
+        XCTAssertEqual(hudResolveAndroidBottomNavTabIndex(x: 180, barWidth: 360), 1)
+        XCTAssertEqual(hudResolveAndroidBottomNavTabIndex(x: 350, barWidth: 360), 2)
+        XCTAssertEqual(hudAndroidBottomNavActionForTab(0), SpecialAction.androidRecents)
+        XCTAssertEqual(hudAndroidBottomNavActionForTab(1), SpecialAction.androidHome)
+        XCTAssertEqual(hudAndroidBottomNavActionForTab(2), SpecialAction.androidBack)
+
+        let fit = computeAspectFitRect(containerWidth: 500, containerHeight: 960, streamWidth: 1080, streamHeight: 2160)
+        let bar = hudComputeAndroidBottomNavRect(fitRectTopDown: fit, navHeight: hudAndroidBottomNavBarHeight)
+        XCTAssertEqual(bar.x, fit.x)
+        XCTAssertEqual(bar.y, fit.y + fit.height)
+        XCTAssertEqual(bar.width, fit.width)
+        XCTAssertEqual(bar.height, 40.0)
+
+        let startPt = hudComputeAndroidBottomNavCanvasSwipePoint(
+            isStart: true, downX: 180, downY: 20, currentX: 180, currentY: 20, canvasWidth: 360, canvasHeight: 720
+        )
+        XCTAssertEqual(startPt.x, 180)
+        XCTAssertEqual(startPt.y, 719)
+        let dragPt = hudComputeAndroidBottomNavCanvasSwipePoint(
+            isStart: false, downX: 180, downY: 20, currentX: 182, currentY: -40, canvasWidth: 360, canvasHeight: 720
+        )
+        XCTAssertEqual(dragPt.x, 182)
+        XCTAssertEqual(dragPt.y, 659)
+
+        XCTAssertNotNil(HudVectorIcons.resolvedPath(for: .androidNavRecents))
+        XCTAssertNotNil(HudVectorIcons.resolvedPath(for: .androidNavHome))
+        XCTAssertNotNil(HudVectorIcons.resolvedPath(for: .androidNavBack))
+    }
 }

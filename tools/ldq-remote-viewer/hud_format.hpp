@@ -8,6 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "stream_protocol.hpp"
 #include "viewer_protocol.hpp"
 
 namespace ldq_viewer {
@@ -740,6 +741,56 @@ inline HudRect computeTopRightPanelRect(
     int panH,
     int dpi) {
   return computeAnchoredRightPanelRect(clientX, clientY, clientW, clientH, panW, panH, 0, 0.0f, dpi);
+}
+
+inline int computeAndroidBottomNavBarHeightPx(int dpi) {
+  return scalePx96(40, dpi);
+}
+
+inline int resolveAndroidBottomNavTabIndex(double xPx, double barWidthPx) {
+  const double safeW = std::max(1.0, barWidthPx);
+  const double frac = std::clamp(xPx / safeW, 0.0, 0.9999);
+  if (frac < (1.0 / 3.0)) return 0;
+  if (frac < (2.0 / 3.0)) return 1;
+  return 2;
+}
+
+inline uint8_t androidBottomNavActionForTab(int tabIndex) {
+  if (tabIndex == 0) return stream::SPECIAL_ANDROID_RECENTS;
+  if (tabIndex == 1) return stream::SPECIAL_ANDROID_HOME;
+  return stream::SPECIAL_ANDROID_BACK;
+}
+
+inline HudRect computeAndroidBottomNavRect(
+    int clientScreenX,
+    int clientScreenY,
+    const stream::AspectFitRect& fit,
+    int navHeightPx) {
+  const int safeW = std::max(1, fit.w);
+  const int safeH = std::max(1, navHeightPx);
+  return {clientScreenX + fit.x, clientScreenY + fit.y + fit.h, safeW, safeH};
+}
+
+inline void computeAndroidBottomNavCanvasSwipePoint(
+    bool isStart,
+    double downXPx,
+    double downYPx,
+    double currentXPx,
+    double currentYPx,
+    int canvasWidthPx,
+    int canvasHeightPx,
+    double& outX,
+    double& outY) {
+  const double maxX = static_cast<double>(std::max(0, canvasWidthPx - 1));
+  const double maxY = static_cast<double>(std::max(0, canvasHeightPx - 1));
+  if (isStart) {
+    outX = std::clamp(downXPx, 0.0, maxX);
+    outY = maxY;
+  } else {
+    const double upwardTravel = std::max(0.0, downYPx - currentYPx);
+    outX = std::clamp(currentXPx, 0.0, maxX);
+    outY = std::clamp(maxY - upwardTravel, 0.0, maxY);
+  }
 }
 
 }  // namespace hud_fmt

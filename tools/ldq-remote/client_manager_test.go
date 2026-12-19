@@ -2298,11 +2298,12 @@ func TestAndroid5TierResolutionPolicyAndViewerIPCRoundTrip(t *testing.T) {
 		AndroidResolutionMode: "1920",
 		AndroidKeepUnlocked:   true,
 		AndroidDimScreen:      true,
+		AndroidBottomNav:      true,
 	})
 	if normFixed.Width != 896 || normFixed.Height != 1920 {
 		t.Fatalf("expected normalized fixed android tier 896x1920, got %dx%d", normFixed.Width, normFixed.Height)
 	}
-	if !normFixed.AndroidKeepUnlocked || !normFixed.AndroidDimScreen {
+	if !normFixed.AndroidKeepUnlocked || !normFixed.AndroidDimScreen || !normFixed.AndroidBottomNav {
 		t.Fatalf("expected Android toggles to stay enabled after normalization: %+v", normFixed)
 	}
 
@@ -2316,7 +2317,7 @@ func TestAndroid5TierResolutionPolicyAndViewerIPCRoundTrip(t *testing.T) {
 	}
 	initP := buildViewerInitPayload(normFixed, "127.0.0.1", 55001, "127.0.0.1:1234", "tok")
 	if initP.HostScreenWidth != 1440 || initP.HostScreenHeight != 3088 || initP.AndroidResolutionMode != "1920" ||
-		!initP.AndroidKeepUnlocked || !initP.AndroidDimScreen {
+		!initP.AndroidKeepUnlocked || !initP.AndroidDimScreen || !initP.AndroidBottomNav {
 		t.Fatalf("unexpected Android viewer init payload: %+v", initP)
 	}
 
@@ -2335,7 +2336,7 @@ func TestAndroid5TierResolutionPolicyAndViewerIPCRoundTrip(t *testing.T) {
 	}
 	defer conn.Close()
 	_, _ = conn.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
-	_, _ = conn.Write([]byte(`{"cmd":"save_display","width":1440,"height":3088,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"native","scalePercent":0,"fullscreen":false,"interceptSystemKeys":true,"androidKeepUnlocked":true,"androidDimScreen":false}` + "\n"))
+	_, _ = conn.Write([]byte(`{"cmd":"save_display","width":1440,"height":3088,"hostScreenWidth":1440,"hostScreenHeight":3088,"androidResolutionMode":"native","scalePercent":0,"fullscreen":false,"interceptSystemKeys":true,"androidKeepUnlocked":true,"androidDimScreen":false,"androidBottomNav":true}` + "\n"))
 	time.Sleep(120 * time.Millisecond)
 
 	saved, err := loadRemoteProfilesFromPath(app.clientProfilesFilePath())
@@ -2345,8 +2346,8 @@ func TestAndroid5TierResolutionPolicyAndViewerIPCRoundTrip(t *testing.T) {
 	if saved[0].AndroidResolutionMode != "native" || saved[0].Width != 1440 || saved[0].Height != 3088 {
 		t.Fatalf("expected save_display to persist android native 1440x3088, got %+v", saved[0])
 	}
-	if !saved[0].AndroidKeepUnlocked || saved[0].AndroidDimScreen {
-		t.Fatalf("expected save_display to persist Android toggles (keep=true, dim=false), got %+v", saved[0])
+	if !saved[0].AndroidKeepUnlocked || saved[0].AndroidDimScreen || !saved[0].AndroidBottomNav {
+		t.Fatalf("expected save_display to persist Android toggles (keep=true, dim=false, bottomNav=true), got %+v", saved[0])
 	}
 }
 

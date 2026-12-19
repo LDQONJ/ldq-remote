@@ -371,6 +371,14 @@ bool resolveLockedWindowAspect(const ViewerApp* app, int& outAspectW, int& outAs
   return app->isFloating;
 }
 
+int currentAndroidBottomNavReservePx(const ViewerApp* app) {
+  if (!app || !app->isDirectStream || !app->cfg.isAndroidHost() ||
+      !app->cfg.androidBottomNav || app->isFloating) {
+    return 0;
+  }
+  return hud_fmt::computeAndroidBottomNavBarHeightPx(queryDpiForWindow(app->mainHwnd));
+}
+
 void snapWindowToFixedAspect(ViewerApp* app, int aspectW, int aspectH) {
   if (!app || !app->mainHwnd || aspectW <= 0 || aspectH <= 0 ||
       app->isFullscreen || app->isFloating || IsZoomed(app->mainHwnd) || IsIconic(app->mainHwnd)) {
@@ -380,10 +388,11 @@ void snapWindowToFixedAspect(ViewerApp* app, int aspectW, int aspectH) {
   if (!GetWindowRect(app->mainHwnd, &wr) || !GetClientRect(app->mainHwnd, &cr)) {
     return;
   }
+  const int navH = currentAndroidBottomNavReservePx(app);
   const int frameW = std::max<int>(0, (wr.right - wr.left) - (cr.right - cr.left));
-  const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top));
+  const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top)) + navH;
   const int curCW = std::max<int>(1, cr.right - cr.left);
-  const int curCH = std::max<int>(1, cr.bottom - cr.top);
+  const int curCH = std::max<int>(1, (cr.bottom - cr.top) - navH);
 
   HMONITOR hMon = MonitorFromWindow(app->mainHwnd, MONITOR_DEFAULTTONEAREST);
   MONITORINFO mi{sizeof(mi)};
@@ -418,6 +427,75 @@ void snapWindowToFixedAspect(ViewerApp* app, int aspectW, int aspectH) {
   SetWindowPos(app->mainHwnd, nullptr, nextX, nextY, nextWinW, nextWinH, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
+void syncAndroidBottomNavLayout(ViewerApp* app, bool resizeWindowDelta, int prevReservePx) {
+  if (!app || !app->mainHwnd) return;
+  const int nextReservePx = currentAndroidBottomNavReservePx(app);
+  if (nextReservePx == 0) {
+    app->hud.clearBottomNavSurface(false);
+  }
+  if (app->isDirectStream) {
+    // Update reserve without repainting at the stale window size; WM_SIZE or fallback onPaint redraws once.
+    app->directStream.setBottomReservePx(static_cast<uint32_t>(std::max(0, nextReservePx)), false);
+  }
+  bool resized = false;
+  if (resizeWindowDelta && nextReservePx != prevReservePx &&
+      !app->isFullscreen && !app->isFloating &&
+      !IsZoomed(app->mainHwnd) && !IsIconic(app->mainHwnd)) {
+    RECT wr{}, cr{};
+    if (GetWindowRect(app->mainHwnd, &wr) && GetClientRect(app->mainHwnd, &cr)) {
+      const int curWinW = std::max<int>(1, wr.right - wr.left);
+      const int curWinH = std::max<int>(1, wr.bottom - wr.top);
+      const int frameW = std::max<int>(0, curWinW - (cr.right - cr.left));
+      const int frameH = std::max<int>(0, curWinH - (cr.bottom - cr.top));
+      const int curVideoW = std::max<int>(1, cr.right - cr.left);
+      const int curVideoH = std::max<int>(1, (cr.bottom - cr.top) - prevReservePx);
+      int aw = curVideoW;
+      int ah = curVideoH;
+      resolveLockedWindowAspect(app, aw, ah);
+      HMONITOR hMon = MonitorFromWindow(app->mainHwnd, MONITOR_DEFAULTTONEAREST);
+      MONITORINFO mi{sizeof(mi)};
+      RECT workRc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+      if (GetMonitorInfoW(hMon, &mi)) {
+        workRc = mi.rcWork;
+      }
+      const int extraChromeH = frameH + nextReservePx;
+      const int maxClientW = std::max<int>(320, static_cast<int>(workRc.right - workRc.left) - frameW);
+      const int maxClientH = std::max<int>(240, static_cast<int>(workRc.bottom - workRc.top) - extraChromeH);
+      int nextVideoW = curVideoW;
+      int nextVideoH = curVideoH;
+      if (curVideoW > maxClientW || curVideoH > maxClientH) {
+        stream::fitClientSizeToAspectInBounds(
+            curVideoW, curVideoH, aw, ah, maxClientW, maxClientH, nextVideoW, nextVideoH);
+      }
+      const int nextWinW = nextVideoW + frameW;
+      const int nextWinH = nextVideoH + extraChromeH;
+      // Anchor top-left so the remote video stays visually stationary when toggling the bottom bar.
+      const int minX = static_cast<int>(workRc.left);
+      const int minY = static_cast<int>(workRc.top);
+      const int maxX = std::max<int>(minX, static_cast<int>(workRc.right) - nextWinW);
+      const int maxY = std::max<int>(minY, static_cast<int>(workRc.bottom) - nextWinH);
+      const int nextX = std::clamp(static_cast<int>(wr.left), minX, maxX);
+      const int nextY = std::clamp(static_cast<int>(wr.top), minY, maxY);
+      if (nextReservePx > prevReservePx && app->isDirectStream) {
+        const int sw = std::max(1, app->directStream.currentWidth());
+        const int sh = std::max(1, app->directStream.currentHeight());
+        const auto targetFit = stream::computeAspectFitRect(nextVideoW, nextVideoH, sw, sh);
+        app->hud.prepareBottomNavForSize(targetFit.w, nextReservePx, false);
+      }
+      if (nextWinW != curWinW || nextWinH != curWinH || nextX != wr.left || nextY != wr.top) {
+        SetWindowPos(app->mainHwnd, nullptr, nextX, nextY, nextWinW, nextWinH, SWP_NOZORDER | SWP_NOACTIVATE);
+        resized = (nextWinW != curWinW || nextWinH != curWinH);
+      }
+    }
+  }
+  app->hud.reposition();
+  app->hud.syncVisibility();
+  app->hud.syncZOrder(true);
+  if (!resized && app->isDirectStream) {
+    app->directStream.onPaint();
+  }
+}
+
 void snapWindowToHostStreamAspect(ViewerApp* app, int streamW, int streamH, int capW, int capH) {
   if (!app || !app->mainHwnd || app->isFullscreen || app->isFloating ||
       IsZoomed(app->mainHwnd) || IsIconic(app->mainHwnd)) {
@@ -431,10 +509,11 @@ void snapWindowToHostStreamAspect(ViewerApp* app, int streamW, int streamH, int 
   if (!GetWindowRect(app->mainHwnd, &wr) || !GetClientRect(app->mainHwnd, &cr)) {
     return;
   }
+  const int navH = currentAndroidBottomNavReservePx(app);
   const int frameW = std::max<int>(0, (wr.right - wr.left) - (cr.right - cr.left));
-  const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top));
+  const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top)) + navH;
   const int curCW = std::max<int>(1, cr.right - cr.left);
-  const int curCH = std::max<int>(1, cr.bottom - cr.top);
+  const int curCH = std::max<int>(1, (cr.bottom - cr.top) - navH);
   if (!stream::shouldSnapWindowToHostAspect(curCW, curCH, aw, ah)) {
     return;
   }
@@ -932,6 +1011,7 @@ void applyFloatingMode(ViewerApp* app, bool wantFloating) {
     app->isFullscreen = false;
     app->isFloatingLarge = false;
     app->isFloating = true;
+    syncAndroidBottomNavLayout(app, false, 0);
     app->hud.resetFloatingDockState();
 
     if (!app->isDirectStream) {
@@ -955,6 +1035,7 @@ void applyFloatingMode(ViewerApp* app, bool wantFloating) {
   }
 
   app->isFloating = false;
+  syncAndroidBottomNavLayout(app, false, 0);
   app->hud.resetFloatingDockState();
   setWindowCornerPreference(app->mainHwnd, false);
   if (app->preFloatingFullscreen) {
@@ -1165,10 +1246,11 @@ void applyToggleOrientation(ViewerApp* app) {
     applyRequestedDisplay(app, nextW, nextH, app->cfg.scalePercent);
     return;
   }
+  const int navH = currentAndroidBottomNavReservePx(app);
   const int frameW = std::max<int>(0, (wr.right - wr.left) - (cr.right - cr.left));
-  const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top));
+  const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top)) + navH;
   const int curCW = std::max<int>(1, cr.right - cr.left);
-  const int curCH = std::max<int>(1, cr.bottom - cr.top);
+  const int curCH = std::max<int>(1, (cr.bottom - cr.top) - navH);
 
   HMONITOR hMon = MonitorFromWindow(app->mainHwnd, MONITOR_DEFAULTTONEAREST);
   MONITORINFO mi{sizeof(mi)};
@@ -1226,6 +1308,12 @@ void applyToggleOrientation(ViewerApp* app) {
 LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   ViewerApp* app = g_app;
   if (app && app->isDirectStream) {
+    if (!app->hud.isPanelOpen() && !app->isHostUpdating && !app->isFloating) {
+      LRESULT navRes = 0;
+      if (app->hud.handleBottomNavMouseMessage(hwnd, msg, wp, lp, navRes)) {
+        return navRes;
+      }
+    }
     LRESULT dsRes = 0;
     if (app->directStream.handleWindowMessage(hwnd, msg, wp, lp, dsRes, app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating)) {
       return dsRes;
@@ -1397,8 +1485,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           RECT* dragRc = reinterpret_cast<RECT*>(lp);
           RECT wr{}, cr{};
           if (dragRc && GetWindowRect(hwnd, &wr) && GetClientRect(hwnd, &cr)) {
+            const int navH = currentAndroidBottomNavReservePx(app);
             const int frameW = std::max<int>(0, (wr.right - wr.left) - (cr.right - cr.left));
-            const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top));
+            const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top)) + navH;
             HMONITOR hMon = MonitorFromRect(dragRc, MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi{sizeof(mi)};
             int maxWorkW = 0, maxWorkH = 0;
@@ -1412,7 +1501,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 aspectW, aspectH,
                 frameW, frameH,
                 app->sizingStartCW > 0 ? app->sizingStartCW : (cr.right - cr.left),
-                app->sizingStartCH > 0 ? app->sizingStartCH : (cr.bottom - cr.top),
+                app->sizingStartCH > 0 ? std::max<int>(1, app->sizingStartCH - navH) : std::max<int>(1, (cr.bottom - cr.top) - navH),
                 app->sizingCornerWidthDrives,
                 maxWorkW, maxWorkH);
             return TRUE;
@@ -1981,9 +2070,18 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                          : stream::SPECIAL_ANDROID_DIM_SCREEN_OFF);
                 }
               }
+              if (m.hasAndroidBottomNav) {
+                const int prevNavH = currentAndroidBottomNavReservePx(app);
+                const bool changed = (app->cfg.androidBottomNav != m.androidBottomNav);
+                app->cfg.androidBottomNav = m.androidBottomNav;
+                if (changed) {
+                  syncAndroidBottomNavLayout(app, true, prevNavH);
+                }
+              }
             } else {
               app->cfg.androidKeepUnlocked = false;
               app->cfg.androidDimScreen = false;
+              app->cfg.androidBottomNav = false;
             }
             app->directStream.applyControlStreamConfig(m);
             if (!app->isFloating) {
@@ -2183,8 +2281,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   }
   const int workW = std::max<int>(320, static_cast<int>(workRc.right - workRc.left));
   const int workH = std::max<int>(240, static_cast<int>(workRc.bottom - workRc.top));
+  const int initNavH = (app->isDirectStream && cfg.isAndroidHost() && cfg.androidBottomNav)
+      ? hud_fmt::computeAndroidBottomNavBarHeightPx(96)
+      : 0;
   const int maxClientW = std::max<int>(320, std::max<int>(800, workW - 64) - frameW);
-  const int maxClientH = std::max<int>(240, std::max<int>(600, workH - 64) - frameH);
+  const int maxClientH = std::max<int>(240, std::max<int>(600, workH - 64) - frameH - initNavH);
   int initW = 1440;
   int initH = 900;
   stream::computeInitialViewerClientSize(
@@ -2199,7 +2300,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       initW,
       initH);
   int winW = std::min(initW + frameW, std::max(800, workW));
-  int winH = std::min(initH + frameH, std::max(600, workH));
+  int winH = std::min(initH + frameH + initNavH, std::max(600, workH));
   int winX = static_cast<int>(workRc.left) + std::max(0, (workW - winW) / 2);
   int winY = static_cast<int>(workRc.top) + std::max(0, (workH - winH) / 2);
 
@@ -2340,6 +2441,28 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         ::SetFocus(app->mainHwnd);
       }
     }
+  };
+  hudCb.onToggleAndroidBottomNav = [&](bool enabled) {
+    if (!app->isDirectStream || !app->cfg.isAndroidHost()) return;
+    const int prevNavH = currentAndroidBottomNavReservePx(app.get());
+    app->cfg.androidBottomNav = enabled;
+    syncAndroidBottomNavLayout(app.get(), true, prevNavH);
+    persistViewerConfigToDesktop(app.get());
+  };
+  hudCb.onGetVideoFitRect = [&]() -> stream::AspectFitRect {
+    return app->directStream.currentFitRect();
+  };
+  hudCb.onUpdateBottomNavSurface = [&](const uint8_t* bgra, int w, int h, bool repaint) {
+    if (!app->isDirectStream) return;
+    app->directStream.setBottomNavBgra(
+        bgra,
+        static_cast<uint32_t>(std::max(0, w)),
+        static_cast<uint32_t>(std::max(0, h)),
+        repaint);
+  };
+  hudCb.onBottomNavSwipeEvent = [&](int phase, int downXPx, int downYPx, int curXPx, int curYPx) {
+    if (!app->isDirectStream || app->viewOnly) return;
+    app->directStream.sendBottomNavSwipe(phase, downXPx, downYPx, curXPx, curYPx);
   };
   hudCb.onToggleFloating = [&]() {
     applyFloatingMode(app.get(), !app->isFloating);
@@ -2673,6 +2796,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       OleUninitialize();
       return 5;
     }
+    syncAndroidBottomNavLayout(app.get(), false, 0);
     ShowWindow(app->mainHwnd, SW_SHOW);
     UpdateWindow(app->mainHwnd);
     if (cfg.fullscreen) {

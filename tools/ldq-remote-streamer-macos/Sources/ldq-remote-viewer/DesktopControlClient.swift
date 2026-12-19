@@ -86,6 +86,7 @@ final class DesktopControlClient {
             "blockHostInput": cfg.blockHostInput,
             "androidKeepUnlocked": cfg.isHostAndroid && cfg.androidKeepUnlocked,
             "androidDimScreen": cfg.isHostAndroid && cfg.androidDimScreen,
+            "androidBottomNav": cfg.isHostAndroid && cfg.androidBottomNav,
         ]
         if !cfg.isHostAndroid {
             obj["selectedDisplayId"] = cfg.selectedDisplayId

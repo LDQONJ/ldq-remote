@@ -520,6 +520,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var blockHostInput: Bool = false
     public var androidKeepUnlocked: Bool = false
     public var androidDimScreen: Bool = false
+    public var androidBottomNav: Bool = false
     public var themeMode: String?
     public var lightTheme: Bool = false
     public var uiFont: String?
@@ -576,6 +577,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         } else {
             androidKeepUnlocked = false
             androidDimScreen = false
+            androidBottomNav = false
             selectedDisplayId = String(selectedDisplayId.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
             var cleaned: [String: ViewerDisplayOverrideConfig] = [:]
             for (rawK, rawV) in displayOverrides {
@@ -619,7 +621,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case scalePercent, fullscreen
         case redirectAudio, muteWhenUnfocused, redirectClipboard, dynamicResolution, interceptSystemKeys
         case streamFps, targetBitrateMbps, preferHevc, videoEncoder, hostVideoEncoders, useVirtualDisplay, privacyScreen
-        case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, themeMode, lightTheme, uiFont
+        case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, androidBottomNav, themeMode, lightTheme, uiFont
         case portForwards, autoSwitchRelay, aggressivePunch, tunnelServer, tunnelPort
         case tunnelRoom, hasTunnelToken, hasPassword, relayPoolIds, relayPool
         case selectedDisplayId, displayOverrides
@@ -666,6 +668,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         blockHostInput = (try? c.decodeIfPresent(Bool.self, forKey: .blockHostInput)) ?? false
         androidKeepUnlocked = (try? c.decodeIfPresent(Bool.self, forKey: .androidKeepUnlocked)) ?? false
         androidDimScreen = (try? c.decodeIfPresent(Bool.self, forKey: .androidDimScreen)) ?? false
+        androidBottomNav = (try? c.decodeIfPresent(Bool.self, forKey: .androidBottomNav)) ?? false
         themeMode = try? c.decodeIfPresent(String.self, forKey: .themeMode)
         lightTheme = (try? c.decodeIfPresent(Bool.self, forKey: .lightTheme)) ?? false
         uiFont = (try? c.decodeIfPresent(String.self, forKey: .uiFont)).map { normalizeViewerFontFamily($0) }
@@ -758,6 +761,7 @@ public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var blockHostInput: Bool?
     public var androidKeepUnlocked: Bool?
     public var androidDimScreen: Bool?
+    public var androidBottomNav: Bool?
     public var selectedDisplayId: String?
     public var displayOverrides: [String: ViewerDisplayOverrideConfig]?
 }
@@ -845,6 +849,7 @@ private struct RawControlEnvelope: Decodable {
     var blockHostInput: Bool?
     var androidKeepUnlocked: Bool?
     var androidDimScreen: Bool?
+    var androidBottomNav: Bool?
     var selectedDisplayId: String?
     var displayOverrides: [String: ViewerDisplayOverrideConfig]?
 }
@@ -936,6 +941,7 @@ public enum ViewerControlCodec {
                 blockHostInput: raw.blockHostInput,
                 androidKeepUnlocked: raw.androidKeepUnlocked,
                 androidDimScreen: raw.androidDimScreen,
+                androidBottomNav: raw.androidBottomNav,
                 selectedDisplayId: raw.selectedDisplayId,
                 displayOverrides: raw.displayOverrides
             ))
@@ -4420,6 +4426,57 @@ public func hudComputeRightImeSwitchButtonTopOffset(
     }
     let aboveTop = capsuleTop - gap - buttonSize
     return min(max(aboveTop, minTop), maxTop)
+}
+
+public let hudAndroidBottomNavBarHeight: Double = 40.0
+
+public func hudResolveAndroidBottomNavTabIndex(x: Double, barWidth: Double) -> Int {
+    let safeW = max(1.0, barWidth)
+    let frac = min(max(x / safeW, 0.0), 0.9999)
+    if frac < (1.0 / 3.0) { return 0 }
+    if frac < (2.0 / 3.0) { return 1 }
+    return 2
+}
+
+public func hudAndroidBottomNavActionForTab(_ tabIndex: Int) -> UInt8 {
+    switch tabIndex {
+    case 0: return SpecialAction.androidRecents
+    case 1: return SpecialAction.androidHome
+    default: return SpecialAction.androidBack
+    }
+}
+
+public func hudComputeAndroidBottomNavRect(
+    fitRectTopDown: AspectFitRect,
+    navHeight: Double = hudAndroidBottomNavBarHeight
+) -> ViewerWindowRect {
+    ViewerWindowRect(
+        x: fitRectTopDown.x,
+        y: fitRectTopDown.y + fitRectTopDown.height,
+        width: max(1.0, fitRectTopDown.width),
+        height: max(1.0, navHeight)
+    )
+}
+
+public func hudComputeAndroidBottomNavCanvasSwipePoint(
+    isStart: Bool,
+    downX: Double,
+    downY: Double,
+    currentX: Double,
+    currentY: Double,
+    canvasWidth: Double,
+    canvasHeight: Double
+) -> (x: Double, y: Double) {
+    let maxX = max(0.0, canvasWidth - 1.0)
+    let maxY = max(0.0, canvasHeight - 1.0)
+    if isStart {
+        return (min(max(downX, 0.0), maxX), maxY)
+    }
+    let upwardTravel = max(0.0, downY - currentY)
+    return (
+        min(max(currentX, 0.0), maxX),
+        min(max(maxY - upwardTravel, 0.0), maxY)
+    )
 }
 
 public struct HudPanelDockAnimFrame: Equatable, Sendable {

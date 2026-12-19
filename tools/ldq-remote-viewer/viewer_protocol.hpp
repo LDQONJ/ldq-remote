@@ -181,6 +181,7 @@ struct ViewerConfig {
   bool blockHostInput = false;
   bool androidKeepUnlocked = false;
   bool androidDimScreen = false;
+  bool androidBottomNav = false;
   std::string selectedDisplayId;
   std::map<std::string, DisplayOverrideConfig> displayOverrides;
   std::string themeMode = "dark";
@@ -857,6 +858,7 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "blockHostInput") cfg.blockHostInput = (v == "true");
     else if (k == "androidKeepUnlocked") cfg.androidKeepUnlocked = (v == "true");
     else if (k == "androidDimScreen") cfg.androidDimScreen = (v == "true");
+    else if (k == "androidBottomNav") cfg.androidBottomNav = (v == "true");
     else if (k == "selectedDisplayId") cfg.selectedDisplayId = v;
     else if (k == "displayOverrides" && isCont) parseDisplayOverridesJson(v, cfg.displayOverrides);
     else if (k == "themeMode" && !v.empty()) cfg.themeMode = v;
@@ -946,6 +948,8 @@ struct ControlMessage {
   bool androidKeepUnlocked = false;
   bool hasAndroidDimScreen = false;
   bool androidDimScreen = false;
+  bool hasAndroidBottomNav = false;
+  bool androidBottomNav = false;
   bool hasSelectedDisplayId = false;
   std::string selectedDisplayId;
   bool hasDisplayOverrides = false;
@@ -1057,6 +1061,9 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     } else if (k == "androidDimScreen") {
       msg.androidDimScreen = (v == "true");
       msg.hasAndroidDimScreen = true;
+    } else if (k == "androidBottomNav") {
+      msg.androidBottomNav = (v == "true");
+      msg.hasAndroidBottomNav = true;
     } else if (k == "selectedDisplayId") {
       msg.selectedDisplayId = v;
       msg.hasSelectedDisplayId = true;
@@ -1250,6 +1257,7 @@ class DesktopControlClient {
     const std::string androidMode = cfg.isAndroidHost() ? cfg.androidResolutionMode : "";
     const bool keepUnlocked = cfg.isAndroidHost() && cfg.androidKeepUnlocked;
     const bool dimScreen = cfg.isAndroidHost() && cfg.androidDimScreen;
+    const bool bottomNav = cfg.isAndroidHost() && cfg.androidBottomNav;
     std::string line = "{\"cmd\":\"save_display\"";
     line += ",\"width\":" + std::to_string(cfg.width);
     line += ",\"height\":" + std::to_string(cfg.height);
@@ -1276,6 +1284,7 @@ class DesktopControlClient {
     line += ",\"blockHostInput\":" + std::string(cfg.blockHostInput ? "true" : "false");
     line += ",\"androidKeepUnlocked\":" + std::string(keepUnlocked ? "true" : "false");
     line += ",\"androidDimScreen\":" + std::string(dimScreen ? "true" : "false");
+    line += ",\"androidBottomNav\":" + std::string(bottomNav ? "true" : "false");
     if (!cfg.isAndroidHost()) {
       line += ",\"selectedDisplayId\":" + json_lite::escapeString(cfg.selectedDisplayId);
       line += ",\"displayOverrides\":" + serializeDisplayOverridesJson(cfg.displayOverrides);

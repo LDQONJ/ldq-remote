@@ -4490,6 +4490,7 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     blockHostInput: false,
     androidKeepUnlocked: false,
     androidDimScreen: false,
+    androidBottomNav: false,
   };
 
   const liveSt = currentClientSnap?.hostStatuses?.[p.id];
@@ -4529,6 +4530,7 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     androidResolutionMode: normalizeAndroidResModeJS(p.androidResolutionMode),
     androidKeepUnlocked: resolvedHostOS === "android" && Boolean(p.androidKeepUnlocked),
     androidDimScreen: resolvedHostOS === "android" && Boolean(p.androidDimScreen),
+    androidBottomNav: resolvedHostOS === "android" && Boolean(p.androidBottomNav),
     sessionProtocol: initialIsStream ? "DIRECT_STREAM" : "RDP",
     transportMode: (initialIsStream && p.transportMode === "DIRECT_TCP") ? "P2P_FIRST" : (p.transportMode || "P2P_FIRST"),
     fullscreen: p.fullscreen !== false,
@@ -5409,6 +5411,7 @@ function wireRemoteClientEvents() {
       blockHostInput: document.getElementById("reBlockHostInputCheck").checked,
       androidKeepUnlocked: editorState.hostOS === "android" && Boolean(editorState.androidKeepUnlocked),
       androidDimScreen: editorState.hostOS === "android" && Boolean(editorState.androidDimScreen),
+      androidBottomNav: editorState.hostOS === "android" && Boolean(editorState.androidBottomNav),
     };
     try {
       const next = await appApi().SaveRemoteProfile(payload);

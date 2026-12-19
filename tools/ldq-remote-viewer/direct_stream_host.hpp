@@ -94,6 +94,10 @@ class DirectStreamHost {
   void sendCtrlAltDel();
   void sendWinKeyTap();
   void sendSpecialAction(uint8_t action);
+  void sendBottomNavSwipe(int phase, int downXPx, int downYPx, int curXPx, int curYPx);
+  void setBottomReservePx(uint32_t px, bool repaint = true);
+  void setBottomNavBgra(const uint8_t* bgra, uint32_t w, uint32_t h, bool repaint = true);
+  stream::AspectFitRect currentFitRect() const;
   void setViewOnly(bool viewOnly);
   bool isViewOnly() const { return viewOnly_.load(); }
   void requestIdr();

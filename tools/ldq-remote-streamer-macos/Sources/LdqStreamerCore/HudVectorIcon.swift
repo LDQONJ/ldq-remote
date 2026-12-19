@@ -20,6 +20,9 @@ public enum HudIconId: Int, CaseIterable, Sendable {
     case pip = 15
     case rotateScreen = 16
     case viewOnly = 17
+    case androidNavRecents = 18
+    case androidNavHome = 19
+    case androidNavBack = 20
     case chevronLeft = 100
     case chevronRight = 101
     case chevronDown = 102
@@ -85,11 +88,19 @@ public enum HudVectorIcons {
 
         guard let (path, optScale) = resolvedPath(for: icon) else { return }
         let s = (size / 1024.0) * optScale
-        let half = 512.0 * s
+        let pivotX: CGFloat = 512.0
+        let pivotY: CGFloat = (icon == .androidNavRecents) ? 554.67 : 512.0
 
         ctx.saveGState()
-        ctx.translateBy(x: cx - half, y: isFlipped ? (cy - half) : (cy + half))
-        ctx.scaleBy(x: s, y: isFlipped ? s : -s)
+        if isFlipped {
+            ctx.translateBy(x: cx, y: cy)
+            ctx.scaleBy(x: s, y: s)
+            ctx.translateBy(x: -pivotX, y: -pivotY)
+        } else {
+            ctx.translateBy(x: cx, y: cy)
+            ctx.scaleBy(x: s, y: -s)
+            ctx.translateBy(x: -pivotX, y: -pivotY)
+        }
         ctx.addPath(path)
         ctx.setFillColor(color)
         ctx.fillPath(using: .winding)
@@ -257,6 +268,12 @@ public enum HudVectorIcons {
             return (svgRotateScreen, 0.96)
         case .viewOnly:
             return (svgViewOnly, 1.00)
+        case .androidNavRecents:
+            return (svgAndroidNavRecents, 1.40)
+        case .androidNavHome:
+            return (svgAndroidNavHome, 0.70)
+        case .androidNavBack:
+            return (svgAndroidNavBack, 0.72)
         case .chevronLeft, .chevronRight, .chevronDown, .floatingClose, .floatingRestore:
             return ([], 1.0)
         }
@@ -319,6 +336,15 @@ public enum HudVectorIcons {
     ]
     private static let svgViewOnly = [
         "M 956 624.752 C 847.632 771.248 689.056 863.872 512 863.872 334.96 863.872 176.384 771.248 68 624.752 20.144 560.08 20.144 463.952 68 399.264 176.384 252.768 334.96 160.144 512 160.144 689.056 160.144 847.632 252.768 956 399.264 1003.856 463.952 1003.856 560.08 956 624.752 Z M 907.872 452.384 C 807.344 307.328 662.656 224.144 510.912 224.144 359.168 224.144 214.48 307.328 113.952 452.384 90 486.944 90 537.104 113.952 571.664 214.48 716.72 359.168 799.92 510.912 799.92 662.656 799.92 807.344 716.72 907.872 571.648 931.824 537.104 931.824 486.944 907.872 452.384 Z M 512.32 735.824 C 388.608 735.824 288.32 635.536 288.32 511.824 288.32 388.112 388.608 287.824 512.32 287.824 636.032 287.824 736.32 388.112 736.32 511.824 736.32 635.536 636.032 735.824 512.32 735.824 Z M 512.32 351.824 C 423.952 351.824 352.32 423.456 352.32 511.824 352.32 600.192 423.952 671.824 512.32 671.824 600.688 671.824 672.32 600.192 672.32 511.824 672.32 423.456 600.688 351.824 512.32 351.824 Z",
+    ]
+    private static let svgAndroidNavRecents = [
+        "M298.666667 725.333333a42.666667 42.666667 0 0 1 4.992 85.034667L298.666667 810.666667a42.666667 42.666667 0 0 1-4.992-85.034667L298.666667 725.333333z m437.333333 10.666667a32 32 0 1 1 0 64h-320a32 32 0 1 1 0-64h320zM298.666667 512a42.666667 42.666667 0 0 1 4.992 85.034667L298.666667 597.333333a42.666667 42.666667 0 0 1-4.992-85.034666L298.666667 512z m437.333333 10.666667a32 32 0 1 1 0 64h-320a32 32 0 1 1 0-64h320zM298.666667 298.666667a42.666667 42.666667 0 0 1 4.992 85.034666L298.666667 384a42.666667 42.666667 0 0 1-4.992-85.034667L298.666667 298.666667z m437.333333 10.666666a32 32 0 1 1 0 64h-320a32 32 0 0 1 0-64h320z",
+    ]
+    private static let svgAndroidNavHome = [
+        "M819.2 93.9c61.1 0 110.9 49.7 110.9 110.9v614.4c0 61.1-49.7 110.9-110.9 110.9H204.8c-61.1 0-110.9-49.7-110.9-110.9V204.8c0-61.1 49.7-110.9 110.9-110.9h614.4m0-93.9H204.8C92.2 0 0 92.2 0 204.8v614.4C0 931.8 92.2 1024 204.8 1024h614.4c112.6 0 204.8-92.2 204.8-204.8V204.8C1024 92.2 931.8 0 819.2 0z",
+    ]
+    private static let svgAndroidNavBack = [
+        "M736.201471 1023.998731a63.428706 63.428706 0 0 1-45.034381-18.394324L242.726141 557.163458a63.428706 63.428706 0 0 1 0-90.068762L691.16709 18.653748a63.428706 63.428706 0 1 1 90.068762 90.068762L377.194997 512.129077l404.040855 404.040855a63.428706 63.428706 0 0 1 0 89.434475 63.428706 63.428706 0 0 1-45.034381 18.394324z",
     ]
 }
 

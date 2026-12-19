@@ -90,6 +90,7 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
     private var currentPixelBuffer: CVPixelBuffer?
     private var streamWidth: Int = 1920
     private var streamHeight: Int = 1080
+    private var bottomReservePoints: Double = 0.0
     private var renderScheduled: Bool = false
 
     init?(mtkView: MTKView) {
@@ -132,6 +133,17 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
         streamHeight = max(1, height)
         frameLock.unlock()
         requestRenderOnMain()
+    }
+
+    func updateBottomReservePoints(_ points: Double) {
+        let clamped = max(0.0, points)
+        frameLock.lock()
+        let changed = abs(bottomReservePoints - clamped) > 0.01
+        bottomReservePoints = clamped
+        frameLock.unlock()
+        if changed {
+            requestRenderOnMain()
+        }
     }
 
     func snapshotCurrentPixelBuffer() -> CVPixelBuffer? {
@@ -281,9 +293,17 @@ final class MetalVideoRenderer: NSObject, MTKViewDelegate {
 
         let viewW = max(1.0, Double(view.drawableSize.width))
         let viewH = max(1.0, Double(view.drawableSize.height))
+        frameLock.lock()
+        let reservePt = bottomReservePoints
+        frameLock.unlock()
+        let scaleY = view.bounds.height > 1.0
+            ? Double(view.drawableSize.height) / Double(view.bounds.height)
+            : Double(view.window?.backingScaleFactor ?? 1.0)
+        let reservePx = max(0.0, reservePt * scaleY)
+        let availH = max(1.0, viewH - (viewH > reservePx + 1.0 ? reservePx : 0.0))
         let fit = computeAspectFitRect(
             containerWidth: viewW,
-            containerHeight: viewH,
+            containerHeight: availH,
             streamWidth: effectiveW,
             streamHeight: effectiveH
         )

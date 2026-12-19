@@ -201,6 +201,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             isAdaptingResolution: hudController.isAdaptingResolution,
             lockToStreamAspectWhenDynamic: config.isHostAndroid
         )
+        let navReserve = currentAndroidBottomNavReservePoints()
+        let effectiveChromeH = chromeH + navReserve
         let clamped: (width: Double, height: Double)
         if sender.inLiveResize || isLiveResizingWindow {
             clamped = clampWindowResizeFrameSizeLocked(
@@ -209,7 +211,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 currentFrameW: Double(frame.width),
                 currentFrameH: Double(frame.height),
                 chromeW: chromeW,
-                chromeH: chromeH,
+                chromeH: effectiveChromeH,
                 aspectW: aspect?.width,
                 aspectH: aspect?.height,
                 visibleW: Double(visible.width),
@@ -223,7 +225,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 currentFrameW: Double(frame.width),
                 currentFrameH: Double(frame.height),
                 chromeW: chromeW,
-                chromeH: chromeH,
+                chromeH: effectiveChromeH,
                 aspectW: aspect?.width,
                 aspectH: aspect?.height,
                 visibleW: Double(visible.width),
@@ -519,6 +521,48 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
+    func hudDidToggleAndroidBottomNav(_ enabled: Bool) {
+        guard config.isHostAndroid else { return }
+        let prevReserve = currentAndroidBottomNavReservePoints()
+        config.androidBottomNav = enabled
+        hudController.updateConfig(config, rebuildPanelIfOpen: false)
+        syncAndroidBottomNavLayout(resizeWindowDelta: true, prevReservePoints: prevReserve)
+        controlClient?.sendSaveDisplay(config)
+    }
+
+    func hudDidSwipeFromBottomNav(phase: Int, downX: Double, downY: Double, curX: Double, curY: Double) {
+        guard !isViewOnlyMode, config.isHostAndroid, hasVideoInfo else { return }
+        let fit = canvasView.currentVideoFitRectTopDown()
+        let dims = streamClient.currentStreamDimensions()
+        guard fit.width > 0, fit.height > 0, dims.width > 0, dims.height > 0 else { return }
+        let pt = hudComputeAndroidBottomNavCanvasSwipePoint(
+            isStart: phase == 0,
+            downX: downX,
+            downY: downY,
+            currentX: curX,
+            currentY: curY,
+            canvasWidth: fit.width,
+            canvasHeight: fit.height
+        )
+        let mapped = mapClientPointToStreamCoords(
+            clientX: fit.x + pt.x,
+            clientY: fit.y + pt.y,
+            fit: fit,
+            streamWidth: dims.width,
+            streamHeight: dims.height
+        )
+        switch phase {
+        case 0:
+            streamClient.sendMouseButton(button: 1, isDown: true, normX: mapped.x, normY: mapped.y)
+        case 1:
+            streamClient.sendMouseMove(normX: mapped.x, normY: mapped.y)
+        case 2, 3:
+            streamClient.sendMouseButton(button: 1, isDown: false, normX: mapped.x, normY: mapped.y)
+        default:
+            break
+        }
+    }
+
     func hudDidRequestDarwinSpotlight() {
         guard !isViewOnlyMode else { return }
         // Remote Command+Space (Command down + Space tap + Command up)
@@ -663,6 +707,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func buildMainWindow() {
         let screenWork = activeTargetScreen()?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let initNavReserve = (config.isHostAndroid && config.androidBottomNav) ? hudAndroidBottomNavBarHeight : 0.0
         let initialSize = resolveInitialWindowedContentSize(
             configWidth: config.width,
             configHeight: config.height,
@@ -670,10 +715,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             hostScreenHeight: config.hostScreenHeight,
             isHostAndroid: config.isHostAndroid,
             visibleW: Double(screenWork.width),
-            visibleH: Double(screenWork.height)
+            visibleH: max(240.0, Double(screenWork.height) - initNavReserve)
         )
         let desiredW = initialSize.width
-        let desiredH = initialSize.height
+        let desiredH = initialSize.height + initNavReserve
         let frame = NSRect(
             x: screenWork.midX - desiredW * 0.5,
             y: screenWork.midY - desiredH * 0.5,
@@ -759,6 +804,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         self.streamClient = DirectStreamClient(config: config, renderer: primaryRenderer)
         canvas.streamClient = streamClient
         hudController.delegate = self
+        hudController.videoFitRectProvider = { [weak canvas] in
+            canvas?.currentVideoFitRectTopDown()
+                ?? AspectFitRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        syncAndroidBottomNavLayout(resizeWindowDelta: false, prevReservePoints: 0)
         hudController.layoutOverlaySubviews()
     }
 
@@ -1227,9 +1277,18 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                             )
                         }
                     }
+                    if let bottomNav = sc.androidBottomNav {
+                        let prevReserve = self.currentAndroidBottomNavReservePoints()
+                        let changed = (self.config.androidBottomNav != bottomNav)
+                        self.config.androidBottomNav = bottomNav
+                        if changed {
+                            self.syncAndroidBottomNavLayout(resizeWindowDelta: true, prevReservePoints: prevReserve)
+                        }
+                    }
                 } else {
                     self.config.androidKeepUnlocked = false
                     self.config.androidDimScreen = false
+                    self.config.androidBottomNav = false
                 }
                 let androidModeChanged = self.config.isHostAndroid
                     && normalizeAndroidResolutionMode(self.config.androidResolutionMode) != oldAndroidMode
@@ -1298,6 +1357,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func enterFloatingPipMode() {
         inPipMode = true
+        syncAndroidBottomNavLayout(resizeWindowDelta: false, prevReservePoints: 0)
         canvasView.clearAllInputState()
         if isFullscreenMode {
             setBorderlessFullscreen(false, persistToBridge: false)
@@ -1323,6 +1383,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func exitFloatingPipMode() {
         inPipMode = false
+        syncAndroidBottomNavLayout(resizeWindowDelta: false, prevReservePoints: 0)
         let snapshot = floatingController.renderer?.snapshotCurrentPixelBuffer()
         floatingController.hide()
         streamClient.setRenderer(primaryRenderer)
@@ -1335,6 +1396,60 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         updateWindowAspectConstraint()
         reportCanvasViewportSize()
         syncInterceptorAndWindowSize()
+    }
+
+    private func currentAndroidBottomNavReservePoints() -> Double {
+        (!inPipMode && config.isHostAndroid && config.androidBottomNav) ? hudAndroidBottomNavBarHeight : 0.0
+    }
+
+    private func syncAndroidBottomNavLayout(resizeWindowDelta: Bool, prevReservePoints: Double) {
+        let nextReserve = currentAndroidBottomNavReservePoints()
+        canvasView?.bottomReservePoints = CGFloat(nextReserve)
+        primaryRenderer?.updateBottomReservePoints(nextReserve)
+        if resizeWindowDelta,
+           abs(nextReserve - prevReservePoints) > 0.1,
+           mainWindow != nil,
+           !isFullscreenMode,
+           !mainWindow.styleMask.contains(.fullScreen),
+           !inPipMode,
+           !mainWindow.isZoomed {
+            let visible = activeTargetScreen()?.visibleFrame ?? mainWindow.frame
+            let frame = mainWindow.frame
+            let contentRect = mainWindow.contentRect(forFrameRect: frame)
+            let chromeW = max(0.0, Double(frame.width - contentRect.width))
+            let chromeH = max(0.0, Double(frame.height - contentRect.height))
+            let curVideoW = max(1.0, Double(contentRect.width))
+            let curVideoH = max(1.0, Double(contentRect.height) - prevReservePoints)
+            let desiredH = curVideoH + nextReserve + chromeH
+            let maxH = max(240.0, Double(visible.height))
+            let nextFrameH = min(desiredH, maxH)
+            let nextVideoH = max(1.0, nextFrameH - chromeH - nextReserve)
+            var nextFrameW = max(180.0, Double(frame.width))
+            if desiredH > maxH,
+               let aspect = resolveLockedWindowAspectSize(
+                configWidth: config.width,
+                configHeight: config.height,
+                streamWidth: currentStreamW,
+                streamHeight: currentStreamH,
+                hasVideoInfo: hasVideoInfo,
+                isAdaptingResolution: hudController.isAdaptingResolution,
+                lockToStreamAspectWhenDynamic: config.isHostAndroid
+            ), aspect.width > 0, aspect.height > 0 {
+                let ratio = Double(aspect.width) / Double(aspect.height)
+                nextFrameW = min(max(180.0, (nextVideoH * ratio).rounded() + chromeW), Double(visible.width))
+            }
+            let nextX = min(max(Double(frame.minX), Double(visible.minX)), max(Double(visible.minX), Double(visible.maxX) - nextFrameW))
+            // Keep window top edge anchored (AppKit maxY) so the video stays stationary while the bottom bar expands/collapses.
+            let desiredY = Double(frame.maxY) - nextFrameH
+            let nextY = min(max(desiredY, Double(visible.minY)), max(Double(visible.minY), Double(visible.maxY) - nextFrameH))
+            suppressDynamicViewportSync = true
+            mainWindow.setFrame(NSRect(x: nextX, y: nextY, width: nextFrameW, height: nextFrameH), display: true)
+            suppressDynamicViewportSync = false
+        }
+        hudController.layoutOverlaySubviews()
+        if mainWindow != nil {
+            updateWindowAspectConstraint()
+        }
     }
 
     private func updateWindowAspectConstraint() {
@@ -1352,7 +1467,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         let frame = mainWindow.frame
         let contentRect = mainWindow.contentRect(forFrameRect: frame)
         let chromeW = max(0.0, Double(frame.width - contentRect.width))
-        let chromeH = max(0.0, Double(frame.height - contentRect.height))
+        let navReserve = currentAndroidBottomNavReservePoints()
+        let chromeH = max(0.0, Double(frame.height - contentRect.height)) + navReserve
 
         guard let aspect = resolveLockedWindowAspectSize(
             configWidth: config.width,
@@ -1371,7 +1487,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 chromeW: chromeW,
                 chromeH: chromeH
             )
-            mainWindow.contentMinSize = NSSize(width: bounds.minW, height: bounds.minH)
+            mainWindow.contentMinSize = NSSize(width: bounds.minW, height: bounds.minH + navReserve)
             mainWindow.contentMaxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
             mainWindow.contentAspectRatio = .zero
             mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
@@ -1386,8 +1502,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             chromeW: chromeW,
             chromeH: chromeH
         )
-        mainWindow.contentMinSize = NSSize(width: bounds.minW, height: bounds.minH)
-        mainWindow.contentMaxSize = NSSize(width: bounds.maxW, height: bounds.maxH)
+        mainWindow.contentMinSize = NSSize(width: bounds.minW, height: bounds.minH + navReserve)
+        mainWindow.contentMaxSize = NSSize(width: bounds.maxW, height: bounds.maxH + navReserve)
         // Clear AppKit's built-in contentAspectRatio so it never fights windowWillResize or breaks aspect at maxH.
         mainWindow.contentAspectRatio = .zero
         mainWindow.resizeIncrements = NSSize(width: 1, height: 1)
