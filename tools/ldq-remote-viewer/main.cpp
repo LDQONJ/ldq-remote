@@ -21,6 +21,7 @@
 #include "shortcut_interceptor.hpp"
 #include "viewer_log.hpp"
 #include "viewer_protocol.hpp"
+#include "window_prefs.hpp"
 
 using namespace ldq_viewer;
 
@@ -139,6 +140,19 @@ int queryDpiForWindow(HWND hwnd) {
   return (dpi > 0) ? dpi : 96;
 }
 
+int querySystemDpi() {
+  HMODULE user32 = GetModuleHandleW(L"user32.dll");
+  if (user32) {
+    using GetDpiForSystemFn = UINT(WINAPI*)();
+    auto fn = reinterpret_cast<GetDpiForSystemFn>(GetProcAddress(user32, "GetDpiForSystem"));
+    if (fn) {
+      UINT dpi = fn();
+      if (dpi > 0) return static_cast<int>(dpi);
+    }
+  }
+  return queryDpiForWindow(nullptr);
+}
+
 struct ViewerApp {
   HWND mainHwnd = nullptr;
   HINSTANCE hInst = nullptr;
@@ -169,6 +183,9 @@ struct ViewerApp {
   std::string sessionEndedReason;
   std::string sessionEndedBy;
   bool userClosed = false;
+  bool startMaximized = false;
+  bool windowShown = false;
+  bool windowGeometrySaved = false;
   int hostUpdatingWaitSec = 0;
   ULONGLONG hostUpdatingStartedTick = 0;
   int rdpRecoverAttempts = 0;
@@ -264,6 +281,47 @@ void persistViewerConfigToDesktop(ViewerApp* app) {
         app->cfg.interceptSystemKeys,
         app->cfg.muteWhenUnfocused);
   }
+}
+
+void saveLastWindowGeometry(ViewerApp* app) {
+  if (!app || !app->mainHwnd || !app->windowShown || app->windowGeometrySaved) return;
+  app->windowGeometrySaved = true;
+  WINDOWPLACEMENT wp{sizeof(wp)};
+  bool maximized = false;
+  int pxW = 0;
+  int pxH = 0;
+  if (app->isFullscreen) {
+    wp = app->savedPlacement;
+    maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
+    pxW = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+    pxH = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+  } else if (app->isFloating) {
+    wp = app->preFloatingFullscreen ? app->savedPlacement : app->preFloatingPlacement;
+    maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
+    pxW = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+    pxH = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+  } else if (GetWindowPlacement(app->mainHwnd, &wp)) {
+    maximized = (IsZoomed(app->mainHwnd) != FALSE) || (wp.showCmd == SW_SHOWMAXIMIZED);
+    if (!maximized && !IsIconic(app->mainHwnd)) {
+      RECT wr{};
+      if (GetWindowRect(app->mainHwnd, &wr)) {
+        pxW = wr.right - wr.left;
+        pxH = wr.bottom - wr.top;
+      }
+    }
+    if (pxW <= 0 || pxH <= 0) {
+      pxW = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
+      pxH = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+    }
+  }
+  if (pxW <= 0 || pxH <= 0) return;
+  const int dpi = queryDpiForWindow(app->mainHwnd);
+  SavedWindowGeom geom{};
+  geom.widthDip = MulDiv(pxW, 96, dpi);
+  geom.heightDip = MulDiv(pxH, 96, dpi);
+  geom.maximized = maximized;
+  if (geom.widthDip < 200 || geom.heightDip < 200) return;
+  saveViewerWindowGeom(makeWindowPrefsKey(app->cfg.profileId, app->cfg.isAndroidHost()), geom);
 }
 
 void refreshHudState(ViewerApp* app) {
@@ -2125,6 +2183,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
           } else if (m.cmd == "close") {
             app->userClosed = true;
+            saveLastWindowGeometry(app);
             DestroyWindow(hwnd);
           }
         }
@@ -2182,6 +2241,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE:
       if (app) {
         app->userClosed = true;
+        saveLastWindowGeometry(app);
         app->ctrl.sendDisconnect();
       }
       DestroyWindow(hwnd);
@@ -2189,6 +2249,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DESTROY:
       if (app) {
+        saveLastWindowGeometry(app);
         KillTimer(hwnd, kTimerFocusGuard);
         KillTimer(hwnd, kTimerRdpAutoRecover);
         app->interceptor.destroy();
@@ -2307,6 +2368,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       initH);
   int winW = std::min(initW + frameW, std::max(800, workW));
   int winH = std::min(initH + frameH + initNavH, std::max(600, workH));
+  SavedWindowGeom savedGeom{};
+  if (loadViewerWindowGeom(makeWindowPrefsKey(cfg.profileId, cfg.isAndroidHost()), savedGeom)) {
+    const int sysDpi = querySystemDpi();
+    const int minWinW = (cfg.isAndroidHost() ? 180 : 320) + frameW;
+    const int minWinH = 240 + frameH + initNavH;
+    winW = std::clamp(MulDiv(savedGeom.widthDip, sysDpi, 96), minWinW, std::max(minWinW, workW));
+    winH = std::clamp(MulDiv(savedGeom.heightDip, sysDpi, 96), minWinH, std::max(minWinH, workH));
+    app->startMaximized = savedGeom.maximized;
+  }
   int winX = static_cast<int>(workRc.left) + std::max(0, (workW - winW) / 2);
   int winY = static_cast<int>(workRc.top) + std::max(0, (workH - winH) / 2);
 
@@ -2350,8 +2420,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     enableWindowFileDrop(app->mainHwnd);
   }
   if (!app->isDirectStream) {
-    ShowWindow(app->mainHwnd, SW_SHOW);
+    ShowWindow(app->mainHwnd, (app->startMaximized && !cfg.fullscreen) ? SW_SHOWMAXIMIZED : SW_SHOW);
     UpdateWindow(app->mainHwnd);
+    app->windowShown = true;
   }
 
   if (!cfg.ctrlAddr.empty()) {
@@ -2809,8 +2880,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       return 5;
     }
     syncAndroidBottomNavLayout(app.get(), false, 0);
-    ShowWindow(app->mainHwnd, SW_SHOW);
+    ShowWindow(app->mainHwnd, (app->startMaximized && !cfg.fullscreen) ? SW_SHOWMAXIMIZED : SW_SHOW);
     UpdateWindow(app->mainHwnd);
+    app->windowShown = true;
     if (cfg.fullscreen) {
       applyFullscreenMode(app.get(), true);
     }

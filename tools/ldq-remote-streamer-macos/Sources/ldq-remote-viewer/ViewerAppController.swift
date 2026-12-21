@@ -45,6 +45,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private var isFullscreenMode: Bool = false
     private var windowedFrame: NSRect?
+    private var lastNormalContentSize: NSSize?
+    private var startZoomed: Bool = false
+    private var windowReadyForSave: Bool = false
+    private var windowGeometrySaved: Bool = false
     private let windowedStyleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
     private var inPipMode: Bool = false
     private var isViewOnlyMode: Bool = false
@@ -83,6 +87,13 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         profileId.isEmpty ? "ldq.viewer.swapCmdCtrl.default" : "ldq.viewer.swapCmdCtrl.\(profileId)"
     }
 
+    private static func windowSizeDefaultsKey(for profileId: String, isHostAndroid: Bool) -> String {
+        if !profileId.isEmpty {
+            return "ldq.viewer.windowSize.\(profileId)"
+        }
+        return isHostAndroid ? "ldq.viewer.windowSize.default.android" : "ldq.viewer.windowSize.default.desktop"
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = notification
         signal(SIGPIPE, SIG_IGN)
@@ -102,6 +113,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             updateWindowAspectConstraint()
         }
         mainWindow.makeKeyAndOrderFront(nil)
+        if !config.fullscreen && startZoomed {
+            mainWindow.zoom(nil)
+        }
+        windowReadyForSave = true
         mainWindow.makeFirstResponder(canvasView)
         NSApp.activate(ignoringOtherApps: true)
 
@@ -272,6 +287,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     func windowDidResize(_ notification: Notification) {
         _ = notification
         clampLiveFrameOriginIfNeeded()
+        captureNormalContentSize()
         hudController.layoutOverlaySubviews()
         let allowSync = !inPipMode && !mainWindow.inLiveResize && !isLiveResizingWindow && !suppressDynamicViewportSync
         reportCanvasViewportSize(allowDynamicSync: allowSync)
@@ -284,6 +300,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         liveResizeTargetScreen = nil
         ensureMainWindowVisibleForRecall(preferCursorScreen: false)
         updateWindowAspectConstraint()
+        captureNormalContentSize()
         reportCanvasViewportSize(allowDynamicSync: !inPipMode)
     }
 
@@ -724,8 +741,20 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             visibleW: Double(screenWork.width),
             visibleH: max(240.0, Double(screenWork.height) - initNavReserve)
         )
-        let desiredW = initialSize.width
-        let desiredH = initialSize.height + initNavReserve
+        var desiredW = initialSize.width
+        var desiredH = initialSize.height + initNavReserve
+        let sizeKey = Self.windowSizeDefaultsKey(for: config.profileId, isHostAndroid: config.isHostAndroid)
+        if let saved = UserDefaults.standard.dictionary(forKey: sizeKey),
+           let savedW = (saved["w"] as? NSNumber)?.doubleValue,
+           let savedH = (saved["h"] as? NSNumber)?.doubleValue,
+           savedW.isFinite, savedH.isFinite, savedW >= 180.0, savedH >= 240.0 {
+            let minW: Double = config.isHostAndroid ? 180.0 : 320.0
+            let minH: Double = 240.0
+            desiredW = min(max(savedW, minW), max(minW, Double(screenWork.width)))
+            desiredH = min(max(savedH, minH), max(minH, Double(screenWork.height)))
+            startZoomed = (saved["zoomed"] as? Bool) ?? false
+        }
+        lastNormalContentSize = NSSize(width: desiredW, height: desiredH)
         let frame = NSRect(
             x: screenWork.midX - desiredW * 0.5,
             y: screenWork.midY - desiredH * 0.5,
@@ -1369,6 +1398,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     // MARK: - Window Modes, Menus & Helpers
 
     private func enterFloatingPipMode() {
+        captureNormalContentSize()
         inPipMode = true
         syncAndroidBottomNavLayout(resizeWindowDelta: false, prevReservePoints: 0)
         canvasView.clearAllInputState()
@@ -1777,6 +1807,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         guard enabled != isFullscreenMode else { return }
         let targetScreen = activeTargetScreen()
         if enabled {
+            captureNormalContentSize()
             windowedFrame = mainWindow.frame
             let screenFrame = targetScreen?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
             let fs = resolveBorderlessFullscreenRect(
@@ -1980,9 +2011,45 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         streamRecoverTimer = nil
     }
 
+    private func captureNormalContentSize() {
+        guard mainWindow != nil,
+              !isFullscreenMode,
+              !mainWindow.styleMask.contains(.fullScreen),
+              !inPipMode,
+              !mainWindow.isZoomed,
+              !mainWindow.isMiniaturized else {
+            return
+        }
+        let sz = mainWindow.contentRect(forFrameRect: mainWindow.frame).size
+        if sz.width >= 180.0, sz.height >= 240.0 {
+            lastNormalContentSize = sz
+        }
+    }
+
+    private func saveWindowGeometry() {
+        guard windowReadyForSave, !windowGeometrySaved, mainWindow != nil else { return }
+        windowGeometrySaved = true
+        let inNormal = !isFullscreenMode && !mainWindow.styleMask.contains(.fullScreen) && !inPipMode
+        let zoomed = inNormal && mainWindow.isZoomed
+        let size: NSSize?
+        if inNormal && !mainWindow.isZoomed && !mainWindow.isMiniaturized {
+            size = mainWindow.contentRect(forFrameRect: mainWindow.frame).size
+        } else {
+            size = lastNormalContentSize
+        }
+        guard let sz = size, sz.width >= 180.0, sz.height >= 240.0 else { return }
+        let key = Self.windowSizeDefaultsKey(for: config.profileId, isHostAndroid: config.isHostAndroid)
+        UserDefaults.standard.set([
+            "w": Double(sz.width.rounded()),
+            "h": Double(sz.height.rounded()),
+            "zoomed": zoomed,
+        ], forKey: key)
+    }
+
     private func performShutdown(notifyBridge: Bool) {
         if shuttingDown { return }
         shuttingDown = true
+        saveWindowGeometry()
         cancelStreamAutoRecover()
         NSApp.presentationOptions = []
         if let screenParamsObserver {
