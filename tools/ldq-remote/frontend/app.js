@@ -340,6 +340,7 @@ function renderStatusOverview(snap) {
     }
   }
   renderLocalControlledCard(snap);
+  renderLocalTerminalsCard(snap);
   startBtn.disabled = running || !snap.tunnelExeFound;
   startBtn.classList.toggle("hidden", running);
   stopBtn.disabled = !snap.serviceInstalled || !running;
@@ -604,6 +605,25 @@ function isProfileIdleAccessDenied(p, st, isActiveHost = false) {
   return !isActiveHost && Boolean(st?.online) && (Boolean(st?.controlDenied) || Boolean(st?.idleAccessDenied));
 }
 
+function isProfileIdleTerminalAllowed(p, st, isActiveHost = false) {
+  if (isActiveHost) return true;
+  return Boolean(st?.online) && !Boolean(st?.controlDenied) && Boolean(st?.idleTerminalAllowed);
+}
+
+function isTerminalSupportedTargetProfile(p, st) {
+  const os = String(st?.hostOs || p?.hostOs || "").trim().toLowerCase();
+  return !os || os === "windows" || os === "win" || os === "win32" || os === "darwin" || os === "macos" || os === "mac";
+}
+
+function isTerminalWindowOpenForProfile(profileId, snap = currentClientSnap) {
+  const list = Array.isArray(snap?.openTerminalProfileIds) ? snap.openTerminalProfileIds : [];
+  return Boolean(profileId) && list.includes(profileId);
+}
+
+function terminalSvgIcon(size = 15, fill = "currentColor") {
+  return `<svg viewBox="0 0 1024 1024" width="${size}" height="${size}" fill="${fill}" aria-hidden="true"><path d="M800 128h-576A160 160 0 0 0 64 288v448A160 160 0 0 0 224 896h576a160 160 0 0 0 160-160v-448A160 160 0 0 0 800 128z m-576 64h576A96 96 0 0 1 896 288v448a96 96 0 0 1-96 96h-576A96 96 0 0 1 128 736v-448A96 96 0 0 1 224 192z"/><path d="M284.8 335.488a32 32 0 0 0-3.648 40.832l3.712 4.48L416 512l-131.2 131.2a32 32 0 0 0-3.712 40.832l3.712 4.48a32 32 0 0 0 40.768 3.712l4.48-3.712L474.88 543.68a44.8 44.8 0 0 0 4.032-58.752l-4.032-4.608-144.768-144.832a32 32 0 0 0-45.248 0zM736 640a32 32 0 0 1 5.76 63.488L736 704h-192a32 32 0 0 1-5.76-63.488L544 640h192z"/></svg>`;
+}
+
 async function setPeerControlAllowed(fp, allowed, controlEl = null) {
   const api = appApi();
   if (!api || !api.SetClientControlAllowed) return;
@@ -645,6 +665,34 @@ async function setPeerIdleAccessAllowed(fp, allowed, controlEl = null) {
       allowed
         ? "已允许未远控本机时查看文件或转发端口"
         : "已限制仅在远控本机时可查看文件或转发端口"
+    );
+  } catch (err) {
+    if (controlEl && "checked" in controlEl) {
+      controlEl.checked = !allowed;
+    }
+    showToast(`权限设置失败：${err?.message || err}`, true);
+  } finally {
+    if (controlEl) controlEl.disabled = false;
+  }
+}
+
+async function setPeerIdleTerminalAllowed(fp, allowed, controlEl = null) {
+  const api = appApi();
+  if (!api || !api.SetClientIdleTerminalAllowed) return;
+  if (controlEl) controlEl.disabled = true;
+  try {
+    const nextSnap = await api.SetClientIdleTerminalAllowed(fp, Boolean(allowed));
+    currentSnapshot = nextSnap;
+    syncFormFromSnapshot(nextSnap);
+    renderStatusOverview(nextSnap);
+    if (currentClientSnap) {
+      lastRemoteHostsRenderKey = null;
+      renderRemoteClientUI(currentClientSnap);
+    }
+    showToast(
+      allowed
+        ? "已允许未远控本机时使用终端"
+        : "已限制仅在远控本机时可使用终端"
     );
   } catch (err) {
     if (controlEl && "checked" in controlEl) {
@@ -759,12 +807,19 @@ function renderClients(clients) {
     permBtn.onclick = () => setPeerControlAllowed(item.fingerprint, Boolean(item.controlDenied), permBtn);
 
     let idlePermBtn = null;
+    let idleTermBtn = null;
     if (!item.controlDenied) {
       idlePermBtn = document.createElement("button");
       idlePermBtn.className = `btn btn-xs ${item.idleAccessDenied ? "btn-primary" : "btn-outline"}`;
       idlePermBtn.textContent = item.idleAccessDenied ? "允许未远控文件/端口" : "仅远控时文件/端口";
       idlePermBtn.title = "是否允许未远控本机时查看文件或转发端口";
       idlePermBtn.onclick = () => setPeerIdleAccessAllowed(item.fingerprint, Boolean(item.idleAccessDenied), idlePermBtn);
+
+      idleTermBtn = document.createElement("button");
+      idleTermBtn.className = `btn btn-xs ${!item.idleTerminalAllowed ? "btn-primary" : "btn-outline"}`;
+      idleTermBtn.textContent = item.idleTerminalAllowed ? "仅远控时终端" : "允许未远控终端";
+      idleTermBtn.title = "是否允许未远控本机时使用终端";
+      idleTermBtn.onclick = () => setPeerIdleTerminalAllowed(item.fingerprint, !Boolean(item.idleTerminalAllowed), idleTermBtn);
     }
 
     const renameBtn = document.createElement("button");
@@ -793,6 +848,9 @@ function renderClients(clients) {
     actions.appendChild(permBtn);
     if (idlePermBtn) {
       actions.appendChild(idlePermBtn);
+    }
+    if (idleTermBtn) {
+      actions.appendChild(idleTermBtn);
     }
     actions.appendChild(renameBtn);
     actions.appendChild(rmBtn);
@@ -2734,6 +2792,373 @@ function renderLocalControlledCard(snap) {
   syncControlledElapsedTimer();
 }
 
+let localKillingTerminalId = "";
+let localRenamingTerminalId = "";
+let localDraggingTerminalId = "";
+let localTerminalsCollapsed = (() => {
+  try {
+    return localStorage.getItem("ldq_local_terminals_collapsed") === "1";
+  } catch {
+    return false;
+  }
+})();
+
+function applyLocalTerminalsCollapseUI() {
+  const card = document.getElementById("localTerminalsCard");
+  const headEl = document.getElementById("localTerminalsCardHead");
+  const listEl = document.getElementById("localTerminalsList");
+  const toggleBtn = document.getElementById("toggleLocalTerminalsBtn");
+  const collapsed = Boolean(localTerminalsCollapsed);
+  if (card) card.classList.toggle("is-collapsed", collapsed);
+  if (listEl) listEl.classList.toggle("hidden", collapsed);
+  if (headEl) headEl.title = collapsed ? "点击展开终端列表" : "点击收起终端列表";
+  if (toggleBtn) {
+    const label = collapsed ? "展开终端列表" : "收起终端列表";
+    toggleBtn.classList.toggle("is-collapsed", collapsed);
+    toggleBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    toggleBtn.setAttribute("aria-label", label);
+    toggleBtn.title = collapsed ? "展开列表" : "收起列表";
+  }
+}
+
+function toggleLocalTerminalsCollapsed() {
+  localTerminalsCollapsed = !localTerminalsCollapsed;
+  try {
+    localStorage.setItem("ldq_local_terminals_collapsed", localTerminalsCollapsed ? "1" : "0");
+  } catch {}
+  if (localTerminalsCollapsed) {
+    localRenamingTerminalId = "";
+    applyLocalTerminalsCollapseUI();
+    return;
+  }
+  applyLocalTerminalsCollapseUI();
+  if (currentSnapshot) {
+    renderLocalTerminalsCard(currentSnapshot);
+  }
+}
+
+async function reorderLocalTerminalSessions(sessionIds) {
+  const api = appApi();
+  if (!api || !api.ReorderLocalTerminalSessions || !Array.isArray(sessionIds) || sessionIds.length < 2) return;
+  try {
+    const nextSnap = await api.ReorderLocalTerminalSessions(sessionIds);
+    currentSnapshot = nextSnap;
+    renderStatusOverview(nextSnap);
+  } catch (err) {
+    showToast(`调整终端顺序失败：${err?.message || err}`, true);
+    if (currentSnapshot) renderLocalTerminalsCard(currentSnapshot);
+  }
+}
+
+async function renameLocalTerminalSession(sessionId, title) {
+  const api = appApi();
+  if (!api || !api.RenameLocalTerminalSession || !sessionId) return;
+  try {
+    const nextSnap = await api.RenameLocalTerminalSession(sessionId, String(title || "").trim());
+    currentSnapshot = nextSnap;
+    renderStatusOverview(nextSnap);
+  } catch (err) {
+    showToast(`重命名终端失败：${err?.message || err}`, true);
+  }
+}
+
+async function killLocalTerminalSession(sessionId = "") {
+  const api = appApi();
+  if (!api || !api.KillLocalTerminalSession || localKillingTerminalId) return;
+  localKillingTerminalId = sessionId || "__ALL__";
+  if (currentSnapshot) renderLocalTerminalsCard(currentSnapshot);
+  try {
+    const nextSnap = await api.KillLocalTerminalSession(sessionId || "*");
+    currentSnapshot = nextSnap;
+    renderStatusOverview(nextSnap);
+    showToast(sessionId ? "已结束该远程终端会话" : "已结束本机所有远程终端会话");
+  } catch (err) {
+    showToast(`结束终端失败：${err?.message || err}`, true);
+  } finally {
+    localKillingTerminalId = "";
+    if (currentSnapshot) renderLocalTerminalsCard(currentSnapshot);
+  }
+}
+
+function formatTerminalElapsed(createdAtMs) {
+  const sec = Math.max(0, Math.floor((Date.now() - Number(createdAtMs || 0)) / 1000));
+  if (sec < 60) return `${sec} 秒`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min} 分钟`;
+  const hr = Math.floor(min / 60);
+  return `${hr} 小时 ${min % 60} 分`;
+}
+
+async function openLocalTerminalSession(sessionId, title) {
+  const api = appApi();
+  if (!api || !api.OpenLocalTerminalSession || !sessionId) return;
+  try {
+    await api.OpenLocalTerminalSession(sessionId, String(title || "").trim());
+  } catch (err) {
+    showToast(`打开本机终端失败：${err?.message || err}`, true);
+  }
+}
+
+async function installWindowsTerminalProfile() {
+  const api = appApi();
+  if (!api || !api.InstallWindowsTerminalProfile) return;
+  try {
+    await api.InstallWindowsTerminalProfile();
+    showToast("已向 Windows Terminal 添加「LDQ 远程托管终端」配置");
+  } catch (err) {
+    showToast(`配置失败：${err?.message || err}`, true);
+  }
+}
+
+function renderLocalTerminalsCard(snap) {
+  const card = document.getElementById("localTerminalsCard");
+  const iconEl = document.getElementById("localTerminalsIcon");
+  const countTag = document.getElementById("localTerminalsCountTag");
+  const wtBtn = document.getElementById("installWtProfileBtn");
+  const killAllBtn = document.getElementById("killAllLocalTerminalsBtn");
+  const listEl = document.getElementById("localTerminalsList");
+  if (!card || !listEl) return;
+
+  const list = Array.isArray(snap?.activeTerminalSessions)
+    ? snap.activeTerminalSessions.filter((s) => s && s.state === "running")
+    : [];
+  if (list.length === 0) {
+    card.classList.add("hidden");
+    listEl.innerHTML = "";
+    return;
+  }
+
+  card.classList.remove("hidden");
+  if (iconEl) iconEl.innerHTML = terminalSvgIcon(15, "currentColor");
+  if (countTag) {
+    countTag.textContent = `${list.length} 个`;
+    countTag.classList.remove("hidden");
+  }
+  const isDarwinLocal = normalizeHostOSClient(snap?.hostOs) === "darwin";
+  if (wtBtn) {
+    wtBtn.classList.toggle("hidden", isDarwinLocal);
+    wtBtn.onclick = () => void installWindowsTerminalProfile();
+  }
+  if (killAllBtn) {
+    killAllBtn.classList.toggle("hidden", list.length <= 1);
+    killAllBtn.disabled = Boolean(localKillingTerminalId);
+    killAllBtn.textContent = localKillingTerminalId === "__ALL__" ? "结束中..." : "全部结束";
+    killAllBtn.onclick = () => void killLocalTerminalSession("");
+  }
+
+  applyLocalTerminalsCollapseUI();
+  if (localTerminalsCollapsed) {
+    return;
+  }
+
+  if (localDraggingTerminalId) {
+    return;
+  }
+  if (localRenamingTerminalId && list.some((s) => s.sessionId === localRenamingTerminalId)) {
+    return;
+  }
+  localRenamingTerminalId = "";
+
+  listEl.innerHTML = "";
+  list.forEach((ts) => {
+    const row = document.createElement("div");
+    row.className = "active-pf-item local-term-item";
+    row.dataset.sessionId = ts.sessionId;
+
+    if (list.length > 1) {
+      const handle = document.createElement("span");
+      handle.className = "local-term-drag-handle";
+      handle.title = "按住上下拖动调整顺序，同步至控制端";
+      handle.textContent = "⋮⋮";
+      row.appendChild(handle);
+
+      row.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0 || localRenamingTerminalId) return;
+        const t = ev.target;
+        if (t && (t.closest("button") || t.closest("input") || t.closest("a"))) return;
+        // Prevent WKWebView on macOS from starting native text selection across rows while dragging.
+        ev.preventDefault();
+        const startY = ev.clientY;
+        const pointerId = ev.pointerId;
+        let dragging = false;
+        let initialIds = Array.from(listEl.querySelectorAll(".local-term-item")).map((el) => el.dataset.sessionId || "");
+        let lastAnchorY = startY;
+
+        const onSelectStart = (sev) => {
+          sev.preventDefault();
+        };
+
+        const onMove = (mev) => {
+          if (mev.pointerId !== pointerId) return;
+          if (!dragging) {
+            if (Math.abs(mev.clientY - startY) < 6) return;
+            dragging = true;
+            localDraggingTerminalId = ts.sessionId;
+            row.classList.add("is-dragging");
+            document.body.classList.add("is-reordering-local-terms");
+            try { window.getSelection?.()?.removeAllRanges?.(); } catch (_) {}
+            try { row.setPointerCapture(pointerId); } catch (_) {}
+          }
+          mev.preventDefault();
+          const dy = mev.clientY - lastAnchorY;
+          row.style.transform = `translateY(${dy}px)`;
+
+          const siblings = Array.from(listEl.querySelectorAll(".local-term-item"));
+          const myIdx = siblings.indexOf(row);
+          if (myIdx < 0) return;
+          const prev = myIdx > 0 ? siblings[myIdx - 1] : null;
+          const next = myIdx < siblings.length - 1 ? siblings[myIdx + 1] : null;
+          if (prev) {
+            const pr = prev.getBoundingClientRect();
+            if (mev.clientY < pr.top + pr.height * 0.5) {
+              const oldTop = row.getBoundingClientRect().top;
+              listEl.insertBefore(row, prev);
+              lastAnchorY += row.getBoundingClientRect().top - oldTop;
+              row.style.transform = `translateY(${mev.clientY - lastAnchorY}px)`;
+              return;
+            }
+          }
+          if (next) {
+            const nr = next.getBoundingClientRect();
+            if (mev.clientY > nr.top + nr.height * 0.5) {
+              const oldTop = row.getBoundingClientRect().top;
+              listEl.insertBefore(row, next.nextSibling);
+              lastAnchorY += row.getBoundingClientRect().top - oldTop;
+              row.style.transform = `translateY(${mev.clientY - lastAnchorY}px)`;
+            }
+          }
+        };
+
+        const finish = (fev) => {
+          if (fev && fev.pointerId !== pointerId) return;
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", finish);
+          window.removeEventListener("pointercancel", finish);
+          document.removeEventListener("selectstart", onSelectStart);
+          document.body.classList.remove("is-reordering-local-terms");
+          if (!dragging) return;
+          dragging = false;
+          row.classList.remove("is-dragging");
+          row.style.transform = "";
+          try { row.releasePointerCapture(pointerId); } catch (_) {}
+          const nextIds = Array.from(listEl.querySelectorAll(".local-term-item")).map((el) => el.dataset.sessionId || "").filter(Boolean);
+          localDraggingTerminalId = "";
+          const changed = nextIds.length === initialIds.length && nextIds.some((id, i) => id !== initialIds[i]);
+          if (changed) {
+            void reorderLocalTerminalSessions(nextIds);
+          } else if (currentSnapshot) {
+            renderLocalTerminalsCard(currentSnapshot);
+          }
+        };
+
+        document.addEventListener("selectstart", onSelectStart);
+        window.addEventListener("pointermove", onMove, { passive: false });
+        window.addEventListener("pointerup", finish);
+        window.addEventListener("pointercancel", finish);
+      });
+    }
+
+    const main = document.createElement("div");
+    main.className = "active-pf-meta";
+    const titleRow = document.createElement("div");
+    titleRow.className = "utility-title-row";
+    const nameEl = document.createElement("span");
+    nameEl.className = "switch-title";
+    const defaultShellLbl = isDarwinLocal ? "Zsh" : "PowerShell";
+    const defaultPrivPrefix = isDarwinLocal ? "root:" : "管理员:";
+    const displayTitle = ts.title || (ts.elevated ? `${defaultPrivPrefix}${ts.shellLabel || defaultShellLbl}` : (ts.shellLabel || defaultShellLbl));
+    nameEl.textContent = displayTitle;
+    nameEl.title = "双击重命名，同步至控制端";
+    nameEl.style.cursor = "text";
+    nameEl.addEventListener("dblclick", (ev) => {
+      ev.stopPropagation();
+      if (localRenamingTerminalId === ts.sessionId) return;
+      localRenamingTerminalId = ts.sessionId;
+      const input = document.createElement("input");
+      input.type = "text";
+      input.className = "input input-sm";
+      input.value = ts.title || displayTitle;
+      input.maxLength = 96;
+      input.style.cssText = "height:24px;min-width:140px;max-width:320px;padding:0 6px;font-size:12.5px;";
+      let done = false;
+      const finish = (commit) => {
+        if (done) return;
+        done = true;
+        const nextVal = input.value.trim();
+        localRenamingTerminalId = "";
+        if (commit && nextVal !== (ts.title || "")) {
+          void renameLocalTerminalSession(ts.sessionId, nextVal);
+        } else if (currentSnapshot) {
+          renderLocalTerminalsCard(currentSnapshot);
+        }
+      };
+      input.addEventListener("keydown", (kev) => {
+        if (kev.key === "Enter") {
+          kev.preventDefault();
+          finish(true);
+        } else if (kev.key === "Escape") {
+          kev.preventDefault();
+          finish(false);
+        }
+      });
+      input.addEventListener("blur", () => finish(true));
+      titleRow.replaceChild(input, nameEl);
+      input.focus();
+      input.select();
+    });
+    titleRow.appendChild(nameEl);
+
+    const stateTag = document.createElement("span");
+    stateTag.className = `tag ${ts.attachedCount > 0 ? "tag-success" : ""}`;
+    stateTag.textContent = ts.attachedCount > 0 ? "使用中" : "后台运行";
+    titleRow.appendChild(stateTag);
+
+    if (ts.elevated) {
+      const admTag = document.createElement("span");
+      admTag.className = "tag tag-info";
+      admTag.textContent = isDarwinLocal ? "root" : "管理员";
+      titleRow.appendChild(admTag);
+    }
+
+    const sub = document.createElement("div");
+    sub.className = "switch-sub";
+    const parts = [];
+    if (ts.ownerName) parts.push(`创建端：${ts.ownerName}`);
+    if (ts.username) parts.push(`用户：${ts.username}`);
+    if (ts.pid) parts.push(`PID ${ts.pid}`);
+    if (ts.createdAtMs) parts.push(`已运行 ${formatTerminalElapsed(ts.createdAtMs)}`);
+    sub.textContent = parts.join(" · ");
+
+    main.appendChild(titleRow);
+    main.appendChild(sub);
+
+    const actions = document.createElement("div");
+    actions.className = "btn-row";
+    const openBtn = document.createElement("button");
+    openBtn.type = "button";
+    openBtn.className = "btn btn-xs btn-outline";
+    openBtn.title = isDarwinLocal
+      ? "在本机 Terminal.app 中接管"
+      : "在本机 Windows Terminal 中接管";
+    openBtn.textContent = "在本机打开";
+    openBtn.onclick = () => void openLocalTerminalSession(ts.sessionId, displayTitle);
+    actions.appendChild(openBtn);
+
+    const killBtn = document.createElement("button");
+    killBtn.type = "button";
+    killBtn.className = "btn btn-xs btn-danger-outline";
+    const killing = localKillingTerminalId === ts.sessionId || localKillingTerminalId === "__ALL__";
+    killBtn.disabled = Boolean(localKillingTerminalId);
+    killBtn.textContent = killing ? "结束中..." : "结束";
+    killBtn.onclick = () => void killLocalTerminalSession(ts.sessionId);
+    actions.appendChild(killBtn);
+
+    row.appendChild(main);
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  });
+}
+
 async function handleKickControlledSession(profileId, sessionId, panelPrefix = "dd") {
   if (!profileId || kickingSessionId) return;
   kickingSessionId = sessionId || "__ALL__";
@@ -3244,6 +3669,7 @@ function renderDeviceDetailCard() {
   const allowCtrlToggle = document.getElementById("ddAllowControlToggle");
   const allowIdleWrap = document.getElementById("ddAllowIdleAccessWrap");
   const allowIdleToggle = document.getElementById("ddAllowIdleAccessToggle");
+  const allowIdleTermToggle = document.getElementById("ddAllowIdleTerminalToggle");
   const { matchedByProfileId } = computeUnifiedClientMatches(
     currentClientSnap?.profiles || [],
     currentSnapshot?.authorizedClients || []
@@ -3262,9 +3688,18 @@ function renderDeviceDetailCard() {
           allowIdleToggle.checked = !matchedAuth.idleAccessDenied;
           allowIdleToggle.disabled = isConnecting || ddFileConnecting;
           allowIdleToggle.onchange = (ev) => setPeerIdleAccessAllowed(matchedAuth.fingerprint, Boolean(ev.target.checked), allowIdleToggle);
+          if (allowIdleTermToggle) {
+            allowIdleTermToggle.checked = Boolean(matchedAuth.idleTerminalAllowed);
+            allowIdleTermToggle.disabled = isConnecting || ddFileConnecting;
+            allowIdleTermToggle.onchange = (ev) => setPeerIdleTerminalAllowed(matchedAuth.fingerprint, Boolean(ev.target.checked), allowIdleTermToggle);
+          }
         } else {
           allowIdleToggle.checked = false;
           allowIdleToggle.onchange = null;
+          if (allowIdleTermToggle) {
+            allowIdleTermToggle.checked = false;
+            allowIdleTermToggle.onchange = null;
+          }
         }
       }
     } else {
@@ -3274,14 +3709,26 @@ function renderDeviceDetailCard() {
         allowIdleToggle.checked = false;
         allowIdleToggle.onchange = null;
       }
+      if (allowIdleTermToggle) {
+        allowIdleTermToggle.checked = false;
+        allowIdleTermToggle.onchange = null;
+      }
     }
   }
 
   const controlledFilePeer = findActiveControlledFilePeerForProfile(p, matchedAuth);
   const hasControlledFilePeer = Boolean(controlledFilePeer);
   const idleAccessDenied = isProfileIdleAccessDenied(p, st, isActiveHost);
+  const idleTerminalAllowed = isProfileIdleTerminalAllowed(p, st, isActiveHost);
+  const isWinTarget = isTerminalSupportedTargetProfile(p, st);
   const canFileBase = canOpenStandaloneFileTransferForProfile(p);
   const canFile = hasControlledFilePeer || (heroEnabled && canFileBase && !controlDenied && !idleAccessDenied);
+  const canTerminal = heroEnabled && canFileBase && isWinTarget && !controlDenied && idleTerminalAllowed;
+  const termWindowOpen = isTerminalWindowOpenForProfile(p.id);
+  const termDot = document.getElementById("ddTerminalDot");
+  if (termDot) {
+    termDot.classList.toggle("hidden", !termWindowOpen);
+  }
   const pfEntry = findStandalonePortForward(p.id);
   const pfDot = document.getElementById("ddPortForwardDot");
   if (pfDot) {
@@ -3289,7 +3736,24 @@ function renderDeviceDetailCard() {
   }
   document.querySelectorAll("#ddTilesRow .dd-tile").forEach((tileBtn) => {
     const kind = tileBtn.dataset.tile;
-    if (kind === "FILE_TRANSFER") {
+    if (kind === "TERMINAL") {
+      tileBtn.disabled = (!canTerminal && !termWindowOpen) || ddFileConnecting || isConnecting;
+      if (termWindowOpen) {
+        tileBtn.title = "回到终端窗口";
+      } else if (!isWinTarget) {
+        tileBtn.title = "远程终端当前仅支持 Windows 和 macOS 被控端";
+      } else if (!canFileBase) {
+        tileBtn.title = "IP 直连模式不支持远程终端";
+      } else if (controlDenied) {
+        tileBtn.title = "对方未允许控制，无法打开终端";
+      } else if (!idleTerminalAllowed) {
+        tileBtn.title = "对方未开启“允许未远控本机时使用终端”";
+      } else if (!heroEnabled) {
+        tileBtn.title = isProbingNow ? "正在检测在线状态" : "设备离线，无法打开终端";
+      } else {
+        tileBtn.title = "打开终端命令行界面";
+      }
+    } else if (kind === "FILE_TRANSFER") {
       tileBtn.disabled = !canFile || ddFileConnecting || isConnecting;
       if (hasControlledFilePeer) {
         tileBtn.title = "打开双向文件传输";
@@ -3326,6 +3790,44 @@ function renderDeviceDetailCard() {
   const closeBtn = document.getElementById("ddCloseBtn");
   if (delBtn) delBtn.disabled = ddFileConnecting || isConnecting;
   if (closeBtn) closeBtn.disabled = ddFileConnecting;
+}
+
+async function openDeviceTerminalFromCard() {
+  const p = findRemoteProfileById(detailCardProfileId);
+  if (!p || ddFileConnecting || isProfileConnecting(p.id)) return;
+  const activeSess = findActiveSessionByProfileId(p.id);
+  const isActiveHost = Boolean(activeSess);
+  const st = currentClientSnap?.hostStatuses?.[p.id];
+  if (!isTerminalWindowOpenForProfile(p.id)) {
+    if (!isTerminalSupportedTargetProfile(p, st)) {
+      showToast("远程终端当前仅支持 Windows 和 macOS 被控端", true);
+      return;
+    }
+    if (isProfileControlDenied(p, st, isActiveHost)) {
+      showToast("对方未允许你控制此设备", true);
+      return;
+    }
+    if (!isProfileIdleTerminalAllowed(p, st, isActiveHost)) {
+      showToast("对方未开启“允许未远控本机时使用终端”", true);
+      return;
+    }
+    if (!canOpenStandaloneFileTransferForProfile(p)) {
+      showToast("IP 直连模式不支持远程终端，请先切换为 P2P 或中继模式", true);
+      return;
+    }
+  }
+
+  ddFileConnecting = true;
+  renderDeviceDetailCard();
+  try {
+    await appApi().OpenRemoteTerminalWindow(p.id);
+    ddFileConnecting = false;
+    closeDeviceDetailCardModal();
+  } catch (err) {
+    ddFileConnecting = false;
+    renderDeviceDetailCard();
+    showToast(`打开终端失败：${err?.message || err}`, true);
+  }
 }
 
 async function openDeviceFileTransferFromCard() {
@@ -4893,6 +5395,11 @@ function wireRemoteClientEvents() {
     const { legacyClients } = computeUnifiedClientMatches(profiles, clients);
     applyLegacyClientsCollapseUI(legacyClients.length > 0);
   });
+  document.getElementById("localTerminalsCardHead")?.addEventListener("click", (ev) => {
+    if (ev.target && ev.target.closest("#installWtProfileBtn, #killAllLocalTerminalsBtn")) return;
+    toggleLocalTerminalsCollapsed();
+  });
+  applyLocalTerminalsCollapseUI();
 
   // Pairing modal handlers
   document.querySelectorAll("#addDeviceTabChips .chip").forEach((c) => {
@@ -5170,6 +5677,10 @@ function wireRemoteClientEvents() {
     tileBtn.addEventListener("click", () => {
       if (ddFileConnecting) return;
       const tile = tileBtn.dataset.tile || "";
+      if (tile === "TERMINAL") {
+        void openDeviceTerminalFromCard();
+        return;
+      }
       if (tile === "FILE_TRANSFER") {
         void openDeviceFileTransferFromCard();
         return;

@@ -4704,3 +4704,121 @@ select.file-toolbar-select:focus {
   background: rgba(220, 38, 38, 0.10);
   border-color: rgba(220, 38, 38, 0.28);
 }
+
+.local-terminals-head {
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  transition: background-color 0.15s ease;
+}
+
+.local-terminals-head:hover {
+  background: rgba(167, 139, 250, 0.08);
+}
+
+.local-terminals-card.is-collapsed .local-terminals-head {
+  border-bottom-color: transparent;
+}
+
+.local-terms-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #a78bfa;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 0.15s ease, background-color 0.15s ease;
+}
+
+.local-terms-toggle-btn:hover {
+  background: rgba(167, 139, 250, 0.16);
+}
+
+.local-terms-toggle-btn:focus-visible {
+  outline: 2px solid rgba(167, 139, 250, 0.55);
+  outline-offset: 1px;
+}
+
+.local-terms-toggle-btn.is-collapsed {
+  transform: rotate(-90deg);
+}
+
+:root[data-theme="light"] .local-terminals-head:hover {
+  background: rgba(124, 58, 237, 0.07);
+}
+
+:root[data-theme="light"] .local-terms-toggle-btn {
+  color: #7c3aed;
+}
+
+:root[data-theme="light"] .local-terms-toggle-btn:hover {
+  background: rgba(124, 58, 237, 0.14);
+}
+
+:root[data-theme="light"] .local-terms-toggle-btn:focus-visible {
+  outline-color: rgba(124, 58, 237, 0.5);
+}
+
+.local-term-item {
+  position: relative;
+  justify-content: flex-start;
+  gap: 10px;
+  touch-action: pan-y;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.local-term-item input {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.local-term-item .active-pf-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
+}
+
+.local-term-item .btn-row {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.local-term-drag-handle {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  letter-spacing: -2px;
+  padding: 4px 2px;
+  cursor: move;
+  -webkit-user-select: none;
+  user-select: none;
+  opacity: 0.6;
+}
+
+.local-term-item:hover .local-term-drag-handle {
+  opacity: 1;
+}
+
+.local-term-item.is-dragging {
+  z-index: 20;
+  cursor: move;
+  -webkit-user-select: none;
+  user-select: none;
+  opacity: 0.94;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  border-color: var(--accent, #3b82f6);
+}
+
+body.is-reordering-local-terms,
+body.is-reordering-local-terms * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}

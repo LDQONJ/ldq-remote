@@ -637,6 +637,12 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 			log.Printf("[service] ⚠️ 同步系统串流端二进制失败: %v", cErr)
 		}
 	}
+	if srcTermHostExe := locateTermHostExecutable(); srcTermHostExe != "" {
+		sysTermHostExe := filepath.Join(sysBinDir, "ldq-term-host")
+		if cErr := copyFileAtomicMode(srcTermHostExe, sysTermHostExe, 0o755); cErr != nil {
+			log.Printf("[service] ⚠️ 同步系统终端守护二进制失败: %v", cErr)
+		}
+	}
 
 	selfExe, _ := os.Executable()
 	appDir := resolveDarwinInstallAppDir(opts.DarwinAppExeDir, selfExe, discoveredAppDir)
@@ -962,6 +968,7 @@ func (h *darwinSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 	var extendStatus *ExtendDisplayStatusReply
 	var activeFilePeers []FilePeerSummary
 	var activeControllers []RemoteControllerInfo
+	var activeTerminals []TerminalSessionInfo
 	remoteControlled := false
 	if hostRunning && host != nil {
 		st := host.PairingStatus()
@@ -971,6 +978,7 @@ func (h *darwinSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		remoteControlled = host.IsRemoteControlled()
 		activeControllers = host.SnapshotControlStatus()
 		activeFilePeers = host.ActiveFilePeers()
+		activeTerminals = host.ActiveTerminalSessions()
 	}
 
 	return PipeStatusReply{
@@ -993,8 +1001,9 @@ func (h *darwinSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		PendingUnpairs:        LoadPendingUnpairs(cfg.StateDir),
 		Pairing:               pairing,
 		ExtendDisplay:         extendStatus,
-		ActiveFilePeers:       activeFilePeers,
-		RecentLogs:            lines,
+		ActiveFilePeers:        activeFilePeers,
+		ActiveTerminalSessions: activeTerminals,
+		RecentLogs:             lines,
 		UpdatedAtUnixMs:       time.Now().UnixMilli(),
 	}
 }
@@ -1134,6 +1143,24 @@ func (h *darwinSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeRespons
 		curCfg, _ := h.currentConfig()
 		if ok, errMsg := executeServiceSetClientIdleAccess(curCfg, h.getActiveHost(), req); !ok {
 			return PipeResponse{OK: false, Error: errMsg}
+		}
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionSetClientIdleTerminal:
+		curCfg, _ := h.currentConfig()
+		if ok, errMsg := executeServiceSetClientIdleTerminal(curCfg, h.getActiveHost(), req); !ok {
+			return PipeResponse{OK: false, Error: errMsg}
+		}
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionTerminalKill, PipeActionTerminalRename, PipeActionTerminalReorder:
+		if host := h.getActiveHost(); host != nil {
+			resp := host.HandleControlPipeRequest(req)
+			if !resp.OK {
+				return resp
+			}
 		}
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}

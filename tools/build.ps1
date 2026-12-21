@@ -468,7 +468,7 @@ function Package-WindowsPortable {
     New-Item -ItemType Directory -Force $bundleDir | Out-Null
 
     try {
-        foreach ($binName in @("ldq-remote.exe", "ldq-remote-service.exe", "ldq-remote-streamer.exe", "ldq-remote-viewer.exe")) {
+        foreach ($binName in @("ldq-remote.exe", "ldq-remote-service.exe", "ldq-term-host.exe", "ldq-term-viewer.exe", "ldq-remote-streamer.exe", "ldq-remote-viewer.exe")) {
             $src = Join-Path $stageDir $binName
             if (-not (Test-Path $src -PathType Leaf)) {
                 throw "Missing required portable binary: $src"
@@ -553,8 +553,10 @@ try {
         if (-not $SkipCpp) {
             Invoke-NativeChecked "build ldq-remote-streamer (windows/amd64)" { cmd /c "tools\ldq-remote-streamer\build.bat" }
             Invoke-NativeChecked "build ldq-remote-viewer (windows/amd64)" { cmd /c "tools\ldq-remote-viewer\build.bat" }
+            Invoke-NativeChecked "build ldq-term-viewer (windows/amd64)" { cmd /c "tools\ldq-term-viewer\build.bat" }
         }
         Build-GoApp "tools\ldq-remote-service" ".\cmd\ldq-remote-service" "windows" "amd64" "build\stage\windows-amd64\ldq-remote-service.exe"
+        Build-GoApp "tools\ldq-remote-service" ".\cmd\ldq-term-host" "windows" "amd64" "build\stage\windows-amd64\ldq-term-host.exe"
         Build-GoApp "tools\ldq-remote" "." "windows" "amd64" "build\stage\windows-amd64\ldq-remote.exe" "desktop,production" "-w -s -H windowsgui"
         $vddSrcDir = Ensure-ParsecVddAssets
         Sync-VddAssets $vddSrcDir "build\stage\windows-amd64\vdd"
@@ -570,8 +572,10 @@ try {
         if (-not $SkipCpp) {
             Invoke-NativeChecked "build ldq-remote-streamer (windows/arm64)" { cmd /c "tools\ldq-remote-streamer\build_arm64.bat" }
             Invoke-NativeChecked "build ldq-remote-viewer (windows/arm64)" { cmd /c "tools\ldq-remote-viewer\build_arm64.bat" }
+            Invoke-NativeChecked "build ldq-term-viewer (windows/arm64)" { cmd /c "tools\ldq-term-viewer\build_arm64.bat" }
         }
         Build-GoApp "tools\ldq-remote-service" ".\cmd\ldq-remote-service" "windows" "arm64" "build\stage\windows-arm64\ldq-remote-service.exe"
+        Build-GoApp "tools\ldq-remote-service" ".\cmd\ldq-term-host" "windows" "arm64" "build\stage\windows-arm64\ldq-term-host.exe"
         Build-GoApp "tools\ldq-remote" "." "windows" "arm64" "build\stage\windows-arm64\ldq-remote.exe" "desktop,production" "-w -s -H windowsgui"
         if (-not $SkipInstaller) {
             Package-WindowsInstaller "arm64"

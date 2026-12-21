@@ -56,7 +56,10 @@ jobs:
           go test -count=1 ./...
           go build -o "$RUNNER_TEMP/ldq-remote-service-darwin-arm64" ./cmd/ldq-remote-service
           GOARCH=amd64 go build -o "$RUNNER_TEMP/ldq-remote-service-darwin-amd64" ./cmd/ldq-remote-service
+          go build -o "$RUNNER_TEMP/ldq-term-host-darwin-arm64" ./cmd/ldq-term-host
+          GOARCH=amd64 go build -o "$RUNNER_TEMP/ldq-term-host-darwin-amd64" ./cmd/ldq-term-host
           "$RUNNER_TEMP/ldq-remote-service-darwin-arm64" --help >/dev/null 2>&1 || true
+          "$RUNNER_TEMP/ldq-term-host-darwin-arm64" version >/dev/null
 
       - name: Verify macOS Swift streamer tests and builds
         shell: bash
@@ -68,13 +71,16 @@ jobs:
           ARM64_BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
           cp "$ARM64_BIN_DIR/ldq-remote-streamer" "$RUNNER_TEMP/ldq-remote-streamer-darwin-arm64"
           cp "$ARM64_BIN_DIR/ldq-remote-viewer" "$RUNNER_TEMP/ldq-remote-viewer-darwin-arm64"
+          cp "$ARM64_BIN_DIR/ldq-term-viewer" "$RUNNER_TEMP/ldq-term-viewer-darwin-arm64"
           swift build -c release --arch x86_64
           AMD64_BIN_DIR="$(swift build -c release --arch x86_64 --show-bin-path)"
           cp "$AMD64_BIN_DIR/ldq-remote-streamer" "$RUNNER_TEMP/ldq-remote-streamer-darwin-amd64"
           cp "$AMD64_BIN_DIR/ldq-remote-viewer" "$RUNNER_TEMP/ldq-remote-viewer-darwin-amd64"
+          cp "$AMD64_BIN_DIR/ldq-term-viewer" "$RUNNER_TEMP/ldq-term-viewer-darwin-amd64"
           "$RUNNER_TEMP/ldq-remote-streamer-darwin-arm64" --help >/dev/null
           "$RUNNER_TEMP/ldq-remote-streamer-darwin-arm64" --restore-displays
           "$RUNNER_TEMP/ldq-remote-viewer-darwin-arm64" --help >/dev/null
+          "$RUNNER_TEMP/ldq-term-viewer-darwin-arm64" --help >/dev/null
 
       - name: Verify p2p-probe tests and macOS build
         shell: bash
@@ -117,8 +123,10 @@ jobs:
             mkdir -p "$BIN_STAGE"
             cp "$RUNNER_TEMP/ldq-remote-darwin-$ARCH" "$BIN_STAGE/ldq-remote"
             cp "$RUNNER_TEMP/ldq-remote-service-darwin-$ARCH" "$BIN_STAGE/ldq-remote-service"
+            cp "$RUNNER_TEMP/ldq-term-host-darwin-$ARCH" "$BIN_STAGE/ldq-term-host"
             cp "$RUNNER_TEMP/ldq-remote-streamer-darwin-$ARCH" "$BIN_STAGE/ldq-remote-streamer"
             cp "$RUNNER_TEMP/ldq-remote-viewer-darwin-$ARCH" "$BIN_STAGE/ldq-remote-viewer"
+            cp "$RUNNER_TEMP/ldq-term-viewer-darwin-$ARCH" "$BIN_STAGE/ldq-term-viewer"
             bash tools/ci/package-macos-release.sh \
               --arch "$ARCH" \
               --version "0.1.9-macos-preview" \

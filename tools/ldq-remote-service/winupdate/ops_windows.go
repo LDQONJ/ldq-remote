@@ -43,7 +43,7 @@ var (
 	clsidShellLink    = windows.GUID{Data1: 0x00021401, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 	iidIShellLinkW    = windows.GUID{Data1: 0x000214F9, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 	iidIPersistFile   = windows.GUID{Data1: 0x0000010B, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
-	desktopAppProcess = []string{DesktopExeName, ViewerExeName, StreamerExeName}
+	desktopAppProcess = []string{DesktopExeName, ViewerExeName, TermViewerExeName, StreamerExeName}
 )
 
 // Logger writes timestamped lines to an installer log file (best-effort).
@@ -797,7 +797,7 @@ func RunUninstall(opts UninstallOptions, emit func(ProgressUpdate)) error {
 	}
 
 	report("正在卸载", "关闭相关进程", 40, true)
-	TerminateProcessesByNames(desktopAppProcess, 8*time.Second, logger.Logf)
+	TerminateProcessesByNames(append(append([]string(nil), desktopAppProcess...), TermHostExeName), 8*time.Second, logger.Logf)
 	if _, svcActive, _ := ServiceQueryState(ServiceName); !svcActive {
 		TerminateProcessesByNames([]string{ServiceExeName}, 5*time.Second, logger.Logf)
 	}

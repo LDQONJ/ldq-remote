@@ -140,6 +140,17 @@ extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientControlJs
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientControlOfflineJson(JNIEnv* env, jclass cls, jstring jstateDir, jstring jfp, jboolean jallowed);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleAccessJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jfp, jboolean jallowed);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleAccessOfflineJson(JNIEnv* env, jclass cls, jstring jstateDir, jstring jfp, jboolean jallowed);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleTerminalJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jfp, jboolean jallowed);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleTerminalOfflineJson(JNIEnv* env, jclass cls, jstring jstateDir, jstring jfp, jboolean jallowed);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalListJson(JNIEnv* env, jclass cls, jlong jhandle);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalKillJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jsessionId);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalRenameJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jsessionId, jstring jtitle);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalReorderJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jsessionIdsJson);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalOpenJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jreq);
+extern jboolean Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalWriteBase64(JNIEnv* env, jclass cls, jlong jtermHandle, jstring jdataB64);
+extern jboolean Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalResize(JNIEnv* env, jclass cls, jlong jtermHandle, jint jcols, jint jrows);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalPollEventJson(JNIEnv* env, jclass cls, jlong jtermHandle, jint jtimeoutMs);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalClose(JNIEnv* env, jclass cls, jlong jtermHandle, jboolean jkill);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientOfflineJson(JNIEnv* env, jclass cls, jstring jstateDir, jstring jfp);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientPassiveOfflineJson(JNIEnv* env, jclass cls, jstring jstateDir, jstring jfp);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostAckPendingUnpairsJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jstateDir, jstring jfpsJson, jlong jmaxMs);

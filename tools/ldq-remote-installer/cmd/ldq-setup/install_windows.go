@@ -204,7 +204,7 @@ func RunSetupInstall(cfg SetupInstallConfig, cancelCh <-chan struct{}, emit func
 
 	report("关闭进程", winupdate.DesktopExeName, 72, true)
 	winupdate.TerminateProcessesByNames(
-		[]string{winupdate.DesktopExeName, winupdate.ViewerExeName, winupdate.StreamerExeName},
+		[]string{winupdate.DesktopExeName, winupdate.ViewerExeName, winupdate.TermViewerExeName, winupdate.StreamerExeName},
 		8*time.Second,
 		logger.Logf,
 	)

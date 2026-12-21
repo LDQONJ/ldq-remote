@@ -21,6 +21,7 @@ const (
 	holderFile
 	holderPortForward
 	holderQuickSend
+	holderTerminal
 )
 
 type sharedTunnelSlot struct {
@@ -112,7 +113,7 @@ func (a *App) canKeepTunnelAsStandbyLocked(profileID string, profile RemoteHostP
 	if profile.TransportMode != TransportP2PFirst {
 		return false
 	}
-	if a.isProfileControlDenied(profileID) || a.isProfileIdleAccessDenied(profileID) {
+	if a.isProfileControlDenied(profileID) || (a.isProfileIdleAccessDenied(profileID) && !a.isProfileIdleTerminalAllowed(profileID)) {
 		return false
 	}
 	st := sess.Status()

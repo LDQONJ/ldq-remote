@@ -164,7 +164,7 @@
     [desc setWhitePoint:CGPointMake(0.3127, 0.3290)];
     [desc setQueue:_queue];
 
-    __weak typeof(self) weakSelf = self;
+    __weak __typeof__(self) weakSelf = self;
     [desc setTerminationHandler:^(id _disp, id _err) {
         void (^cb)(void) = weakSelf.terminationHandler;
         if (cb) {

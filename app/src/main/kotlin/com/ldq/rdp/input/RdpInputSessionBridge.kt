@@ -41,12 +41,29 @@ object RdpInputSessionBridge {
     }
   }
 
+  interface InputSink {
+    fun sendKey(scancode: RdpScancode, isDown: Boolean)
+    fun sendCtrlAltDel() = Unit
+    fun handlesAltTab(): Boolean = false
+    fun onAltTab(reverse: Boolean): Boolean = false
+  }
+
+  private class EngineInputSink(val engine: RdpEngine) : InputSink {
+    override fun sendKey(scancode: RdpScancode, isDown: Boolean) {
+      engine.sendKey(scancode, isDown = isDown)
+    }
+
+    override fun sendCtrlAltDel() {
+      engine.sendCtrlAltDel()
+    }
+  }
+
   private data class ActiveRepeatState(
     val keyCode: Int,
     val scancode: RdpScancode,
     val generation: Long,
     val sourceTag: String,
-    val engine: RdpEngine,
+    val sink: InputSink,
     var taskHandle: RepeatTaskHandle? = null,
   )
 
@@ -113,7 +130,7 @@ object RdpInputSessionBridge {
   }
 
   private val lock = Any()
-  private var activeEngine: RdpEngine? = null
+  private var activeSink: InputSink? = null
   private var sessionInForeground: Boolean = false
   private var sessionHasFocus: Boolean = false
   private var accessibilityWindowFocused: Boolean = true
@@ -189,12 +206,29 @@ object RdpInputSessionBridge {
     isWindowFocused: () -> Boolean = { true },
     onEmergencyRelease: () -> Unit,
   ) {
-    val prevEngine: RdpEngine?
+    attachSink(
+      sink = EngineInputSink(engine),
+      interceptKeys = interceptKeys,
+      isWindowFocused = isWindowFocused,
+      onEmergencyRelease = onEmergencyRelease,
+    )
+  }
+
+  fun attachSink(
+    sink: InputSink,
+    interceptKeys: Boolean,
+    isWindowFocused: () -> Boolean = { true },
+    onEmergencyRelease: () -> Unit,
+  ) {
+    val prevSink: InputSink?
     val prevKeysToRelease: List<RdpScancode>
     var repeatHandleToCancel: RepeatTaskHandle? = null
     synchronized(lock) {
-      if (activeEngine != null && activeEngine !== engine && heldKeys.isNotEmpty()) {
-        prevEngine = activeEngine
+      val currentSameEngine = (activeSink as? EngineInputSink)?.engine != null &&
+        (activeSink as? EngineInputSink)?.engine === (sink as? EngineInputSink)?.engine
+      val sameSink = activeSink === sink || currentSameEngine
+      if (activeSink != null && !sameSink && heldKeys.isNotEmpty()) {
+        prevSink = activeSink
         prevKeysToRelease = heldKeys.values.toList()
         heldKeys.clear()
         heldKeyDeviceIds.clear()
@@ -202,13 +236,13 @@ object RdpInputSessionBridge {
         suppressedUpKeys.clear()
         repeatHandleToCancel = cancelActiveRepeatLocked()
       } else {
-        if (activeEngine != null && activeEngine !== engine) {
+        if (activeSink != null && !sameSink) {
           repeatHandleToCancel = cancelActiveRepeatLocked()
         }
-        prevEngine = null
+        prevSink = null
         prevKeysToRelease = emptyList()
       }
-      activeEngine = engine
+      activeSink = sink
       interceptSystemKeys = interceptKeys
       viewOnlyMode = false
       sessionInForeground = true
@@ -218,9 +252,9 @@ object RdpInputSessionBridge {
       _accessibilityBypassed.value = false
     }
     repeatHandleToCancel?.cancel()
-    if (prevEngine != null && prevKeysToRelease.isNotEmpty()) {
+    if (prevSink != null && prevKeysToRelease.isNotEmpty()) {
       prevKeysToRelease.reversed().forEach { scancode ->
-        prevEngine.sendKey(scancode, isDown = false)
+        prevSink.sendKey(scancode, isDown = false)
       }
       recordEvent("SESSION_SWITCH -> 释放按键: ${prevKeysToRelease.joinToString { it.label }}")
     }
@@ -228,7 +262,7 @@ object RdpInputSessionBridge {
 
   fun updateWindowFocus(hasFocus: Boolean) {
     val toRelease: List<RdpScancode>
-    val engine: RdpEngine?
+    val sink: InputSink?
     val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
       sessionHasFocus = hasFocus
@@ -244,24 +278,46 @@ object RdpInputSessionBridge {
         heldKeyDeviceIds.clear()
         syntheticModifiers.clear()
         suppressedUpKeys.clear()
-        engine = activeEngine
+        sink = activeSink
       } else {
         toRelease = emptyList()
-        engine = null
+        sink = null
       }
     }
     repeatHandleToCancel?.cancel()
-    if (engine != null && toRelease.isNotEmpty()) {
+    if (sink != null && toRelease.isNotEmpty()) {
       toRelease.reversed().forEach { scancode ->
-        engine.sendKey(scancode, isDown = false)
+        sink.sendKey(scancode, isDown = false)
       }
       recordEvent("FOCUS_LOST -> 释放按键: ${toRelease.joinToString { it.label }}")
     }
   }
 
+  fun updateWindowFocusForEngine(engine: RdpEngine, hasFocus: Boolean) {
+    val isOwner = synchronized(lock) {
+      (activeSink as? EngineInputSink)?.engine === engine
+    }
+    if (isOwner) {
+      updateWindowFocus(hasFocus)
+    }
+  }
+
+  fun updateWindowFocusForSink(sink: InputSink, hasFocus: Boolean) {
+    val isOwner = synchronized(lock) { activeSink === sink }
+    if (isOwner) {
+      updateWindowFocus(hasFocus)
+    }
+  }
+
+  fun isEngineAttached(engine: RdpEngine): Boolean =
+    synchronized(lock) { (activeSink as? EngineInputSink)?.engine === engine }
+
+  fun isSinkAttached(sink: InputSink): Boolean =
+    synchronized(lock) { activeSink === sink }
+
   fun updateAccessibilityWindowFocus(focusedOnRdp: Boolean) {
     val toRelease: List<RdpScancode>
-    val engine: RdpEngine?
+    val sink: InputSink?
     val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
       accessibilityWindowFocused = focusedOnRdp
@@ -277,16 +333,16 @@ object RdpInputSessionBridge {
         heldKeyDeviceIds.clear()
         syntheticModifiers.clear()
         suppressedUpKeys.clear()
-        engine = activeEngine
+        sink = activeSink
       } else {
         toRelease = emptyList()
-        engine = null
+        sink = null
       }
     }
     repeatHandleToCancel?.cancel()
-    if (engine != null && toRelease.isNotEmpty()) {
+    if (sink != null && toRelease.isNotEmpty()) {
       toRelease.reversed().forEach { scancode ->
-        engine.sendKey(scancode, isDown = false)
+        sink.sendKey(scancode, isDown = false)
       }
       recordEvent("A11Y_FOCUS_LOST -> 释放按键: ${toRelease.joinToString { it.label }}")
     }
@@ -301,9 +357,19 @@ object RdpInputSessionBridge {
     }
   }
 
+  fun setInterceptSystemKeysForSink(sink: InputSink, enabled: Boolean) {
+    synchronized(lock) {
+      if (activeSink !== sink) return
+      interceptSystemKeys = enabled
+      if (!enabled) {
+        _accessibilityBypassed.value = false
+      }
+    }
+  }
+
   fun setViewOnlyMode(enabled: Boolean) {
     val toRelease: List<RdpScancode>
-    val engine: RdpEngine?
+    val sink: InputSink?
     val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
       if (viewOnlyMode == enabled) return
@@ -318,21 +384,21 @@ object RdpInputSessionBridge {
           heldKeyDeviceIds.clear()
           syntheticModifiers.clear()
           suppressedUpKeys.clear()
-          engine = activeEngine
+          sink = activeSink
         } else {
           toRelease = emptyList()
-          engine = null
+          sink = null
         }
       } else {
         repeatHandleToCancel = null
         toRelease = emptyList()
-        engine = null
+        sink = null
       }
     }
     repeatHandleToCancel?.cancel()
-    if (engine != null && toRelease.isNotEmpty()) {
+    if (sink != null && toRelease.isNotEmpty()) {
       toRelease.reversed().forEach { scancode ->
-        engine.sendKey(scancode, isDown = false)
+        sink.sendKey(scancode, isDown = false)
       }
       recordEvent("VIEW_ONLY -> 释放按键: ${toRelease.joinToString { it.label }}")
     }
@@ -345,28 +411,50 @@ object RdpInputSessionBridge {
   }
 
   fun detachSession(engine: RdpEngine) {
+    val shouldRelease = synchronized(lock) { (activeSink as? EngineInputSink)?.engine === engine }
+    if (!shouldRelease) return
     releaseAllModifiers()
     val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
-      if (activeEngine === engine) {
+      if ((activeSink as? EngineInputSink)?.engine === engine) {
         repeatHandleToCancel = cancelActiveRepeatLocked()
-        activeEngine = null
-        sessionInForeground = false
-        sessionHasFocus = false
-        accessibilityWindowFocused = false
-        viewOnlyMode = false
-        windowFocusChecker = null
-        onEmergencyReleaseCallback = null
-        heldKeyDeviceIds.clear()
-        syntheticModifiers.clear()
-        suppressedUpKeys.clear()
-        pendingCtrlAltRelease = false
-        _accessibilityBypassed.value = false
+        clearSessionLocked()
       } else {
         repeatHandleToCancel = null
       }
     }
     repeatHandleToCancel?.cancel()
+  }
+
+  fun detachSink(sink: InputSink) {
+    val shouldRelease = synchronized(lock) { activeSink === sink }
+    if (!shouldRelease) return
+    releaseAllModifiers()
+    val repeatHandleToCancel: RepeatTaskHandle?
+    synchronized(lock) {
+      if (activeSink === sink) {
+        repeatHandleToCancel = cancelActiveRepeatLocked()
+        clearSessionLocked()
+      } else {
+        repeatHandleToCancel = null
+      }
+    }
+    repeatHandleToCancel?.cancel()
+  }
+
+  private fun clearSessionLocked() {
+    activeSink = null
+    sessionInForeground = false
+    sessionHasFocus = false
+    accessibilityWindowFocused = false
+    viewOnlyMode = false
+    windowFocusChecker = null
+    onEmergencyReleaseCallback = null
+    heldKeyDeviceIds.clear()
+    syntheticModifiers.clear()
+    suppressedUpKeys.clear()
+    pendingCtrlAltRelease = false
+    _accessibilityBypassed.value = false
   }
 
   fun notifyPointerInteraction() {
@@ -377,14 +465,14 @@ object RdpInputSessionBridge {
 
   fun hasActiveInterceptSession(): Boolean {
     synchronized(lock) {
-      return activeEngine != null && sessionInForeground && interceptSystemKeys && !viewOnlyMode
+      return activeSink != null && sessionInForeground && interceptSystemKeys && !viewOnlyMode
     }
   }
 
   fun shouldAccessibilityIntercept(): Boolean {
     val checker: (() -> Boolean)?
     synchronized(lock) {
-      if (activeEngine == null || !sessionInForeground || !sessionHasFocus || !interceptSystemKeys || viewOnlyMode) {
+      if (activeSink == null || !sessionInForeground || !sessionHasFocus || !interceptSystemKeys || viewOnlyMode) {
         return false
       }
       if (!accessibilityWindowFocused) {
@@ -412,7 +500,7 @@ object RdpInputSessionBridge {
     if (input.action != KeyEvent.ACTION_UP) return false
     val suppressed: Boolean
     val scancode: RdpScancode?
-    val engine: RdpEngine?
+    val sink: InputSink?
     val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
       pendingCtrlAltRelease = false
@@ -425,12 +513,12 @@ object RdpInputSessionBridge {
       scancode = if (suppressed) null else heldKeys.remove(input.keyCode)
       heldKeyDeviceIds.remove(input.keyCode)
       syntheticModifiers.remove(input.keyCode)
-      engine = activeEngine
+      sink = activeSink
     }
     repeatHandleToCancel?.cancel()
     if (suppressed) return true
-    if (scancode == null || engine == null) return false
-    engine.sendKey(scancode, isDown = false)
+    if (scancode == null || sink == null) return false
+    sink.sendKey(scancode, isDown = false)
     return true
   }
 
@@ -449,16 +537,16 @@ object RdpInputSessionBridge {
   }
 
   internal fun handlePhysicalKeyEvent(input: PhysicalKeyInput, sourceTag: String): Boolean {
-    val engine: RdpEngine?
+    val sink: InputSink?
     val releaseCallback: (() -> Unit)?
     val checker: (() -> Boolean)?
     synchronized(lock) {
       if (!sessionInForeground || !sessionHasFocus || viewOnlyMode) return false
-      engine = activeEngine
+      sink = activeSink
       releaseCallback = onEmergencyReleaseCallback
       checker = windowFocusChecker
     }
-    if (engine == null) return false
+    if (sink == null) return false
     if (checker != null && !checker.invoke()) return false
 
     if (sourceTag == "A11y") {
@@ -496,7 +584,7 @@ object RdpInputSessionBridge {
       ctrlAltRepeatCancel?.cancel()
       if (ctrlAltTriggered) {
         ctrlAltReleaseList.reversed().forEach { scancode ->
-          engine.sendKey(scancode, isDown = false)
+          sink.sendKey(scancode, isDown = false)
         }
         recordEvent("[$sourceTag] Ctrl+Alt -> 释放鼠标捕获")
         releaseCallback?.invoke()
@@ -543,8 +631,8 @@ object RdpInputSessionBridge {
       }
       upRepeatCancel?.cancel()
       recordKeyEvent(sourceTag, input.metaState, scancode, isDown = false)
-      engine.sendKey(scancode, isDown = false)
-      releaseList.forEach { mod -> engine.sendKey(mod, isDown = false) }
+      sink.sendKey(scancode, isDown = false)
+      releaseList.forEach { mod -> sink.sendKey(mod, isDown = false) }
       return true
     }
 
@@ -588,7 +676,26 @@ object RdpInputSessionBridge {
         pendingCtrlAltRelease = !hasOtherHeldKeys
       }
     }
-    staleToRelease.forEach { stale -> engine.sendKey(stale, isDown = false) }
+    staleToRelease.forEach { stale -> sink.sendKey(stale, isDown = false) }
+
+    // Terminal Alt+Tab / Alt+Shift+Tab local tab-switching chord
+    if (
+      input.keyCode == KeyEvent.KEYCODE_TAB &&
+      altDownNow &&
+      !ctrlDownNow &&
+      !metaDownNow &&
+      sink.handlesAltTab()
+    ) {
+      if (input.repeatCount == 0 && !input.isCanceled) {
+        synchronized(lock) {
+          pendingCtrlAltRelease = false
+          suppressedUpKeys.add(input.keyCode)
+        }
+        sink.onAltTab(reverse = shiftDownNow)
+        recordEvent("[$sourceTag] ${if (shiftDownNow) "Alt+Shift+Tab" else "Alt+Tab"} -> 切换标签页")
+      }
+      return true
+    }
 
     // Emergency local escape chord: Ctrl + Alt + Shift + Backspace releases pointer capture
     if (
@@ -619,7 +726,7 @@ object RdpInputSessionBridge {
         synchronized(lock) { suppressedUpKeys.add(input.keyCode) }
         releaseAllModifiers()
         recordEvent("[$sourceTag] Ctrl+Alt+Delete -> 发送特权 SAS (Ctrl+Alt+Del)")
-        engine.sendCtrlAltDel()
+        sink.sendCtrlAltDel()
       }
       return true
     }
@@ -674,7 +781,7 @@ object RdpInputSessionBridge {
             scancode = scancode,
             generation = repeatGeneration,
             sourceTag = sourceTag,
-            engine = engine,
+            sink = sink,
           )
           activeRepeat = state
           newRepeatState = state
@@ -688,10 +795,10 @@ object RdpInputSessionBridge {
     }
     repeatHandleToCancel?.cancel()
 
-    modsToPress.forEach { mod -> engine.sendKey(mod, isDown = true) }
+    modsToPress.forEach { mod -> sink.sendKey(mod, isDown = true) }
     recordKeyEvent(sourceTag, input.metaState, scancode, isDown = true)
     if (!skipSelfPress) {
-      engine.sendKey(scancode, isDown = true)
+      sink.sendKey(scancode, isDown = true)
     }
     newRepeatState?.let { state ->
       scheduleRepeatTick(state, initialRepeatDelayMs)
@@ -808,7 +915,7 @@ object RdpInputSessionBridge {
         !sessionInForeground ||
         !sessionHasFocus ||
         viewOnlyMode ||
-        activeEngine !== current.engine ||
+        activeSink !== current.sink ||
         (current.sourceTag == "A11y" && !accessibilityWindowFocused) ||
         current.keyCode !in heldKeys
       ) {
@@ -832,13 +939,13 @@ object RdpInputSessionBridge {
       cancelHandle?.cancel()
       return
     }
-    state.engine.sendKey(state.scancode, isDown = true)
+    state.sink.sendKey(state.scancode, isDown = true)
     scheduleRepeatTick(state, intervalMs)
   }
 
   fun releaseAllModifiers() {
     val toRelease: List<RdpScancode>
-    val engine: RdpEngine?
+    val sink: InputSink?
     val repeatHandleToCancel: RepeatTaskHandle?
     synchronized(lock) {
       repeatHandleToCancel = cancelActiveRepeatLocked()
@@ -847,12 +954,12 @@ object RdpInputSessionBridge {
       heldKeyDeviceIds.clear()
       syntheticModifiers.clear()
       pendingCtrlAltRelease = false
-      engine = activeEngine
+      sink = activeSink
     }
     repeatHandleToCancel?.cancel()
-    if (engine != null) {
+    if (sink != null) {
       toRelease.reversed().forEach { scancode ->
-        engine.sendKey(scancode, isDown = false)
+        sink.sendKey(scancode, isDown = false)
       }
     }
   }

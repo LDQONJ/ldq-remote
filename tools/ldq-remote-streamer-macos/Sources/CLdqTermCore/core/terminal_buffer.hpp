@@ -1,0 +1,180 @@
+#pragma once
+
+#include "color_schemes.hpp"
+
+#ifdef small
+#pragma push_macro("small")
+#undef small
+#define LDQ_RESTORE_WIN_SMALL_MACRO 1
+#endif
+extern "C" {
+#include "vterm.h"
+}
+#ifdef LDQ_RESTORE_WIN_SMALL_MACRO
+#pragma pop_macro("small")
+#undef LDQ_RESTORE_WIN_SMALL_MACRO
+#endif
+
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace ldq::termui {
+
+struct RenderCell {
+  uint32_t chars[VTERM_MAX_CHARS_PER_CELL] = {};
+  uint8_t charCount = 0;
+  uint8_t width = 1;
+  uint32_t fg = 0xE4E4E7;
+  uint32_t bg = 0x0C0C0C;
+  bool bold = false;
+  bool italic = false;
+  bool strike = false;
+  uint8_t underline = 0;
+  bool reverse = false;
+  bool conceal = false;
+  bool selected = false;
+};
+
+struct TermPos {
+  // Absolute line index: [0 .. scrollbackSize-1] are scrollback rows,
+  // [scrollbackSize .. scrollbackSize+rows-1] are live screen rows.
+  int line = 0;
+  int col = 0;
+  bool operator==(const TermPos& o) const { return line == o.line && col == o.col; }
+  bool operator!=(const TermPos& o) const { return !(*this == o); }
+  bool operator<(const TermPos& o) const { return line != o.line ? line < o.line : col < o.col; }
+};
+
+class TerminalBuffer {
+public:
+  static constexpr uint32_t kWideTailSentinel = 0xFFFFFFFFu;
+  static constexpr size_t kMaxScrollback = 10000;
+
+  using OutputFn = std::function<void(const char*, size_t)>;
+  using TitleFn = std::function<void(const std::string&)>;
+
+  TerminalBuffer(int cols, int rows, const ColorScheme& scheme);
+  ~TerminalBuffer();
+
+  TerminalBuffer(const TerminalBuffer&) = delete;
+  TerminalBuffer& operator=(const TerminalBuffer&) = delete;
+
+  void setOutputCallback(OutputFn fn) { onOutput_ = std::move(fn); }
+  void setTitleCallback(TitleFn fn) { onTitle_ = std::move(fn); }
+
+  void applyColorScheme(const ColorScheme& scheme);
+  void writeBytes(const void* data, size_t len);
+  void resize(int cols, int rows);
+
+  // Encoding helpers forwarding through libvterm's output callback
+  void sendUnichar(uint32_t cp, int vtermMod);
+  void sendKey(int vtermKey, int vtermMod);
+  void sendPaste(const std::string& utf8);
+  void sendMouseMove(int row, int col, int vtermMod);
+  void sendMouseButton(int button, bool pressed, int vtermMod);
+  void setFocus(bool focused);
+
+  int cols() const { return cols_; }
+  int rows() const { return rows_; }
+  int scrollbackSize() const { return static_cast<int>(scrollback_.size()); }
+  int scrollOffset() const { return scrollOffset_; } // 0 = bottom (live screen)
+  int totalLines() const { return scrollbackSize() + rows_; }
+  bool altScreen() const { return altScreen_; }
+  bool cursorVisible() const { return cursorVisible_; }
+  int mouseMode() const { return mouseMode_; } // VTERM_PROP_MOUSE_*
+  VTermPos cursorPos() const { return cursorPos_; }
+  std::string lastTitle() const { return lastTitle_; }
+
+  void scrollBy(int deltaLines); // positive = scroll up into history
+  void scrollToOffset(int offset);
+  void scrollToBottom() { scrollOffset_ = 0; }
+
+  // Selection (half-open [start, end) boundary coordinates across scrollback + screen)
+  bool hasSelection() const { return hasSelection_; }
+  void clearSelection() { hasSelection_ = false; }
+  void startSelection(TermPos anchor);
+  void updateSelection(TermPos active);
+  void setSelectionRange(TermPos anchor, TermPos active);
+  int snapSelectionBoundary(int absLine, float fracCol) const;
+  bool getWordRangeAt(TermPos pos, TermPos& outStart, TermPos& outEnd) const;
+  bool getLogicalLineRangeAt(int absLine, TermPos& outStart, TermPos& outEnd) const;
+  void selectWordAt(TermPos pos);
+  void selectLineAt(int absLine);
+  void selectAll();
+  bool getSelectedRangeOnLine(int absLine, int& outStart, int& outEnd) const;
+  bool isCellSelected(int absLine, int col) const;
+  std::string getSelectedTextUtf8() const;
+  std::string urlAtViewportCell(int viewRow, int col) const;
+
+  // Map a viewport row (0..rows-1) to absolute line index
+  int viewportRowToAbsLine(int viewRow) const;
+  bool getViewportCell(int viewRow, int col, RenderCell& out) const;
+
+  // Helper: convert client row/col to absolute TermPos
+  TermPos viewportToAbs(int viewRow, int col) const;
+
+  // Append local diagnostic message (e.g. "[进程已退出]") directly into VT stream
+  void appendLocalText(const char* utf8);
+
+  bool consumeDirty() {
+    bool d = dirty_;
+    dirty_ = false;
+    return d;
+  }
+  void markDirty() { dirty_ = true; }
+
+private:
+  struct SbRow {
+    std::vector<VTermScreenCell> cells;
+    bool continuation = false;
+  };
+
+  void getRawCell(int absLine, int col, VTermScreenCell& out) const;
+  static bool isWideTail(const VTermScreenCell& c) { return c.width == 0 || c.chars[0] == kWideTailSentinel; }
+  uint32_t resolveColor(const VTermColor& c, bool isFg) const;
+  void syncTitleFromBuffer(const char* data, size_t len, bool initial, bool finalFrag);
+  bool isLineContinuation(int absLine) const;
+  static int classifyCodePoint(uint32_t cp);
+
+  static void cbOutput(const char* s, size_t len, void* user);
+  static int cbDamage(VTermRect rect, void* user);
+  static int cbMoveRect(VTermRect dest, VTermRect src, void* user);
+  static int cbMoveCursor(VTermPos pos, VTermPos oldpos, int visible, void* user);
+  static int cbSetTermProp(VTermProp prop, VTermValue* val, void* user);
+  static int cbBell(void* user);
+  static int cbResize(int rows, int cols, void* user);
+  static int cbSbPushLine(int cols, const VTermScreenCell* cells, void* user);
+  static int cbSbPopLine(int cols, VTermScreenCell* cells, void* user);
+  static int cbSbClear(void* user);
+
+  VTerm* vt_ = nullptr;
+  VTermState* state_ = nullptr;
+  VTermScreen* screen_ = nullptr;
+  VTermScreenCallbacks cbs_{};
+
+  int cols_ = 80;
+  int rows_ = 24;
+  int scrollOffset_ = 0;
+  bool altScreen_ = false;
+  bool cursorVisible_ = true;
+  int mouseMode_ = VTERM_PROP_MOUSE_NONE;
+  VTermPos cursorPos_{0, 0};
+  ColorScheme scheme_{};
+
+  std::deque<SbRow> scrollback_;
+  std::string titleAccum_;
+  std::string lastTitle_;
+
+  bool hasSelection_ = false;
+  TermPos selAnchor_{};
+  TermPos selActive_{};
+
+  bool dirty_ = true;
+  OutputFn onOutput_;
+  TitleFn onTitle_;
+};
+
+} // namespace ldq::termui

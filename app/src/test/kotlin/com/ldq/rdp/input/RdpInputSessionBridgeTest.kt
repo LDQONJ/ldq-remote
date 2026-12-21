@@ -1073,4 +1073,58 @@ class RdpInputSessionBridgeTest {
     scheduler.advanceBy(500L)
     assertEquals(listOf("DOWN:A", "DOWN:A", "UP:A"), engine.events)
   }
+
+  @Test
+  fun `stale sink focus loss and detach do not break newly attached engine intercept`() {
+    val terminalEvents = mutableListOf<String>()
+    val terminalSink = object : RdpInputSessionBridge.InputSink {
+      override fun sendKey(scancode: com.ldq.rdp.input.RdpScancode, isDown: Boolean) {
+        terminalEvents += "${if (isDown) "DOWN" else "UP"}:${scancode.label}"
+      }
+    }
+    RdpInputSessionBridge.attachSink(
+      sink = terminalSink,
+      interceptKeys = true,
+      isWindowFocused = { true },
+      onEmergencyRelease = {},
+    )
+    RdpInputSessionBridge.updateWindowFocusForSink(terminalSink, true)
+
+    val engine = RecordingEngine()
+    attach(engine)
+    assertTrue(RdpInputSessionBridge.isEngineAttached(engine))
+    assertTrue(RdpInputSessionBridge.shouldAccessibilityIntercept())
+
+    // Simulate outgoing MainActivity / Terminal losing focus or disposing AFTER RemoteSessionActivity attached
+    RdpInputSessionBridge.updateWindowFocusForSink(terminalSink, false)
+    RdpInputSessionBridge.setInterceptSystemKeysForSink(terminalSink, false)
+    RdpInputSessionBridge.detachSink(terminalSink)
+
+    assertTrue(RdpInputSessionBridge.isEngineAttached(engine))
+    assertTrue(RdpInputSessionBridge.hasActiveInterceptSession())
+    assertTrue(RdpInputSessionBridge.shouldAccessibilityIntercept())
+
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_B,
+          action = KeyEvent.ACTION_DOWN,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_B,
+          action = KeyEvent.ACTION_UP,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertEquals(listOf("DOWN:B", "UP:B"), engine.events)
+    assertEquals(emptyList<String>(), terminalEvents)
+  }
 }

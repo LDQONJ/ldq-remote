@@ -12,6 +12,11 @@ private let viewerInfoPlistPath = URL(fileURLWithPath: #filePath)
     .appendingPathComponent("Support/ViewerInfo.plist")
     .path
 
+private let termViewerInfoPlistPath = URL(fileURLWithPath: #filePath)
+    .deletingLastPathComponent()
+    .appendingPathComponent("Support/TermViewerInfo.plist")
+    .path
+
 let package = Package(
     name: "LdqRemoteStreamerMacOS",
     platforms: [
@@ -29,6 +34,10 @@ let package = Package(
         .executable(
             name: "ldq-remote-viewer",
             targets: ["ldq-remote-viewer"]
+        ),
+        .executable(
+            name: "ldq-term-viewer",
+            targets: ["ldq-term-viewer"]
         ),
     ],
     targets: [
@@ -97,9 +106,48 @@ let package = Package(
                 ]),
             ]
         ),
+        .target(
+            name: "CLdqTermCore",
+            exclude: [
+                "vterm/LICENSE",
+            ],
+            publicHeadersPath: "include",
+            cSettings: [
+                .headerSearchPath("vterm/include"),
+                .headerSearchPath("vterm/src"),
+                .define("_CRT_SECURE_NO_WARNINGS"),
+            ],
+            cxxSettings: [
+                .headerSearchPath("vterm/include"),
+                .headerSearchPath("vterm/src"),
+                .headerSearchPath("core"),
+            ],
+            linkerSettings: [
+                .linkedLibrary("c++"),
+            ]
+        ),
+        .executableTarget(
+            name: "ldq-term-viewer",
+            dependencies: ["CLdqTermCore", "LdqStreamerCore"],
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("CoreText"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("QuartzCore"),
+                .linkedLibrary("c++"),
+                .unsafeFlags([
+                    "-Xlinker", "-sectcreate",
+                    "-Xlinker", "__TEXT",
+                    "-Xlinker", "__info_plist",
+                    "-Xlinker", termViewerInfoPlistPath,
+                ]),
+            ]
+        ),
         .testTarget(
             name: "LdqStreamerCoreTests",
             dependencies: ["LdqStreamerCore"]
         ),
-    ]
+    ],
+    cLanguageStandard: .c11,
+    cxxLanguageStandard: .cxx17
 )

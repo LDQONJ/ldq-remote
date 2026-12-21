@@ -1,0 +1,121 @@
+//go:build windows || darwin
+
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+
+	"charm.land/cvt"
+	"com.ldq/ldq-tunnel/termhostproto"
+	"github.com/charmbracelet/x/ansi"
+)
+
+func TestComputeCropOriginAndFocusFilter(t *testing.T) {
+	if got := computeCropOrigin(80, 120, 70); got != 0 {
+		t.Fatalf("expected 0 when pty fits view, got %d", got)
+	}
+	if got := computeCropOrigin(120, 80, 10); got != 0 {
+		t.Fatalf("expected 0 when cursor inside left range, got %d", got)
+	}
+	if got := computeCropOrigin(120, 80, 100); got != 21 {
+		t.Fatalf("expected 21 to keep col 100 visible, got %d", got)
+	}
+	if got := computeCropOrigin(120, 80, 119); got != 40 {
+		t.Fatalf("expected clamped maxOff 40, got %d", got)
+	}
+	if !isFocusReportOnly([]byte("\x1b[I")) || !isFocusReportOnly([]byte("\x1b[O\x1b[I")) {
+		t.Fatalf("expected focus reports recognized")
+	}
+	if isFocusReportOnly([]byte("a")) || isFocusReportOnly([]byte("\x1b[Ia")) {
+		t.Fatalf("expected real input not treated as focus report")
+	}
+}
+
+func TestFramedRenderBorderCropAndCJKBoundary(t *testing.T) {
+	emu := cvt.NewEmulator(12, 5)
+	defer emu.Close()
+	_, _ = emu.Write([]byte("你好世界\r\nABCDEFGH\x1b[2;5H"))
+
+	// Larger passive viewport draws tmux-style border and bottom status bar.
+	outLarge, stLarge := renderFramedFrame(emu, 20, 8, nil)
+	sLarge := string(outLarge)
+	if !strings.Contains(sLarge, "│") || !strings.Contains(sLarge, "─") || !strings.Contains(sLarge, "┘") {
+		t.Fatalf("expected tmux-style border in larger viewport, got %q", sLarge)
+	}
+	if !strings.Contains(sLarge, "12×5") {
+		t.Fatalf("expected remote size hint in status bar, got %q", sLarge)
+	}
+	// Diff render with no changes emits 0 bytes.
+	diffEmpty, _ := renderFramedFrame(emu, 20, 8, stLarge)
+	if len(diffEmpty) != 0 {
+		t.Fatalf("expected empty diff frame, got %d bytes", len(diffEmpty))
+	}
+
+	// Smaller viewport crops safely and splits wide CJK char cleanly without panic or column shift.
+	_, _ = emu.Write([]byte("\x1b[1;4H")) // cursor inside wide char column
+	outSmall, stSmall := renderFramedFrame(emu, 6, 5, nil)
+	if len(outSmall) == 0 || stSmall == nil {
+		t.Fatalf("expected non-empty small crop frame")
+	}
+	if stSmall.rows[0][5].Width > 1 {
+		t.Fatalf("expected right-edge split wide char neutralized")
+	}
+}
+
+func TestMatchedSnapshotIncludesScrollbackAndModes(t *testing.T) {
+	emu := cvt.NewEmulator(40, 4)
+	defer emu.Close()
+	_, _ = emu.Write([]byte("line1\r\nline2\r\nline3\r\nline4\r\nline5"))
+
+	var modes trackedDECModes
+	modes.set(ansi.ModeMouseNormal, true)
+	modes.set(ansi.ModeMouseExtSgr, true)
+	modes.set(ansi.ModeBracketedPaste, true)
+
+	snap := renderMatchedSnapshot(emu, modes)
+	for _, want := range []string{"line1", "line5", ansi.SetModeMouseNormal, ansi.SetModeMouseExtSgr, ansi.SetModeBracketedPaste, "\x1b[?25h"} {
+		if !bytes.Contains(snap, []byte(want)) {
+			t.Fatalf("snapshot missing %q: %q", want, string(snap))
+		}
+	}
+	if !bytes.Contains(snap, []byte("\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")) {
+		t.Fatalf("snapshot missing clean main screen reset")
+	}
+}
+
+func TestActivateSubResizePreservesAlreadyMatchedClient(t *testing.T) {
+	emu := cvt.NewEmulator(120, 30)
+	defer emu.Close()
+	_, _ = emu.Write([]byte("prompt>"))
+
+	active := &daemonSub{id: 1, ch: make(chan daemonOutMsg, 64), vtMode: true, viewCols: 120, viewRows: 30, isFramed: false}
+	passive := &daemonSub{id: 2, ch: make(chan daemonOutMsg, 64), vtMode: true, viewCols: 100, viewRows: 25, isFramed: true}
+	d := &sessionDaemon{
+		ring:        termhostproto.NewRingBuffer(4096),
+		emu:         emu,
+		cols:        120,
+		rows:        30,
+		activeSubID: 1,
+		state:       "running",
+		subs:        map[uint64]*daemonSub{1: active, 2: passive},
+	}
+
+	// Resizing the already-active matched client must NOT overwrite it with a synthetic snapshot,
+	// while still refreshing the passive framed client and signaling PTY resize.
+	active.viewCols = 140
+	active.viewRows = 40
+	d.mu.Lock()
+	needResize, rw, rh, dropped := d.activateSubLocked(active, false, true)
+	d.mu.Unlock()
+	if !needResize || rw != 140 || rh != 40 || len(dropped) != 0 {
+		t.Fatalf("unexpected resize result: need=%v w=%d h=%d dropped=%d", needResize, rw, rh, len(dropped))
+	}
+	if len(active.ch) != 0 {
+		t.Fatalf("expected active matched client not to receive synthetic snapshot on self-resize, got %d msgs", len(active.ch))
+	}
+	if len(passive.ch) == 0 {
+		t.Fatalf("expected passive framed client to receive refreshed frame")
+	}
+}

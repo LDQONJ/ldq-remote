@@ -214,6 +214,8 @@ sign_helper_if_present() {
 
 sign_helper_if_present "com.ldq.remote.streamer" "ldq-remote-streamer"
 sign_helper_if_present "com.ldq.remote.viewer" "ldq-remote-viewer"
+sign_helper_if_present "com.ldq.remote.termviewer" "ldq-term-viewer"
+sign_helper_if_present "com.ldq.remote.termhost" "ldq-term-host"
 
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_DIR}/Contents/Info.plist" 2>/dev/null || echo 'com.ldq.remote.desktop')"
 if [[ -f "${MACOS_DIR}/ldq-remote" ]]; then
@@ -230,6 +232,10 @@ if [[ "$PIN_SELF_SIGNED_LEAF" -eq 1 && -n "$LEAF_SHA1" ]]; then
     "${MACOS_DIR}/ldq-remote-streamer" \
     "${HELPERS_DIR}/ldq-remote-viewer" \
     "${MACOS_DIR}/ldq-remote-viewer" \
+    "${HELPERS_DIR}/ldq-term-viewer" \
+    "${MACOS_DIR}/ldq-term-viewer" \
+    "${HELPERS_DIR}/ldq-term-host" \
+    "${MACOS_DIR}/ldq-term-host" \
     "$APP_DIR"; do
     [[ -e "$check_target" ]] || continue
     REQ_OUT="$(codesign -d -r- "$check_target" 2>&1)"

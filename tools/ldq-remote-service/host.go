@@ -167,6 +167,7 @@ type HostService struct {
 	filePeersMu                sync.Mutex
 	filePeers                  map[*quic.Conn]*hostFilePeer
 	hostFileHub                *FileHub
+	hostTerminalHub            *TerminalHub
 	revPortsMu                 sync.Mutex
 	revPorts                   map[int]*hostReverseClaim
 	fwdLoop                    *ForwardLoopCoordinator
@@ -464,6 +465,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		clientMetaByFP:     make(map[string]hostClientMeta),
 		filePeers:          make(map[*quic.Conn]*hostFilePeer),
 		hostFileHub:        NewFileHub(),
+		hostTerminalHub:    NewTerminalHub(),
 		fwdLoop:            NewForwardLoopCoordinator(identity.Fingerprint),
 		regRttMs:           make(map[string]int64),
 		lastObservedPub:    make(map[string]string),
@@ -487,6 +489,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		closeCh:            make(chan struct{}),
 	}
 	svc.hostClientFP.Store(normalizeFullFingerprintOrEmpty(cfg.HostClientFingerprint))
+	go svc.hostTerminalHub.SyncExternalSessions()
 	if seedGen := now.UnixMicro(); seedGen > 0 {
 		svc.ctrlStatusGen.Store(uint64(seedGen))
 	}
@@ -1291,6 +1294,53 @@ func (h *HostService) canAccessFileOrPortForPeer(clientFP string) bool {
 	return h.isIdleAccessAllowedForPeer(clientFP) || h.hasActiveControlSessionForPeer(clientFP)
 }
 
+func (h *HostService) isIdleTerminalAllowedForPeer(clientFP string) bool {
+	if h == nil || h.trusted == nil {
+		return false
+	}
+	return h.trusted.IsIdleTerminalAllowed(clientFP)
+}
+
+func (h *HostService) canAccessTerminalForPeer(clientFP string) bool {
+	return h.isControlAllowedForPeer(clientFP) && (h.isIdleTerminalAllowedForPeer(clientFP) || h.hasActiveControlSessionForPeer(clientFP))
+}
+
+func (h *HostService) ActiveTerminalSessions() []TerminalSessionInfo {
+	if h == nil || h.hostTerminalHub == nil {
+		return nil
+	}
+	return h.hostTerminalHub.ListSessions()
+}
+
+func (h *HostService) KillTerminalSession(sessionID string) bool {
+	if h == nil || h.hostTerminalHub == nil {
+		return false
+	}
+	return h.hostTerminalHub.KillSession(sessionID)
+}
+
+func (h *HostService) RenameTerminalSession(sessionID, title string) (TerminalSessionInfo, bool) {
+	if h == nil || h.hostTerminalHub == nil {
+		return TerminalSessionInfo{}, false
+	}
+	sess := h.hostTerminalHub.getSession(sessionID)
+	if sess == nil {
+		return TerminalSessionInfo{}, false
+	}
+	info, changed := sess.SetCustomTitle(title)
+	if changed {
+		h.hostTerminalHub.notifyChange()
+	}
+	return info, true
+}
+
+func (h *HostService) ReorderTerminalSessions(sessionIDs []string) []TerminalSessionInfo {
+	if h == nil || h.hostTerminalHub == nil {
+		return nil
+	}
+	return h.hostTerminalHub.ReorderSessions(sessionIDs)
+}
+
 func (h *HostService) notifyHostForwardControlChanged(clientFP string) {
 	if h == nil {
 		return
@@ -1972,7 +2022,7 @@ func (h *HostService) sealedControlStatusBlob() string {
 		return ""
 	}
 	sw, sh := h.currentScreenSize()
-	return SealHostControlStatusFullWithEncoders(
+	return SealHostControlStatusFullWithEncodersAndTerminal(
 		h.cfg.Room,
 		h.identity.Fingerprint,
 		h.cfg.Token,
@@ -1984,6 +2034,7 @@ func (h *HostService) sealedControlStatusBlob() string {
 		h.SnapshotControlStatus(),
 		h.trusted.DeniedClientShortFPs(),
 		h.trusted.IdleDeniedClientShortFPs(),
+		h.trusted.IdleTerminalAllowedClientShortFPs(),
 		h.trusted.RevokedClients(),
 		h.currentVideoEncoderCaps(),
 	)
@@ -2026,6 +2077,9 @@ func (h *HostService) UnpinClient(fp string) bool {
 	}
 	ok := h.trusted.Unpin(fp)
 	if ok {
+		if h.hostTerminalHub != nil {
+			h.hostTerminalHub.KillSessionsByOwner(fp)
+		}
 		h.SyncTrustedClients()
 	}
 	return ok
@@ -2069,6 +2123,9 @@ func (h *HostService) SetClientControlAllowed(fp string, allowed bool) bool {
 	}
 	ok := h.trusted.SetControlAllowed(fp, allowed)
 	if ok {
+		if !allowed && h.hostTerminalHub != nil {
+			h.hostTerminalHub.KillSessionsByOwner(fp)
+		}
 		h.SyncTrustedClients()
 	}
 	return ok
@@ -2079,6 +2136,17 @@ func (h *HostService) SetClientIdleAccessAllowed(fp string, allowed bool) bool {
 		return false
 	}
 	ok := h.trusted.SetIdleAccessAllowed(fp, allowed)
+	if ok {
+		h.SyncTrustedClients()
+	}
+	return ok
+}
+
+func (h *HostService) SetClientIdleTerminalAllowed(fp string, allowed bool) bool {
+	if h == nil || h.trusted == nil {
+		return false
+	}
+	ok := h.trusted.SetIdleTerminalAllowed(fp, allowed)
 	if ok {
 		h.SyncTrustedClients()
 	}
@@ -2431,6 +2499,25 @@ func (h *HostService) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		if !h.SetClientIdleAccessAllowed(req.Fingerprint, req.AllowIdleAccess) {
 			return PipeResponse{OK: false, Error: "未找到对应配对设备或指纹无效"}
 		}
+		return PipeResponse{OK: true}
+	case PipeActionSetClientIdleTerminal:
+		if req.AllowIdleTerminal && !h.isControlAllowedForPeer(req.Fingerprint) {
+			return PipeResponse{OK: false, Error: "请先开启“允许该设备控制本机”"}
+		}
+		if !h.SetClientIdleTerminalAllowed(req.Fingerprint, req.AllowIdleTerminal) {
+			return PipeResponse{OK: false, Error: "未找到对应配对设备或指纹无效"}
+		}
+		return PipeResponse{OK: true}
+	case PipeActionTerminalKill:
+		h.KillTerminalSession(req.SessionID)
+		return PipeResponse{OK: true}
+	case PipeActionTerminalRename:
+		if _, ok := h.RenameTerminalSession(req.SessionID, req.Title); !ok {
+			return PipeResponse{OK: false, Error: "终端会话不存在或已结束"}
+		}
+		return PipeResponse{OK: true}
+	case PipeActionTerminalReorder:
+		h.ReorderTerminalSessions(req.SessionIDs)
 		return PipeResponse{OK: true}
 	case PipeActionCancelPairing:
 		st := h.CancelPairing()
@@ -3092,6 +3179,9 @@ func (h *HostService) Close() error {
 		}
 		if h.hostFileHub != nil {
 			h.hostFileHub.Close()
+		}
+		if h.hostTerminalHub != nil {
+			h.hostTerminalHub.Close()
 		}
 		if h.fwdLoop != nil {
 			unregisterProcessHostLoopCoordinator(h.fwdLoop)
@@ -6079,6 +6169,21 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		releaseSvc := h.acquireServiceConnActive(conn)
 		defer releaseSvc()
 		h.hostFileHub.HandleDataStream(stream)
+		return
+	}
+	if stype == streamTypeTerminal {
+		if h.rejectStreamIfControlDenied(conn, stream, clientFP, false, false) {
+			return
+		}
+		if !h.canAccessTerminalForPeer(clientFP) {
+			log.Printf("[host] ⛔ 拒绝未允许闲时终端设备的终端流: fp=%s", ShortFingerprint(clientFP))
+			h.hostTerminalHub.RejectStream(stream, TerminalErrCodeDenied, idleTerminalDeniedErrMsg)
+			return
+		}
+		releaseSvc := h.acquireServiceConnActive(conn)
+		defer releaseSvc()
+		peerName, _ := h.resolveFilePeerDisplayInfo(clientFP)
+		h.hostTerminalHub.HandleStream(stream, clientFP, peerName)
 		return
 	}
 	if stype == streamTypePunchCoord {

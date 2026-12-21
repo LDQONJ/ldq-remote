@@ -677,6 +677,24 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
 
+	case PipeActionSetClientIdleTerminal:
+		curCfg, _ := h.currentConfig()
+		if ok, errMsg := executeServiceSetClientIdleTerminal(curCfg, h.getActiveHost(), req); !ok {
+			return PipeResponse{OK: false, Error: errMsg}
+		}
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
+
+	case PipeActionTerminalKill, PipeActionTerminalRename, PipeActionTerminalReorder:
+		if host := h.getActiveHost(); host != nil {
+			resp := host.HandleControlPipeRequest(req)
+			if !resp.OK {
+				return resp
+			}
+		}
+		reply := h.buildStatusReply(req.LogLines)
+		return PipeResponse{OK: true, Status: &reply}
+
 	case PipeActionSyncLocalClientFP:
 		curCfg, cfgPath := h.currentConfig()
 		_ = syncServiceLocalClientFP(&curCfg, cfgPath, h.getActiveHost(), req.ClientFingerprint, func(updated ServiceConfig) {
@@ -861,6 +879,7 @@ func (h *ldqSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 	var extendStatus *ExtendDisplayStatusReply
 	var activeFilePeers []FilePeerSummary
 	var activeControllers []RemoteControllerInfo
+	var activeTerminals []TerminalSessionInfo
 	remoteControlled := false
 	if hostRunning {
 		if host := h.getActiveHost(); host != nil {
@@ -871,6 +890,7 @@ func (h *ldqSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 			remoteControlled = host.IsRemoteControlled()
 			activeControllers = host.SnapshotControlStatus()
 			activeFilePeers = host.ActiveFilePeers()
+			activeTerminals = host.ActiveTerminalSessions()
 		}
 	}
 
@@ -894,8 +914,9 @@ func (h *ldqSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		PendingUnpairs:        LoadPendingUnpairs(cfg.StateDir),
 		Pairing:               pairing,
 		ExtendDisplay:         extendStatus,
-		ActiveFilePeers:       activeFilePeers,
-		RecentLogs:            lines,
+		ActiveFilePeers:        activeFilePeers,
+		ActiveTerminalSessions: activeTerminals,
+		RecentLogs:             lines,
 		LastHostExitCode:      exitCode,
 		UpdatedAtUnixMs:       time.Now().UnixMilli(),
 	}

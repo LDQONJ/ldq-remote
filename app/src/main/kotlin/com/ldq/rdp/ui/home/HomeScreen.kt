@@ -167,6 +167,7 @@ import com.ldq.rdp.ui.components.minimalTextFieldColors
 import com.ldq.rdp.ui.components.mouseHorizontalScroll
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.session.FileTransferScreen
+import com.ldq.rdp.ui.session.StandaloneRemoteTerminalRoute
 import com.ldq.rdp.ui.session.PortForwardRuleEditorContent
 import com.ldq.rdp.ui.session.RemoteSessionActivity
 import com.ldq.rdp.ui.theme.AccentOnWhite
@@ -241,6 +242,7 @@ fun HomeScreen(
   var detailProfileId by rememberSaveable { mutableStateOf<String?>(null) }
   var portForwardProfileId by rememberSaveable { mutableStateOf<String?>(null) }
   var standaloneFileTransferProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+  var standaloneTerminalProfileId by rememberSaveable { mutableStateOf<String?>(null) }
   var showAddDialog by rememberSaveable { mutableStateOf(false) }
   var showPairDialog by rememberSaveable { mutableStateOf(false) }
   var showSettingsScreen by rememberSaveable { mutableStateOf(false) }
@@ -250,6 +252,8 @@ fun HomeScreen(
   val portForwardProfile = portForwardProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
   val standaloneFileTransferProfile =
     standaloneFileTransferProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
+  val standaloneTerminalProfile =
+    standaloneTerminalProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
   val tunnelIdentityDir = remember(context) {
     File(context.applicationContext.filesDir, "ldq-tunnel").absolutePath
   }
@@ -579,6 +583,9 @@ fun HomeScreen(
             removedIds.forEach { StandalonePortForwardManager.stop(context, it) }
             if (standaloneFileTransferProfileId in removedIds) {
               standaloneFileTransferProfileId = null
+            }
+            if (standaloneTerminalProfileId in removedIds) {
+              standaloneTerminalProfileId = null
             }
             if (pendingTakeoverProfile?.id in removedIds) {
               pendingTakeoverProfile = null
@@ -977,6 +984,9 @@ fun HomeScreen(
       if (standaloneFileTransferProfileId != null && standaloneFileTransferProfileId !in validReloadedIds) {
         standaloneFileTransferProfileId = null
       }
+      if (standaloneTerminalProfileId != null && standaloneTerminalProfileId !in validReloadedIds) {
+        standaloneTerminalProfileId = null
+      }
       if (pendingTakeoverProfile != null && pendingTakeoverProfile?.id !in validReloadedIds) {
         pendingTakeoverProfile = null
         pendingTakeoverControllers = emptyList()
@@ -1212,6 +1222,37 @@ fun HomeScreen(
         }
       },
       onClose = { standaloneFileTransferProfileId = null },
+    )
+  } else if (standaloneTerminalProfile != null) {
+    val syncedTarget = standaloneTerminalProfile
+    StandaloneRemoteTerminalRoute(
+      profile = syncedTarget,
+      identityDir = tunnelIdentityDir,
+      onSaveCredentials = { user, pass, domain ->
+        val updated = syncedTarget.copy(
+          terminalUsername = user,
+          terminalPassword = pass,
+          terminalDomain = domain,
+        )
+        val nextList = profiles.map { if (it.id == updated.id) updated else it }
+        profiles = nextList
+        repository.saveProfiles(nextList)
+      },
+      onPinPeerFingerprint = { fp ->
+        if (syncedTarget.peerCertFingerprint.isBlank() && fp.isNotBlank()) {
+          val updated = syncedTarget.copy(peerCertFingerprint = fp)
+          val nextList = profiles.map { if (it.id == updated.id) updated else it }
+          profiles = nextList
+          repository.saveProfiles(nextList)
+        }
+      },
+      onOverlayIpsDiscovered = { ips ->
+        val merged = repository.updateOverlayHintIps(syncedTarget.id, ips)
+        if (merged.isNotEmpty()) {
+          profiles = profiles.map { if (it.id == syncedTarget.id) it.copy(overlayHintIps = merged) else it }
+        }
+      },
+      onClose = { standaloneTerminalProfileId = null },
     )
   } else {
   BoxWithConstraints(
@@ -1664,6 +1705,14 @@ fun HomeScreen(
                           AndroidHostCoordinator.setClientIdleAccessAllowed(context, client.fingerprint, allowed)
                         },
                       )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.55f))
+                      MinimalSwitchRow(
+                        title = "允许未远控本机时使用终端",
+                        checked = client.idleTerminalAllowed,
+                        onCheckedChange = { allowed ->
+                          AndroidHostCoordinator.setClientIdleTerminalAllowed(context, client.fingerprint, allowed)
+                        },
+                      )
                     }
                   }
                 }
@@ -1730,6 +1779,11 @@ fun HomeScreen(
       onToggleAllowIdleAccessMe = matchedClient?.let { cli ->
         { allowed ->
           AndroidHostCoordinator.setClientIdleAccessAllowed(context, cli.fingerprint, allowed)
+        }
+      },
+      onToggleAllowIdleTerminalMe = matchedClient?.let { cli ->
+        { allowed ->
+          AndroidHostCoordinator.setClientIdleTerminalAllowed(context, cli.fingerprint, allowed)
         }
       },
       onDismiss = {
@@ -1804,6 +1858,22 @@ fun HomeScreen(
       },
       onOpenSettingSection = { section ->
         editingDetailSection = section
+      },
+      onOpenTerminal = {
+        val targetHostOs = normalizeHostOs(currentStatus?.hostOs).ifBlank { normalizeHostOs(currentDetail.hostOs) }
+        val isTermSupportedTarget = targetHostOs.isBlank() || targetHostOs == "windows" || targetHostOs == "darwin"
+        val idleTerminalAllowed = isLive || (currentStatus?.online == true && !currentStatus.controlDenied && currentStatus.idleTerminalAllowed)
+        when {
+          !isTermSupportedTarget -> Toast.makeText(context, "远程终端当前仅支持 Windows 和 macOS 被控端", Toast.LENGTH_SHORT).show()
+          peerControlDenied -> Toast.makeText(context, "对方未允许控制，无法打开终端", Toast.LENGTH_SHORT).show()
+          !idleTerminalAllowed -> Toast.makeText(context, "对方未开启“允许未远控本机时使用终端”", Toast.LENGTH_SHORT).show()
+          !canOpenStandaloneFileTransfer(currentDetail) -> Toast.makeText(context, "IP 直连模式不支持远程终端", Toast.LENGTH_SHORT).show()
+          else -> {
+            editingDetailSection = null
+            detailProfileId = null
+            standaloneTerminalProfileId = currentDetail.id
+          }
+        }
       },
       onOpenFileTransfer = {
         if (!peerControlDenied && !peerIdleAccessDenied && canOpenStandaloneFileTransfer(currentDetail)) {
@@ -3498,6 +3568,7 @@ internal enum class ProfileSettingsSection(
 }
 
 internal enum class DeviceDetailTileKind {
+  TERMINAL,
   FILE_TRANSFER,
   PORT_FORWARD,
   SETTING_DISPLAY,
@@ -3538,6 +3609,11 @@ internal fun buildDeviceDetailTileSpecs(): List<DeviceDetailTileSpec> = listOf(
     label = ProfileSettingsSection.NETWORK.tileLabel,
     glyph = ProfileSettingsSection.NETWORK.glyph,
     section = ProfileSettingsSection.NETWORK,
+  ),
+  DeviceDetailTileSpec(
+    kind = DeviceDetailTileKind.TERMINAL,
+    label = "终端",
+    glyph = MinimalGlyph.NAV_TERMINAL,
   ),
   DeviceDetailTileSpec(
     kind = DeviceDetailTileKind.FILE_TRANSFER,
@@ -3737,10 +3813,12 @@ private fun DeviceDetailDialog(
   matchedClient: HostTrustedClient? = null,
   onToggleAllowControlMe: ((Boolean) -> Unit)? = null,
   onToggleAllowIdleAccessMe: ((Boolean) -> Unit)? = null,
+  onToggleAllowIdleTerminalMe: ((Boolean) -> Unit)? = null,
   onDismiss: () -> Unit,
   onConnect: () -> Unit,
   onKickController: (sessionId: String) -> Unit,
   onOpenSettingSection: (ProfileSettingsSection) -> Unit,
+  onOpenTerminal: () -> Unit = {},
   onOpenFileTransfer: () -> Unit,
   onOpenPortForward: () -> Unit = {},
   onDelete: () -> Unit,
@@ -4124,6 +4202,19 @@ private fun DeviceDetailDialog(
                     onCheckedChange = onToggleAllowIdleAccessMe,
                   )
                 }
+                if (!matchedClient.controlDenied && onToggleAllowIdleTerminalMe != null) {
+                  HorizontalDivider(color = HairlineBorder.copy(alpha = 0.55f))
+                  MinimalSwitchRow(
+                    title = "允许未远控本机时使用终端",
+                    subtitle = if (matchedClient.idleTerminalAllowed) {
+                      "已允许：对方无需开启远控也可使用远程终端"
+                    } else {
+                      "已禁止：仅在对方正在远控本机时可使用远程终端"
+                    },
+                    checked = matchedClient.idleTerminalAllowed,
+                    onCheckedChange = onToggleAllowIdleTerminalMe,
+                  )
+                }
               }
             }
           }
@@ -4154,16 +4245,25 @@ private fun DeviceDetailDialog(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
             tileSpecs.forEach { spec ->
+              val isTerminalTile = spec.kind == DeviceDetailTileKind.TERMINAL
               val isFileTile = spec.kind == DeviceDetailTileKind.FILE_TRANSFER
               val isPortForwardTile = spec.kind == DeviceDetailTileKind.PORT_FORWARD
+              val isTermSupportedTarget = detailHostOs.isBlank() || detailHostOs == "windows" || detailHostOs == "darwin"
+              val peerIdleTerminalAllowed = isLiveSession || (isOnline && probeStatus?.controlDenied != true && probeStatus?.idleTerminalAllowed == true)
+              val terminalTileEnabled = heroConnectEnabled && isTermSupportedTarget && peerIdleTerminalAllowed && canOpenStandaloneFileTransfer(profile)
               val fileTileEnabled = heroConnectEnabled && !peerIdleAccessDenied && canOpenStandaloneFileTransfer(profile)
               PanelQuickTile(
                 label = spec.label,
                 glyph = spec.glyph,
                 active = isPortForwardTile && isStandalonePortForwardActive,
-                enabled = !isFileTile || fileTileEnabled,
+                enabled = when {
+                  isTerminalTile -> terminalTileEnabled
+                  isFileTile -> fileTileEnabled
+                  else -> true
+                },
                 onClick = {
                   when {
+                    isTerminalTile -> onOpenTerminal()
                     isFileTile -> onOpenFileTransfer()
                     isPortForwardTile -> onOpenPortForward()
                     else -> spec.section?.let(onOpenSettingSection)

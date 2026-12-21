@@ -113,32 +113,40 @@ func EnsureDarwinInstalledServiceSyncedOnStartup() {
 
 	bundleStreamer := resolveDarwinBundleHelperPath(filepath.Dir(bundleSvc), "ldq-remote-streamer")
 	installedStreamer := filepath.Join(filepath.Dir(installedSvc), "ldq-remote-streamer")
+	bundleTermHost := resolveDarwinBundleHelperPath(filepath.Dir(bundleSvc), "ldq-term-host")
+	installedTermHost := filepath.Join(filepath.Dir(installedSvc), "ldq-term-host")
 
 	bundleVer, bundleSvcMod, bundleSvcSHA := queryDarwinServiceBinaryMeta(bundleSvc)
 	instVer, instSvcMod, instSvcSHA := queryDarwinServiceBinaryMeta(installedSvc)
-	// Avoid spawning ldq-remote-streamer on GUI startup; mtime + SHA-256 already detect changes.
+	// Avoid spawning helper binaries on GUI startup; mtime + SHA-256 already detect changes.
 	_, bundleStrMod, bundleStrSHA := queryDarwinBinaryFileMeta(bundleStreamer, false)
 	_, instStrMod, instStrSHA := queryDarwinBinaryFileMeta(installedStreamer, false)
+	_, bundleTermHostMod, bundleTermHostSHA := queryDarwinBinaryFileMeta(bundleTermHost, false)
+	_, instTermHostMod, instTermHostSHA := queryDarwinBinaryFileMeta(installedTermHost, false)
 
 	shouldSync, startNow, reason := evaluateDarwinStartupServiceSync(darwinStartupSyncInput{
-		ServiceInstalled:     info.Installed,
-		ServiceRunning:       strings.Contains(info.State, "Running") || strings.Contains(info.State, "运行中"),
-		ServerAddr:           cfg.ServerAddr,
-		DisableBootAutostart: cfg.DisableBootAutostart,
-		SavedAppExeDir:       cfg.DarwinAppExeDir,
-		SavedAppDirValid:     darwinDirHasBundleBinaries(cfg.DarwinAppExeDir),
-		BundleServiceExe:     bundleSvc,
-		InstalledServiceExe:  installedSvc,
-		BundleVersion:        bundleVer,
-		InstalledVersion:     instVer,
-		BundleSvcModTimeUnix: bundleSvcMod,
-		InstSvcModTimeUnix:   instSvcMod,
-		BundleSvcSHA256:      bundleSvcSHA,
-		InstSvcSHA256:        instSvcSHA,
-		BundleStrModTimeUnix: bundleStrMod,
-		InstStrModTimeUnix:   instStrMod,
-		BundleStrSHA256:      bundleStrSHA,
-		InstStrSHA256:        instStrSHA,
+		ServiceInstalled:          info.Installed,
+		ServiceRunning:            strings.Contains(info.State, "Running") || strings.Contains(info.State, "运行中"),
+		ServerAddr:                cfg.ServerAddr,
+		DisableBootAutostart:      cfg.DisableBootAutostart,
+		SavedAppExeDir:            cfg.DarwinAppExeDir,
+		SavedAppDirValid:          darwinDirHasBundleBinaries(cfg.DarwinAppExeDir),
+		BundleServiceExe:          bundleSvc,
+		InstalledServiceExe:       installedSvc,
+		BundleVersion:             bundleVer,
+		InstalledVersion:          instVer,
+		BundleSvcModTimeUnix:      bundleSvcMod,
+		InstSvcModTimeUnix:        instSvcMod,
+		BundleSvcSHA256:           bundleSvcSHA,
+		InstSvcSHA256:             instSvcSHA,
+		BundleStrModTimeUnix:      bundleStrMod,
+		InstStrModTimeUnix:        instStrMod,
+		BundleStrSHA256:           bundleStrSHA,
+		InstStrSHA256:             instStrSHA,
+		BundleTermHostModTimeUnix: bundleTermHostMod,
+		InstTermHostModTimeUnix:   instTermHostMod,
+		BundleTermHostSHA256:      bundleTermHostSHA,
+		InstTermHostSHA256:        instTermHostSHA,
 	})
 	if !shouldSync {
 		return

@@ -1,0 +1,472 @@
+//go:build windows || darwin
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"image/color"
+	"slices"
+
+	"charm.land/cvt"
+	uv "github.com/charmbracelet/ultraviolet"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/mattn/go-runewidth"
+)
+
+type trackedDECModes struct {
+	cursorKeys     bool
+	mouse1000      bool
+	mouse1002      bool
+	mouse1003      bool
+	mouse1006      bool
+	bracketedPaste bool
+}
+
+func (m *trackedDECModes) set(mode ansi.Mode, enabled bool) {
+	switch mode {
+	case ansi.ModeCursorKeys:
+		m.cursorKeys = enabled
+	case ansi.ModeMouseNormal:
+		m.mouse1000 = enabled
+	case ansi.ModeMouseButtonEvent:
+		m.mouse1002 = enabled
+	case ansi.ModeMouseAnyEvent:
+		m.mouse1003 = enabled
+	case ansi.ModeMouseExtSgr:
+		m.mouse1006 = enabled
+	case ansi.ModeBracketedPaste:
+		m.bracketedPaste = enabled
+	}
+}
+
+func (m trackedDECModes) writeTo(buf *bytes.Buffer) {
+	writeToggle := func(on bool, setSeq, resetSeq string) {
+		if on {
+			buf.WriteString(setSeq)
+		} else {
+			buf.WriteString(resetSeq)
+		}
+	}
+	writeToggle(m.cursorKeys, ansi.SetModeCursorKeys, ansi.ResetModeCursorKeys)
+	writeToggle(m.bracketedPaste, ansi.SetModeBracketedPaste, ansi.ResetModeBracketedPaste)
+	writeToggle(m.mouse1000, ansi.SetModeMouseNormal, ansi.ResetModeMouseNormal)
+	writeToggle(m.mouse1002, ansi.SetModeMouseButtonEvent, ansi.ResetModeMouseButtonEvent)
+	writeToggle(m.mouse1003, ansi.SetModeMouseAnyEvent, ansi.ResetModeMouseAnyEvent)
+	writeToggle(m.mouse1006, ansi.SetModeMouseExtSgr, ansi.ResetModeMouseExtSgr)
+}
+
+func cursorStyleSeq(style cvt.CursorStyle, blink bool) string {
+	switch style {
+	case cvt.CursorUnderline:
+		if blink {
+			return "\x1b[3 q"
+		}
+		return "\x1b[4 q"
+	case cvt.CursorBar:
+		if blink {
+			return "\x1b[5 q"
+		}
+		return "\x1b[6 q"
+	default:
+		if blink {
+			return "\x1b[1 q"
+		}
+		return "\x1b[2 q"
+	}
+}
+
+func isCellPlainBlank(c uv.Cell) bool {
+	if c.Width > 1 {
+		return false
+	}
+	if c.Content != "" && c.Content != " " {
+		return false
+	}
+	return c.Style.IsZero() && c.Link.IsZero()
+}
+
+func writeCellSlice(buf *bytes.Buffer, line []uv.Cell, trimTrailing bool) {
+	end := len(line)
+	if trimTrailing {
+		for end > 0 && isCellPlainBlank(line[end-1]) {
+			end--
+		}
+	}
+	var pen uv.Style
+	var link uv.Link
+	for x := 0; x < end; {
+		c := line[x]
+		if c.Width == 0 && c.Content == "" {
+			if x > 0 && line[x-1].Width > 1 {
+				x++
+				continue
+			}
+			c.Content = " "
+			c.Width = 1
+		}
+		if c.Content == "" {
+			c.Content = " "
+		}
+		if !c.Link.Equal(&link) {
+			if !link.IsZero() {
+				buf.WriteString("\x1b]8;;\x07")
+			}
+			if !c.Link.IsZero() {
+				fmt.Fprintf(buf, "\x1b]8;%s;%s\x07", c.Link.Params, c.Link.URL)
+			}
+			link = c.Link
+		}
+		if !c.Style.Equal(&pen) {
+			buf.WriteString(c.Style.Diff(&pen))
+			pen = c.Style
+		}
+		buf.WriteString(c.Content)
+		if c.Width > 1 {
+			x += c.Width
+		} else {
+			x++
+		}
+	}
+	if !link.IsZero() {
+		buf.WriteString("\x1b]8;;\x07")
+	}
+	if !pen.IsZero() {
+		buf.WriteString("\x1b[0m")
+	}
+}
+
+func snapshotEmulatorRow(emu *cvt.Emulator, y, w int) []uv.Cell {
+	row := make([]uv.Cell, w)
+	for x := 0; x < w; x++ {
+		if c := emu.CellAt(x, y); c != nil {
+			row[x] = *c
+		} else {
+			row[x] = uv.EmptyCell
+		}
+	}
+	return row
+}
+
+// renderMatchedSnapshot produces a clean, self-contained VT stream restoring scrollback,
+// current screen contents, exact cursor position/style, and DEC modes for a client
+// whose viewport matches emu.Width() x emu.Height().
+func renderMatchedSnapshot(emu *cvt.Emulator, modes trackedDECModes) []byte {
+	var buf bytes.Buffer
+	w, h := emu.Width(), emu.Height()
+	alt := emu.IsAltScreen()
+	cur := emu.CursorPosition()
+	curHidden := emu.CursorHidden()
+	curStyle, curBlink := emu.CursorStyle()
+
+	// Always reset attributes, disable stale mouse/paste/wrap before painting.
+	buf.WriteString("\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25l\x1b[?7l")
+	if alt {
+		buf.WriteString("\x1b[?1049h\x1b[2J\x1b[H")
+		for y := 0; y < h; y++ {
+			if y > 0 {
+				buf.WriteString("\r\n")
+			}
+			writeCellSlice(&buf, snapshotEmulatorRow(emu, y, w), true)
+		}
+	} else {
+		buf.WriteString("\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")
+		sb := emu.Scrollback()
+		sbLen := 0
+		if sb != nil {
+			sbLen = sb.Len()
+			for i := 0; i < sbLen; i++ {
+				writeCellSlice(&buf, sb.Line(i), true)
+				buf.WriteString("\r\n")
+			}
+		}
+
+		lastRow := cur.Y
+		if sbLen > 0 {
+			lastRow = h - 1
+		} else {
+			for y := h - 1; y > lastRow; y-- {
+				row := snapshotEmulatorRow(emu, y, w)
+				for _, c := range row {
+					if !isCellPlainBlank(c) {
+						lastRow = y
+						break
+					}
+				}
+			}
+		}
+		if lastRow >= h {
+			lastRow = h - 1
+		}
+		if lastRow < 0 {
+			lastRow = 0
+		}
+		for y := 0; y <= lastRow; y++ {
+			if y > 0 {
+				buf.WriteString("\r\n")
+			}
+			writeCellSlice(&buf, snapshotEmulatorRow(emu, y, w), true)
+		}
+	}
+
+	cx := cur.X
+	cy := cur.Y
+	if cx < 0 {
+		cx = 0
+	} else if cx >= w && w > 0 {
+		cx = w - 1
+	}
+	if cy < 0 {
+		cy = 0
+	} else if cy >= h && h > 0 {
+		cy = h - 1
+	}
+	fmt.Fprintf(&buf, "\x1b[%d;%dH", cy+1, cx+1)
+	buf.WriteString("\x1b[?7h")
+	buf.WriteString(cursorStyleSeq(curStyle, curBlink))
+	modes.writeTo(&buf)
+	if !curHidden {
+		buf.WriteString("\x1b[?25h")
+	}
+	return buf.Bytes()
+}
+
+func computeCropOrigin(ptyDim, viewDim, cur int) int {
+	if ptyDim <= viewDim || viewDim <= 0 {
+		return 0
+	}
+	off := 0
+	if cur >= viewDim {
+		off = cur - viewDim + 1
+	}
+	maxOff := ptyDim - viewDim
+	if off > maxOff {
+		off = maxOff
+	}
+	if off < 0 {
+		off = 0
+	}
+	return off
+}
+
+func rowCellsEqual(a, b []uv.Cell) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !a[i].Equal(&b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+type framedScreenState struct {
+	w           int
+	h           int
+	rows        [][]uv.Cell
+	curX        int
+	curY        int
+	curVisible  bool
+	cursorStyle cvt.CursorStyle
+	cursorBlink bool
+}
+
+var (
+	frameBorderStyle = uv.Style{
+		Fg:    color.RGBA{R: 110, G: 118, B: 129, A: 255},
+		Attrs: uv.AttrFaint,
+	}
+	frameStatusStyle = uv.Style{
+		Fg: color.RGBA{R: 201, G: 209, B: 217, A: 255},
+		Bg: color.RGBA{R: 33, G: 38, B: 45, A: 255},
+	}
+)
+
+func buildStatusRow(w int, text string) []uv.Cell {
+	row := make([]uv.Cell, w)
+	for x := 0; x < w; x++ {
+		row[x] = uv.Cell{Content: " ", Width: 1, Style: frameStatusStyle}
+	}
+	if w <= 0 || text == "" {
+		return row
+	}
+	x := 0
+	for _, r := range text {
+		rw := runewidth.RuneWidth(r)
+		if rw <= 0 {
+			continue
+		}
+		if x+rw > w {
+			break
+		}
+		row[x] = uv.Cell{Content: string(r), Width: rw, Style: frameStatusStyle}
+		if rw == 2 && x+1 < w {
+			row[x+1] = uv.Cell{Content: "", Width: 0, Style: frameStatusStyle}
+		}
+		x += rw
+	}
+	return row
+}
+
+// buildFramedGrid constructs a viewW x viewH cell grid representing emu's authoritative
+// ptyW x ptyH screen, drawing subtle tmux-style borders when larger, cropping around
+// the cursor (safely neutralizing split CJK wide chars) when smaller, and adding a
+// compact bottom status bar whenever pty size differs from viewport size.
+func buildFramedGrid(emu *cvt.Emulator, viewW, viewH int) *framedScreenState {
+	ptyW, ptyH := emu.Width(), emu.Height()
+	cur := emu.CursorPosition()
+	curHidden := emu.CursorHidden()
+	curStyle, curBlink := emu.CursorStyle()
+
+	showBar := (ptyW != viewW || ptyH != viewH) && viewH >= 4
+	contentH := viewH
+	if showBar {
+		contentH = viewH - 1
+	}
+
+	offX := computeCropOrigin(ptyW, viewW, cur.X)
+	offY := computeCropOrigin(ptyH, contentH, cur.Y)
+
+	rows := make([][]uv.Cell, viewH)
+	for vy := 0; vy < contentH; vy++ {
+		row := make([]uv.Cell, viewW)
+		sy := offY + vy
+		for vx := 0; vx < viewW; vx++ {
+			sx := offX + vx
+			if sy < ptyH && sx < ptyW {
+				c := emu.CellAt(sx, sy)
+				if c == nil {
+					row[vx] = uv.EmptyCell
+					continue
+				}
+				cell := *c
+				// Prevent a CJK wide character split across the crop edge from shifting columns.
+				if vx == 0 && cell.Width == 0 && cell.Content == "" {
+					cell.Content = " "
+					cell.Width = 1
+				} else if cell.Width > 1 && vx+cell.Width > viewW {
+					cell.Content = " "
+					cell.Width = 1
+				}
+				row[vx] = cell
+			} else if sy < ptyH && sx == ptyW {
+				row[vx] = uv.Cell{Content: "│", Width: 1, Style: frameBorderStyle}
+			} else if sy == ptyH && sx < ptyW {
+				row[vx] = uv.Cell{Content: "─", Width: 1, Style: frameBorderStyle}
+			} else if sy == ptyH && sx == ptyW {
+				row[vx] = uv.Cell{Content: "┘", Width: 1, Style: frameBorderStyle}
+			} else {
+				row[vx] = uv.EmptyCell
+			}
+		}
+		rows[vy] = row
+	}
+	if showBar {
+		label := fmt.Sprintf(" 活跃端尺寸 %d×%d · 本机 %d×%d · 输入即可接管本机尺寸", ptyW, ptyH, viewW, viewH)
+		rows[viewH-1] = buildStatusRow(viewW, label)
+	}
+
+	visCurX := cur.X - offX
+	visCurY := cur.Y - offY
+	curVis := !curHidden && visCurX >= 0 && visCurX < viewW && visCurY >= 0 && visCurY < contentH
+	if visCurX < 0 {
+		visCurX = 0
+	} else if visCurX >= viewW && viewW > 0 {
+		visCurX = viewW - 1
+	}
+	if visCurY < 0 {
+		visCurY = 0
+	} else if visCurY >= contentH && contentH > 0 {
+		visCurY = contentH - 1
+	}
+
+	return &framedScreenState{
+		w:           viewW,
+		h:           viewH,
+		rows:        rows,
+		curX:        visCurX,
+		curY:        visCurY,
+		curVisible:  curVis,
+		cursorStyle: curStyle,
+		cursorBlink: curBlink,
+	}
+}
+
+// renderFramedFrame emits either a full framed alt-screen paint (when prev is nil or resized)
+// or minimal changed-row diffs against prev. Mouse tracking is kept off on passive clients so
+// Windows Terminal QuickEdit selection stays usable while observing another client's layout.
+func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenState) ([]byte, *framedScreenState) {
+	if viewW <= 0 || viewH <= 0 {
+		return nil, prev
+	}
+	next := buildFramedGrid(emu, viewW, viewH)
+	fullPaint := prev == nil || prev.w != viewW || prev.h != viewH
+
+	var changedRows []int
+	if !fullPaint {
+		for y := 0; y < viewH; y++ {
+			if !rowCellsEqual(prev.rows[y], next.rows[y]) {
+				changedRows = append(changedRows, y)
+			}
+		}
+		cursorUnchanged := prev.curX == next.curX &&
+			prev.curY == next.curY &&
+			prev.curVisible == next.curVisible &&
+			prev.cursorStyle == next.cursorStyle &&
+			prev.cursorBlink == next.cursorBlink
+		if len(changedRows) == 0 && cursorUnchanged {
+			return nil, next
+		}
+	}
+
+	var buf bytes.Buffer
+	if fullPaint {
+		buf.WriteString("\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[2J\x1b[H")
+		for y := 0; y < viewH; y++ {
+			fmt.Fprintf(&buf, "\x1b[%d;1H", y+1)
+			writeCellSlice(&buf, next.rows[y], true)
+		}
+	} else {
+		buf.WriteString("\x1b[?7l\x1b[?25l")
+		for _, y := range changedRows {
+			fmt.Fprintf(&buf, "\x1b[%d;1H", y+1)
+			writeCellSlice(&buf, next.rows[y], true)
+			buf.WriteString("\x1b[0m\x1b[K")
+		}
+	}
+
+	fmt.Fprintf(&buf, "\x1b[%d;%dH", next.curY+1, next.curX+1)
+	buf.WriteString("\x1b[?7h")
+	buf.WriteString(cursorStyleSeq(next.cursorStyle, next.cursorBlink))
+	if next.curVisible {
+		buf.WriteString("\x1b[?25h")
+	}
+	return buf.Bytes(), next
+}
+
+func cloneFramedRows(s *framedScreenState) *framedScreenState {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	out.rows = make([][]uv.Cell, len(s.rows))
+	for i, r := range s.rows {
+		out.rows[i] = slices.Clone(r)
+	}
+	return &out
+}
+
+// isFocusReportOnly returns true when payload consists solely of terminal focus-in/out
+// notifications (CSI I / CSI O), so merely alt-tabbing does not steal active PTY size.
+func isFocusReportOnly(payload []byte) bool {
+	if len(payload) == 0 || len(payload)%3 != 0 {
+		return false
+	}
+	for i := 0; i < len(payload); i += 3 {
+		if payload[i] != 0x1b || payload[i+1] != '[' || (payload[i+2] != 'I' && payload[i+2] != 'O') {
+			return false
+		}
+	}
+	return true
+}

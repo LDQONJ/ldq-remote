@@ -6,6 +6,8 @@ import android.content.res.Configuration
 import android.content.res.Resources
 import android.graphics.Color as AndroidColor
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -29,6 +31,20 @@ import com.ldq.rdp.ui.theme.AppThemePreferences
 import com.ldq.rdp.ui.theme.LdqRemoteTheme
 import com.ldq.rdp.ui.theme.LocalLdqPalette
 import com.ldq.rdp.ui.theme.resolveEffectiveLightTheme
+
+internal object TerminalActivityInputBridge {
+  @Volatile
+  var onGenericMotionEvent: ((MotionEvent) -> Boolean)? = null
+
+  @Volatile
+  var onKeyEvent: ((KeyEvent) -> Boolean)? = null
+
+  @Volatile
+  var onWindowFocusChanged: ((Boolean) -> Unit)? = null
+
+  @Volatile
+  var systemBarsLightOverride: Boolean? = null
+}
 
 class MainActivity : ComponentActivity() {
   private var openAndroidHostSignal by mutableStateOf(false)
@@ -95,27 +111,45 @@ class MainActivity : ComponentActivity() {
 
   override fun onConfigurationChanged(newConfig: Configuration) {
     super.onConfigurationChanged(newConfig)
-    val isLight = resolveEffectiveLightTheme(
-      AppThemePreferences.themeFlow(applicationContext).value,
-      newConfig.uiMode,
-    )
+    val isLight = TerminalActivityInputBridge.systemBarsLightOverride
+      ?: resolveEffectiveLightTheme(
+        AppThemePreferences.themeFlow(applicationContext).value,
+        newConfig.uiMode,
+      )
     restoreSystemBars(isLight)
   }
 
   override fun onWindowFocusChanged(hasFocus: Boolean) {
     super.onWindowFocusChanged(hasFocus)
+    TerminalActivityInputBridge.onWindowFocusChanged?.invoke(hasFocus)
     if (hasFocus) {
       restoreSystemBars()
     }
   }
 
+  override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+    if (TerminalActivityInputBridge.onGenericMotionEvent?.invoke(ev) == true) {
+      return true
+    }
+    return super.dispatchGenericMotionEvent(ev)
+  }
+
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (TerminalActivityInputBridge.onKeyEvent?.invoke(event) == true) {
+      return true
+    }
+    return super.dispatchKeyEvent(event)
+  }
+
   private fun resolveCurrentIsLight(targetResources: Resources = resources): Boolean {
+    TerminalActivityInputBridge.systemBarsLightOverride?.let { return it }
     val mode = AppThemePreferences.themeFlow(applicationContext).value
     return resolveEffectiveLightTheme(mode, targetResources.configuration.uiMode)
   }
 
   private fun applySystemBarAppearance(isLight: Boolean) {
-    val barStyle = if (isLight) {
+    val effectiveIsLight = TerminalActivityInputBridge.systemBarsLightOverride ?: isLight
+    val barStyle = if (effectiveIsLight) {
       SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
     } else {
       SystemBarStyle.dark(AndroidColor.TRANSPARENT)
@@ -125,8 +159,8 @@ class MainActivity : ComponentActivity() {
       navigationBarStyle = barStyle,
     )
     WindowInsetsControllerCompat(window, window.decorView).apply {
-      isAppearanceLightStatusBars = isLight
-      isAppearanceLightNavigationBars = isLight
+      isAppearanceLightStatusBars = effectiveIsLight
+      isAppearanceLightNavigationBars = effectiveIsLight
     }
   }
 

@@ -312,7 +312,7 @@ if [ -n "$FOUND_APP" ]; then
   fi
   if ! /usr/bin/codesign --verify --deep --strict "$STAGE_APP" >/dev/null 2>&1; then
     [ -f "$STAGE_APP/Contents/MacOS/ldq-remote-service" ] && /usr/bin/codesign --force --sign - -i com.ldq.remote.service "$STAGE_APP/Contents/MacOS/ldq-remote-service" >/dev/null 2>&1 || true
-    for helper_name_id in "ldq-remote-streamer:com.ldq.remote.streamer" "ldq-remote-viewer:com.ldq.remote.viewer"; do
+    for helper_name_id in "ldq-remote-streamer:com.ldq.remote.streamer" "ldq-remote-viewer:com.ldq.remote.viewer" "ldq-term-viewer:com.ldq.remote.termviewer" "ldq-term-host:com.ldq.remote.termhost"; do
       h_name="${helper_name_id%%:*}"
       h_id="${helper_name_id##*:}"
       for h_dir in "$STAGE_APP/Contents/Helpers" "$STAGE_APP/Contents/MacOS"; do
@@ -369,6 +369,11 @@ if /usr/bin/pgrep -x "ldq-remote-viewer" >/dev/null 2>&1; then
   /usr/bin/pkill -TERM -x "ldq-remote-viewer" >/dev/null 2>&1 || true
   /bin/sleep 0.4
   /usr/bin/pkill -KILL -x "ldq-remote-viewer" >/dev/null 2>&1 || true
+fi
+if /usr/bin/pgrep -x "ldq-term-viewer" >/dev/null 2>&1; then
+  /usr/bin/pkill -TERM -x "ldq-term-viewer" >/dev/null 2>&1 || true
+  /bin/sleep 0.4
+  /usr/bin/pkill -KILL -x "ldq-term-viewer" >/dev/null 2>&1 || true
 fi
 if /usr/bin/pgrep -x "ldq-remote-streamer" >/dev/null 2>&1; then
   /usr/bin/pkill -TERM -x "ldq-remote-streamer" >/dev/null 2>&1 || true
@@ -616,11 +621,15 @@ fi
 
 /usr/bin/pkill -TERM -x "ldq-remote" >/dev/null 2>&1 || true
 /usr/bin/pkill -TERM -x "ldq-remote-viewer" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "ldq-term-viewer" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "ldq-term-host" >/dev/null 2>&1 || true
 /usr/bin/pkill -TERM -x "ldq-remote-streamer" >/dev/null 2>&1 || true
 /usr/bin/pkill -TERM -x "ldq-remote-service" >/dev/null 2>&1 || true
 /bin/sleep 0.4
 /usr/bin/pkill -KILL -x "ldq-remote" >/dev/null 2>&1 || true
 /usr/bin/pkill -KILL -x "ldq-remote-viewer" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "ldq-term-viewer" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "ldq-term-host" >/dev/null 2>&1 || true
 /usr/bin/pkill -KILL -x "ldq-remote-streamer" >/dev/null 2>&1 || true
 /usr/bin/pkill -KILL -x "ldq-remote-service" >/dev/null 2>&1 || true
 
@@ -692,10 +701,14 @@ type darwinStartupSyncInput struct {
 	InstSvcModTimeUnix   int64
 	BundleSvcSHA256      string
 	InstSvcSHA256        string
-	BundleStrModTimeUnix int64
-	InstStrModTimeUnix   int64
-	BundleStrSHA256      string
-	InstStrSHA256        string
+	BundleStrModTimeUnix      int64
+	InstStrModTimeUnix        int64
+	BundleStrSHA256           string
+	InstStrSHA256             string
+	BundleTermHostModTimeUnix int64
+	InstTermHostModTimeUnix   int64
+	BundleTermHostSHA256      string
+	InstTermHostSHA256        string
 }
 
 func evaluateDarwinStartupServiceSync(in darwinStartupSyncInput) (shouldSync bool, startNow bool, reason string) {
@@ -722,6 +735,9 @@ func evaluateDarwinStartupServiceSync(in darwinStartupSyncInput) (shouldSync boo
 	if in.BundleStrSHA256 != "" && in.InstStrSHA256 == "" {
 		return true, startNow, "streamer_binary_missing"
 	}
+	if in.BundleTermHostSHA256 != "" && in.InstTermHostSHA256 == "" {
+		return true, startNow, "termhost_binary_missing"
+	}
 	if in.BundleSvcSHA256 != "" && in.InstSvcSHA256 != "" &&
 		in.BundleSvcSHA256 != in.InstSvcSHA256 &&
 		in.BundleSvcModTimeUnix > in.InstSvcModTimeUnix {
@@ -731,6 +747,11 @@ func evaluateDarwinStartupServiceSync(in darwinStartupSyncInput) (shouldSync boo
 		in.BundleStrSHA256 != in.InstStrSHA256 &&
 		in.BundleStrModTimeUnix > in.InstStrModTimeUnix {
 		return true, startNow, "streamer_binary_newer"
+	}
+	if in.BundleTermHostSHA256 != "" && in.InstTermHostSHA256 != "" &&
+		in.BundleTermHostSHA256 != in.InstTermHostSHA256 &&
+		in.BundleTermHostModTimeUnix > in.InstTermHostModTimeUnix {
+		return true, startNow, "termhost_binary_newer"
 	}
 
 	bundleDir := filepath.Clean(filepath.Dir(strings.TrimSpace(in.BundleServiceExe)))

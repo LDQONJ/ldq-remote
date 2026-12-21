@@ -1,0 +1,302 @@
+#pragma once
+
+#include "terminal_buffer.hpp"
+#include "themes.hpp"
+
+#include <windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace ldq::termui {
+
+template <typename T>
+class ComRef {
+public:
+  ComRef() = default;
+  ~ComRef() { reset(); }
+  ComRef(const ComRef&) = delete;
+  ComRef& operator=(const ComRef&) = delete;
+  ComRef(ComRef&& o) noexcept : ptr_(o.ptr_) { o.ptr_ = nullptr; }
+  ComRef& operator=(ComRef&& o) noexcept {
+    if (this != &o) { reset(); ptr_ = o.ptr_; o.ptr_ = nullptr; }
+    return *this;
+  }
+  T* get() const { return ptr_; }
+  T* operator->() const { return ptr_; }
+  explicit operator bool() const { return ptr_ != nullptr; }
+  T** put() { reset(); return &ptr_; }
+  void reset() {
+    if (ptr_) { ptr_->Release(); ptr_ = nullptr; }
+  }
+private:
+  T* ptr_ = nullptr;
+};
+
+enum class TabStatus {
+  Connecting,
+  Connected,
+  Reconnecting,
+  Detached,
+  Exited,
+  Error,
+};
+
+struct TabViewItem {
+  uint32_t localId = 0;
+  std::wstring title;
+  TabStatus status = TabStatus::Connecting;
+  bool active = false;
+  bool editing = false;
+};
+
+enum class PanelPage { Home, Display, Session, FontLatin, FontCjk };
+
+struct SystemFontItem {
+  std::string family;       // canonical family name ("" = auto)
+  std::wstring displayName; // localized display name
+  bool isMono = false;
+  bool hasCjk = false;
+};
+
+enum class HitKind {
+  None,
+  CaptionMin,
+  CaptionMax,
+  CaptionClose,
+  TabItem,
+  TabClose,
+  TabScrollLeft,
+  TabScrollRight,
+  NewTabBtn,
+  MenuDropBtn,
+  DragTitlebar,
+  RetryBtn,
+  FloatOrb,
+  PanelBackdrop,
+  PanelSurface,
+  PanelScrollbar,
+  PanelCollapse,
+  PanelBack,
+  TileExit,
+  TileNewTab,
+  TileSync,
+  ChipCtrlC,
+  ChipCopy,
+  ChipPaste,
+  ChipSelectAll,
+  NavDisplay,
+  NavSession,
+  FontDec,
+  FontInc,
+  FontSlider,
+  LineHeightDec,
+  LineHeightInc,
+  NavFontLatin,
+  NavFontCjk,
+  FontSearchBox,
+  FontSearchClear,
+  FontItemLatin,
+  FontItemCjk,
+  CursorBar,
+  CursorBlock,
+  CursorUnderline,
+  AutoCopySwitch,
+  ThemeFollow,
+  ThemeDark,
+  ThemeLight,
+  SchemeChip,
+  CredManage,
+  ForceLogon,
+  SessionSync,
+  ScrollbarTrack,
+};
+
+struct HitRegion {
+  D2D1_RECT_F rect{};
+  HitKind kind = HitKind::None;
+  uint32_t tabId = 0;
+  std::string data;
+};
+
+struct RenderFrameState {
+  std::vector<TabViewItem> tabs;
+  TerminalBuffer* activeBuffer = nullptr;
+  std::wstring deviceName;
+  std::wstring routeBadge;
+  std::wstring activeTabTitle;
+  std::wstring credLabel;
+  bool isDarwinHost = false;
+  bool tunnelConnected = false;
+  bool showReconnectBanner = false;
+  bool reconnectShowRetry = true;
+  std::wstring reconnectText;
+  bool showEmptyCard = false;
+  std::wstring emptyTitle;
+  std::wstring emptyDesc;
+  bool emptyShowRetry = false;
+  std::wstring toastText;
+  std::wstring imeCompStr;
+  int imeCursorPos = 0;
+  bool cursorBlinkOn = true;
+  bool windowFocused = true;
+  bool windowMaximized = false;
+  int hoveredTabIdx = -1;
+  bool hoveredTabClose = false;
+  uint32_t dragTabId = 0;
+  float dragOffsetX = 0.0f;
+  float tabScrollX = 0.0f;
+  HitKind hoveredKind = HitKind::None;
+  bool panelOpen = false;
+  PanelPage panelPage = PanelPage::Home;
+  float panelScrollY = 0.0f;
+  bool panelScrollDragging = false;
+  std::wstring fontSearchQuery;
+  bool fontSearchFocused = false;
+  bool floatDragging = false;
+  float floatDragX = -1.0f;
+  float floatDragY = -1.0f;
+  float scrollbarAlpha = 0.0f;
+  float spinnerAngle = 0.0f;
+  TermPrefs prefs{};
+  ColorScheme scheme{};
+};
+
+class TermRenderer {
+public:
+  static constexpr float kTitlebarDip = 40.0f;
+  static constexpr float kPadLeftDip = 12.0f;
+  static constexpr float kPadTopDip = 8.0f;
+  static constexpr float kPadRightDip = 10.0f;
+  static constexpr float kPadBottomDip = 8.0f;
+  static constexpr float kFloatOrbSizeDip = 40.0f;
+  static constexpr float kFloatMarginDip = 10.0f;
+
+  TermRenderer() = default;
+  ~TermRenderer();
+
+  bool init(HWND hwnd);
+  void updateDpi(UINT dpi);
+  void resize(UINT pixelW, UINT pixelH);
+  void updateFontSize(int fontSizePx);
+  void updateLineHeight(float lineHeight);
+  void updateFonts(int fontSizePx, const std::string& latinFamily, const std::string& cjkFamily, float lineHeight = -1.0f);
+  std::wstring effectiveLatinFontName() const { return resolvedLatinFamily_; }
+  float panelMaxScrollY() const { return panelMaxScrollY_; }
+  float tabMaxScrollX() const { return tabMaxScrollX_; }
+  float tabScrollStepX() const { return std::max(tabWidthDip_, (tabViewRight_ - tabViewLeft_) * 0.6f); }
+  bool tabIndexVisibleRange(size_t idx, float& outLeft, float& outRight, float& outViewLeft, float& outViewRight) const {
+    if (tabWidthDip_ <= 0.0f || tabViewRight_ <= tabViewLeft_) return false;
+    outLeft = tabViewLeft_ + static_cast<float>(idx) * tabWidthDip_;
+    outRight = outLeft + tabWidthDip_;
+    outViewLeft = 0.0f;
+    outViewRight = tabViewRight_ - tabViewLeft_;
+    return true;
+  }
+
+  float cellWidthDip() const { return cellW_; }
+  float cellHeightDip() const { return cellH_; }
+  float dpiScale() const { return dpi_ / 96.0f; }
+  float viewWidthDip() const { return viewW_; }
+  float viewHeightDip() const { return viewH_; }
+
+  void calcGridSize(int& outCols, int& outRows) const;
+  bool pointToCell(float dipX, float dipY, int& outRow, int& outCol) const;
+  bool pointToFracCell(float dipX, float dipY, int& outRow, float& outFracCol, bool clampY = false) const;
+  D2D1_POINT_2F cellToDip(int row, int col) const;
+  D2D1_RECT_F tabTitleRect(uint32_t localId) const;
+  D2D1_RECT_F floatOrbRect(const TermPrefs& prefs, float overrideX = -1.0f, float overrideY = -1.0f) const;
+
+  void render(const RenderFrameState& st);
+  HitRegion hitTest(float dipX, float dipY) const;
+  const std::vector<HitRegion>& hitRegions() const { return hits_; }
+  const D2D1_RECT_F& fontSliderRect() const { return fontSliderRect_; }
+  const D2D1_RECT_F& scrollbarRect() const { return scrollbarRect_; }
+  const D2D1_RECT_F& fontSearchRect() const { return fontSearchRect_; }
+  const D2D1_RECT_F& panelScrollTrackRect() const { return panelScrollTrackRect_; }
+  const D2D1_RECT_F& panelScrollThumbRect() const { return panelScrollThumbRect_; }
+  D2D1_RECT_F calcFontSearchRect(const TermPrefs& prefs, float overrideOrbX = -1.0f, float overrideOrbY = -1.0f) const;
+  static void getPanelSearchColors(bool isLight, uint32_t& outBg, uint32_t& outFg, uint32_t& outMuted);
+
+private:
+  bool ensureTarget();
+  void discardTarget();
+  void rebuildTextFormats();
+  void ensureFontLists();
+  void measureCellMetrics();
+  D2D1_COLOR_F rgb(uint32_t c, float alpha = 1.0f) const;
+  void fillRect(const D2D1_RECT_F& r, uint32_t c, float alpha = 1.0f);
+  void drawRect(const D2D1_RECT_F& r, uint32_t c, float stroke = 1.0f, float alpha = 1.0f);
+  void fillRoundRect(const D2D1_RECT_F& r, float rad, uint32_t c, float alpha = 1.0f);
+  void drawRoundRect(const D2D1_RECT_F& r, float rad, uint32_t c, float stroke = 1.0f, float alpha = 1.0f);
+  void drawText(const std::wstring& txt, const D2D1_RECT_F& r, IDWriteTextFormat* fmt, uint32_t c,
+                float alpha = 1.0f, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                bool ellipsis = true);
+  bool drawBoxOrBlockGlyph(uint32_t cp, float x, float y, float w, float h, uint32_t fg);
+  void drawSvgIcon(int iconIdx, float cx, float cy, float size, uint32_t color, float alpha = 1.0f);
+  void drawChevron(float cx, float cy, float size, bool down, uint32_t color, float alpha = 1.0f);
+
+  void drawTitlebar(const RenderFrameState& st);
+  void drawTerminalGrid(const RenderFrameState& st);
+  void drawScrollbar(const RenderFrameState& st);
+  void drawReconnectBanner(const RenderFrameState& st);
+  void drawEmptyCard(const RenderFrameState& st);
+  void drawFloatOrb(const RenderFrameState& st);
+  void drawControlPanel(const RenderFrameState& st, const D2D1_RECT_F& orbRect);
+  void drawToast(const RenderFrameState& st);
+
+  HWND hwnd_ = nullptr;
+  UINT dpi_ = 96;
+  UINT pixelW_ = 980;
+  UINT pixelH_ = 620;
+  float viewW_ = 980.0f;
+  float viewH_ = 620.0f;
+  int fontSizePx_ = 14;
+  float lineHeight_ = 1.2f;
+  std::string latinFamilyPref_;
+  std::string cjkFamilyPref_;
+  std::wstring resolvedLatinFamily_ = L"Consolas";
+  std::wstring resolvedCjkFamily_;
+  float cellW_ = 8.0f;
+  float cellH_ = 18.0f;
+  float panelMaxScrollY_ = 0.0f;
+  float tabMaxScrollX_ = 0.0f;
+  float tabViewLeft_ = 8.0f;
+  float tabViewRight_ = 8.0f;
+  float tabWidthDip_ = 112.0f;
+  bool fontListsLoaded_ = false;
+  std::vector<SystemFontItem> latinFonts_;
+  std::vector<SystemFontItem> cjkFonts_;
+
+  ComRef<ID2D1Factory> d2dFactory_;
+  ComRef<IDWriteFactory> dwFactory_;
+  ComRef<ID2D1HwndRenderTarget> rt_;
+  ComRef<ID2D1SolidColorBrush> brush_;
+  ComRef<ID2D1StrokeStyle> dashedStyle_;
+  ComRef<ID2D1PathGeometry> svgIcons_[5];
+
+  ComRef<IDWriteTextFormat> termFmt_;
+  ComRef<IDWriteTextFormat> termBoldFmt_;
+  ComRef<IDWriteTextFormat> termCjkFmt_;
+  ComRef<IDWriteTextFormat> termCjkBoldFmt_;
+  ComRef<IDWriteTextFormat> uiFmt_;
+  ComRef<IDWriteTextFormat> uiSmallFmt_;
+  ComRef<IDWriteTextFormat> uiTitleFmt_;
+  ComRef<IDWriteTextFormat> uiSemiFmt_;
+  ComRef<IDWriteTextFormat> uiTinyFmt_;
+  ComRef<IDWriteTextFormat> uiMonoFmt_;
+
+  std::vector<HitRegion> hits_;
+  std::vector<std::pair<uint32_t, D2D1_RECT_F>> tabTitleRects_;
+  D2D1_RECT_F fontSliderRect_{};
+  D2D1_RECT_F scrollbarRect_{};
+  D2D1_RECT_F fontSearchRect_{};
+  D2D1_RECT_F panelScrollTrackRect_{};
+  D2D1_RECT_F panelScrollThumbRect_{};
+};
+
+} // namespace ldq::termui

@@ -24,6 +24,7 @@ const (
 	QuicAppErrControlDenied    quic.ApplicationErrorCode = 0x4C54
 	QuicAppErrPeerUnpaired     quic.ApplicationErrorCode = 0x4C55
 	QuicAppErrIdleAccessDenied quic.ApplicationErrorCode = 0x4C56
+	QuicAppErrTerminalDenied   quic.ApplicationErrorCode = 0x4C57
 	HostUpdatingReason                                   = "host_updating"
 	SessionEndedReasonTakenOver         = "taken_over"
 	SessionEndedReasonKicked            = "kicked"
@@ -33,6 +34,7 @@ const (
 	SessionEndedReasonControlDenied     = "control_denied"
 	SessionEndedReasonPeerUnpaired      = "peer_unpaired"
 	SessionEndedReasonIdleAccessDenied  = "idle_access_denied"
+	SessionEndedReasonTerminalDenied    = "terminal_denied"
 
 	streamTypeTCP             byte = 1
 	streamTypeAuthPing        byte = 2
@@ -46,6 +48,7 @@ const (
 	streamTypeFileData        byte = 11
 	streamTypePunchCoord      byte = 12
 	streamTypeClientMeta      byte = 13
+	streamTypeTerminal        byte = 14
 	maxWallpaperFrameBytes         = 256 * 1024
 
 	fwdCtrlSyncReverse   byte = 0x01
@@ -128,6 +131,8 @@ func normalizeSessionEndedReason(reason string) string {
 		return SessionEndedReasonPeerUnpaired
 	case SessionEndedReasonIdleAccessDenied:
 		return SessionEndedReasonIdleAccessDenied
+	case SessionEndedReasonTerminalDenied:
+		return SessionEndedReasonTerminalDenied
 	case SessionEndedReasonKicked:
 		return SessionEndedReasonKicked
 	default:
@@ -212,6 +217,8 @@ func isSessionEndedQUICError(err error) (reason, by string, ok bool) {
 		reason = SessionEndedReasonPeerUnpaired
 	case QuicAppErrIdleAccessDenied:
 		reason = SessionEndedReasonIdleAccessDenied
+	case QuicAppErrTerminalDenied:
+		reason = SessionEndedReasonTerminalDenied
 	default:
 		return "", "", false
 	}

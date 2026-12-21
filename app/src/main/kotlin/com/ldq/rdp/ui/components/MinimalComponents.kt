@@ -619,6 +619,7 @@ enum class MinimalGlyph {
   NAV_INPUT,
   NAV_SECURITY,
   NAV_NETWORK,
+  NAV_TERMINAL,
   NAV_FILES,
   NAV_PORT_FORWARD,
   NAV_MORE,
@@ -653,6 +654,7 @@ fun MinimalVectorIcon(
     MinimalGlyph.NAV_INPUT -> R.drawable.ic_nav_input
     MinimalGlyph.NAV_SECURITY -> R.drawable.ic_nav_security
     MinimalGlyph.NAV_NETWORK -> R.drawable.ic_nav_network
+    MinimalGlyph.NAV_TERMINAL -> R.drawable.ic_nav_terminal
     MinimalGlyph.NAV_FILES -> R.drawable.ic_nav_files
     MinimalGlyph.NAV_PORT_FORWARD -> R.drawable.ic_nav_port_forward
     MinimalGlyph.NAV_MORE -> R.drawable.ic_nav_more

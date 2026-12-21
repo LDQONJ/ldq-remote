@@ -413,6 +413,40 @@ class VirtualTouchpadController(
     twoFingerPinchBaseSpanPx = 0f
   }
 
+  /**
+   * Aborts the active gesture and cancels pending timers without emitting mouse-up callbacks
+   * (used when an external synthetic dispatch cancels the in-flight touch stream).
+   */
+  fun cancelCurrentGesture() {
+    sink.cancelTick()
+    flingActive = false
+    scrollVelXNotchPerSec = 0f
+    scrollVelYNotchPerSec = 0f
+    lastTickTimeMs = 0L
+    leftButtonDown = false
+    appSwitcherActive = false
+    nativePinchActive = false
+    mode = ModeState.IDLE
+    primaryId = -1
+    primaryLastMoveTimeMs = 0L
+    pointerSpeedDpPerSec = 0f
+    movedBeyondSlop = false
+    suppressTapForCurrentGesture = false
+    pendingDoubleTapDrag = false
+    lastSingleTapWasQuick = false
+    multiStartPoints.clear()
+    multiLastPoints.clear()
+    twoFingerCanTap = false
+    threeFingerCanTap = false
+    fourFingerCanTap = false
+    scrollAxisLock = ScrollAxisLock.NONE
+    scrollTravelDp = 0f
+    scrollAccumX = 0f
+    scrollAccumY = 0f
+    pinchAccumDp = 0f
+    twoFingerPinchBaseSpanPx = 0f
+  }
+
   private fun handleDirectTouch(
     action: TouchAction,
     changedPointerId: Int,

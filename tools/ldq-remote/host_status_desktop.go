@@ -35,10 +35,11 @@ type RemoteHostLiveStatus struct {
 	ScreenHeight      int                              `json:"screenHeight,omitempty"`
 	HostVideoEncoders *tunnel.VideoEncoderCapabilities `json:"hostVideoEncoders,omitempty"`
 	ProbedAtMs        int64                            `json:"probedAtMs,omitempty"`
-	ActiveControllers []tunnel.RemoteControllerInfo `json:"activeControllers,omitempty"`
-	ControlDenied     bool                          `json:"controlDenied,omitempty"`
-	IdleAccessDenied  bool                          `json:"idleAccessDenied,omitempty"`
-	TunnelReady       bool                          `json:"tunnelReady,omitempty"`
+	ActiveControllers   []tunnel.RemoteControllerInfo `json:"activeControllers,omitempty"`
+	ControlDenied       bool                          `json:"controlDenied,omitempty"`
+	IdleAccessDenied    bool                          `json:"idleAccessDenied,omitempty"`
+	IdleTerminalAllowed bool                          `json:"idleTerminalAllowed,omitempty"`
+	TunnelReady         bool                          `json:"tunnelReady,omitempty"`
 	TunnelRoute       string                        `json:"tunnelRoute,omitempty"`
 	TunnelModeLabel   string                        `json:"tunnelModeLabel,omitempty"`
 	Error             string                        `json:"error,omitempty"`
@@ -713,10 +714,11 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 			ScreenHeight:      r.ScreenHeight,
 			HostVideoEncoders: cloneVideoEncoderCapsPtr(r.VideoEncoders),
 			ProbedAtMs:        nowMs,
-			ActiveControllers: activeCtrls,
-			ControlDenied:     online && r.ControlDenied,
-			IdleAccessDenied:  online && (r.ControlDenied || r.IdleAccessDenied),
-			Error:             r.Error,
+			ActiveControllers:   activeCtrls,
+			ControlDenied:       online && r.ControlDenied,
+			IdleAccessDenied:    online && (r.ControlDenied || r.IdleAccessDenied),
+			IdleTerminalAllowed: online && !r.ControlDenied && r.IdleTerminalAllowed,
+			Error:               r.Error,
 		}
 		if st.LatencyMs <= 0 && isActive && sessionView.RttMs > 0 {
 			st.LatencyMs = int64(sessionView.RttMs + 0.5)

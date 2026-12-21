@@ -1310,6 +1310,67 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleAccessOfflineJs
 	return toJSONCString(env, executeAndroidTrustedClientAction(0, fromJString(env, jstateDir), "set_idle_access", fromJString(env, jfp), "", jallowed != 0))
 }
 
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleTerminalJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleTerminalJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jfp C.jstring, jallowed C.jboolean) C.jstring {
+	return toJSONCString(env, executeAndroidTrustedClientAction(int64(jhandle), "", "set_idle_terminal", fromJString(env, jfp), "", jallowed != 0))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleTerminalOfflineJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetClientIdleTerminalOfflineJson(env *C.JNIEnv, cls C.jclass, jstateDir C.jstring, jfp C.jstring, jallowed C.jboolean) C.jstring {
+	return toJSONCString(env, executeAndroidTrustedClientAction(0, fromJString(env, jstateDir), "set_idle_terminal", fromJString(env, jfp), "", jallowed != 0))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalListJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalListJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong) C.jstring {
+	return toJSONCString(env, jniTerminalList(int64(jhandle)))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalKillJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalKillJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jsessionId C.jstring) C.jstring {
+	return toJSONCString(env, jniTerminalKill(int64(jhandle), fromJString(env, jsessionId)))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalRenameJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalRenameJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jsessionId C.jstring, jtitle C.jstring) C.jstring {
+	return toJSONCString(env, jniTerminalRename(int64(jhandle), fromJString(env, jsessionId), fromJString(env, jtitle)))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalReorderJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalReorderJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jsessionIdsJson C.jstring) C.jstring {
+	return toJSONCString(env, jniTerminalReorder(int64(jhandle), fromJString(env, jsessionIdsJson)))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalOpenJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalOpenJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jreq C.jstring) C.jstring {
+	return toJSONCString(env, jniTerminalOpen(int64(jhandle), fromJString(env, jreq)))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalWriteBase64
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalWriteBase64(env *C.JNIEnv, cls C.jclass, jtermHandle C.jlong, jdataB64 C.jstring) C.jboolean {
+	if jniTerminalWriteBase64(int64(jtermHandle), fromJString(env, jdataB64)) {
+		return 1
+	}
+	return 0
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalResize
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalResize(env *C.JNIEnv, cls C.jclass, jtermHandle C.jlong, jcols C.jint, jrows C.jint) C.jboolean {
+	if jniTerminalResize(int64(jtermHandle), int(jcols), int(jrows)) {
+		return 1
+	}
+	return 0
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalPollEventJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalPollEventJson(env *C.JNIEnv, cls C.jclass, jtermHandle C.jlong, jtimeoutMs C.jint) C.jstring {
+	return toJSONCString(env, jniTerminalPollEvent(int64(jtermHandle), int(jtimeoutMs)))
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalClose
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalClose(env *C.JNIEnv, cls C.jclass, jtermHandle C.jlong, jkill C.jboolean) {
+	jniTerminalClose(int64(jtermHandle), jkill != 0)
+}
+
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientOfflineJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientOfflineJson(env *C.JNIEnv, cls C.jclass, jstateDir C.jstring, jfp C.jstring) C.jstring {
 	return toJSONCString(env, executeAndroidTrustedClientAction(0, fromJString(env, jstateDir), "unpin", fromJString(env, jfp), "", false))
@@ -1384,6 +1445,11 @@ func executeAndroidTrustedClientAction(handle int64, stateDir, action, fp, name 
 					return jniHostClientActionResponse{Ok: false, Error: "请先开启“允许该设备控制本机”"}
 				}
 				changed = entry.svc.SetClientIdleAccessAllowed(fp, allowed)
+			case "set_idle_terminal":
+				if allowed && !entry.svc.TrustedClientsHasControl(fp) {
+					return jniHostClientActionResponse{Ok: false, Error: "请先开启“允许该设备控制本机”"}
+				}
+				changed = entry.svc.SetClientIdleTerminalAllowed(fp, allowed)
 			case "list":
 				changed = false
 			}
@@ -1419,6 +1485,11 @@ func executeAndroidTrustedClientAction(handle int64, stateDir, action, fp, name 
 			return jniHostClientActionResponse{Ok: false, Error: "请先开启“允许该设备控制本机”"}
 		}
 		changed = store.SetIdleAccessAllowed(fp, allowed)
+	case "set_idle_terminal":
+		if allowed && !store.IsControlAllowed(fp) {
+			return jniHostClientActionResponse{Ok: false, Error: "请先开启“允许该设备控制本机”"}
+		}
+		changed = store.SetIdleTerminalAllowed(fp, allowed)
 	case "list":
 		changed = false
 	default:

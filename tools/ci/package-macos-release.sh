@@ -97,20 +97,28 @@ if [[ -n "$PREBUILT_BIN_DIR" ]]; then
   if [[ -f "${PREBUILT_BIN_DIR}/ldq-remote-viewer" ]]; then
     cp "${PREBUILT_BIN_DIR}/ldq-remote-viewer" "${HELPERS_DIR}/ldq-remote-viewer"
   fi
+  if [[ -f "${PREBUILT_BIN_DIR}/ldq-term-viewer" ]]; then
+    cp "${PREBUILT_BIN_DIR}/ldq-term-viewer" "${HELPERS_DIR}/ldq-term-viewer"
+  fi
+  if [[ -f "${PREBUILT_BIN_DIR}/ldq-term-host" ]]; then
+    cp "${PREBUILT_BIN_DIR}/ldq-term-host" "${HELPERS_DIR}/ldq-term-host"
+  fi
 else
-  echo "[pkg] Building ldq-remote-service (darwin/${GO_ARCH} ${VERSION_TAG})..."
+  echo "[pkg] Building ldq-remote-service & ldq-term-host (darwin/${GO_ARCH} ${VERSION_TAG})..."
   (
     cd "${REPO_ROOT}/tools/ldq-remote-service"
     CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" go build -ldflags="$GO_LDFLAGS" -o "${MACOS_DIR}/ldq-remote-service" ./cmd/ldq-remote-service
+    CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" go build -ldflags="-s -w -X main.daemonVersion=${VERSION_TAG}" -o "${HELPERS_DIR}/ldq-term-host" ./cmd/ldq-term-host
   )
 
-  echo "[pkg] Building ldq-remote-streamer & ldq-remote-viewer (darwin/${SWIFT_ARCH})..."
+  echo "[pkg] Building ldq-remote-streamer, ldq-remote-viewer & ldq-term-viewer (darwin/${SWIFT_ARCH})..."
   (
     cd "${REPO_ROOT}/tools/ldq-remote-streamer-macos"
     swift build -c release --arch "$SWIFT_ARCH"
     BIN_DIR="$(swift build -c release --arch "$SWIFT_ARCH" --show-bin-path)"
     cp "${BIN_DIR}/ldq-remote-streamer" "${HELPERS_DIR}/ldq-remote-streamer"
     cp "${BIN_DIR}/ldq-remote-viewer" "${HELPERS_DIR}/ldq-remote-viewer"
+    cp "${BIN_DIR}/ldq-term-viewer" "${HELPERS_DIR}/ldq-term-viewer"
   )
 
   echo "[pkg] Building ldq-remote desktop app (darwin/${GO_ARCH} ${VERSION_TAG})..."
@@ -124,8 +132,17 @@ chmod +x "${MACOS_DIR}/ldq-remote" "${MACOS_DIR}/ldq-remote-service" "${HELPERS_
 if [[ -f "${HELPERS_DIR}/ldq-remote-viewer" ]]; then
   chmod +x "${HELPERS_DIR}/ldq-remote-viewer"
 fi
+if [[ -f "${HELPERS_DIR}/ldq-term-viewer" ]]; then
+  chmod +x "${HELPERS_DIR}/ldq-term-viewer"
+fi
+if [[ -f "${HELPERS_DIR}/ldq-term-host" ]]; then
+  chmod +x "${HELPERS_DIR}/ldq-term-host"
+fi
 cp "${REPO_ROOT}/tools/ldq-remote/assets/appicon.icns" "${RES_DIR}/appicon.icns"
 cp "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Support/viewericon.icns" "${RES_DIR}/viewericon.icns"
+if [[ -f "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Support/termviewericon.icns" ]]; then
+  cp "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Support/termviewericon.icns" "${RES_DIR}/termviewericon.icns"
+fi
 
 cat > "${RES_DIR}/zh_CN.lproj/InfoPlist.strings" << 'EOF'
 CFBundleName = "LDQ远程";
@@ -300,11 +317,13 @@ fi
 
 /usr/bin/pkill -TERM -x "ldq-remote" >/dev/null 2>&1 || true
 /usr/bin/pkill -TERM -x "ldq-remote-viewer" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "ldq-term-viewer" >/dev/null 2>&1 || true
 /usr/bin/pkill -TERM -x "ldq-remote-streamer" >/dev/null 2>&1 || true
 /usr/bin/pkill -TERM -x "ldq-remote-service" >/dev/null 2>&1 || true
 /bin/sleep 0.5
 /usr/bin/pkill -KILL -x "ldq-remote" >/dev/null 2>&1 || true
 /usr/bin/pkill -KILL -x "ldq-remote-viewer" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "ldq-term-viewer" >/dev/null 2>&1 || true
 /usr/bin/pkill -KILL -x "ldq-remote-streamer" >/dev/null 2>&1 || true
 /usr/bin/pkill -KILL -x "ldq-remote-service" >/dev/null 2>&1 || true
 

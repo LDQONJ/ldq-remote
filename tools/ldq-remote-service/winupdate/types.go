@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -20,6 +21,8 @@ const (
 	UninstallerExeName        = "ldq-uninstall.exe"
 	DesktopExeName            = "ldq-remote.exe"
 	ServiceExeName            = "ldq-remote-service.exe"
+	TermHostExeName           = "ldq-term-host.exe"
+	TermViewerExeName         = "ldq-term-viewer.exe"
 	StreamerExeName           = "ldq-remote-streamer.exe"
 	ViewerExeName             = "ldq-remote-viewer.exe"
 	ServiceName               = "LdqRemoteService"
@@ -54,9 +57,13 @@ type CLIOptions struct {
 	InstallDir       string
 }
 
+func crossPlatformBase(p string) string {
+	return path.Base(strings.ReplaceAll(p, `\`, "/"))
+}
+
 func ParseCLIOptions(args []string, exeName string) CLIOptions {
 	var opts CLIOptions
-	lowerExe := strings.ToLower(filepath.Base(strings.TrimSpace(exeName)))
+	lowerExe := strings.ToLower(crossPlatformBase(strings.TrimSpace(exeName)))
 	if lowerExe == UninstallerExeName || strings.HasPrefix(lowerExe, "ldq-uninstall") {
 		opts.Uninstall = true
 	}
@@ -205,7 +212,7 @@ func IsSafeLdqDataDir(dirPath string) bool {
 	if len(clean) < 8 {
 		return false
 	}
-	lowerName := strings.ToLower(filepath.Base(clean))
+	lowerName := strings.ToLower(crossPlatformBase(clean))
 	return lowerName == "ldq-remote" ||
 		lowerName == "ldq-tunnel" ||
 		lowerName == "ldq-remote.exe" ||

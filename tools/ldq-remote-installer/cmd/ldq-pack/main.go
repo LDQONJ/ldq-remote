@@ -34,6 +34,8 @@ func main() {
 		{RelPath: "THIRD_PARTY_NOTICES.md", SrcPath: filepath.Join(*repoRoot, "THIRD_PARTY_NOTICES.md")},
 		{RelPath: winupdate.DesktopExeName, SrcPath: filepath.Join(*stageDir, winupdate.DesktopExeName)},
 		{RelPath: winupdate.ServiceExeName, SrcPath: filepath.Join(*stageDir, winupdate.ServiceExeName)},
+		{RelPath: winupdate.TermHostExeName, SrcPath: filepath.Join(*stageDir, winupdate.TermHostExeName)},
+		{RelPath: winupdate.TermViewerExeName, SrcPath: filepath.Join(*stageDir, winupdate.TermViewerExeName)},
 		{RelPath: winupdate.StreamerExeName, SrcPath: filepath.Join(*stageDir, winupdate.StreamerExeName)},
 		{RelPath: winupdate.ViewerExeName, SrcPath: filepath.Join(*stageDir, winupdate.ViewerExeName)},
 	}

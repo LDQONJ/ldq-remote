@@ -46,6 +46,10 @@ func main() {
 		runDesktopLaunch(os.Args[2:])
 	case "apply-portable-update":
 		runApplyPortableUpdate(os.Args[2:])
+	case "terminal-helper":
+		if err := tunnel.RunTerminalHelper(os.Args[2:]); err != nil {
+			os.Exit(1)
+		}
 	case "client":
 		runClient(ctx, os.Args[2:])
 	default:

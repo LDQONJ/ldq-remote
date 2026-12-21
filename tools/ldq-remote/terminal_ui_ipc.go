@@ -1,0 +1,628 @@
+package main
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
+)
+
+const (
+	termUIMaxFramePayload = 16 * 1024 * 1024
+
+	termUIMsgInit        byte = 0x01
+	termUIMsgRouteStatus byte = 0x02
+	termUIMsgSessions    byte = 0x03
+	termUIMsgTabOpened   byte = 0x04
+	termUIMsgTabData     byte = 0x05
+	termUIMsgTabTitle    byte = 0x06
+	termUIMsgTabExit     byte = 0x07
+	termUIMsgTabClosed   byte = 0x08
+	termUIMsgTabError    byte = 0x09
+	termUIMsgFocus       byte = 0x0A
+	termUIMsgClose       byte = 0x0B
+	termUIMsgCredsResult byte = 0x0C
+
+	termUIMsgOpenTab      byte = 0x11
+	termUIMsgTabInput     byte = 0x12
+	termUIMsgTabResize    byte = 0x13
+	termUIMsgTabKill      byte = 0x14
+	termUIMsgTabDetach    byte = 0x15
+	termUIMsgTabRename    byte = 0x16
+	termUIMsgSyncSessions byte = 0x17
+	termUIMsgSaveCreds    byte = 0x18
+	termUIMsgTabReorder   byte = 0x19
+)
+
+type termUIConn interface {
+	writeFrame(msgType byte, payload []byte) error
+	writeJSON(msgType byte, v any) error
+	readFrame() (byte, []byte, error)
+	Close() error
+}
+
+func readTermUIFrame(r io.Reader) (byte, []byte, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return 0, nil, err
+	}
+	msgType := hdr[0]
+	n := binary.LittleEndian.Uint32(hdr[1:5])
+	if n > termUIMaxFramePayload {
+		return 0, nil, fmt.Errorf("invalid frame length: %d", n)
+	}
+	if n == 0 {
+		return msgType, nil, nil
+	}
+	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return 0, nil, err
+	}
+	return msgType, buf, nil
+}
+
+func writeAllBytes(w io.Writer, buf []byte) error {
+	for len(buf) > 0 {
+		n, err := w.Write(buf)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		buf = buf[n:]
+	}
+	return nil
+}
+
+func writeTermUIFrameLocked(w io.Writer, msgType byte, payload []byte) error {
+	if uint64(len(payload)) > termUIMaxFramePayload {
+		return fmt.Errorf("frame too large: %d", len(payload))
+	}
+	var hdr [5]byte
+	hdr[0] = msgType
+	binary.LittleEndian.PutUint32(hdr[1:5], uint32(len(payload)))
+	if err := writeAllBytes(w, hdr[:]); err != nil {
+		return err
+	}
+	if len(payload) > 0 {
+		return writeAllBytes(w, payload)
+	}
+	return nil
+}
+
+type nativeTermUIProc struct {
+	bridge    *desktopTerminalBridge
+	profileID string
+	pipeName  string
+	mu        sync.Mutex
+	pipe      termUIConn
+	tabs      map[uint32]*tunnel.RemoteTerminalClient
+	tabGen    map[uint32]uint64
+	closed    bool
+}
+
+func (n *nativeTermUIProc) sendControlEvent(ev map[string]any) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	p := n.pipe
+	n.mu.Unlock()
+	if p == nil {
+		return
+	}
+	typ, _ := ev["type"].(string)
+	switch typ {
+	case "focus":
+		_ = p.writeFrame(termUIMsgFocus, nil)
+	case "close":
+		_ = p.writeFrame(termUIMsgClose, nil)
+	}
+}
+
+func (n *nativeTermUIProc) beginTabOpen(localID uint32) uint64 {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.tabGen == nil {
+		n.tabGen = make(map[uint32]uint64)
+	}
+	gen := n.tabGen[localID] + 1
+	n.tabGen[localID] = gen
+	return gen
+}
+
+func (n *nativeTermUIProc) isCurrentTabGen(localID uint32, gen uint64) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return !n.closed && n.tabGen[localID] == gen
+}
+
+func (n *nativeTermUIProc) attachTabClient(localID uint32, gen uint64, cli *tunnel.RemoteTerminalClient) bool {
+	n.mu.Lock()
+	if n.closed || n.tabGen[localID] != gen {
+		n.mu.Unlock()
+		_ = cli.Detach()
+		return false
+	}
+	prev := n.tabs[localID]
+	n.tabs[localID] = cli
+	n.mu.Unlock()
+	if prev != nil && prev != cli {
+		go prev.Detach()
+	}
+	return true
+}
+
+func (n *nativeTermUIProc) getTabClient(localID uint32) *tunnel.RemoteTerminalClient {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.tabs[localID]
+}
+
+func (n *nativeTermUIProc) removeTabClient(localID uint32, expected *tunnel.RemoteTerminalClient) *tunnel.RemoteTerminalClient {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	cur := n.tabs[localID]
+	if expected != nil && cur != expected {
+		return nil
+	}
+	delete(n.tabs, localID)
+	return cur
+}
+
+func (n *nativeTermUIProc) closeAllTabs() {
+	n.mu.Lock()
+	n.closed = true
+	clis := make([]*tunnel.RemoteTerminalClient, 0, len(n.tabs))
+	for _, c := range n.tabs {
+		clis = append(clis, c)
+	}
+	n.tabs = make(map[uint32]*tunnel.RemoteTerminalClient)
+	p := n.pipe
+	n.pipe = nil
+	n.mu.Unlock()
+
+	for _, c := range clis {
+		_ = c.Detach()
+	}
+	if p != nil {
+		_ = p.Close()
+	}
+}
+
+func (b *desktopTerminalBridge) serveNativeTermUI(n *nativeTermUIProc, p termUIConn) {
+	profile, err := b.app.findRemoteProfileByID(n.profileID)
+	deviceName := "远程设备"
+	hostOS := ""
+	savedUser, savedDomain, defaultUser := "", "", ""
+	hasSaved := false
+	if err == nil {
+		deviceName = formatProfileDisplayName(profile)
+		hostOS = tunnel.NormalizeHostOS(profile.HostOS)
+		savedUser = strings.TrimSpace(profile.TerminalUsername)
+		savedDomain = strings.TrimSpace(profile.TerminalDomain)
+		hasSaved = savedUser != "" && profile.TerminalPassword != ""
+		defaultUser = savedUser
+		if defaultUser == "" {
+			defaultUser = strings.TrimSpace(profile.Username)
+		}
+	}
+	connected, routeLabel, rttMs := b.resolveRouteSummary(n.profileID)
+	theme := "dark"
+	if b.app.ResolveEffectiveIsLightTheme(b.app.GetUITheme()) {
+		theme = "light"
+	}
+	_ = p.writeJSON(termUIMsgInit, map[string]any{
+		"profileId":       n.profileID,
+		"deviceName":      deviceName,
+		"hostOs":          hostOS,
+		"theme":           theme,
+		"connected":       connected,
+		"routeLabel":      routeLabel,
+		"rttMs":           rttMs,
+		"hasSavedCreds":   hasSaved,
+		"savedUsername":   savedUser,
+		"savedDomain":     savedDomain,
+		"defaultUsername": defaultUser,
+	})
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				c, rl, rtt := b.resolveRouteSummary(n.profileID)
+				th := "dark"
+				if b.app.ResolveEffectiveIsLightTheme(b.app.GetUITheme()) {
+					th = "light"
+				}
+				if wErr := p.writeJSON(termUIMsgRouteStatus, map[string]any{
+					"connected":  c,
+					"routeLabel": rl,
+					"rttMs":      rtt,
+					"theme":      th,
+				}); wErr != nil {
+					log.Printf("[term-pipe] route status write stopped: profile=%s err=%v", n.profileID, wErr)
+					return
+				}
+			}
+		}
+	}()
+
+	for {
+		msgType, payload, rErr := p.readFrame()
+		if rErr != nil {
+			log.Printf("[term-pipe] read loop exited: profile=%s err=%v", n.profileID, rErr)
+			return
+		}
+		switch msgType {
+		case termUIMsgSyncSessions:
+			var req struct {
+				Passive bool `json:"passive"`
+			}
+			_ = json.Unmarshal(payload, &req)
+			go n.handleSyncSessions(p, req.Passive)
+
+		case termUIMsgOpenTab:
+			var req struct {
+				LocalID       uint32 `json:"localId"`
+				Action        string `json:"action"`
+				SessionID     string `json:"sessionId"`
+				Shell         string `json:"shell"`
+				Title         string `json:"title"`
+				Cols          uint16 `json:"cols"`
+				Rows          uint16 `json:"rows"`
+				Elevated      *bool  `json:"elevated"`
+				LastSeq       uint64 `json:"lastSeq"`
+				UseSavedCreds bool   `json:"useSavedCreds"`
+				Username      string `json:"username"`
+				Password      string `json:"password"`
+				Domain        string `json:"domain"`
+				ForceLogon    bool   `json:"forceLogon"`
+			}
+			if json.Unmarshal(payload, &req) == nil && req.LocalID > 0 {
+				go n.handleOpenTab(p, req.LocalID, tunnel.TerminalOpenRequest{
+					Action:     req.Action,
+					SessionID:  req.SessionID,
+					Shell:      req.Shell,
+					Title:      req.Title,
+					Cols:       req.Cols,
+					Rows:       req.Rows,
+					Elevated:   req.Elevated,
+					LastSeq:    req.LastSeq,
+					ForceLogon: req.ForceLogon,
+					Username:   req.Username,
+					Password:   req.Password,
+					Domain:     req.Domain,
+					ClientName: tunnel.DefaultHostDisplayName(),
+				}, req.UseSavedCreds)
+			}
+
+		case termUIMsgTabInput:
+			if len(payload) > 4 {
+				localID := binary.LittleEndian.Uint32(payload[:4])
+				if cli := n.getTabClient(localID); cli != nil {
+					_ = cli.WriteInput(payload[4:])
+				}
+			}
+
+		case termUIMsgTabResize:
+			if len(payload) >= 8 {
+				localID := binary.LittleEndian.Uint32(payload[:4])
+				cols := binary.LittleEndian.Uint16(payload[4:6])
+				rows := binary.LittleEndian.Uint16(payload[6:8])
+				if cols > 0 && rows > 0 {
+					if cli := n.getTabClient(localID); cli != nil {
+						_ = cli.Resize(cols, rows)
+					}
+				}
+			}
+
+		case termUIMsgTabDetach:
+			if len(payload) >= 4 {
+				localID := binary.LittleEndian.Uint32(payload[:4])
+				if cli := n.removeTabClient(localID, nil); cli != nil {
+					go cli.Detach()
+				}
+			}
+
+		case termUIMsgTabKill:
+			var req struct {
+				LocalID   uint32 `json:"localId"`
+				SessionID string `json:"sessionId"`
+			}
+			if json.Unmarshal(payload, &req) == nil {
+				cli := n.removeTabClient(req.LocalID, nil)
+				if cli != nil {
+					go cli.Kill()
+				} else if strings.TrimSpace(req.SessionID) != "" {
+					go func(sid string) {
+						if s, err := b.acquireOrReuseTunnel(n.profileID); err == nil {
+							ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+							defer cancel()
+							_, _ = tunnel.KillRemoteTerminal(ctx, s.QUICConn(), sid)
+						}
+					}(strings.TrimSpace(req.SessionID))
+				}
+			}
+
+		case termUIMsgTabRename:
+			var req struct {
+				LocalID   uint32 `json:"localId"`
+				SessionID string `json:"sessionId"`
+				Title     string `json:"title"`
+			}
+			if json.Unmarshal(payload, &req) == nil && strings.TrimSpace(req.SessionID) != "" {
+				go func(localID uint32, sid, title string) {
+					s, err := b.acquireOrReuseTunnel(n.profileID)
+					if err != nil {
+						return
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					resp, err := tunnel.RenameRemoteTerminal(ctx, s.QUICConn(), sid, title)
+					if err == nil && resp.OK && resp.Session != nil {
+						_ = p.writeJSON(termUIMsgTabTitle, map[string]any{
+							"localId":     localID,
+							"sessionId":   sid,
+							"title":       resp.Session.Title,
+							"customTitle": resp.Session.CustomTitle,
+						})
+					}
+				}(req.LocalID, strings.TrimSpace(req.SessionID), req.Title)
+			}
+
+		case termUIMsgTabReorder:
+			var req struct {
+				SessionIDs []string `json:"sessionIds"`
+			}
+			if json.Unmarshal(payload, &req) == nil && len(req.SessionIDs) > 0 {
+				go func(ids []string) {
+					s, err := b.acquireOrReuseTunnel(n.profileID)
+					if err != nil {
+						return
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					resp, err := tunnel.ReorderRemoteTerminals(ctx, s.QUICConn(), ids)
+					if err == nil && resp.OK {
+						connected, routeLabel, rttMs := b.resolveRouteSummary(n.profileID)
+						respHostOS := tunnel.NormalizeHostOS(resp.HostOS)
+						if respHostOS == "" {
+							if prof, pErr := b.app.findRemoteProfileByID(n.profileID); pErr == nil {
+								respHostOS = tunnel.NormalizeHostOS(prof.HostOS)
+							}
+						}
+						_ = p.writeJSON(termUIMsgSessions, map[string]any{
+							"ok":         true,
+							"hostOs":     respHostOS,
+							"passive":    true,
+							"sessions":   resp.Sessions,
+							"connected":  connected,
+							"routeLabel": routeLabel,
+							"rttMs":      rttMs,
+						})
+					}
+				}(req.SessionIDs)
+			}
+
+		case termUIMsgSaveCreds:
+			var body struct {
+				Username string `json:"username"`
+				Password string `json:"password"`
+				Domain   string `json:"domain"`
+				Clear    bool   `json:"clear"`
+			}
+			if json.Unmarshal(payload, &body) == nil {
+				go n.handleSaveCreds(p, body.Username, body.Password, body.Domain, body.Clear)
+			}
+		}
+	}
+}
+
+func (n *nativeTermUIProc) handleSyncSessions(p termUIConn, passive bool) {
+	var sess *tunnel.ClientSession
+	var err error
+	if passive {
+		sess = n.bridge.app.getHealthySharedSession(n.profileID)
+		if sess == nil {
+			_ = p.writeJSON(termUIMsgSessions, map[string]any{
+				"ok":        false,
+				"passive":   true,
+				"errorCode": "tunnel_disconnected",
+				"error":     "tunnel_disconnected",
+			})
+			return
+		}
+	} else {
+		sess, err = n.bridge.acquireOrReuseTunnel(n.profileID)
+		if err != nil {
+			_ = p.writeJSON(termUIMsgSessions, map[string]any{
+				"ok":      false,
+				"passive": false,
+				"error":   err.Error(),
+			})
+			return
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	resp, err := tunnel.ListRemoteTerminals(ctx, sess.QUICConn())
+	if err != nil {
+		_ = p.writeJSON(termUIMsgSessions, map[string]any{
+			"ok":        false,
+			"passive":   passive,
+			"error":     err.Error(),
+			"errorCode": resp.ErrorCode,
+		})
+		return
+	}
+	connected, routeLabel, rttMs := n.bridge.resolveRouteSummary(n.profileID)
+	respHostOS := tunnel.NormalizeHostOS(resp.HostOS)
+	if respHostOS == "" {
+		if prof, pErr := n.bridge.app.findRemoteProfileByID(n.profileID); pErr == nil {
+			respHostOS = tunnel.NormalizeHostOS(prof.HostOS)
+		}
+	}
+	_ = p.writeJSON(termUIMsgSessions, map[string]any{
+		"ok":         resp.OK,
+		"hostOs":     respHostOS,
+		"passive":    passive,
+		"error":      resp.Error,
+		"errorCode":  resp.ErrorCode,
+		"sessions":   resp.Sessions,
+		"shells":     resp.AvailableShells,
+		"connected":  connected,
+		"routeLabel": routeLabel,
+		"rttMs":      rttMs,
+	})
+}
+
+func (n *nativeTermUIProc) handleOpenTab(p termUIConn, localID uint32, req tunnel.TerminalOpenRequest, useSavedCreds bool) {
+	gen := n.beginTabOpen(localID)
+	profile, err := n.bridge.app.findRemoteProfileByID(n.profileID)
+	if err != nil {
+		if n.isCurrentTabGen(localID, gen) {
+			_ = p.writeJSON(termUIMsgTabError, map[string]any{"localId": localID, "action": req.Action, "error": err.Error()})
+		}
+		return
+	}
+	if req.Username == "" || req.Password == "" {
+		if useSavedCreds {
+			if strings.TrimSpace(profile.TerminalUsername) != "" && profile.TerminalPassword != "" {
+				req.Username = strings.TrimSpace(profile.TerminalUsername)
+				req.Password = profile.TerminalPassword
+				req.Domain = strings.TrimSpace(profile.TerminalDomain)
+			} else if strings.TrimSpace(profile.Username) != "" && profile.Password != "" {
+				req.Username = strings.TrimSpace(profile.Username)
+				req.Password = profile.Password
+				req.Domain = strings.TrimSpace(profile.Domain)
+			}
+		}
+	}
+	sess, err := n.bridge.acquireOrReuseTunnel(n.profileID)
+	if err != nil {
+		log.Printf("[term-pipe] openTab tunnel error: profile=%s localId=%d action=%s err=%v", n.profileID, localID, req.Action, err)
+		if n.isCurrentTabGen(localID, gen) {
+			_ = p.writeJSON(termUIMsgTabError, map[string]any{"localId": localID, "action": req.Action, "error": err.Error()})
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	cli, resp, err := tunnel.OpenRemoteTerminal(ctx, sess.QUICConn(), req)
+	cancel()
+	if err != nil {
+		log.Printf("[term-pipe] openTab rpc error: profile=%s localId=%d action=%s code=%s err=%v", n.profileID, localID, req.Action, resp.ErrorCode, err)
+		if n.isCurrentTabGen(localID, gen) {
+			_ = p.writeJSON(termUIMsgTabError, map[string]any{
+				"localId":     localID,
+				"action":      req.Action,
+				"error":       err.Error(),
+				"errorCode":   resp.ErrorCode,
+				"defaultUser": resp.DefaultUser,
+				"needsLogon":  resp.NeedsLogon,
+			})
+		}
+		return
+	}
+	if !n.attachTabClient(localID, gen, cli) {
+		return
+	}
+	connected, routeLabel, rttMs := n.bridge.resolveRouteSummary(n.profileID)
+	respHostOS := tunnel.NormalizeHostOS(resp.HostOS)
+	if respHostOS == "" {
+		respHostOS = tunnel.NormalizeHostOS(profile.HostOS)
+	}
+	if err := p.writeJSON(termUIMsgTabOpened, map[string]any{
+		"localId":         localID,
+		"hostOs":          respHostOS,
+		"session":         resp.Session,
+		"availableShells": resp.AvailableShells,
+		"replayBaseSeq":   resp.ReplayBaseSeq,
+		"connected":       connected,
+		"routeLabel":      routeLabel,
+		"rttMs":           rttMs,
+	}); err != nil {
+		log.Printf("[term-pipe] tabOpened write error: profile=%s localId=%d err=%v", n.profileID, localID, err)
+		n.removeTabClient(localID, cli)
+		_ = cli.Detach()
+		return
+	}
+
+	defer func() {
+		n.removeTabClient(localID, cli)
+		_ = cli.Detach()
+	}()
+	for ev := range cli.Events() {
+		if n.getTabClient(localID) != cli {
+			return
+		}
+		switch ev.Kind {
+		case "data":
+			if len(ev.Data) == 0 {
+				continue
+			}
+			pkt := make([]byte, 12+len(ev.Data))
+			binary.LittleEndian.PutUint32(pkt[0:4], localID)
+			binary.LittleEndian.PutUint64(pkt[4:12], ev.Seq)
+			copy(pkt[12:], ev.Data)
+			if err := p.writeFrame(termUIMsgTabData, pkt); err != nil {
+				log.Printf("[term-pipe] tabData write error: profile=%s localId=%d err=%v", n.profileID, localID, err)
+				return
+			}
+		case "title":
+			if err := p.writeJSON(termUIMsgTabTitle, map[string]any{
+				"localId": localID,
+				"title":   ev.Title,
+			}); err != nil {
+				log.Printf("[term-pipe] tabTitle write error: profile=%s localId=%d err=%v", n.profileID, localID, err)
+				return
+			}
+		case "exit":
+			_ = p.writeJSON(termUIMsgTabExit, map[string]any{
+				"localId":  localID,
+				"exitCode": ev.ExitCode,
+			})
+			return
+		case "closed":
+			msg := ""
+			if ev.Err != nil {
+				msg = ev.Err.Error()
+			}
+			log.Printf("[term-pipe] tabClosed: profile=%s localId=%d err=%s", n.profileID, localID, msg)
+			_ = p.writeJSON(termUIMsgTabClosed, map[string]any{
+				"localId": localID,
+				"error":   msg,
+			})
+			return
+		}
+	}
+}
+
+func (n *nativeTermUIProc) handleSaveCreds(p termUIConn, username, password, domain string, clear bool) {
+	hasSaved, savedUser, savedDomain, err := n.bridge.app.saveTerminalCredentials(n.profileID, username, password, domain, clear)
+	if err != nil {
+		_ = p.writeJSON(termUIMsgCredsResult, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	_ = p.writeJSON(termUIMsgCredsResult, map[string]any{
+		"ok":            true,
+		"hasSavedCreds": hasSaved,
+		"savedUsername": savedUser,
+		"savedDomain":   savedDomain,
+	})
+}

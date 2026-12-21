@@ -286,6 +286,7 @@ jobs:
           go-version-file: tools/ldq-remote-service/go.mod
           cache-dependency-path: |
             tools/ldq-remote-service/go.sum
+            tools/ldq-remote-installer/go.sum
             tools/ldq-remote/go.sum
 
       - name: Install go-winres

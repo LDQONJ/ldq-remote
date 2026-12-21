@@ -1,0 +1,816 @@
+//go:build windows || darwin
+
+package main
+
+import (
+	"encoding/binary"
+	"io"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"charm.land/cvt"
+	"com.ldq/ldq-tunnel/termhostproto"
+	"github.com/charmbracelet/x/ansi"
+)
+
+const vtSnapshotChunkBytes = 32 * 1024
+
+type daemonPTYMeta struct {
+	ShellID    string
+	ShellLabel string
+	Elevated   bool
+	Username   string
+	PID        uint32
+}
+
+type daemonPTYProc interface {
+	Read(buf []byte) (int, error)
+	Write(buf []byte) (int, error)
+	Resize(cols, rows uint16) error
+	Kill()
+	Wait() int
+	Close()
+	Meta() daemonPTYMeta
+}
+
+type daemonOutMsg struct {
+	msgType  byte
+	seqEnd   uint64
+	data     []byte
+	title    string
+	exitCode int
+}
+
+type daemonSub struct {
+	id          uint64
+	ch          chan daemonOutMsg
+	closed      atomic.Bool
+	vtMode      bool
+	viewCols    uint16
+	viewRows    uint16
+	isFramed    bool
+	framedPrev  *framedScreenState
+	framedDirty bool
+}
+
+func (s *daemonSub) trySend(msg daemonOutMsg) bool {
+	if s == nil || s.closed.Load() {
+		return false
+	}
+	select {
+	case s.ch <- msg:
+		return true
+	default:
+		return false
+	}
+}
+
+type sessionDaemon struct {
+	id   string
+	goos string
+	proc daemonPTYProc
+	ring *termhostproto.RingBuffer
+	emu  *cvt.Emulator
+	modes trackedDECModes
+
+	mu           sync.Mutex
+	title        string
+	autoTitle    string
+	customTitle  bool
+	pendingTitle string
+	cols         uint16
+	rows         uint16
+	activeSubID  uint64
+	createdAtMs  int64
+	lastActiveMs int64
+	sortOrder    int64
+	ownerFP      string
+	ownerName    string
+	state        string // "running" | "exited"
+	exitCode     int
+	subs         map[uint64]*daemonSub
+	subSeq       uint64
+	dirtyCh      chan struct{}
+	stopOnce     sync.Once
+	stopCh       chan struct{}
+}
+
+func newSessionDaemon(id, goos string, proc daemonPTYProc, titleFlag, ownerFP, ownerName string, cols, rows uint16) *sessionDaemon {
+	meta := proc.Meta()
+	defaultTitle := termhostproto.FormatDefaultTitleForOS(meta.ShellLabel, meta.Elevated, goos)
+	customTitle := termhostproto.SanitizeTitle(titleFlag)
+	title := defaultTitle
+	isCustom := false
+	if customTitle != "" {
+		title = customTitle
+		isCustom = true
+	}
+	emu := cvt.NewEmulator(int(cols), int(rows))
+	emu.SetScrollbackSize(cvt.DefaultScrollbackSize)
+	nowMs := time.Now().UnixMilli()
+	d := &sessionDaemon{
+		id:           id,
+		goos:         goos,
+		proc:         proc,
+		ring:         termhostproto.NewRingBuffer(termhostproto.RingBufferBytes),
+		emu:          emu,
+		title:        title,
+		autoTitle:    defaultTitle,
+		customTitle:  isCustom,
+		cols:         cols,
+		rows:         rows,
+		createdAtMs:  nowMs,
+		lastActiveMs: nowMs,
+		ownerFP:      strings.TrimSpace(ownerFP),
+		ownerName:    strings.TrimSpace(ownerName),
+		state:        "running",
+		subs:         make(map[uint64]*daemonSub),
+		dirtyCh:      make(chan struct{}, 1),
+		stopCh:       make(chan struct{}),
+	}
+	// Callbacks run synchronously inside d.emu.Write while d.mu is already held.
+	emu.SetCallbacks(cvt.Callbacks{
+		Title: func(raw string) {
+			clean := termhostproto.SanitizeTitle(raw)
+			if clean == "" {
+				return
+			}
+			d.autoTitle = clean
+			if !d.customTitle && clean != d.title {
+				d.title = clean
+				d.pendingTitle = clean
+			}
+		},
+		EnableMode: func(mode ansi.Mode) {
+			d.modes.set(mode, true)
+		},
+		DisableMode: func(mode ansi.Mode) {
+			d.modes.set(mode, false)
+		},
+	})
+	return d
+}
+
+func (d *sessionDaemon) metaLocked() termhostproto.SessionMeta {
+	pm := d.proc.Meta()
+	return termhostproto.SessionMeta{
+		SessionID:     d.id,
+		Title:         d.title,
+		CustomTitle:   d.customTitle,
+		Shell:         pm.ShellID,
+		ShellLabel:    pm.ShellLabel,
+		Elevated:      pm.Elevated,
+		Username:      pm.Username,
+		PID:           pm.PID,
+		Cols:          d.cols,
+		Rows:          d.rows,
+		State:         d.state,
+		ExitCode:      d.exitCode,
+		CreatedAtMs:   d.createdAtMs,
+		LastActiveMs:  d.lastActiveMs,
+		AttachedCount: len(d.subs),
+		OwnerFP:       d.ownerFP,
+		OwnerName:     d.ownerName,
+		Seq:           d.ring.EndSeq(),
+		SortOrder:     d.sortOrder,
+	}
+}
+
+func (d *sessionDaemon) info() termhostproto.SessionMeta {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.metaLocked()
+}
+
+func (d *sessionDaemon) setCustomTitle(raw string) termhostproto.SessionMeta {
+	clean := termhostproto.SanitizeTitle(raw)
+	pm := d.proc.Meta()
+	d.mu.Lock()
+	var nextTitle string
+	var changed bool
+	if clean == "" {
+		restored := d.autoTitle
+		if restored == "" {
+			restored = termhostproto.FormatDefaultTitleForOS(pm.ShellLabel, pm.Elevated, d.goos)
+		}
+		changed = d.customTitle || d.title != restored
+		d.customTitle = false
+		d.title = restored
+		nextTitle = restored
+	} else {
+		changed = !d.customTitle || d.title != clean
+		d.title = clean
+		d.customTitle = true
+		nextTitle = clean
+	}
+	d.lastActiveMs = time.Now().UnixMilli()
+	meta := d.metaLocked()
+	var subs []*daemonSub
+	if changed {
+		subs = make([]*daemonSub, 0, len(d.subs))
+		for _, sub := range d.subs {
+			subs = append(subs, sub)
+		}
+	}
+	d.mu.Unlock()
+
+	for _, sub := range subs {
+		sub.trySend(daemonOutMsg{msgType: termhostproto.MsgTitle, title: nextTitle})
+	}
+	return meta
+}
+
+func (d *sessionDaemon) enqueueBytesLocked(sub *daemonSub, data []byte, baseSeq uint64) bool {
+	if len(data) == 0 {
+		return true
+	}
+	for off := 0; off < len(data); off += vtSnapshotChunkBytes {
+		end := off + vtSnapshotChunkBytes
+		if end > len(data) {
+			end = len(data)
+		}
+		chunk := make([]byte, end-off)
+		copy(chunk, data[off:end])
+		if !sub.trySend(daemonOutMsg{msgType: termhostproto.MsgData, seqEnd: baseSeq, data: chunk}) {
+			return false
+		}
+	}
+	return true
+}
+
+func (d *sessionDaemon) notifyDirty() {
+	select {
+	case d.dirtyCh <- struct{}{}:
+	default:
+	}
+}
+
+// activateSubLocked switches active PTY ownership to sub, resizes d.emu when dimensions
+// differ, and queues clean matched snapshots or framed renders for vtMode subs.
+// When preserveSelfIfMatched is true and sub was already the active matched client,
+// sub is NOT overwritten with a synthetic snapshot so its local terminal resizes natively.
+// Caller must hold d.mu and must call d.proc.Resize(resizeW, resizeH) after unlocking if needResize.
+func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserveSelfIfMatched bool) (needResize bool, resizeW, resizeH uint16, dropped []*daemonSub) {
+	if sub == nil || !sub.vtMode || sub.viewCols == 0 || sub.viewRows == 0 {
+		return false, 0, 0, nil
+	}
+	wasAlreadyMatchedActive := d.activeSubID == sub.id && !sub.isFramed
+	c, r := termhostproto.ClampSize(sub.viewCols, sub.viewRows)
+	sub.viewCols = c
+	sub.viewRows = r
+	d.activeSubID = sub.id
+	d.lastActiveMs = time.Now().UnixMilli()
+
+	prevW, prevH := d.emu.Width(), d.emu.Height()
+	dimChanged := prevW != int(c) || prevH != int(r)
+	if dimChanged {
+		d.cols = c
+		d.rows = r
+		d.emu.Resize(int(c), int(r))
+		needResize = true
+		resizeW = c
+		resizeH = r
+	}
+
+	seqNow := d.ring.EndSeq()
+	var matchedSnap []byte
+	for _, other := range d.subs {
+		if !other.vtMode {
+			continue
+		}
+		wantFramed := int(other.viewCols) != int(c) || int(other.viewRows) != int(r)
+		if preserveSelfIfMatched && wasAlreadyMatchedActive && other.id == sub.id && !wantFramed {
+			continue
+		}
+		shouldRefresh := dimChanged || (other.id == sub.id && other.isFramed) || other.isFramed != wantFramed
+		if !shouldRefresh {
+			continue
+		}
+		other.isFramed = wantFramed
+		other.framedDirty = false
+		if skipSelfSend && other.id == sub.id {
+			other.framedPrev = nil
+			continue
+		}
+		if !wantFramed {
+			other.framedPrev = nil
+			if matchedSnap == nil {
+				matchedSnap = renderMatchedSnapshot(d.emu, d.modes)
+			}
+			if !d.enqueueBytesLocked(other, matchedSnap, seqNow) {
+				dropped = append(dropped, other)
+			}
+		} else {
+			other.framedPrev = nil
+			frame, next := renderFramedFrame(d.emu, int(other.viewCols), int(other.viewRows), nil)
+			other.framedPrev = next
+			if len(frame) > 0 && !d.enqueueBytesLocked(other, frame, seqNow) {
+				dropped = append(dropped, other)
+			}
+		}
+	}
+	return needResize, resizeW, resizeH, dropped
+}
+
+func (d *sessionDaemon) detachSub(sub *daemonSub) {
+	if sub == nil {
+		return
+	}
+	d.mu.Lock()
+	delete(d.subs, sub.id)
+	exited := d.state != "running"
+	remaining := len(d.subs)
+	wasActive := d.activeSubID == sub.id
+	var nextActive *daemonSub
+	if wasActive && !exited {
+		for _, cand := range d.subs {
+			if cand.vtMode && cand.viewCols > 0 && cand.viewRows > 0 {
+				if nextActive == nil || cand.id > nextActive.id {
+					nextActive = cand
+				}
+			}
+		}
+	}
+	var (
+		needResize bool
+		rw, rh     uint16
+		dropped    []*daemonSub
+	)
+	if nextActive != nil {
+		needResize, rw, rh, dropped = d.activateSubLocked(nextActive, false, false)
+	} else if wasActive {
+		d.activeSubID = 0
+	}
+	d.mu.Unlock()
+
+	if sub.closed.CompareAndSwap(false, true) {
+		close(sub.ch)
+	}
+	for _, ds := range dropped {
+		d.detachSub(ds)
+	}
+	if needResize {
+		_ = d.proc.Resize(rw, rh)
+	}
+	if exited && remaining == 0 {
+		d.requestStop()
+	}
+}
+
+func (d *sessionDaemon) requestStop() {
+	d.stopOnce.Do(func() {
+		close(d.stopCh)
+	})
+}
+
+func (d *sessionDaemon) framedFlushLoop() {
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-d.stopCh:
+			return
+		case <-d.dirtyCh:
+			if timer == nil {
+				timer = time.NewTimer(16 * time.Millisecond)
+				timerC = timer.C
+			}
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			d.flushFramedSubs()
+		}
+	}
+}
+
+func (d *sessionDaemon) flushFramedSubs() {
+	d.mu.Lock()
+	if d.state != "running" {
+		d.mu.Unlock()
+		return
+	}
+	seqNow := d.ring.EndSeq()
+	var dropped []*daemonSub
+	for _, sub := range d.subs {
+		if !sub.vtMode || !sub.isFramed || !sub.framedDirty {
+			continue
+		}
+		sub.framedDirty = false
+		frame, next := renderFramedFrame(d.emu, int(sub.viewCols), int(sub.viewRows), sub.framedPrev)
+		sub.framedPrev = next
+		if len(frame) > 0 && !d.enqueueBytesLocked(sub, frame, seqNow) {
+			dropped = append(dropped, sub)
+		}
+	}
+	d.mu.Unlock()
+	for _, ds := range dropped {
+		d.detachSub(ds)
+	}
+}
+
+func (d *sessionDaemon) drainEmuResponses() {
+	buf := make([]byte, 1024)
+	for {
+		n, err := d.emu.Read(buf)
+		if n > 0 {
+			d.mu.Lock()
+			running := d.state == "running"
+			d.mu.Unlock()
+			if running {
+				_, _ = d.proc.Write(buf[:n])
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (d *sessionDaemon) readLoop() {
+	go d.drainEmuResponses()
+	go d.framedFlushLoop()
+
+	buf := make([]byte, 16*1024)
+	for {
+		n, err := d.proc.Read(buf)
+		if n > 0 {
+			chunk := make([]byte, n)
+			copy(chunk, buf[:n])
+			nowMs := time.Now().UnixMilli()
+
+			d.mu.Lock()
+			seqEnd := d.ring.Write(chunk)
+			d.lastActiveMs = nowMs
+			d.pendingTitle = ""
+			_, _ = d.emu.Write(chunk)
+			newTitle := d.pendingTitle
+			d.pendingTitle = ""
+
+			needFramedFlush := false
+			var dropped []*daemonSub
+			var titleSubs []*daemonSub
+			for _, sub := range d.subs {
+				if sub.vtMode && sub.isFramed {
+					sub.framedDirty = true
+					needFramedFlush = true
+				} else {
+					if !sub.trySend(daemonOutMsg{msgType: termhostproto.MsgData, seqEnd: seqEnd, data: chunk}) {
+						dropped = append(dropped, sub)
+						continue
+					}
+				}
+				if newTitle != "" {
+					titleSubs = append(titleSubs, sub)
+				}
+			}
+			d.mu.Unlock()
+
+			for _, ds := range dropped {
+				d.detachSub(ds)
+			}
+			for _, sub := range titleSubs {
+				sub.trySend(daemonOutMsg{msgType: termhostproto.MsgTitle, title: newTitle})
+			}
+			if needFramedFlush {
+				d.notifyDirty()
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+
+	_ = d.emu.Close()
+	code := d.proc.Wait()
+	d.proc.Close()
+
+	d.mu.Lock()
+	d.state = "exited"
+	d.exitCode = code
+	d.lastActiveMs = time.Now().UnixMilli()
+	subs := make([]*daemonSub, 0, len(d.subs))
+	for _, sub := range d.subs {
+		subs = append(subs, sub)
+	}
+	d.mu.Unlock()
+
+	for _, sub := range subs {
+		sub.trySend(daemonOutMsg{msgType: termhostproto.MsgExit, exitCode: code})
+	}
+	if len(subs) == 0 {
+		d.requestStop()
+		return
+	}
+	// Grace window so connected clients receive the exit code before shutting down.
+	delay := 15 * time.Second
+	if code != 0 {
+		delay = 90 * time.Second
+	}
+	time.AfterFunc(delay, func() {
+		d.requestStop()
+	})
+}
+
+func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
+	defer pipe.Close()
+
+	var req termhostproto.HelloRequest
+	if err := termhostproto.ReadJSONFrame(pipe, termhostproto.MsgHello, &req); err != nil {
+		return
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = "info"
+	}
+
+	switch action {
+	case "info":
+		meta := d.info()
+		_ = termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+			OK:            true,
+			ProtoVersion:  termhostproto.ProtoVersion,
+			DaemonVersion: daemonVersion,
+			Info:          &meta,
+			CurrentSeq:    meta.Seq,
+		})
+		return
+
+	case "rename":
+		meta := d.setCustomTitle(req.Title)
+		_ = termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+			OK:            true,
+			ProtoVersion:  termhostproto.ProtoVersion,
+			DaemonVersion: daemonVersion,
+			Info:          &meta,
+			CurrentSeq:    meta.Seq,
+		})
+		return
+
+	case "set_order":
+		d.mu.Lock()
+		if req.SortOrder >= 0 {
+			d.sortOrder = req.SortOrder
+		}
+		meta := d.metaLocked()
+		d.mu.Unlock()
+		_ = termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+			OK:            true,
+			ProtoVersion:  termhostproto.ProtoVersion,
+			DaemonVersion: daemonVersion,
+			Info:          &meta,
+			CurrentSeq:    meta.Seq,
+		})
+		return
+
+	case "kill":
+		d.proc.Kill()
+		meta := d.info()
+		_ = termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+			OK:            true,
+			ProtoVersion:  termhostproto.ProtoVersion,
+			DaemonVersion: daemonVersion,
+			Info:          &meta,
+		})
+		return
+
+	case "attach":
+		vtMode := strings.EqualFold(strings.TrimSpace(req.RenderMode), "vt")
+		chCap := 256
+		if vtMode {
+			chCap = 512
+		}
+
+		d.mu.Lock()
+		exited := d.state != "running"
+		exitCode := d.exitCode
+		var (
+			sub        *daemonSub
+			replay     []byte
+			replayBase uint64
+			endSeq     uint64
+			needResize bool
+			rw, rh     uint16
+			dropped    []*daemonSub
+		)
+		if vtMode {
+			endSeq = d.ring.EndSeq()
+			replayBase = endSeq
+			if !exited {
+				d.subSeq++
+				sub = &daemonSub{
+					id:     d.subSeq,
+					ch:     make(chan daemonOutMsg, chCap),
+					vtMode: true,
+				}
+				d.subs[sub.id] = sub
+				if req.Cols > 0 && req.Rows > 0 {
+					sub.viewCols, sub.viewRows = termhostproto.ClampSize(req.Cols, req.Rows)
+					needResize, rw, rh, dropped = d.activateSubLocked(sub, true, false)
+				} else {
+					sub.viewCols = uint16(d.emu.Width())
+					sub.viewRows = uint16(d.emu.Height())
+					if d.activeSubID == 0 {
+						d.activeSubID = sub.id
+					}
+				}
+			}
+			replay = renderMatchedSnapshot(d.emu, d.modes)
+		} else {
+			replay, replayBase, endSeq = d.ring.SnapshotFrom(req.LastSeq)
+			if !exited {
+				d.subSeq++
+				sub = &daemonSub{id: d.subSeq, ch: make(chan daemonOutMsg, chCap)}
+				d.subs[sub.id] = sub
+			}
+		}
+		meta := d.metaLocked()
+		d.mu.Unlock()
+
+		for _, ds := range dropped {
+			d.detachSub(ds)
+		}
+
+		respMode := ""
+		if vtMode {
+			respMode = "vt"
+		}
+		if err := termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+			OK:            true,
+			ProtoVersion:  termhostproto.ProtoVersion,
+			RenderMode:    respMode,
+			DaemonVersion: daemonVersion,
+			Info:          &meta,
+			ReplayBaseSeq: replayBase,
+			CurrentSeq:    endSeq,
+		}); err != nil {
+			d.detachSub(sub)
+			return
+		}
+
+		var wMu sync.Mutex
+		writeOut := func(msgType byte, payload []byte) error {
+			wMu.Lock()
+			defer wMu.Unlock()
+			return termhostproto.WriteFrame(pipe, msgType, payload)
+		}
+
+		const replayChunk = 32 * 1024
+		seqCursor := replayBase
+		for off := 0; off < len(replay); off += replayChunk {
+			end := off + replayChunk
+			if end > len(replay) {
+				end = len(replay)
+			}
+			chunk := replay[off:end]
+			if !vtMode {
+				seqCursor += uint64(len(chunk))
+			}
+			frame := make([]byte, 8+len(chunk))
+			binary.BigEndian.PutUint64(frame[:8], seqCursor)
+			copy(frame[8:], chunk)
+			if err := writeOut(termhostproto.MsgData, frame); err != nil {
+				d.detachSub(sub)
+				return
+			}
+		}
+
+		if exited {
+			var codeBuf [4]byte
+			binary.BigEndian.PutUint32(codeBuf[:], uint32(int32(exitCode)))
+			_ = writeOut(termhostproto.MsgExit, codeBuf[:])
+			return
+		}
+
+		if vtMode {
+			if needResize {
+				_ = d.proc.Resize(rw, rh)
+			}
+		} else if req.Cols > 0 && req.Rows > 0 {
+			// Legacy raw attach: apply requested size only after the snapshot replay has been flushed.
+			c, r := termhostproto.ClampSize(req.Cols, req.Rows)
+			d.mu.Lock()
+			if d.state == "running" && (d.cols != c || d.rows != r) {
+				d.cols = c
+				d.rows = r
+				d.emu.Resize(int(c), int(r))
+				d.lastActiveMs = time.Now().UnixMilli()
+				d.mu.Unlock()
+				_ = d.proc.Resize(c, r)
+			} else {
+				d.mu.Unlock()
+			}
+		}
+
+		defer d.detachSub(sub)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for msg := range sub.ch {
+				switch msg.msgType {
+				case termhostproto.MsgData:
+					frame := make([]byte, 8+len(msg.data))
+					binary.BigEndian.PutUint64(frame[:8], msg.seqEnd)
+					copy(frame[8:], msg.data)
+					if err := writeOut(termhostproto.MsgData, frame); err != nil {
+						_ = pipe.Close()
+						return
+					}
+				case termhostproto.MsgTitle:
+					if err := writeOut(termhostproto.MsgTitle, []byte(msg.title)); err != nil {
+						_ = pipe.Close()
+						return
+					}
+				case termhostproto.MsgExit:
+					var codeBuf [4]byte
+					binary.BigEndian.PutUint32(codeBuf[:], uint32(int32(msg.exitCode)))
+					_ = writeOut(termhostproto.MsgExit, codeBuf[:])
+					_ = pipe.Close()
+					return
+				}
+			}
+		}()
+
+		for {
+			mt, payload, err := termhostproto.ReadFrame(pipe)
+			if err != nil {
+				break
+			}
+			switch mt {
+			case termhostproto.MsgData:
+				if len(payload) > 0 {
+					var (
+						claimResize bool
+						crw, crh    uint16
+						claimDrop   []*daemonSub
+					)
+					d.mu.Lock()
+					d.lastActiveMs = time.Now().UnixMilli()
+					if sub.vtMode && sub.viewCols > 0 && sub.viewRows > 0 && !isFocusReportOnly(payload) {
+						if d.activeSubID != sub.id || sub.isFramed || int(sub.viewCols) != d.emu.Width() || int(sub.viewRows) != d.emu.Height() {
+							claimResize, crw, crh, claimDrop = d.activateSubLocked(sub, false, false)
+						}
+					}
+					d.mu.Unlock()
+					for _, ds := range claimDrop {
+						d.detachSub(ds)
+					}
+					if claimResize {
+						_ = d.proc.Resize(crw, crh)
+					}
+					_, _ = d.proc.Write(payload)
+				}
+			case termhostproto.MsgResize:
+				if len(payload) >= 4 {
+					c := binary.BigEndian.Uint16(payload[0:2])
+					r := binary.BigEndian.Uint16(payload[2:4])
+					c, r = termhostproto.ClampSize(c, r)
+					if sub.vtMode {
+						d.mu.Lock()
+						sub.viewCols = c
+						sub.viewRows = r
+						var (
+							doResize bool
+							rw2, rh2 uint16
+							drop2    []*daemonSub
+						)
+						if d.state == "running" {
+							doResize, rw2, rh2, drop2 = d.activateSubLocked(sub, false, true)
+						}
+						d.mu.Unlock()
+						for _, ds := range drop2 {
+							d.detachSub(ds)
+						}
+						if doResize {
+							_ = d.proc.Resize(rw2, rh2)
+						}
+					} else {
+						d.mu.Lock()
+						changed := d.state == "running" && (d.cols != c || d.rows != r)
+						if changed {
+							d.cols = c
+							d.rows = r
+							d.emu.Resize(int(c), int(r))
+							d.lastActiveMs = time.Now().UnixMilli()
+						}
+						d.mu.Unlock()
+						if changed {
+							_ = d.proc.Resize(c, r)
+						}
+					}
+				}
+			case termhostproto.MsgKill:
+				d.proc.Kill()
+				return
+			}
+		}
+		d.detachSub(sub)
+		<-done
+	}
+}

@@ -1,0 +1,41 @@
+#include <windows.h>
+
+#ifndef LDQ_VER_MAJOR
+#define LDQ_VER_MAJOR 0
+#define LDQ_VER_MINOR 3
+#define LDQ_VER_PATCH 8
+#define LDQ_VER_BUILD 0
+#endif
+
+#define LDQ_STR2(x) #x
+#define LDQ_STR(x) LDQ_STR2(x)
+
+1 ICON "ldq-term-viewer.ico"
+
+1 VERSIONINFO
+FILEVERSION LDQ_VER_MAJOR,LDQ_VER_MINOR,LDQ_VER_PATCH,LDQ_VER_BUILD
+PRODUCTVERSION LDQ_VER_MAJOR,LDQ_VER_MINOR,LDQ_VER_PATCH,LDQ_VER_BUILD
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "080404b0"
+    BEGIN
+      VALUE "CompanyName", "LDQ"
+      VALUE "FileDescription", "LDQ 远程原生终端"
+      VALUE "FileVersion", LDQ_STR(LDQ_VER_MAJOR) "." LDQ_STR(LDQ_VER_MINOR) "." LDQ_STR(LDQ_VER_PATCH) "." LDQ_STR(LDQ_VER_BUILD)
+      VALUE "InternalName", "ldq-term-viewer"
+      VALUE "OriginalFilename", "ldq-term-viewer.exe"
+      VALUE "ProductName", "LDQ 远程"
+      VALUE "ProductVersion", LDQ_STR(LDQ_VER_MAJOR) "." LDQ_STR(LDQ_VER_MINOR) "." LDQ_STR(LDQ_VER_PATCH)
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0804, 1200
+  END
+END

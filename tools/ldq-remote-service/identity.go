@@ -387,6 +387,7 @@ type AuthorizedClientRecord struct {
 	LastSeenMs          int64  `json:"lastSeenMs,omitempty"`
 	ControlDenied       bool   `json:"controlDenied,omitempty"`
 	IdleAccessDenied    bool   `json:"idleAccessDenied,omitempty"`
+	IdleTerminalAllowed bool   `json:"idleTerminalAllowed,omitempty"`
 	PeerHostFingerprint string `json:"peerHostFingerprint,omitempty"`
 }
 
@@ -711,14 +712,17 @@ func (s *TrustedClientStore) SetControlAllowed(fp string, allowed bool) bool {
 	if rec, ok := s.dynamic[norm]; ok {
 		nextDenied := !allowed
 		nextIdleDenied := rec.IdleAccessDenied
+		nextIdleTermAllowed := rec.IdleTerminalAllowed
 		if nextDenied {
 			nextIdleDenied = true
+			nextIdleTermAllowed = false
 		}
-		if rec.ControlDenied == nextDenied && rec.IdleAccessDenied == nextIdleDenied {
+		if rec.ControlDenied == nextDenied && rec.IdleAccessDenied == nextIdleDenied && rec.IdleTerminalAllowed == nextIdleTermAllowed {
 			return true
 		}
 		rec.ControlDenied = nextDenied
 		rec.IdleAccessDenied = nextIdleDenied
+		rec.IdleTerminalAllowed = nextIdleTermAllowed
 		s.dynamic[norm] = rec
 		s.persistDynamicLocked()
 		return true
@@ -777,6 +781,95 @@ func (s *TrustedClientStore) SetIdleAccessAllowed(fp string, allowed bool) bool 
 		return true
 	}
 	return false
+}
+
+// IsIdleTerminalAllowed reports whether a trusted peer is permitted to open remote terminals
+// even when not actively remote-controlling this host (defaults to false for safety).
+func (s *TrustedClientStore) IsIdleTerminalAllowed(fp string) bool {
+	if s == nil {
+		return false
+	}
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if rec, ok := s.dynamic[norm]; ok {
+		return !rec.ControlDenied && rec.IdleTerminalAllowed
+	}
+	return false
+}
+
+// SetIdleTerminalAllowed updates whether a peer with control allowed may open remote terminals
+// when not actively remote-controlling this host.
+func (s *TrustedClientStore) SetIdleTerminalAllowed(fp string, allowed bool) bool {
+	norm := NormalizeFingerprint(fp)
+	if len(norm) != 64 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, ok := s.dynamic[norm]; ok {
+		if rec.ControlDenied {
+			if allowed {
+				return false
+			}
+			if !rec.IdleTerminalAllowed {
+				return true
+			}
+			rec.IdleTerminalAllowed = false
+			s.dynamic[norm] = rec
+			s.persistDynamicLocked()
+			return true
+		}
+		if rec.IdleTerminalAllowed == allowed {
+			return true
+		}
+		rec.IdleTerminalAllowed = allowed
+		s.dynamic[norm] = rec
+		s.persistDynamicLocked()
+		return true
+	}
+	if s.static[norm] {
+		s.dynamic[norm] = AuthorizedClientRecord{
+			Fingerprint:         norm,
+			PairedAtMs:          time.Now().UnixMilli(),
+			ControlDenied:       false,
+			IdleTerminalAllowed: allowed,
+		}
+		s.persistDynamicLocked()
+		return true
+	}
+	return false
+}
+
+// IdleTerminalAllowedClientShortFPs returns sorted unique short fingerprints of peers with control
+// allowed that are explicitly permitted to use remote terminal when not actively remote-controlling.
+func (s *TrustedClientStore) IdleTerminalAllowedClientShortFPs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.dynamic) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(s.dynamic))
+	var out []string
+	for norm, rec := range s.dynamic {
+		if rec.ControlDenied || !rec.IdleTerminalAllowed {
+			continue
+		}
+		shortFP := normalizeShortStatusFP(norm)
+		if shortFP == "" {
+			continue
+		}
+		if _, dup := seen[shortFP]; dup {
+			continue
+		}
+		seen[shortFP] = struct{}{}
+		out = append(out, shortFP)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // IdleDeniedClientShortFPs returns sorted unique short fingerprints of peers with control allowed
@@ -867,6 +960,7 @@ func (s *TrustedClientStore) PinOrUpdatePeer(fp, deviceName, deviceType, peerHos
 		if !allowControl {
 			existing.ControlDenied = true
 			existing.IdleAccessDenied = true
+			existing.IdleTerminalAllowed = false
 		} else if existing.ControlDenied {
 			existing.ControlDenied = false
 			existing.IdleAccessDenied = false

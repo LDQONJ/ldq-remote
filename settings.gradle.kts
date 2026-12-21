@@ -32,4 +32,4 @@ plugins {
 
 rootProject.name = "ldq-remote"
 
-include(":app")
+include(":app", ":terminal-emulator", ":terminal-view")

@@ -540,6 +540,23 @@ func TestEvaluateDarwinStartupServiceSync(t *testing.T) {
 		t.Fatalf("expected streamer_binary_newer sync, got sync=%v reason=%q", sync, reason)
 	}
 
+	// Same semver + missing or newer ldq-term-host must sync.
+	termHostMissing := hotpatched
+	termHostMissing.BundleSvcSHA256 = hotpatched.InstSvcSHA256
+	termHostMissing.BundleStrSHA256 = hotpatched.InstStrSHA256
+	termHostMissing.BundleTermHostSHA256 = "eee"
+	termHostMissing.InstTermHostSHA256 = ""
+	if sync, _, reason := evaluateDarwinStartupServiceSync(termHostMissing); !sync || reason != "termhost_binary_missing" {
+		t.Fatalf("expected termhost_binary_missing sync, got sync=%v reason=%q", sync, reason)
+	}
+	termHostNewer := termHostMissing
+	termHostNewer.InstTermHostSHA256 = "fff"
+	termHostNewer.BundleTermHostModTimeUnix = 3000
+	termHostNewer.InstTermHostModTimeUnix = 2000
+	if sync, _, reason := evaluateDarwinStartupServiceSync(termHostNewer); !sync || reason != "termhost_binary_newer" {
+		t.Fatalf("expected termhost_binary_newer sync, got sync=%v reason=%q", sync, reason)
+	}
+
 	// Same binaries, user relocated .app from Downloads -> Applications and removed old Downloads copy.
 	relocated := base
 	relocated.BundleVersion = "v0.1.9"

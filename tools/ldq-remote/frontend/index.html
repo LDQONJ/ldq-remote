@@ -82,6 +82,24 @@
             <div id="localControlledList" class="controlled-list local-controlled-list"></div>
           </div>
 
+          <div id="localTerminalsCard" class="card active-pf-card local-terminals-card hidden">
+            <div id="localTerminalsCardHead" class="active-pf-card-head local-terminals-head" title="点击收起终端列表">
+              <div class="utility-title-row">
+                <span id="localTerminalsIcon" class="active-pf-icon" aria-hidden="true"></span>
+                <span class="card-title active-pf-title">正在运行的终端</span>
+                <span id="localTerminalsCountTag" class="tag tag-info hidden">1 个</span>
+              </div>
+              <div class="btn-row">
+                <button id="installWtProfileBtn" type="button" class="btn btn-xs btn-outline" title="向 Windows Terminal 添加「LDQ 远程托管终端」配置，从本机启动的终端也可随时被 LDQ 远程接管">添加到 WT</button>
+                <button id="killAllLocalTerminalsBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部结束</button>
+                <button id="toggleLocalTerminalsBtn" type="button" class="local-terms-toggle-btn" aria-expanded="true" aria-controls="localTerminalsList" aria-label="收起终端列表" title="收起列表">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                </button>
+              </div>
+            </div>
+            <div id="localTerminalsList" class="active-pf-list"></div>
+          </div>
+
           <div id="activeRemoteCard" class="card active-remote-card hidden">
             <div class="active-remote-card-head">
               <div class="utility-title-row">
@@ -778,6 +796,15 @@
               <input id="ddAllowIdleAccessToggle" type="checkbox" />
               <span class="slider-pill"></span>
             </label>
+            <div class="dd-perm-divider"></div>
+            <label id="ddAllowIdleTerminalRow" class="switch-row">
+              <div>
+                <div class="switch-title">允许未远控本机时使用终端</div>
+                <div id="ddAllowIdleTerminalDesc" class="switch-sub">关闭后仅在对方正在远控本机时可使用终端</div>
+              </div>
+              <input id="ddAllowIdleTerminalToggle" type="checkbox" />
+              <span class="slider-pill"></span>
+            </label>
           </div>
         </div>
 
@@ -824,6 +851,19 @@
               </svg>
             </span>
             <span class="dd-tile-label">网络线路</span>
+          </button>
+
+          <button type="button" class="dd-tile" data-tile="TERMINAL">
+            <span id="ddTerminalDot" class="dd-tile-dot hidden" aria-hidden="true"></span>
+            <span class="dd-tile-icon" aria-hidden="true">
+              <svg viewBox="0 0 1024 1024" width="22" height="22" fill="currentColor">
+                <g transform="translate(512 512) scale(0.96) translate(-512 -512)">
+                  <path d="M800 128h-576A160 160 0 0 0 64 288v448A160 160 0 0 0 224 896h576a160 160 0 0 0 160-160v-448A160 160 0 0 0 800 128z m-576 64h576A96 96 0 0 1 896 288v448a96 96 0 0 1-96 96h-576A96 96 0 0 1 128 736v-448A96 96 0 0 1 224 192z"/>
+                  <path d="M284.8 335.488a32 32 0 0 0-3.648 40.832l3.712 4.48L416 512l-131.2 131.2a32 32 0 0 0-3.712 40.832l3.712 4.48a32 32 0 0 0 40.768 3.712l4.48-3.712L474.88 543.68a44.8 44.8 0 0 0 4.032-58.752l-4.032-4.608-144.768-144.832a32 32 0 0 0-45.248 0zM736 640a32 32 0 0 1 5.76 63.488L736 704h-192a32 32 0 0 1-5.76-63.488L544 640h192z"/>
+                </g>
+              </svg>
+            </span>
+            <span class="dd-tile-label">终端</span>
           </button>
 
           <button type="button" class="dd-tile" data-tile="FILE_TRANSFER">

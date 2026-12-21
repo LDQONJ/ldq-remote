@@ -21,7 +21,13 @@
 | **quic-go** (`github.com/quic-go/quic-go`) | `v0.65.0` | MIT | P2P / 中继 QUIC 传输与加密隧道底层 |
 | **go-qrcode** (`github.com/skip2/go-qrcode`) | — | MIT | 桌面端配对二维码生成 |
 | **golang.org/x/{crypto,sys,net,text}** | — | BSD-3-Clause | Go 标准扩展密码学与系统调用库 |
+| **charm.land/cvt** (`ultraviolet`, `x/ansi`, `colorprofile`, `go-runewidth`, `uniseg`) | `v1.0.1` | Apache-2.0 / MIT | Windows 常驻终端守护进程 (`ldq-term-host.exe`) 虚拟终端屏幕缓冲与多端适配渲染内核 |
+| **libvterm** (`tools/ldq-term-viewer/third_party/libvterm`, `tools/ldq-remote-streamer-macos/Sources/CLdqTermCore/vterm`) | `0.3.3` | MIT | Windows / macOS 原生终端窗口 (`ldq-term-viewer`) VT 解析与终端状态机（Copyright © 2008 Paul Evans） |
 | **AndroidX / Jetpack Compose / Kotlin / ZXing** (`com.google.zxing:core`) | `3.5.3` | Apache-2.0 | Android 界面框架与二维码解析 |
+| **Termux Terminal Libraries** (`terminal-emulator`, `terminal-view`) | `0.118.0` (裁剪/定制版) | Apache-2.0 | Android 端原生 Canvas 终端仿真引擎与渲染视图 |
+| **librime** (`librime_jni.so`) | `1.18.0` | BSD-3-Clause | Android 端内置 Rime 拼音输入引擎（无 Lua 插件） |
+| **yaml-cpp / leveldb / marisa-trie / OpenCC / Boost** | — | MIT / BSD / Apache-2.0 / BSL-1.0 | `librime` 静态依赖库（未分发 OpenCC 繁简词典数据） |
+| **雾凇拼音（rime-ice）** (`assets/rime/rime_data.zip`) | — | GPL-3.0 | Android 端简体拼音词库与无 Lua 输入方案（`8105`/`base`/`ext`/`tencent`/`others` + `melt_eng`，已移除 Lua/OpenCC/Emoji/拆字反查及大字表 `41448`） |
 
 ---
 

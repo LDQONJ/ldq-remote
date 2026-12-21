@@ -352,6 +352,15 @@ internal object AndroidHostTunnelController {
     )
   }
 
+  fun setClientIdleTerminalAllowedNow(context: Context?, fp: String, allowed: Boolean) {
+    executeTrustedClientMutation(
+      context = context,
+      errFallback = "设置远程终端权限失败",
+      onlineCall = { h -> tunnelManager.hostSetClientIdleTerminal(h, fp, allowed) },
+      offlineCall = { dir -> tunnelManager.hostSetClientIdleTerminalOffline(dir, fp, allowed) },
+    )
+  }
+
   fun refreshTrustedClientsNow(context: Context) {
     val h = currentHandle()
     if (h > 0L) return

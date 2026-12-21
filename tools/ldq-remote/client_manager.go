@@ -106,6 +106,9 @@ type RemoteHostProfile struct {
 	Password            string `json:"password"`
 	UnlockPassword      string `json:"unlockPassword"`
 	Domain              string `json:"domain"`
+	TerminalUsername    string `json:"terminalUsername,omitempty"`
+	TerminalPassword    string `json:"terminalPassword,omitempty"`
+	TerminalDomain      string `json:"terminalDomain,omitempty"`
 	SessionProtocol     string `json:"sessionProtocol"` // RDP | DIRECT_STREAM
 	HostOS              string `json:"hostOs,omitempty"`
 	TransportMode       string `json:"transportMode"`   // P2P_FIRST | RELAY_ONLY | DIRECT_TCP
@@ -291,6 +294,7 @@ type RemoteClientSnapshot struct {
 	Sessions               []RemoteClientSessionView       `json:"sessions"`
 	StandaloneFilePeer     *tunnel.FilePeerSummary         `json:"standaloneFilePeer,omitempty"`
 	StandalonePortForwards []StandalonePortForwardView     `json:"standalonePortForwards,omitempty"`
+	OpenTerminalProfileIDs []string                        `json:"openTerminalProfileIds,omitempty"`
 	HostStatuses           map[string]RemoteHostLiveStatus `json:"hostStatuses"`
 	Wallpapers          map[string]string               `json:"wallpapers"`
 	PeerUnpairedNames   []string                        `json:"peerUnpairedNames,omitempty"`
@@ -908,6 +912,9 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			PrivacyScreen:       prev.PrivacyScreen,
 			AutoUnlockWindows:   prev.AutoUnlockWindows,
 			UnlockPassword:      prev.UnlockPassword,
+			TerminalUsername:    prev.TerminalUsername,
+			TerminalPassword:    prev.TerminalPassword,
+			TerminalDomain:      prev.TerminalDomain,
 			LockOnDisconnect:    prev.LockOnDisconnect,
 			BlockHostInput:      prev.BlockHostInput,
 			AndroidKeepUnlocked: effOS == "android" && prev.AndroidKeepUnlocked,
@@ -1082,6 +1089,7 @@ func loadRemoteProfilesFromPath(path string) ([]RemoteHostProfile, error) {
 		secretFields := []*string{
 			&norm.Password,
 			&norm.UnlockPassword,
+			&norm.TerminalPassword,
 			&norm.TunnelToken,
 			&norm.TunnelServerToken,
 		}
@@ -1116,6 +1124,7 @@ func saveRemoteProfilesAtomic(path string, profiles []RemoteHostProfile) error {
 		secretFields := []*string{
 			&norm.Password,
 			&norm.UnlockPassword,
+			&norm.TerminalPassword,
 			&norm.TunnelToken,
 			&norm.TunnelServerToken,
 		}
@@ -1190,6 +1199,7 @@ func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
 		Sessions:               sessionViews,
 		StandaloneFilePeer:     standalonePeer,
 		StandalonePortForwards: standalonePortForwards,
+		OpenTerminalProfileIDs: a.listOpenTerminalProfileIDs(),
 		HostStatuses:           statuses,
 		Wallpapers:             wallpapers,
 	}, nil
@@ -1251,6 +1261,16 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 			// Preserve existing port forwarding rules when callers (e.g. legacy profile form) omit the field.
 			if raw.PortForwards == nil && len(p.PortForwards) > 0 {
 				norm.PortForwards = append([]tunnel.PortForwardRule(nil), p.PortForwards...)
+			}
+			// Preserve saved terminal credentials when edited from the general profile modal.
+			if strings.TrimSpace(raw.TerminalUsername) == "" && strings.TrimSpace(p.TerminalUsername) != "" {
+				norm.TerminalUsername = p.TerminalUsername
+			}
+			if raw.TerminalPassword == "" && p.TerminalPassword != "" {
+				norm.TerminalPassword = p.TerminalPassword
+			}
+			if strings.TrimSpace(raw.TerminalDomain) == "" && strings.TrimSpace(p.TerminalDomain) != "" {
+				norm.TerminalDomain = p.TerminalDomain
 			}
 			// Preserve per-display selection and overrides when the profile editor omits them.
 			if raw.DisplayOverrides == nil && len(p.DisplayOverrides) > 0 {
@@ -1980,6 +2000,17 @@ func (a *App) isProfileIdleAccessDenied(profileID string) bool {
 	defer a.hostStateMu.Unlock()
 	st, ok := a.hostStatuses[id]
 	return ok && st.Online && (st.ControlDenied || st.IdleAccessDenied)
+}
+
+func (a *App) isProfileIdleTerminalAllowed(profileID string) bool {
+	id := strings.TrimSpace(profileID)
+	if id == "" {
+		return false
+	}
+	a.hostStateMu.Lock()
+	defer a.hostStateMu.Unlock()
+	st, ok := a.hostStatuses[id]
+	return ok && st.Online && !st.ControlDenied && st.IdleTerminalAllowed
 }
 
 func (a *App) localHostFingerprintBestEffort(stateDir string) string {
@@ -3376,6 +3407,8 @@ func formatDesktopSessionEndedNotice(reason, by string) string {
 		return "对方未允许你控制此设备"
 	case tunnel.SessionEndedReasonIdleAccessDenied:
 		return "对方未开启“允许未远控本机时查看文件或转发端口”"
+	case tunnel.SessionEndedReasonTerminalDenied:
+		return "对方未开启“允许未远控本机时使用终端”"
 	case tunnel.SessionEndedReasonPeerUnpaired:
 		if cleanBy != "" {
 			return fmt.Sprintf("%s 已解除与本机的配对，连接已断开", cleanBy)

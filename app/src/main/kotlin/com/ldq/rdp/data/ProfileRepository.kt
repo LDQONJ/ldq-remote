@@ -316,6 +316,11 @@ class ProfileRepository(
             rawPassword = rawPassword,
             sessionProtocol = sessionProtocol,
           )
+          val terminalPassword = if (obj.has("terminalPassword")) {
+            decodeStoredSecret(obj.optString("terminalPassword", "")) { needsSave = true }
+          } else {
+            ""
+          }
           val tunnelToken = decodeStoredSecret(obj.optString("tunnelToken", "")) { needsSave = true }
           val tunnelServerToken = decodeStoredSecret(obj.optString("tunnelServerToken", "")) { needsSave = true }
           val relayServers = decodeRelayServers(obj.optJSONArray("relayServers")) { needsSave = true }
@@ -335,6 +340,9 @@ class ProfileRepository(
               password = rawPassword,
               unlockPassword = unlockPassword,
               domain = obj.optString("domain"),
+              terminalUsername = obj.optString("terminalUsername", ""),
+              terminalPassword = terminalPassword,
+              terminalDomain = obj.optString("terminalDomain", ""),
               hostOs = hostOs,
               hostScreenWidth = hostScreenW,
               hostScreenHeight = hostScreenH,
@@ -455,6 +463,15 @@ class ProfileRepository(
           put("password", secretCipher.encrypt(profile.password))
           put("unlockPassword", secretCipher.encrypt(profile.unlockPassword))
           put("domain", profile.domain)
+          if (profile.terminalUsername.isNotBlank()) {
+            put("terminalUsername", profile.terminalUsername)
+          }
+          if (profile.terminalPassword.isNotEmpty()) {
+            put("terminalPassword", secretCipher.encrypt(profile.terminalPassword))
+          }
+          if (profile.terminalDomain.isNotBlank()) {
+            put("terminalDomain", profile.terminalDomain)
+          }
           put("hostOs", profile.hostOs)
           if (profile.hostScreenWidth > 0 && profile.hostScreenHeight > 0) {
             put("hostScreenWidth", profile.hostScreenWidth)
@@ -1277,6 +1294,7 @@ class ProfileRepository(
         append("\"hostOs\":").append(TunnelClientManager.quoteJson(st.hostOs)).append(',')
         append("\"controlDenied\":").append(st.controlDenied).append(',')
         append("\"idleAccessDenied\":").append(st.controlDenied || st.idleAccessDenied).append(',')
+        append("\"idleTerminalAllowed\":").append(!st.controlDenied && st.idleTerminalAllowed).append(',')
         append("\"error\":").append(TunnelClientManager.quoteJson(st.error))
         append('}')
       }
@@ -1323,6 +1341,8 @@ class ProfileRepository(
                 controlDenied = (obj["controlDenied"]?.toString()?.toBooleanStrictOrNull() ?: false),
                 idleAccessDenied = (obj["controlDenied"]?.toString()?.toBooleanStrictOrNull() ?: false) ||
                   (obj["idleAccessDenied"]?.toString()?.toBooleanStrictOrNull() ?: false),
+                idleTerminalAllowed = !(obj["controlDenied"]?.toString()?.toBooleanStrictOrNull() ?: false) &&
+                  (obj["idleTerminalAllowed"]?.toString()?.toBooleanStrictOrNull() ?: false),
                 hostOs = normalizeHostOs(obj["hostOs"]?.toString()),
                 error = obj["error"]?.toString().orEmpty(),
               ),

@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	stdruntime "runtime"
 	"strconv"
@@ -50,8 +51,9 @@ type DashboardSnapshot struct {
 	AuthorizedClients     []tunnel.AuthorizedClientInfo    `json:"authorizedClients"`
 	Pairing               *tunnel.PairingStatusReply       `json:"pairing,omitempty"`
 	ExtendDisplay         *tunnel.ExtendDisplayStatusReply `json:"extendDisplay,omitempty"`
-	ActiveFilePeers       []tunnel.FilePeerSummary         `json:"activeFilePeers,omitempty"`
-	NetworkInterfaces     []tunnel.NetworkInterfaceInfo    `json:"networkInterfaces"`
+	ActiveFilePeers        []tunnel.FilePeerSummary         `json:"activeFilePeers,omitempty"`
+	ActiveTerminalSessions []tunnel.TerminalSessionInfo     `json:"activeTerminalSessions,omitempty"`
+	NetworkInterfaces      []tunnel.NetworkInterfaceInfo    `json:"networkInterfaces"`
 	VDDInstalled          bool                             `json:"vddInstalled"`
 	VDDDetail             string                           `json:"vddDetail"`
 	MacPermissions        *MacPermissionsStatus            `json:"macPermissions,omitempty"`
@@ -183,6 +185,9 @@ type App struct {
 
 	autoBootstrapOnce    sync.Once
 	controlNotifyTracker remoteControlNotifyTracker
+
+	termBridgeMu sync.Mutex
+	termBridge   *desktopTerminalBridge
 }
 
 type serviceMetaEntry struct {
@@ -380,6 +385,7 @@ func (a *App) shutdown(_ context.Context) {
 		a.extendCascade.Close()
 		a.extendCascade = nil
 	}
+	a.closeTerminalBridge()
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
 	a.teardownAllQuickSendSessions()
@@ -558,6 +564,7 @@ func (a *App) QuitApp() {
 		a.extendCascade.Close()
 		a.extendCascade = nil
 	}
+	a.closeTerminalBridge()
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
 	a.teardownAllQuickSendSessions()
@@ -649,6 +656,7 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 		snap.ExtendDisplay = st.ExtendDisplay
 		snap.ActiveControllers = st.ActiveControllers
 		snap.ActiveFilePeers = st.ActiveFilePeers
+		snap.ActiveTerminalSessions = st.ActiveTerminalSessions
 		snap.RemoteControlled = a.isHostRemoteControlled(st.RemoteControlled, st.ExtendDisplay)
 		if snap.ExtendDisplay != nil && snap.RemoteControlled && !snap.ExtendDisplay.RemoteControlled {
 			extCopy := *snap.ExtendDisplay
@@ -1044,6 +1052,224 @@ func (a *App) KickLocalController(sessionID string) (DashboardSnapshot, error) {
 		return DashboardSnapshot{}, fmt.Errorf("%s", errMsg)
 	}
 	return a.collectSnapshot(false)
+}
+
+func (a *App) KillLocalTerminalSession(sessionID string) (DashboardSnapshot, error) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		sid = "*"
+	}
+	resp, err := a.callInteractivePipeAction(tunnel.PipeRequest{
+		Action:    tunnel.PipeActionTerminalKill,
+		SessionID: sid,
+	})
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	if !resp.OK {
+		errMsg := strings.TrimSpace(resp.Error)
+		if errMsg == "" {
+			errMsg = "结束终端会话失败"
+		}
+		return DashboardSnapshot{}, fmt.Errorf("%s", errMsg)
+	}
+	return a.collectSnapshot(false)
+}
+
+func (a *App) RenameLocalTerminalSession(sessionID, title string) (DashboardSnapshot, error) {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return DashboardSnapshot{}, fmt.Errorf("终端会话 ID 不能为空")
+	}
+	resp, err := a.callInteractivePipeAction(tunnel.PipeRequest{
+		Action:    tunnel.PipeActionTerminalRename,
+		SessionID: sid,
+		Title:     strings.TrimSpace(title),
+	})
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	if !resp.OK {
+		errMsg := strings.TrimSpace(resp.Error)
+		if errMsg == "" {
+			errMsg = "重命名终端会话失败"
+		}
+		return DashboardSnapshot{}, fmt.Errorf("%s", errMsg)
+	}
+	return a.collectSnapshot(false)
+}
+
+func (a *App) ReorderLocalTerminalSessions(sessionIDs []string) (DashboardSnapshot, error) {
+	if len(sessionIDs) == 0 {
+		return a.collectSnapshot(false)
+	}
+	resp, err := a.callInteractivePipeAction(tunnel.PipeRequest{
+		Action:     tunnel.PipeActionTerminalReorder,
+		SessionIDs: sessionIDs,
+	})
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	if !resp.OK {
+		errMsg := strings.TrimSpace(resp.Error)
+		if errMsg == "" {
+			errMsg = "调整终端顺序失败"
+		}
+		return DashboardSnapshot{}, fmt.Errorf("%s", errMsg)
+	}
+	return a.collectSnapshot(false)
+}
+
+func resolveDesktopTermHostExe() (string, error) {
+	if stdruntime.GOOS == "darwin" {
+		var cands []string
+		if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+			dir := filepath.Dir(exe)
+			cands = append(cands,
+				filepath.Join(dir, "ldq-term-host"),
+				filepath.Clean(filepath.Join(dir, "..", "Helpers", "ldq-term-host")),
+			)
+		}
+		cands = append(cands,
+			"/Library/Application Support/ldq-remote/bin/ldq-term-host",
+			"/Applications/LDQ远程.app/Contents/Helpers/ldq-term-host",
+		)
+		for _, p := range cands {
+			if st, sErr := os.Stat(p); sErr == nil && !st.IsDir() {
+				return p, nil
+			}
+		}
+		var stageRoots []string
+		stageRoots = append(stageRoots, "/Library/Application Support/LDQRemote/term-host")
+		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
+			stageRoots = append(stageRoots, filepath.Join(home, "Library", "Application Support", "LDQRemote", "term-host"))
+		}
+		for _, root := range stageRoots {
+			if entries, rErr := os.ReadDir(root); rErr == nil {
+				var bestPath string
+				var bestTime int64
+				for _, e := range entries {
+					if !e.IsDir() {
+						continue
+					}
+					p := filepath.Join(root, e.Name(), "ldq-term-host")
+					if st, sErr := os.Stat(p); sErr == nil && !st.IsDir() {
+						if mt := st.ModTime().UnixNano(); mt >= bestTime {
+							bestTime = mt
+							bestPath = p
+						}
+					}
+				}
+				if bestPath != "" {
+					return bestPath, nil
+				}
+			}
+		}
+		return "", fmt.Errorf("未找到 ldq-term-host，请重新安装或更新本机组件")
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	cand := filepath.Join(filepath.Dir(exe), "ldq-term-host.exe")
+	if st, sErr := os.Stat(cand); sErr == nil && !st.IsDir() {
+		return cand, nil
+	}
+	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
+		root := filepath.Join(pd, "LDQRemote", "term-host")
+		if entries, rErr := os.ReadDir(root); rErr == nil {
+			var bestPath string
+			var bestTime int64
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				p := filepath.Join(root, e.Name(), "ldq-term-host.exe")
+				if st, sErr := os.Stat(p); sErr == nil && !st.IsDir() {
+					if mt := st.ModTime().UnixNano(); mt >= bestTime {
+						bestTime = mt
+						bestPath = p
+					}
+				}
+			}
+			if bestPath != "" {
+				return bestPath, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("未找到 ldq-term-host.exe，请重新安装或更新本机组件")
+}
+
+func escapePosixSingleQuoted(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
+}
+
+func escapeAppleScriptString(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return s
+}
+
+func (a *App) OpenLocalTerminalSession(sessionID, title string) error {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return fmt.Errorf("终端会话 ID 不能为空")
+	}
+	termExe, err := resolveDesktopTermHostExe()
+	if err != nil {
+		return err
+	}
+	if stdruntime.GOOS == "darwin" {
+		shellCmd := escapePosixSingleQuoted(termExe) + " attach " + escapePosixSingleQuoted(sid)
+		if snap, sErr := a.collectSnapshot(false); sErr == nil {
+			for _, ts := range snap.ActiveTerminalSessions {
+				if ts.SessionID == sid && ts.Elevated && os.Geteuid() != 0 {
+					shellCmd = "sudo " + shellCmd
+					break
+				}
+			}
+		}
+		script := fmt.Sprintf(`tell application "Terminal"
+activate
+do script "%s"
+end tell`, escapeAppleScriptString(shellCmd))
+		return exec.Command("/usr/bin/osascript", "-e", script).Start()
+	}
+	if stdruntime.GOOS != "windows" {
+		return fmt.Errorf("当前平台暂不支持打开本机终端接管")
+	}
+	tabTitle := strings.TrimSpace(title)
+	if tabTitle == "" {
+		tabTitle = "LDQ远程终端"
+	}
+	if wt, wErr := exec.LookPath("wt.exe"); wErr == nil && wt != "" {
+		cmd := exec.Command(wt, "new-tab", "--title", tabTitle, termExe, "attach", sid)
+		if err := cmd.Start(); err == nil {
+			return nil
+		}
+	}
+	cmd := exec.Command("cmd.exe", "/c", "start", tabTitle, termExe, "attach", sid)
+	return cmd.Start()
+}
+
+func (a *App) InstallWindowsTerminalProfile() error {
+	if stdruntime.GOOS != "windows" {
+		return fmt.Errorf("仅 Windows 支持写入 Windows Terminal 配置")
+	}
+	termExe, err := resolveDesktopTermHostExe()
+	if err != nil {
+		return err
+	}
+	out, err := exec.Command(termExe, "install-wt-profile").CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("%s", msg)
+	}
+	return nil
 }
 
 func anyRelayTokenConfigured(entries []tunnel.RelayServerEntry) bool {
@@ -1679,6 +1905,39 @@ func (a *App) SetClientIdleAccessAllowed(rawFP string, allowed bool) (DashboardS
 		return DashboardSnapshot{}, fmt.Errorf("请先开启“允许该设备控制本机”")
 	}
 	if !store.SetIdleAccessAllowed(norm, allowed) {
+		return DashboardSnapshot{}, fmt.Errorf("未找到对应配对设备")
+	}
+	return a.collectSnapshot(false)
+}
+
+func (a *App) SetClientIdleTerminalAllowed(rawFP string, allowed bool) (DashboardSnapshot, error) {
+	norm := tunnel.NormalizeFingerprint(rawFP)
+	if len(norm) != 64 {
+		return DashboardSnapshot{}, fmt.Errorf("无效指纹")
+	}
+	resp, pipeErr := a.execAdminPipeAction(tunnel.PipeRequest{
+		Action:            tunnel.PipeActionSetClientIdleTerminal,
+		Fingerprint:       norm,
+		AllowIdleTerminal: allowed,
+	})
+	if pipeErr == nil {
+		if !resp.OK {
+			return DashboardSnapshot{}, fmt.Errorf("%s", resp.Error)
+		}
+		return a.collectSnapshot(false)
+	}
+	if tunnel.IsAccessDeniedError(pipeErr) {
+		return DashboardSnapshot{}, pipeErr
+	}
+	snap, err := a.collectSnapshot(false)
+	if err != nil {
+		return DashboardSnapshot{}, err
+	}
+	store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(snap.StateDir), snap.Config.AllowClients)
+	if allowed && !store.IsControlAllowed(norm) {
+		return DashboardSnapshot{}, fmt.Errorf("请先开启“允许该设备控制本机”")
+	}
+	if !store.SetIdleTerminalAllowed(norm, allowed) {
 		return DashboardSnapshot{}, fmt.Errorf("未找到对应配对设备")
 	}
 	return a.collectSnapshot(false)
