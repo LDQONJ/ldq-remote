@@ -289,6 +289,7 @@ private:
   ComRef<IDWriteTextFormat> uiSemiFmt_;
   ComRef<IDWriteTextFormat> uiTinyFmt_;
   ComRef<IDWriteTextFormat> uiMonoFmt_;
+  ComRef<IDWriteTextFormat> uiCaptionIconFmt_;
 
   std::vector<HitRegion> hits_;
   std::vector<std::pair<uint32_t, D2D1_RECT_F>> tabTitleRects_;

@@ -34,7 +34,7 @@ protocol TermTabBarDelegate: AnyObject {
 /// Custom Chrome/Windows-Terminal-inspired tab strip integrated with macOS traffic-light buttons.
 final class TermTabBarView: NSView, NSTextFieldDelegate {
     static let barHeight: CGFloat = 40.0
-    private static let leadingTrafficLightInset: CGFloat = 76.0
+    var leadingTrafficLightInset: CGFloat = 84.0
 
     weak var delegate: TermTabBarDelegate?
 
@@ -90,9 +90,20 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
     /// Intercepts left-mouse and scroll-wheel events in the tab bar directly from `NSWindow.sendEvent`
     /// before `NSTitlebarView` can start a modal drag-tracking loop or swallow events.
     func handleWindowMouseEvent(_ event: NSEvent) -> Bool {
+        if event.type == .rightMouseDown {
+            let pt = convert(event.locationInWindow, from: nil)
+            guard bounds.contains(pt), pt.x >= leadingTrafficLightInset else {
+                return false
+            }
+            if let box = renameContainer, box.frame.contains(pt) {
+                return false
+            }
+            // Swallow right-click over the unifiedCompact toolbar area so AppKit never shows "Customize Toolbar...".
+            return true
+        }
         if event.type == .scrollWheel {
             let pt = convert(event.locationInWindow, from: nil)
-            guard bounds.contains(pt), pt.x >= Self.leadingTrafficLightInset else {
+            guard bounds.contains(pt), pt.x >= leadingTrafficLightInset else {
                 return false
             }
             computeLayout()
@@ -161,13 +172,13 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
         }
 
         let pt = convert(event.locationInWindow, from: nil)
-        guard bounds.contains(pt), pt.x >= Self.leadingTrafficLightInset else {
+        guard bounds.contains(pt), pt.x >= leadingTrafficLightInset else {
             return false
         }
         computeLayout()
 
         // Forward clicks inside the active rename box directly to its field editor so
-        // NSTitlebarView (which overlaps y=0..28) cannot steal focus or dismiss editing.
+        // NSTitlebarView (which overlaps y=0..40) cannot steal focus or dismiss editing.
         if let box = renameContainer, box.frame.contains(pt), let tf = renameField {
             switch event.type {
             case .leftMouseDown:
@@ -471,7 +482,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
 
     private func computeLayout() {
         tabRects.removeAll(keepingCapacity: true)
-        let startX = Self.leadingTrafficLightInset
+        let startX = leadingTrafficLightInset
         let rightLimit = bounds.width - 14.0
         let btnSpace: CGFloat = 62.0
         let stripEnd = max(startX + 120.0, rightLimit - btnSpace)

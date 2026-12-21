@@ -145,7 +145,7 @@ private final class TermWindow: NSWindow {
 
     override func sendEvent(_ event: NSEvent) {
         if let interceptor = mouseEventInterceptor,
-           (event.type == .leftMouseDown || event.type == .leftMouseDragged || event.type == .leftMouseUp || event.type == .scrollWheel),
+           (event.type == .leftMouseDown || event.type == .leftMouseDragged || event.type == .leftMouseUp || event.type == .rightMouseDown || event.type == .scrollWheel),
            interceptor(event) {
             return
         }
@@ -327,6 +327,18 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         win.title = "LDQ远程终端"
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
+        win.titlebarSeparatorStyle = .none
+        let toolbar = NSToolbar(identifier: "ldq.term.titlebar")
+        toolbar.displayMode = .iconOnly
+        toolbar.allowsUserCustomization = false
+        toolbar.autosavesConfiguration = false
+        if #unavailable(macOS 15.0) {
+            toolbar.showsBaselineSeparator = false
+        }
+        // Attach an empty unifiedCompact toolbar so AppKit expands the titlebar to ~40pt
+        // and vertically centers the native traffic-light buttons inside TermTabBarView.
+        win.toolbar = toolbar
+        win.toolbarStyle = .unifiedCompact
         win.isMovableByWindowBackground = false
         win.minSize = NSSize(width: 560, height: 360)
         win.delegate = self
@@ -352,6 +364,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         rootView.addSubview(hud)
 
         window = win
+        win.contentView?.superview?.layoutSubtreeIfNeeded()
         layoutSubviews()
         if prefs.winMaximized {
             win.zoom(nil)
@@ -365,6 +378,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func layoutSubviews() {
+        updateTrafficLightInset()
         let b = rootView.bounds
         let tabH = TermTabBarView.barHeight
         tabBar.frame = NSRect(x: 0, y: b.height - tabH, width: b.width, height: tabH)
@@ -378,13 +392,41 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         toastView.frame = NSRect(x: (b.width - toastW) * 0.5, y: 16.0, width: toastW, height: 32.0)
     }
 
+    private func updateTrafficLightInset() {
+        guard let win = window else { return }
+        let target: CGFloat
+        if win.styleMask.contains(.fullScreen) {
+            target = 12.0
+        } else if let zoom = win.standardWindowButton(.zoomButton) {
+            let rectInWin = zoom.convert(zoom.bounds, to: nil)
+            target = max(76.0, ceil(rectInWin.maxX) + 12.0)
+        } else {
+            return
+        }
+        if abs(tabBar.leadingTrafficLightInset - target) > 0.5 {
+            tabBar.leadingTrafficLightInset = target
+            tabBar.needsDisplay = true
+        }
+    }
+
     func windowDidResize(_ notification: Notification) {
+        _ = notification
+        layoutSubviews()
+    }
+
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        _ = notification
+        layoutSubviews()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
         _ = notification
         layoutSubviews()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         _ = notification
+        updateTrafficLightInset()
         canvas.setWindowFocused(true)
     }
 

@@ -451,6 +451,13 @@ void TermRenderer::rebuildTextFormats() {
   makeFmt(uiSemiFmt_, uiFamily, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
   makeFmt(uiTitleFmt_, uiFamily, 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
   makeFmt(uiMonoFmt_, resolvedLatinFamily_.c_str(), 12.0f, DWRITE_FONT_WEIGHT_MEDIUM);
+  if (fontExists(L"Segoe Fluent Icons")) {
+    makeFmt(uiCaptionIconFmt_, L"Segoe Fluent Icons", 10.0f, DWRITE_FONT_WEIGHT_NORMAL);
+  } else if (fontExists(L"Segoe MDL2 Assets")) {
+    makeFmt(uiCaptionIconFmt_, L"Segoe MDL2 Assets", 10.0f, DWRITE_FONT_WEIGHT_NORMAL);
+  } else {
+    uiCaptionIconFmt_.reset();
+  }
   measureCellMetrics();
 }
 
@@ -782,8 +789,8 @@ void TermRenderer::drawTitlebar(const RenderFrameState& st) {
   uint32_t sepCol = sc.isLight ? 0x000000u : 0xFFFFFFu;
   fillRect(D2D1::RectF(0, 0, viewW_, kTitlebarDip), sc.stripBg);
 
-  // Caption buttons on right (3 × 44px)
-  float capW = 44.0f;
+  // Caption buttons on right (3 × 46px, matching Windows 10/11 native metrics)
+  float capW = 46.0f;
   float closeX = viewW_ - capW;
   float maxX = closeX - capW;
   float minX = maxX - capW;
@@ -796,18 +803,42 @@ void TermRenderer::drawTitlebar(const RenderFrameState& st) {
   if (st.hoveredKind == HitKind::CaptionClose) fillRect(rClose, 0xC42B1Cu);
 
   uint32_t capFg = sc.textMuted;
-  brush_->SetColor(rgb(st.hoveredKind == HitKind::CaptionMin ? sc.textPrimary : capFg));
-  rt_->DrawLine(D2D1::Point2F(minX + 17, 20), D2D1::Point2F(minX + 27, 20), brush_.get(), 1.1f);
-  brush_->SetColor(rgb(st.hoveredKind == HitKind::CaptionMax ? sc.textPrimary : capFg));
-  if (st.windowMaximized) {
-    rt_->DrawRectangle(D2D1::RectF(maxX + 19, 14, maxX + 27, 22), brush_.get(), 1.0f);
-    rt_->DrawRectangle(D2D1::RectF(maxX + 17, 16, maxX + 25, 24), brush_.get(), 1.0f);
+  uint32_t minFg = (st.hoveredKind == HitKind::CaptionMin) ? sc.textPrimary : capFg;
+  uint32_t maxFg = (st.hoveredKind == HitKind::CaptionMax) ? sc.textPrimary : capFg;
+  uint32_t closeFg = (st.hoveredKind == HitKind::CaptionClose) ? 0xFFFFFFu : capFg;
+  if (uiCaptionIconFmt_) {
+    // Use grayscale AA so thin 1px caption icon strokes stay crisp without ClearType color fringing.
+    auto prevAA = rt_->GetTextAntialiasMode();
+    rt_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    drawText(L"\uE921", rMin, uiCaptionIconFmt_.get(), minFg, 1.0f,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    drawText(st.windowMaximized ? L"\uE923" : L"\uE922", rMax, uiCaptionIconFmt_.get(), maxFg, 1.0f,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    drawText(L"\uE8BB", rClose, uiCaptionIconFmt_.get(), closeFg, 1.0f,
+             DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    rt_->SetTextAntialiasMode(prevAA);
   } else {
-    rt_->DrawRectangle(D2D1::RectF(maxX + 17, 15, maxX + 27, 25), brush_.get(), 1.0f);
+    float cy = kTitlebarDip * 0.5f;
+    float minCx = minX + capW * 0.5f;
+    float maxCx = maxX + capW * 0.5f;
+    float closeCx = closeX + capW * 0.5f;
+    brush_->SetColor(rgb(minFg));
+    rt_->DrawLine(D2D1::Point2F(minCx - 5.0f, cy), D2D1::Point2F(minCx + 5.0f, cy), brush_.get(), 1.0f);
+    brush_->SetColor(rgb(maxFg));
+    if (st.windowMaximized) {
+      D2D1_RECT_F front = D2D1::RectF(maxCx - 5.0f, cy - 3.0f, maxCx + 3.0f, cy + 5.0f);
+      rt_->DrawLine(D2D1::Point2F(maxCx - 3.0f, cy - 5.0f), D2D1::Point2F(maxCx + 5.0f, cy - 5.0f), brush_.get(), 1.0f);
+      rt_->DrawLine(D2D1::Point2F(maxCx + 5.0f, cy - 5.0f), D2D1::Point2F(maxCx + 5.0f, cy + 3.0f), brush_.get(), 1.0f);
+      rt_->DrawLine(D2D1::Point2F(maxCx - 3.0f, cy - 5.0f), D2D1::Point2F(maxCx - 3.0f, cy - 3.0f), brush_.get(), 1.0f);
+      rt_->DrawLine(D2D1::Point2F(maxCx + 3.0f, cy + 3.0f), D2D1::Point2F(maxCx + 5.0f, cy + 3.0f), brush_.get(), 1.0f);
+      rt_->DrawRectangle(front, brush_.get(), 1.0f);
+    } else {
+      rt_->DrawRectangle(D2D1::RectF(maxCx - 5.0f, cy - 5.0f, maxCx + 5.0f, cy + 5.0f), brush_.get(), 1.0f);
+    }
+    brush_->SetColor(rgb(closeFg));
+    rt_->DrawLine(D2D1::Point2F(closeCx - 5.0f, cy - 5.0f), D2D1::Point2F(closeCx + 5.0f, cy + 5.0f), brush_.get(), 1.0f);
+    rt_->DrawLine(D2D1::Point2F(closeCx + 5.0f, cy - 5.0f), D2D1::Point2F(closeCx - 5.0f, cy + 5.0f), brush_.get(), 1.0f);
   }
-  brush_->SetColor(rgb(st.hoveredKind == HitKind::CaptionClose ? 0xFFFFFFu : capFg));
-  rt_->DrawLine(D2D1::Point2F(closeX + 18, 16), D2D1::Point2F(closeX + 26, 24), brush_.get(), 1.2f);
-  rt_->DrawLine(D2D1::Point2F(closeX + 26, 16), D2D1::Point2F(closeX + 18, 24), brush_.get(), 1.2f);
 
   // Base drag region pushed first (lowest hitTest priority) so tabs and buttons override it.
   hits_.push_back({D2D1::RectF(0, 0, minX, kTitlebarDip), HitKind::DragTitlebar, 0, {}});
