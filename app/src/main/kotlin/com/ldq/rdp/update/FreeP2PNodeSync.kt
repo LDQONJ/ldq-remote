@@ -18,6 +18,26 @@ import kotlinx.coroutines.withContext
 
 // TODO: 将此占位地址替换为实际托管的免费 P2P 节点清单 JSON URL
 const val DEFAULT_FREE_P2P_NODES_URL = "https://p2p-nodes.pages.dev/free-p2p-nodes.json"
+const val FREE_P2P_AUTO_SYNC_INTERVAL_MS = 10L * 60L * 1000L
+const val FREE_P2P_AUTO_SYNC_MAX_JITTER_MS = 2L * 60L * 1000L
+
+fun hasFreeP2PRelayNodes(entries: List<RelayPoolEntry>): Boolean =
+  entries.any { it.presetKey.trim().isNotEmpty() || isLegacyFreeP2PCandidate(it) }
+
+fun hasFreeP2PRelayNodes(poolState: RelayPoolState): Boolean =
+  hasFreeP2PRelayNodes(poolState.entries)
+
+fun nextFreeP2PAutoSyncDelayMs(
+  baseMs: Long = FREE_P2P_AUTO_SYNC_INTERVAL_MS,
+  maxJitterMs: Long = FREE_P2P_AUTO_SYNC_MAX_JITTER_MS,
+  randomFraction: Double = kotlin.random.Random.nextDouble(),
+): Long {
+  val safeBase = baseMs.coerceAtLeast(0L)
+  val safeJitter = maxJitterMs.coerceAtLeast(0L)
+  if (safeJitter == 0L) return safeBase
+  val clamped = randomFraction.coerceIn(0.0, 1.0)
+  return safeBase + (clamped * safeJitter.toDouble()).toLong()
+}
 
 data class FreeP2PNodeSpec(
   val presetKey: String,

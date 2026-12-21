@@ -638,3 +638,55 @@ object AndroidVpnNetworkHelper {
     return "$str/$prefixLength"
   }
 }
+
+/**
+ * Tracks cellular and metered Wi-Fi hotspot detection so tunnel dials avoid unnecessary
+ * aggressive UDP scanning on mobile data or Android-metered hotspots (which report TRANSPORT_WIFI
+ * with NET_CAPABILITY_NOT_METERED cleared).
+ */
+object AndroidNetworkPolicy {
+  const val MODE_AUTO = "auto"
+  const val MODE_ON = "on"
+  const val MODE_OFF = "off"
+
+  @Volatile
+  private var appContextRef: Context? = null
+
+  @Volatile
+  private var meteredMode: String = MODE_AUTO
+
+  fun normalizeMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+    MODE_ON, "true", "always", "1" -> MODE_ON
+    MODE_OFF, "false", "never", "0" -> MODE_OFF
+    else -> MODE_AUTO
+  }
+
+  fun init(context: Context) {
+    appContextRef = context.applicationContext
+  }
+
+  fun setMeteredMode(mode: String) {
+    meteredMode = normalizeMode(mode)
+  }
+
+  fun getMeteredMode(): String = meteredMode
+
+  fun isActiveNetworkMetered(context: Context): Boolean {
+    val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+    val active = cm.activeNetwork ?: return false
+    val caps = cm.getNetworkCapabilities(active) ?: return cm.isActiveNetworkMetered
+    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+      return true
+    }
+    return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+  }
+
+  fun isEffectiveMetered(context: Context? = null): Boolean = when (meteredMode) {
+    MODE_ON -> true
+    MODE_OFF -> false
+    else -> {
+      val ctx = context ?: appContextRef
+      if (ctx != null) runCatching { isActiveNetworkMetered(ctx) }.getOrDefault(false) else false
+    }
+  }
+}

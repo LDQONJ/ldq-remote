@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"os"
@@ -113,7 +114,10 @@ type RemoteHostProfile struct {
 	HostOS              string `json:"hostOs,omitempty"`
 	TransportMode       string `json:"transportMode"`   // P2P_FIRST | RELAY_ONLY | DIRECT_TCP
 	AutoSwitchRelay     bool   `json:"autoSwitchRelay"`
-	AggressivePunch     bool   `json:"aggressivePunch"`
+	AggressivePunch          bool   `json:"aggressivePunch"`
+	IdlePrewarmMode          string `json:"idlePrewarmMode,omitempty"` // "off" | "lan" (default) | "full"
+	PunchStrength            string `json:"punchStrength,omitempty"`   // "auto" | "gentle" | "aggressive"
+	PunchStrengthUpdatedAtMs int64  `json:"punchStrengthUpdatedAtMs,omitempty"`
 	TunnelServer        string                    `json:"tunnelServer"`
 	RelayServers        []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
 	RelayPoolIDs        []string                  `json:"relayPoolIds,omitempty"`
@@ -168,6 +172,8 @@ func (p *RemoteHostProfile) UnmarshalJSON(data []byte) error {
 		RawUseVdd       *bool   `json:"useVirtualDisplay"`
 		RawAutoUnlock   *bool   `json:"autoUnlockWindows"`
 		RawAggressive   *bool   `json:"aggressivePunch"`
+		RawPrewarm      *string `json:"idlePrewarmMode"`
+		RawPunchStr     *string `json:"punchStrength"`
 		RawUnlockPass   *string `json:"unlockPassword"`
 	}{
 		alias: (*alias)(p),
@@ -200,6 +206,17 @@ func (p *RemoteHostProfile) UnmarshalJSON(data []byte) error {
 	} else {
 		p.AggressivePunch = *aux.RawAggressive
 	}
+	rawPrewarm := ""
+	if aux.RawPrewarm != nil {
+		rawPrewarm = *aux.RawPrewarm
+	}
+	p.IdlePrewarmMode = tunnel.NormalizeIdlePrewarmMode(rawPrewarm)
+	rawStrength := ""
+	if aux.RawPunchStr != nil {
+		rawStrength = *aux.RawPunchStr
+	}
+	p.PunchStrength = tunnel.NormalizePunchStrength(rawStrength, p.AggressivePunch)
+	p.AggressivePunch = p.PunchStrength != tunnel.PunchStrengthNone && p.PunchStrength != tunnel.PunchStrengthGentle
 	if aux.RawUnlockPass == nil {
 		if strings.EqualFold(strings.TrimSpace(p.SessionProtocol), SessionProtocolDirectStream) && p.Password != "" {
 			p.UnlockPassword = p.Password
@@ -238,7 +255,10 @@ type RemoteClientSessionView struct {
 	SessionProtocol string                      `json:"sessionProtocol,omitempty"`
 	TransportMode   string                      `json:"transportMode,omitempty"`
 	AutoSwitchRelay bool                        `json:"autoSwitchRelay"`
-	AggressivePunch bool                        `json:"aggressivePunch"`
+	AggressivePunch          bool                        `json:"aggressivePunch"`
+	IdlePrewarmMode          string                      `json:"idlePrewarmMode,omitempty"`
+	PunchStrength            string                      `json:"punchStrength,omitempty"`
+	PunchStrengthUpdatedAtMs int64                       `json:"punchStrengthUpdatedAtMs,omitempty"`
 	TunnelServer    string                      `json:"tunnelServer,omitempty"`
 	TunnelPort      int                         `json:"tunnelPort,omitempty"`
 	TunnelRoom      string                      `json:"tunnelRoom,omitempty"`
@@ -881,7 +901,10 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			SessionProtocol:     prev.SessionProtocol,
 			TransportMode:       transport,
 			AutoSwitchRelay:     prev.AutoSwitchRelay,
-			AggressivePunch:     prev.AggressivePunch,
+			AggressivePunch:          prev.AggressivePunch,
+			IdlePrewarmMode:          prev.IdlePrewarmMode,
+			PunchStrength:            prev.PunchStrength,
+			PunchStrengthUpdatedAtMs: prev.PunchStrengthUpdatedAtMs,
 			TunnelServer:        mergedSrv,
 			RelayServers:        append([]tunnel.RelayServerEntry(nil), pairedRelays...),
 			TunnelPort:          srvPort,
@@ -959,6 +982,8 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		TransportMode:       TransportP2PFirst,
 		AutoSwitchRelay:     true,
 		AggressivePunch:     true,
+		IdlePrewarmMode:     tunnel.IdlePrewarmLan,
+		PunchStrength:       tunnel.PunchStrengthAuto,
 		TunnelServer:        mergedSrv,
 		RelayServers:        append([]tunnel.RelayServerEntry(nil), pairedRelays...),
 		TunnelPort:          srvPort,
@@ -1247,8 +1272,19 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 		return RemoteClientSnapshot{}, err
 	}
 	replaced := false
+	punchStrengthChanged := false
 	for i, p := range profiles {
 		if p.ID == norm.ID {
+			if norm.PunchStrength != p.PunchStrength {
+				punchStrengthChanged = true
+				baseTs := p.PunchStrengthUpdatedAtMs
+				if norm.PunchStrengthUpdatedAtMs > baseTs {
+					baseTs = norm.PunchStrengthUpdatedAtMs
+				}
+				norm.PunchStrengthUpdatedAtMs = nextPunchStrengthTimestampMs(baseTs)
+			} else if norm.PunchStrengthUpdatedAtMs < p.PunchStrengthUpdatedAtMs {
+				norm.PunchStrengthUpdatedAtMs = p.PunchStrengthUpdatedAtMs
+			}
 			endpointChanged := !strings.EqualFold(p.TunnelRoom, norm.TunnelRoom) ||
 				(p.PeerCertFingerprint != "" && norm.PeerCertFingerprint != "" &&
 					!strings.EqualFold(p.PeerCertFingerprint, norm.PeerCertFingerprint))
@@ -1293,6 +1329,10 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 		}
 	}
 	if !replaced {
+		if norm.PunchStrengthUpdatedAtMs == 0 && norm.PunchStrength != tunnel.PunchStrengthAuto && norm.PunchStrength != tunnel.PunchStrengthNone {
+			norm.PunchStrengthUpdatedAtMs = time.Now().UnixMilli()
+			punchStrengthChanged = true
+		}
 		profiles = append(profiles, norm)
 	}
 	if err := saveRemoteProfilesAtomic(profilesPath, profiles); err != nil {
@@ -1344,7 +1384,21 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 
 	if liveSess != nil {
 		liveSess.SetAutoSwitchRelay(norm.AutoSwitchRelay)
-		liveSess.SetAggressivePunch(norm.AggressivePunch && norm.TransportMode == TransportP2PFirst)
+		liveSess.SetMeteredNetwork(a.IsEffectiveMeteredNetwork())
+		if norm.TransportMode == TransportP2PFirst {
+			liveSess.SetPunchStrengthWithTimestamp(norm.PunchStrength, norm.PunchStrengthUpdatedAtMs)
+			if punchStrengthChanged {
+				go liveSess.SyncPunchStrengthToPeer()
+			}
+		} else {
+			liveSess.SetAggressivePunch(false)
+		}
+	}
+	if punchStrengthChanged && (strings.TrimSpace(norm.PeerClientFingerprint) != "" || strings.TrimSpace(norm.PeerCertFingerprint) != "") {
+		a.updateLocalHostPeerPunchStrength(stateDir, norm.PeerClientFingerprint, norm.PeerCertFingerprint, norm.PunchStrength, norm.PunchStrengthUpdatedAtMs)
+	}
+	if punchStrengthChanged && norm.TransportMode != TransportDirectTCP {
+		a.syncPunchStrengthViaSignalingAsync(norm, stateDir)
 	}
 	if liveHub != nil && raw.PortForwards != nil {
 		_ = liveHub.SetRules(norm.PortForwards)
@@ -2751,8 +2805,15 @@ func (a *App) applyViewerNetworkConfigForSession(active *activeClientSession, cm
 	if cmd.AutoSwitchRelay != nil {
 		candidate.AutoSwitchRelay = *cmd.AutoSwitchRelay
 	}
-	if cmd.AggressivePunch != nil {
+	if cmd.IdlePrewarmMode != nil {
+		candidate.IdlePrewarmMode = tunnel.NormalizeIdlePrewarmMode(*cmd.IdlePrewarmMode)
+	}
+	if cmd.PunchStrength != nil {
+		candidate.PunchStrength = tunnel.NormalizePunchStrength(*cmd.PunchStrength, true)
+		candidate.AggressivePunch = candidate.PunchStrength != tunnel.PunchStrengthNone && candidate.PunchStrength != tunnel.PunchStrengthGentle
+	} else if cmd.AggressivePunch != nil {
 		candidate.AggressivePunch = *cmd.AggressivePunch
+		candidate.PunchStrength = tunnel.NormalizePunchStrength("", *cmd.AggressivePunch)
 	}
 	if cmd.RelayPoolIDs != nil {
 		candidate.RelayPoolIDs = append([]string(nil), (*cmd.RelayPoolIDs)...)
@@ -2802,6 +2863,16 @@ func (a *App) applyViewerNetworkConfigForSession(active *activeClientSession, cm
 
 	norm := normalizeRemoteProfile(candidate)
 	norm.UpdatedAtMs = time.Now().UnixMilli()
+	punchStrengthChanged := norm.PunchStrength != prev.PunchStrength
+	if punchStrengthChanged {
+		baseTs := prev.PunchStrengthUpdatedAtMs
+		if norm.PunchStrengthUpdatedAtMs > baseTs {
+			baseTs = norm.PunchStrengthUpdatedAtMs
+		}
+		norm.PunchStrengthUpdatedAtMs = nextPunchStrengthTimestampMs(baseTs)
+	} else {
+		norm.PunchStrengthUpdatedAtMs = prev.PunchStrengthUpdatedAtMs
+	}
 
 	if norm.TransportMode == TransportDirectTCP {
 		if norm.SessionProtocol == SessionProtocolDirectStream {
@@ -2848,6 +2919,9 @@ func (a *App) applyViewerNetworkConfigForSession(active *activeClientSession, cm
 		return errors.New("会话已关闭")
 	}
 	active.profile = norm
+	if slot := a.sharedTunnels[norm.ID]; slot != nil && !slot.closed {
+		slot.profile = norm
+	}
 	liveSess := active.sess
 	liveBridge := active.viewerBridge
 	hostUpdating := active.hostUpdating
@@ -2857,7 +2931,21 @@ func (a *App) applyViewerNetworkConfigForSession(active *activeClientSession, cm
 
 	if liveSess != nil {
 		liveSess.SetAutoSwitchRelay(norm.AutoSwitchRelay)
-		liveSess.SetAggressivePunch(norm.AggressivePunch && norm.TransportMode == TransportP2PFirst)
+		liveSess.SetMeteredNetwork(a.IsEffectiveMeteredNetwork())
+		if norm.TransportMode == TransportP2PFirst {
+			liveSess.SetPunchStrengthWithTimestamp(norm.PunchStrength, norm.PunchStrengthUpdatedAtMs)
+			if punchStrengthChanged {
+				go liveSess.SyncPunchStrengthToPeer()
+			}
+		} else {
+			liveSess.SetAggressivePunch(false)
+		}
+	}
+	if punchStrengthChanged && (strings.TrimSpace(norm.PeerClientFingerprint) != "" || strings.TrimSpace(norm.PeerCertFingerprint) != "") {
+		a.updateLocalHostPeerPunchStrength(a.resolveClientStateDir(), norm.PeerClientFingerprint, norm.PeerCertFingerprint, norm.PunchStrength, norm.PunchStrengthUpdatedAtMs)
+	}
+	if punchStrengthChanged && norm.TransportMode != TransportDirectTCP {
+		a.syncPunchStrengthViaSignalingAsync(norm, a.resolveClientStateDir())
 	}
 
 	needProcessRestart := protocolChanged ||
@@ -3009,7 +3097,10 @@ func buildClientTunnelConfigWithStream(profile RemoteHostProfile, stateDir, pref
 		PreferredAddr:           prefAddr,
 		AllowRelayFallback:      profile.AutoSwitchRelay || mode == tunnel.ModeRelay,
 		DisableAutoRelaySwitch:  !profile.AutoSwitchRelay,
-		AggressivePunch:         profile.AggressivePunch && mode == tunnel.ModeP2P,
+		AggressivePunch:          tunnel.NormalizePunchStrength(profile.PunchStrength, profile.AggressivePunch) != tunnel.PunchStrengthNone && tunnel.NormalizePunchStrength(profile.PunchStrength, profile.AggressivePunch) != tunnel.PunchStrengthGentle && mode == tunnel.ModeP2P,
+		PunchStrength:            tunnel.NormalizePunchStrength(profile.PunchStrength, profile.AggressivePunch),
+		PunchStrengthUpdatedAtMs: profile.PunchStrengthUpdatedAtMs,
+		IdlePrewarmMode:          tunnel.NormalizeIdlePrewarmMode(profile.IdlePrewarmMode),
 		OverlayHintIPs:          append([]string(nil), profile.OverlayHintIPs...),
 		DisableOverlayDiscovery: !tunnel.IsOverlayDiscoveryEnabled(),
 		ListenAddr:              listenAddr,
@@ -3034,6 +3125,263 @@ func (a *App) persistUpdatedRemoteProfile(path string, updated RemoteHostProfile
 			profiles[i] = normalizeRemoteProfile(updated)
 			_ = saveRemoteProfilesAtomic(path, profiles)
 			break
+		}
+	}
+}
+
+func nextPunchStrengthTimestampMs(prev int64) int64 {
+	now := time.Now().UnixMilli()
+	if now <= prev {
+		return prev + 1
+	}
+	return now
+}
+
+func (a *App) resolveReadableHostStateDirForPolicy(clientStateDir string) string {
+	if a == nil {
+		return ""
+	}
+	if strings.TrimSpace(a.stateDirOverride) != "" {
+		return strings.TrimSpace(a.stateDirOverride)
+	}
+	return a.localHostStateDirForClientFallback(clientStateDir)
+}
+
+func (a *App) syncPunchStrengthViaSignalingAsync(profile RemoteHostProfile, stateDir string) {
+	if a == nil || strings.TrimSpace(a.stateDirOverride) != "" {
+		return
+	}
+	if profile.PunchStrengthUpdatedAtMs <= 0 || strings.TrimSpace(profile.PeerCertFingerprint) == "" || strings.TrimSpace(profile.TunnelToken) == "" {
+		return
+	}
+	enriched := a.enrichProfileRelaysFromPool(profile)
+	if strings.TrimSpace(enriched.TunnelServer) == "" && len(enriched.RelayServers) == 0 {
+		return
+	}
+	go func(p RemoteHostProfile, dir string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2600*time.Millisecond)
+		defer cancel()
+		res, err := tunnel.SyncPeerPunchStrengthViaSignaling(ctx, tunnel.SyncPunchStrengthRequest{
+			ServerAddr:      tunnel.MergeJNIServerAddr(p.TunnelServer, p.TunnelPort),
+			RelayServers:    append([]tunnel.RelayServerEntry(nil), p.RelayServers...),
+			Room:            p.TunnelRoom,
+			Token:           p.TunnelToken,
+			ServerToken:     p.TunnelServerToken,
+			PeerFingerprint: p.PeerCertFingerprint,
+			IdentityDir:     dir,
+			PunchStrength:   p.PunchStrength,
+			UpdatedAtMs:     p.PunchStrengthUpdatedAtMs,
+		})
+		if err != nil {
+			log.Printf("[policy-sync] 信令同步打洞能力未完成: profile=%s err=%v", p.ID, err)
+			return
+		}
+		if res.UpdatedAtMs > p.PunchStrengthUpdatedAtMs && res.PunchStrength != "" {
+			a.applySyncedPunchStrengthFromTunnel(p.ID, res.PunchStrength, res.UpdatedAtMs)
+		}
+	}(enriched, stateDir)
+}
+
+func (a *App) updateLocalHostPeerPunchStrength(clientStateDir, peerClientFP, peerHostFP, strength string, updatedAtMs int64) {
+	normCli := tunnel.NormalizeFingerprint(peerClientFP)
+	normHost := tunnel.NormalizeFingerprint(peerHostFP)
+	if a == nil || (len(normCli) != 64 && len(normHost) != 64) || updatedAtMs <= 0 {
+		return
+	}
+	if strings.TrimSpace(a.stateDirOverride) == "" && strings.TrimSpace(a.pipeName) != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		resp, err := tunnel.CallControlPipe(ctx, a.pipeName, tunnel.PipeRequest{
+			Action:                   tunnel.PipeActionSetPeerPunchStrength,
+			Fingerprint:              normCli,
+			PeerHostFingerprint:      normHost,
+			PunchStrength:            strength,
+			PunchStrengthUpdatedAtMs: updatedAtMs,
+		})
+		cancel()
+		if err == nil && resp.OK {
+			return
+		}
+	}
+	hostDir := a.resolveReadableHostStateDirForPolicy(clientStateDir)
+	if hostDir == "" || !isDirWritableForClient(hostDir) {
+		return
+	}
+	store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(hostDir), nil)
+	_, _, _ = store.UpdatePeerPunchStrengthForPeer(normCli, normHost, strength, updatedAtMs)
+}
+
+func (a *App) reconcilePunchStrengthFromHostStore(clientStateDir string, profile *RemoteHostProfile) {
+	if a == nil || profile == nil {
+		return
+	}
+	normCli := tunnel.NormalizeFingerprint(profile.PeerClientFingerprint)
+	normHost := tunnel.NormalizeFingerprint(profile.PeerCertFingerprint)
+	if len(normCli) != 64 && len(normHost) != 64 {
+		return
+	}
+	hostDir := a.resolveReadableHostStateDirForPolicy(clientStateDir)
+	if hostDir == "" {
+		return
+	}
+	store := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(hostDir), nil)
+	hs, ht := store.GetPeerPunchStrengthForPeer(normCli, normHost)
+	normStr := tunnel.NormalizePunchStrength(hs, true)
+	if hs == "" || normStr == tunnel.PunchStrengthNone || ht <= profile.PunchStrengthUpdatedAtMs {
+		return
+	}
+	profile.PunchStrength = normStr
+	profile.AggressivePunch = normStr != tunnel.PunchStrengthGentle
+	profile.PunchStrengthUpdatedAtMs = ht
+}
+
+func (a *App) maybeConsumePeerPunchStrengths(clients []tunnel.AuthorizedClientInfo) {
+	if a == nil || len(clients) == 0 {
+		return
+	}
+	hasAny := false
+	for _, c := range clients {
+		if c.PunchStrengthUpdatedAtMs > 0 && c.PunchStrength != "" {
+			hasAny = true
+			break
+		}
+	}
+	if !hasAny {
+		return
+	}
+	stateDir := a.resolveClientStateDir()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+	a.clientMu.Lock()
+	profiles, err := loadRemoteProfilesFromPath(profilesPath)
+	a.clientMu.Unlock()
+	if err != nil || len(profiles) == 0 {
+		return
+	}
+	for _, p := range profiles {
+		pCli := tunnel.NormalizeFingerprint(p.PeerClientFingerprint)
+		pHost := tunnel.NormalizeFingerprint(p.PeerCertFingerprint)
+		bestStr := ""
+		bestTs := p.PunchStrengthUpdatedAtMs
+		for _, c := range clients {
+			if c.PunchStrengthUpdatedAtMs <= bestTs || c.PunchStrength == "" {
+				continue
+			}
+			cCli := tunnel.NormalizeFingerprint(c.Fingerprint)
+			cHost := tunnel.NormalizeFingerprint(c.PeerHostFingerprint)
+			if (len(pCli) == 64 && cCli == pCli) || (len(pHost) == 64 && cHost == pHost) {
+				bestStr = c.PunchStrength
+				bestTs = c.PunchStrengthUpdatedAtMs
+			}
+		}
+		if bestStr != "" && bestTs > p.PunchStrengthUpdatedAtMs {
+			a.applySyncedPunchStrengthFromTunnelWithHostWrite(p.ID, bestStr, bestTs, false)
+		}
+	}
+}
+
+func (a *App) attachPunchStrengthSyncCallback(cfg *tunnel.ClientConfig, profileID string) {
+	if a == nil || cfg == nil {
+		return
+	}
+	cleanID := strings.TrimSpace(profileID)
+	if cleanID == "" {
+		return
+	}
+	cfg.OnPunchStrengthSynced = func(strength string, updatedAtMs int64) {
+		a.applySyncedPunchStrengthFromTunnel(cleanID, strength, updatedAtMs)
+	}
+}
+
+func (a *App) applySyncedPunchStrengthFromTunnel(profileID, strength string, updatedAtMs int64) {
+	a.applySyncedPunchStrengthFromTunnelWithHostWrite(profileID, strength, updatedAtMs, true)
+}
+
+func (a *App) applySyncedPunchStrengthFromTunnelWithHostWrite(profileID, strength string, updatedAtMs int64, writeBackHost bool) {
+	cleanID := strings.TrimSpace(profileID)
+	cleanStr := strings.ToLower(strings.TrimSpace(strength))
+	switch cleanStr {
+	case tunnel.PunchStrengthAuto, tunnel.PunchStrengthGentle, tunnel.PunchStrengthAggressive:
+	case "standard":
+		cleanStr = tunnel.PunchStrengthGentle
+	default:
+		return
+	}
+	if a == nil || cleanID == "" || updatedAtMs <= 0 {
+		return
+	}
+	stateDir := a.resolveClientStateDir()
+	profilesPath := filepath.Join(stateDir, clientProfilesFileName)
+
+	var (
+		adopted    bool
+		peerCliFP  string
+		peerHostFP string
+		liveBridge *viewerSessionBridge
+		liveActive *activeClientSession
+	)
+	a.clientMu.Lock()
+	profiles, err := loadRemoteProfilesFromPath(profilesPath)
+	if err == nil {
+		for i := range profiles {
+			if profiles[i].ID != cleanID {
+				continue
+			}
+			if updatedAtMs <= profiles[i].PunchStrengthUpdatedAtMs {
+				break
+			}
+			profiles[i].PunchStrength = cleanStr
+			profiles[i].AggressivePunch = cleanStr != tunnel.PunchStrengthGentle
+			profiles[i].PunchStrengthUpdatedAtMs = updatedAtMs
+			peerCliFP = profiles[i].PeerClientFingerprint
+			peerHostFP = profiles[i].PeerCertFingerprint
+			if saveRemoteProfilesAtomic(profilesPath, profiles) == nil {
+				adopted = true
+			}
+			break
+		}
+	}
+	if adopted {
+		if s := a.activeClients[cleanID]; s != nil && !s.closed && updatedAtMs > s.profile.PunchStrengthUpdatedAtMs {
+			s.profile.PunchStrength = cleanStr
+			s.profile.AggressivePunch = cleanStr != tunnel.PunchStrengthGentle
+			s.profile.PunchStrengthUpdatedAtMs = updatedAtMs
+			liveBridge = s.viewerBridge
+			liveActive = s
+		}
+		if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.profile.ID == cleanID && updatedAtMs > a.standaloneFile.profile.PunchStrengthUpdatedAtMs {
+			a.standaloneFile.profile.PunchStrength = cleanStr
+			a.standaloneFile.profile.AggressivePunch = cleanStr != tunnel.PunchStrengthGentle
+			a.standaloneFile.profile.PunchStrengthUpdatedAtMs = updatedAtMs
+		}
+		if qs := a.quickSendSessions[cleanID]; qs != nil && !qs.closed && updatedAtMs > qs.profile.PunchStrengthUpdatedAtMs {
+			qs.profile.PunchStrength = cleanStr
+			qs.profile.AggressivePunch = cleanStr != tunnel.PunchStrengthGentle
+			qs.profile.PunchStrengthUpdatedAtMs = updatedAtMs
+		}
+		if spf := a.standalonePortForwards[cleanID]; spf != nil && !spf.closed && updatedAtMs > spf.profile.PunchStrengthUpdatedAtMs {
+			spf.profile.PunchStrength = cleanStr
+			spf.profile.AggressivePunch = cleanStr != tunnel.PunchStrengthGentle
+			spf.profile.PunchStrengthUpdatedAtMs = updatedAtMs
+		}
+		if slot := a.sharedTunnels[cleanID]; slot != nil && !slot.closed && updatedAtMs > slot.profile.PunchStrengthUpdatedAtMs {
+			slot.profile.PunchStrength = cleanStr
+			slot.profile.AggressivePunch = cleanStr != tunnel.PunchStrengthGentle
+			slot.profile.PunchStrengthUpdatedAtMs = updatedAtMs
+		}
+	}
+	a.clientMu.Unlock()
+
+	if !adopted {
+		return
+	}
+	if writeBackHost && (strings.TrimSpace(peerCliFP) != "" || strings.TrimSpace(peerHostFP) != "") {
+		a.updateLocalHostPeerPunchStrength(stateDir, peerCliFP, peerHostFP, cleanStr, updatedAtMs)
+	}
+	if liveBridge != nil && liveActive != nil {
+		liveBridge.SendStats(a.buildSessionViewSnapshot(liveActive))
+	}
+	if a.ctx != nil {
+		if snap, err := a.GetRemoteClientSnapshot(); err == nil {
+			wailsruntime.EventsEmit(a.ctx, "ldq:remote-hosts-updated", snap)
 		}
 	}
 }
@@ -3218,8 +3566,11 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	}
 	a.clientMu.Unlock()
 
+	a.reconcilePunchStrengthFromHostStore(stateDir, &profile)
 	dialCfg := buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, listenAddr, streamListenAddr)
 	dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profile.ID)
+	dialCfg.MeteredNetwork = a.IsEffectiveMeteredNetwork()
+	a.attachPunchStrengthSyncCallback(&dialCfg, profile.ID)
 	applyDialTimeouts(&dialCfg)
 	if dialFwdHub != nil {
 		dialCfg.ForwardHub = dialFwdHub
@@ -3236,6 +3587,8 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		nextCancel()
 		ephemCfg := buildClientTunnelConfigWithStream(profile, stateDir, prefRoute, prefAddr, "127.0.0.1:0", "127.0.0.1:0")
 		ephemCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profile.ID)
+		ephemCfg.MeteredNetwork = a.IsEffectiveMeteredNetwork()
+		a.attachPunchStrengthSyncCallback(&ephemCfg, profile.ID)
 		applyDialTimeouts(&ephemCfg)
 		if dialFwdHub != nil {
 			ephemCfg.ForwardHub = dialFwdHub
@@ -4214,7 +4567,10 @@ func (a *App) buildSessionViewForSessionLocked(active *activeClientSession) Remo
 		SessionProtocol:    active.profile.SessionProtocol,
 		TransportMode:      active.profile.TransportMode,
 		AutoSwitchRelay:    active.profile.AutoSwitchRelay,
-		AggressivePunch:    active.profile.AggressivePunch,
+		AggressivePunch:          active.profile.AggressivePunch,
+		IdlePrewarmMode:          tunnel.NormalizeIdlePrewarmMode(active.profile.IdlePrewarmMode),
+		PunchStrength:            tunnel.NormalizePunchStrength(active.profile.PunchStrength, active.profile.AggressivePunch),
+		PunchStrengthUpdatedAtMs: active.profile.PunchStrengthUpdatedAtMs,
 		TunnelServer:       active.profile.TunnelServer,
 		TunnelPort:         active.profile.TunnelPort,
 		TunnelRoom:         active.profile.TunnelRoom,

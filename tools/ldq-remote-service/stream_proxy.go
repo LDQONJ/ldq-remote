@@ -49,6 +49,7 @@ const (
 	streamTypePunchCoord      byte = 12
 	streamTypeClientMeta      byte = 13
 	streamTypeTerminal        byte = 14
+	streamTypeP2PPolicySync   byte = 15
 	maxWallpaperFrameBytes         = 256 * 1024
 
 	fwdCtrlSyncReverse   byte = 0x01

@@ -42,6 +42,11 @@ type ClientConfig struct {
 	AllowRelayFallback     bool
 	DisableAutoRelaySwitch bool // Disable runtime P2P -> Relay auto-failover during an active P2P session
 	AggressivePunch        bool // Enable STUN NAT classification, port prediction, and multi-socket birthday-paradox punch + auto-coordination
+	PunchStrength            string                                // Optional: "auto" (default) | "gentle" | "aggressive" (overrides AggressivePunch when set)
+	PunchStrengthUpdatedAtMs int64                                 // Optional LWW timestamp (UnixMilli) for peer-synced punch capability
+	OnPunchStrengthSynced    func(strength string, updatedAtMs int64) // Optional hook invoked when peer sends a newer punch capability
+	IdlePrewarmMode        string   // Optional: "off" | "lan" (default) | "full"
+	MeteredNetwork         bool     // True when running on cellular or metered Wi-Fi hotspot
 	STUNProbeAddrs         []string // Optional override STUN servers; nil uses built-in defaults, empty non-nil disables external STUN
 	BindIP                 string
 	LanDiscoveryPort        int      // 0 = default 34881, -1 = disabled, >0 = custom UDP port
@@ -122,6 +127,8 @@ type TunnelStatus struct {
 	ReverseForwardUnsupported bool                    `json:"reverseForwardUnsupported,omitempty"`
 	OverlayIPs                []string                `json:"overlayIps,omitempty"`
 	IdleStandby               bool                    `json:"idleStandby,omitempty"`
+	PunchStrength             string                  `json:"punchStrength,omitempty"`
+	PunchStrengthUpdatedAtMs  int64                   `json:"punchStrengthUpdatedAtMs,omitempty"`
 	Error                     string                  `json:"error,omitempty"`
 }
 
@@ -237,6 +244,10 @@ type ClientSession struct {
 	aggressiveNotifyCh     chan struct{}
 	aggressiveUpgradeReady bool
 	idleStandby            atomic.Bool
+	metered                atomic.Bool
+	peerEncV2              atomic.Bool
+	punchStrength            atomic.Value
+	punchStrengthUpdatedAtMs atomic.Int64
 	idleNotifyCh           chan struct{}
 	ctrlConns              map[net.Conn]struct{}
 	closeOnce              sync.Once
@@ -562,15 +573,14 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			}
 			preDS.replaceV4Conn(ctx, preConn, nil)
 			var preVerifiedFP string
-			preTLS := clientMutualTLSConfig(identity, expectedHostFP, func(fp string) {
-				preVerifiedFP = fp
-			})
 			fastDialDur := 2200 * time.Millisecond
 			if cfg.DialTimeout > 0 && cfg.DialTimeout < fastDialDur {
 				fastDialDur = cfg.DialTimeout
 			}
 			fastDialCtx, fastDialCancel := context.WithTimeout(dialPhaseCtx, fastDialDur)
-			qc, qMux, qErr := preDS.dial(fastDialCtx, preRemote, preTLS, quicConfigForClient(cfg.IdleStandby))
+			qc, qMux, qErr := dialQUICWithALPNFallback(fastDialCtx, preDS, preRemote, identity, expectedHostFP, func(fp string) {
+				preVerifiedFP = fp
+			}, quicConfigForClient(cfg.IdleStandby), false)
 			fastDialCancel()
 			if qErr == nil {
 				if preVerifiedFP == "" {
@@ -736,6 +746,8 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		ping ControlPacket
 		rk   string
 	}
+	var peerEncV2 atomic.Bool
+	var peerLegacyFallbackSent atomic.Bool
 	queueDirectPingLocked := func(dst *net.UDPAddr, kind string, now time.Time) (preparedDirectPing, bool) {
 		if dst == nil || kind == "" || isRelayRoute(kind) {
 			return preparedDirectPing{}, false
@@ -756,7 +768,6 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			Seq:        seq,
 			SentNs:     now.UnixNano(),
 		}
-		SignControlPacket(&ping, "ldq-punch", cfg.Token)
 		probeInFlight[seq] = pendingProbe{
 			routeKey:   rk,
 			targetAddr: copyUDPAddr(dst),
@@ -774,7 +785,12 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 		if p.dst == nil {
 			return false
 		}
-		if wErr := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, p.dst, p.kind, wifiHint).writeControl(p.ping, p.dst); wErr == nil {
+		tr := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, p.dst, p.kind, wifiHint)
+		raw, eErr := encodePunchPacketCompat(p.ping, "ldq-punch", cfg.Token, true)
+		if eErr != nil {
+			return false
+		}
+		if wErr := tr.writeRaw(raw, p.dst); wErr == nil {
 			sigMu.Lock()
 			directSentCounts[p.rk]++
 			if !isRelayRoute(p.kind) && p.dst.IP != nil && p.dst.IP.To4() == nil && v6FirstProbeAt.IsZero() {
@@ -787,12 +803,26 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	}
 
 	handleClientPacket := func(raw []byte, udpRemote *net.UDPAddr, fam string) {
-		if !isControlPacket(raw) {
+		isLegacyCtrl := isControlPacket(raw)
+		isCandEnc := !isLegacyCtrl && isCandidateEncryptedPunchPacket(raw)
+		if !isLegacyCtrl && !isCandEnc {
 			return
 		}
-		pkt, decErr := decodeControlPacket(raw)
-		if decErr != nil || pkt.Room != cfg.Room {
-			return
+		var pkt ControlPacket
+		isEncPunch := false
+		if isCandEnc {
+			p, encOK := decodeEncryptedPunchPacket(raw, cfg.Room, "ldq-punch", cfg.Token)
+			if !encOK {
+				return
+			}
+			pkt = p
+			isEncPunch = true
+		} else {
+			var decErr error
+			pkt, decErr = decodeControlPacket(raw)
+			if decErr != nil || pkt.Room != cfg.Room {
+				return
+			}
 		}
 
 		switch pkt.Type {
@@ -814,6 +844,9 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			var earlyPings []preparedDirectPing
 			sigMu.Lock()
 			recordRelayCapabilityWithSiblings(relayDisabledSrvs, relayEnabledSrvs, relaySiblings, udpRemote, pkt.RelayDisabled)
+			if hasWireCap(pkt.WireCaps, wireCapEncPunchV2) {
+				peerEncV2.Store(true)
+			}
 			if pkt.Observed != "" {
 				observedByFam[fam] = pkt.Observed
 				if fam != "v6" {
@@ -1142,11 +1175,14 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			if replay.CheckAndRecord(scope, pkt.Timestamp, pkt.Nonce) != nil {
 				return
 			}
-			if !VerifyControlHMAC(&pkt, "ldq-punch", cfg.Token) {
+			if !isEncPunch && !VerifyControlHMAC(&pkt, "ldq-punch", cfg.Token) {
 				return
 			}
 			if expectedHostFP != "" && NormalizeFingerprint(pkt.CertFP) != expectedHostFP {
 				return
+			}
+			if isEncPunch || hasWireCap(pkt.WireCaps, wireCapEncPunchV2) {
+				peerEncV2.Store(true)
 			}
 			now := time.Now()
 
@@ -1154,6 +1190,9 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 			s := activeSess
 			sessMu.RUnlock()
 			if s != nil && pkt.Type == MsgPunchPong {
+				if isEncPunch {
+					s.peerEncV2.Store(true)
+				}
 				s.handleMonitorPong(pkt, now)
 				return
 			}
@@ -1216,9 +1255,10 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 					AggressivePunch: pkt.AggressivePunch,
 					PunchID:         pkt.PunchID,
 				}
-				SignControlPacket(&pong, "ldq-punch", cfg.Token)
-				if dst := normalizeUDPAddr(udpRemote); dst != nil {
-					_ = selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, dst, "", wifiHint).writeControl(pong, dst)
+				if rawPong, eErr := encodePunchPacketCompat(pong, "ldq-punch", cfg.Token, isEncPunch || peerEncV2.Load()); eErr == nil {
+					if dst := normalizeUDPAddr(udpRemote); dst != nil {
+						_ = selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, dst, "", wifiHint).writeRaw(rawPong, dst)
+					}
 				}
 			}
 		}
@@ -1268,6 +1308,7 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 				CertFP:     identity.Fingerprint,
 				PeerFP:     NormalizeFingerprint(cfg.PeerFingerprint),
 				LocalAddrs: curLocalAddrs,
+				WireCaps:   currentWireCaps,
 			}
 			sec, _ := secretForServer(sa)
 			signServerControlPacket(&pkt, sec)
@@ -1520,64 +1561,9 @@ func StartClient(parentCtx context.Context, cfg ClientConfig) (*ClientSession, e
 	sigMu.Lock()
 	srv4Init := append([]*net.UDPAddr(nil), srv4...)
 	sigMu.Unlock()
-	if cfg.Mode == ModeP2P && cfg.AggressivePunch && ds.hasV4() && len(srv4Init) > 0 && !hasLoopbackUDPAddr(srv4Init) {
-		stunSpecsInit := cfg.STUNProbeAddrs
-		if stunSpecsInit == nil {
-			stunSpecsInit = defaultSTUNProbeAddrs
-		}
-		if len(stunSpecsInit) > 0 {
-			go func() {
-				stunCtx, stunCancel := context.WithTimeout(dialPhaseCtx, 750*time.Millisecond)
-				defer stunCancel()
-				obs, _, _ := probeSTUNTargetsViaMux(stunCtx, ds, cfg.BindIP, stunSpecsInit, nil, 480*time.Millisecond)
-				if len(obs) == 0 {
-					return
-				}
-				var raw []string
-				for _, o := range obs {
-					if o != nil {
-						raw = append(raw, o.String())
-					}
-				}
-				eps := collectDistinctPublicEndpointStrings(raw, 6)
-				if len(eps) == 0 {
-					return
-				}
-				sigMu.Lock()
-				clientStunAddrs = eps
-				obsPrimary := observedByFam["v4"]
-				srvCopy := append([]*net.UDPAddr(nil), srv4...)
-				sigMu.Unlock()
-
-				sessMu.RLock()
-				s := activeSess
-				sessMu.RUnlock()
-				if s != nil {
-					s.mu.Lock()
-					s.stunLocalAddrs = append([]string(nil), eps...)
-					s.mu.Unlock()
-					return
-				}
-				// Re-send MsgJoin once if STUN revealed an egress IP different from primary relay observation.
-				primaryIP := ""
-				if obsPrimary != "" {
-					if ua, uErr := net.ResolveUDPAddr("udp4", obsPrimary); uErr == nil && ua.IP != nil {
-						primaryIP = ua.IP.String()
-					}
-				}
-				hasDiff := false
-				for _, ep := range eps {
-					if ua, uErr := net.ResolveUDPAddr("udp4", ep); uErr == nil && ua.IP != nil && ua.IP.String() != primaryIP {
-						hasDiff = true
-						break
-					}
-				}
-				if hasDiff && dialPhaseCtx.Err() == nil && len(srvCopy) > 0 {
-					sendJoinTo(cfg.Mode, srvCopy)
-				}
-			}()
-		}
-	}
+	// STUN probing is strictly deferred until Phase 1 direct punching actually fails
+	// and aggressive hole punching is both enabled and allowed by policy.
+	_ = srv4Init
 	for time.Now().Before(joinDeadline) {
 		sendJoinAll(cfg.Mode, false)
 		sendLanDiscover()
@@ -1715,7 +1701,8 @@ havePeer:
 		prefRouteCheck = strings.TrimSpace(prefRouteCheck[:idx])
 	}
 	isExplicitRelayReq := cfg.Mode == ModeRelay || isRelayRoute(prefRouteCheck)
-	allowRelayDial := isExplicitRelayReq || (cfg.AllowRelayFallback && !cfg.DisableAutoRelaySwitch)
+	prewarmLanOnly := cfg.IdleStandby && NormalizeIdlePrewarmMode(cfg.IdlePrewarmMode) == IdlePrewarmLan
+	allowRelayDial := !prewarmLanOnly && (isExplicitRelayReq || (cfg.AllowRelayFallback && !cfg.DisableAutoRelaySwitch))
 	if isExplicitRelayReq {
 		if prefAddrCheck != "" {
 			if isRelayEndpointDisabled(prefAddrCheck, relayDisabledSnap, p2pOnlySrvs, relayEnabledSnap) {
@@ -1745,15 +1732,16 @@ havePeer:
 	}
 
 	var verifiedHostFP string
-	tlsCfg := clientMutualTLSConfig(identity, pinFP, func(fp string) {
-		verifiedHostFP = fp
-	})
+	_ = verifiedHostFP
 
 	// Assemble unified runnable candidate list (direct + relay) filtered by local stack capability.
 	var candidates []probedRoute
 	candSeen := make(map[string]bool)
 	addCand := func(kind string, addr *net.UDPAddr) {
 		if addr == nil {
+			return
+		}
+		if prewarmLanOnly && !isLanRoute(kind) && !isOverlayRoute(kind) {
 			return
 		}
 		if tr, _, _ := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, addr, kind, wifiHint).forAddr(addr); tr == nil {
@@ -1821,6 +1809,10 @@ havePeer:
 		}
 		addCand(RouteRelayV4, a)
 	}
+	if prewarmLanOnly && len(candidates) == 0 {
+		cleanupOnErr()
+		return nil, fmt.Errorf("仅局域网预热：未发现同局域网候选地址")
+	}
 
 	// Send multi-candidate hole-punch & RTT quality probes concurrently.
 	seqCounter := 100
@@ -1867,7 +1859,6 @@ havePeer:
 			Seq:        seq,
 			SentNs:     now.UnixNano(),
 		}
-		SignControlPacket(&ping, "ldq-punch", cfg.Token)
 		sigMu.Lock()
 		probeInFlight[seq] = pendingProbe{
 			routeKey:   routeKey,
@@ -1876,7 +1867,17 @@ havePeer:
 			sentAt:     now,
 		}
 		sigMu.Unlock()
-		wErr := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, pr.addr, pr.cand.Kind, wifiHint).writeControl(ping, pr.addr)
+		tr := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, pr.addr, pr.cand.Kind, wifiHint)
+		// Direct peer-to-peer probes use AES-GCM encrypted v2 wire format by default.
+		// Relay-mode probes stay legacy because deployed relay servers parse controlMagic.
+		useEnc := mode == ModeP2P && !(peerLegacyFallbackSent.Load() && !peerEncV2.Load())
+		var wErr error
+		if raw, eErr := encodePunchPacketCompat(ping, "ldq-punch", cfg.Token, useEnc); eErr == nil {
+			wErr = tr.writeRaw(raw, pr.addr)
+		} else {
+			SignControlPacket(&ping, "ldq-punch", cfg.Token)
+			wErr = tr.writeControl(ping, pr.addr)
+		}
 		if wErr == nil {
 			pr.sent++
 			sigMu.Lock()
@@ -2048,11 +2049,30 @@ havePeer:
 		round := 0
 		gotFirstDirect := !hasDirectCand || !wantDirectDialWait
 		hardSymEarlyExit := false
+		isDirectV6Cand := func(pr probedRoute) bool {
+			return !isRelayRoute(pr.cand.Kind) && pr.addr != nil && pr.addr.IP != nil && pr.addr.IP.To4() == nil
+		}
+		hasRotatableP2PV6 := false
+		for i := range candidates {
+			if isDirectV6Cand(candidates[i]) && (!candidates[i].addr.IP.IsLoopback() || strings.TrimSpace(cfg.BindIP) == "::1") {
+				if candidates[i].cand.Kind == RouteP2PV6 || strings.TrimSpace(cfg.BindIP) == "::1" {
+					hasRotatableP2PV6 = true
+					break
+				}
+			}
+		}
+		v6Rotated := false
+		var v6RotatedAt time.Time
 		shouldEarlyExitHardSymPhase1 := func() bool {
 			if !cfg.AggressivePunch || cfg.Mode != ModeP2P || !noUsableRelay || gotFirstDirect {
 				return false
 			}
 			if round < probeRounds || time.Since(phase1Start) < 1000*time.Millisecond {
+				return false
+			}
+			// Protect IPv6 Phase 1: never abort early into IPv4 aggressive scanning while a
+			// public IPv6 candidate is still pending rotation or awaiting its post-rotation reply.
+			if hasRotatableP2PV6 && (!v6Rotated || (!v6RotatedAt.IsZero() && time.Since(v6RotatedAt) < 450*time.Millisecond)) {
 				return false
 			}
 			if clientNAT.Kind == NATHardSym || clientNAT.Kind == NATEasySymInc || clientNAT.Kind == NATEasySymDec {
@@ -2088,18 +2108,6 @@ havePeer:
 			return false
 		}
 
-		isDirectV6Cand := func(pr probedRoute) bool {
-			return !isRelayRoute(pr.cand.Kind) && pr.addr != nil && pr.addr.IP != nil && pr.addr.IP.To4() == nil
-		}
-		hasRotatableP2PV6 := false
-		for i := range candidates {
-			if isDirectV6Cand(candidates[i]) && (!candidates[i].addr.IP.IsLoopback() || strings.TrimSpace(cfg.BindIP) == "::1") {
-				if candidates[i].cand.Kind == RouteP2PV6 || strings.TrimSpace(cfg.BindIP) == "::1" {
-					hasRotatableP2PV6 = true
-					break
-				}
-			}
-		}
 		hasDirectV6Pong := func() bool {
 			sigMu.Lock()
 			defer sigMu.Unlock()
@@ -2121,8 +2129,6 @@ havePeer:
 			}
 			return false
 		}
-		v6Rotated := false
-		var v6RotatedAt time.Time
 		v6PostRotateJoined := false
 		rotatePoisonedV6Socket := func() {
 			if v6Rotated || cfg.Mode != ModeP2P || !ds.hasV6() || !hasRotatableP2PV6 {
@@ -2172,6 +2178,10 @@ havePeer:
 
 		for time.Now().Before(punchEnd) {
 			syncDirectPunchedToCandidates()
+			if round >= 3 && !gotFirstDirect && !peerEncV2.Load() {
+				// One-shot legacy fallback for un-upgraded hosts that cannot decrypt v2 punch packets.
+				peerLegacyFallbackSent.Store(true)
+			}
 			for i := range candidates {
 				sendProbeFor(&candidates[i])
 			}
@@ -2302,10 +2312,29 @@ havePeer:
 		}
 		sigMu.Unlock()
 		runForegroundAggressivePool = func() *probedRoute {
-			if aggressivePoolAttempted || !cfg.AggressivePunch || cfg.Mode != ModeP2P || !noUsableRelay || !ds.hasV4() || dialPhaseCtx.Err() != nil {
+			localHasPubV6 := len(localV6Prefixes) > 0
+			if !localHasPubV6 && observedByFam["v6"] != "" {
+				if ua, uErr := net.ResolveUDPAddr("udp", observedByFam["v6"]); uErr == nil && ua != nil && isGlobalUnicastIPv6(ua.IP) {
+					localHasPubV6 = true
+				}
+			}
+			peerHasPubV6 := false
+			for i := range candidates {
+				if !isRelayRoute(candidates[i].cand.Kind) && candidates[i].addr != nil && isGlobalUnicastIPv6(candidates[i].addr.IP) {
+					peerHasPubV6 = true
+					break
+				}
+			}
+			bothPubV6 := localHasPubV6 && peerHasPubV6
+			normStrength := NormalizePunchStrength(cfg.PunchStrength, cfg.AggressivePunch)
+			effStrength := EffectivePunchStrength(cfg.PunchStrength, cfg.AggressivePunch, cfg.IdleStandby, cfg.MeteredNetwork, cfg.IdlePrewarmMode, bothPubV6)
+			if aggressivePoolAttempted || effStrength == PunchStrengthNone || cfg.Mode != ModeP2P || !noUsableRelay || !ds.hasV4() || dialPhaseCtx.Err() != nil {
 				return nil
 			}
 			aggressivePoolAttempted = true
+			manualEscalate := effStrength == PunchStrengthAggressive && normStrength == PunchStrengthAggressive
+			isGentle := manualEscalate || effStrength == PunchStrengthGentle
+			encWire := peerEncV2.Load() || !peerLegacyFallbackSent.Load()
 			sigMu.Lock()
 			needInitialNatProbe := len(natObsByTarget) < 2
 			sigMu.Unlock()
@@ -2389,7 +2418,7 @@ havePeer:
 				}
 				return collectDirectV4TargetsFromProbed(combined)
 			}
-			poolWon, _ := orchestrateAggressivePunchV4(dialPhaseCtx, aggressiveOrchestratorConfig{
+			orchCfg := aggressiveOrchestratorConfig{
 				BindIP:             cfg.BindIP,
 				Room:               cfg.Room,
 				ClientFP:           identity.Fingerprint,
@@ -2413,6 +2442,8 @@ havePeer:
 				NoUsableRelay:      noUsableRelay,
 				AllowRelayDial:     allowRelayDial,
 				IdleStandby:        cfg.IdleStandby,
+				Gentle:             isGentle,
+				EncryptWire:        encWire,
 				ClientNAT:          clientNAT,
 				SrvProbe:           srvProbe,
 				SrvProbeSecret:     srvProbeSec,
@@ -2438,7 +2469,14 @@ havePeer:
 				},
 				SendPunchCoordWithLocalAddrs: sendPunchCoordWithLocalAddrs,
 				LogPrefix:                    "[client]",
-			})
+			}
+			poolWon, _ := orchestrateAggressivePunchV4(dialPhaseCtx, orchCfg)
+			if manualEscalate && (poolWon == nil || poolWon.conn == nil || poolWon.remote == nil) && dialPhaseCtx.Err() == nil {
+				log.Printf("[client] 温和打洞未命中，按手动「强力」设置自动升级全速强力打洞")
+				orchCfg.Gentle = false
+				orchCfg.PunchID = NewNonceHex()[:16]
+				poolWon, _ = orchestrateAggressivePunchV4(dialPhaseCtx, orchCfg)
+			}
 			coordResendCancel()
 			if poolWon == nil || poolWon.conn == nil || poolWon.remote == nil {
 				return nil
@@ -2629,7 +2667,9 @@ havePeer:
 		}
 		dialDS := selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, cand.addr, cand.cand.Kind, wifiHint)
 		dialCtx, dialCancel := context.WithTimeout(dialPhaseCtx, timeoutDur)
-		c, mux, dialErr := dialDS.dial(dialCtx, cand.addr, tlsCfg, quicConfigForClient(cfg.IdleStandby))
+		c, mux, dialErr := dialQUICWithALPNFallback(dialCtx, dialDS, cand.addr, identity, pinFP, func(fp string) {
+			verifiedHostFP = fp
+		}, quicConfigForClient(cfg.IdleStandby), peerEncV2.Load())
 		dialCancel()
 		if dialErr == nil {
 			qConn = c
@@ -2841,6 +2881,10 @@ havePeer:
 		ctrlConns:          make(map[net.Conn]struct{}),
 	}
 	sess.idleStandby.Store(cfg.IdleStandby)
+	sess.metered.Store(cfg.MeteredNetwork)
+	sess.peerEncV2.Store(peerEncV2.Load())
+	sess.punchStrength.Store(NormalizePunchStrength(cfg.PunchStrength, cfg.AggressivePunch))
+	sess.punchStrengthUpdatedAtMs.Store(cfg.PunchStrengthUpdatedAtMs)
 
 	sessMu.Lock()
 	activeSess = sess
@@ -2868,6 +2912,7 @@ havePeer:
 	go sess.acceptIncomingStreamsLoop(ctx)
 	go sess.routeMonitorLoop(ctx)
 	go sess.aggressiveUpgradeLoop(ctx)
+	go sess.SyncPunchStrengthToPeer()
 	if !cfg.DeferForwardHubAttach && (!cfg.IdleStandby || cfg.ForwardHub != nil || hasEnabledPortForwardRule(cfg.PortForwardRules)) {
 		fwdHub.AttachSession(sess)
 	}
@@ -3260,8 +3305,13 @@ func (s *ClientSession) probeAlternativeRoutes(ctx context.Context) {
 				Seq:        seq,
 				SentNs:     sentAt.UnixNano(),
 			}
-			SignControlPacket(&ping, "ldq-punch", s.cfg.Token)
-			_ = s.transportForRoute(t.cand.Kind, t.addr).writeControl(ping, t.addr)
+			useEnc := mode == ModeP2P && s.peerEncV2.Load()
+			if raw, eErr := encodePunchPacketCompat(ping, "ldq-punch", s.cfg.Token, useEnc); eErr == nil {
+				_ = s.transportForRoute(t.cand.Kind, t.addr).writeRaw(raw, t.addr)
+			} else {
+				SignControlPacket(&ping, "ldq-punch", s.cfg.Token)
+				_ = s.transportForRoute(t.cand.Kind, t.addr).writeControl(ping, t.addr)
+			}
 		}
 		if round < monitorBurst-1 {
 			select {
@@ -4359,6 +4409,8 @@ func (s *ClientSession) Status() TunnelStatus {
 		ReverseForwardUnsupported: revUnsupported,
 		OverlayIPs:                NormalizeOverlayHintIPs(candOverlayIPs, maxOverlayHintIPs),
 		IdleStandby:               s.idleStandby.Load(),
+		PunchStrength:             func() string { ps, _ := s.PunchStrengthState(); return ps }(),
+		PunchStrengthUpdatedAtMs:  s.punchStrengthUpdatedAtMs.Load(),
 		Error:                     errMsg,
 	}
 }
@@ -4484,6 +4536,9 @@ func (s *ClientSession) dispatchIncomingStream(st *quic.Stream) {
 			hub.HandleDataStream(st)
 			return
 		}
+	case streamTypeP2PPolicySync:
+		s.handleIncomingP2PPolicySync(st)
+		return
 	}
 }
 
@@ -4739,14 +4794,32 @@ func finishPrePunchedSession(
 		ctrlConns:          make(map[net.Conn]struct{}),
 	}
 	sess.idleStandby.Store(cfg.IdleStandby)
+	sess.metered.Store(cfg.MeteredNetwork)
+	sess.peerEncV2.Store(qc.ConnectionState().TLS.NegotiatedProtocol == quicALPNV2)
+	sess.punchStrength.Store(NormalizePunchStrength(cfg.PunchStrength, cfg.AggressivePunch))
+	sess.punchStrengthUpdatedAtMs.Store(cfg.PunchStrengthUpdatedAtMs)
 
 	handlePreCtrl := func(raw []byte, udpRemote *net.UDPAddr, _ string) {
-		if !isControlPacket(raw) {
+		isLegacyCtrl := isControlPacket(raw)
+		isCandEnc := !isLegacyCtrl && isCandidateEncryptedPunchPacket(raw)
+		if !isLegacyCtrl && !isCandEnc {
 			return
 		}
-		pkt, decErr := decodeControlPacket(raw)
-		if decErr != nil || pkt.Room != cfg.Room {
-			return
+		var pkt ControlPacket
+		isEncPunch := false
+		if isCandEnc {
+			p, encOK := decodeEncryptedPunchPacket(raw, cfg.Room, "ldq-punch", cfg.Token)
+			if !encOK {
+				return
+			}
+			pkt = p
+			isEncPunch = true
+		} else {
+			var decErr error
+			pkt, decErr = decodeControlPacket(raw)
+			if decErr != nil || pkt.Room != cfg.Room {
+				return
+			}
 		}
 		switch pkt.Type {
 		case MsgRegistered, MsgPeerInfo:
@@ -4768,6 +4841,9 @@ func finishPrePunchedSession(
 				return
 			}
 			sess.recordServerRelayCapability(udpRemote, pkt.RelayDisabled)
+			if hasWireCap(pkt.WireCaps, wireCapEncPunchV2) {
+				sess.peerEncV2.Store(true)
+			}
 			if pkt.Observed != "" {
 				sess.mu.Lock()
 				if sess.observedPublic == "" {
@@ -4783,11 +4859,14 @@ func finishPrePunchedSession(
 			if replay.CheckAndRecord("punch:"+ipKeyFromAddr(udpRemote), pkt.Timestamp, pkt.Nonce) != nil {
 				return
 			}
-			if !VerifyControlHMAC(&pkt, "ldq-punch", cfg.Token) {
+			if !isEncPunch && !VerifyControlHMAC(&pkt, "ldq-punch", cfg.Token) {
 				return
 			}
 			if expectedHostFP != "" && NormalizeFingerprint(pkt.CertFP) != expectedHostFP {
 				return
+			}
+			if isEncPunch || hasWireCap(pkt.WireCaps, wireCapEncPunchV2) {
+				sess.peerEncV2.Store(true)
 			}
 			sess.handleMonitorPong(pkt, time.Now())
 
@@ -4799,11 +4878,14 @@ func finishPrePunchedSession(
 			if replay.CheckAndRecord(scope, pkt.Timestamp, pkt.Nonce) != nil {
 				return
 			}
-			if !VerifyControlHMAC(&pkt, "ldq-punch", cfg.Token) {
+			if !isEncPunch && !VerifyControlHMAC(&pkt, "ldq-punch", cfg.Token) {
 				return
 			}
 			if expectedHostFP != "" && NormalizeFingerprint(pkt.CertFP) != expectedHostFP {
 				return
+			}
+			if isEncPunch || hasWireCap(pkt.WireCaps, wireCapEncPunchV2) {
+				sess.peerEncV2.Store(true)
 			}
 			pong := ControlPacket{
 				Type:       MsgPunchPong,
@@ -4816,12 +4898,13 @@ func finishPrePunchedSession(
 				SentNs:     pkt.SentNs,
 				PunchID:    pkt.PunchID,
 			}
-			SignControlPacket(&pong, "ldq-punch", cfg.Token)
-			if dst := normalizeUDPAddr(udpRemote); dst != nil {
-				if lanDS != nil && isLANAddrForDS(dst, lanDS) {
-					_ = lanDS.writeControl(pong, dst)
-				} else {
-					_ = preDS.writeControl(pong, dst)
+			if rawPong, eErr := encodePunchPacketCompat(pong, "ldq-punch", cfg.Token, isEncPunch || sess.peerEncV2.Load()); eErr == nil {
+				if dst := normalizeUDPAddr(udpRemote); dst != nil {
+					if lanDS != nil && isLANAddrForDS(dst, lanDS) {
+						_ = lanDS.writeRaw(rawPong, dst)
+					} else {
+						_ = preDS.writeRaw(rawPong, dst)
+					}
 				}
 			}
 		}
@@ -4854,6 +4937,7 @@ func finishPrePunchedSession(
 	go sess.routeMonitorLoop(ctx)
 	go sess.aggressiveUpgradeLoop(ctx)
 	go sess.sendKeepaliveJoin()
+	go sess.SyncPunchStrengthToPeer()
 	if !cfg.DeferForwardHubAttach && (!cfg.IdleStandby || cfg.ForwardHub != nil || hasEnabledPortForwardRule(cfg.PortForwardRules)) {
 		fwdHub.AttachSession(sess)
 	}
@@ -4871,6 +4955,52 @@ func isLANAddrForDS(ua *net.UDPAddr, lanDS *dualStackTransport) bool {
 		return lanDS.hasV4() && (ua.IP.IsPrivate() || ua.IP.IsLoopback() || ua.IP.IsLinkLocalUnicast())
 	}
 	return lanDS.hasV6() && isSameLANIPWithPrefixes(ua.IP, collectLocalIPv6Prefixes())
+}
+
+func (s *ClientSession) bothHavePublicV6() bool {
+	if s == nil || s.ds == nil || !s.ds.hasV6() || len(collectLocalIPv6Prefixes()) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, st := range s.probeRoutes {
+		if st != nil && !isRelayRoute(st.cand.Kind) && st.addr != nil && isGlobalUnicastIPv6(st.addr.IP) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *ClientSession) effectivePunchStrength() string {
+	if s == nil {
+		return PunchStrengthNone
+	}
+	bothPubV6 := s.bothHavePublicV6()
+	s.mu.Lock()
+	rawStrength, _ := s.punchStrength.Load().(string)
+	if rawStrength == "" {
+		rawStrength = s.cfg.PunchStrength
+	}
+	legacyAgg := s.cfg.AggressivePunch
+	prewarmMode := s.cfg.IdlePrewarmMode
+	s.mu.Unlock()
+	return EffectivePunchStrength(rawStrength, legacyAgg, s.idleStandby.Load(), s.metered.Load(), prewarmMode, bothPubV6)
+}
+
+func (s *ClientSession) SetMeteredNetwork(metered bool) {
+	if s == nil {
+		return
+	}
+	s.metered.Store(metered)
+}
+
+func (s *ClientSession) SetPunchStrength(strength string) {
+	if s == nil {
+		return
+	}
+	norm := NormalizePunchStrength(strength, true)
+	s.punchStrength.Store(norm)
+	s.SetAggressivePunch(norm != PunchStrengthNone && norm != PunchStrengthGentle)
 }
 
 func (s *ClientSession) SetAggressivePunch(enabled bool) {
@@ -5032,6 +5162,24 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 	if s == nil || s.qConn == nil || s.qConn.Context().Err() != nil {
 		return
 	}
+	rawStrength, _ := s.punchStrength.Load().(string)
+	if rawStrength == "" {
+		rawStrength = s.cfg.PunchStrength
+	}
+	normStrength := NormalizePunchStrength(rawStrength, s.cfg.AggressivePunch)
+	effStrength := s.effectivePunchStrength()
+	if effStrength == PunchStrengthNone {
+		return
+	}
+	manualEscalate := effStrength == PunchStrengthAggressive && normStrength == PunchStrengthAggressive
+	isGentle := manualEscalate || effStrength == PunchStrengthGentle
+	useEnc := s.peerEncV2.Load()
+	wireVer := 0
+	if useEnc {
+		wireVer = 2
+	}
+	baseCtx := ctx
+	ctx = withPunchWireOpts(baseCtx, useEnc, isGentle)
 
 	s.mu.Lock()
 	cfg := s.cfg
@@ -5292,6 +5440,7 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 				Round:      stp.round,
 				PortSeed:   seed,
 				DurationMs: int(stp.dur.Milliseconds()),
+				WireVer:    wireVer,
 			}
 			coordLocalAddrs := buildCoordLocalAddrs(extraAddrs)
 			go sendStreamCoord(plan, coordLocalAddrs)
@@ -5299,164 +5448,183 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		}
 	}
 
-	if s.idleStandby.Load() && len(steps) > 1 {
-		steps = steps[:1]
-	}
-	isIdleUpgrade := s.idleStandby.Load()
+	runSteps := func(gentlePass bool) bool {
+		passCtx := withPunchWireOpts(baseCtx, useEnc, gentlePass)
+		passSteps := steps
+		if gentlePass && len(passSteps) > 1 {
+			passSteps = passSteps[:1]
+		}
+		isIdleUpgrade := gentlePass
 
-	for _, stp := range steps {
-		if ctx.Err() != nil {
-			return
-		}
-		s.mu.Lock()
-		stillOn := s.cfg.AggressivePunch && isRelayRoute(s.activeRoute)
-		if s.hostNAT.Kind != "" && s.hostNAT.Kind != NATUnknown {
-			curHostNAT = s.hostNAT
-		}
-		s.mu.Unlock()
-		if !stillOn {
-			return
-		}
-		if latest := collectSessionDirectV4Targets(); len(latest) > 0 {
-			directTargets = latest
-		}
-
-		if isIdleUpgrade {
-			if stp.span > 960 {
-				stp.span = 960
+		for _, stp := range passSteps {
+			if passCtx.Err() != nil {
+				return false
 			}
-			if stp.poolSz > 64 {
-				stp.poolSz = 64
+			effNow := s.effectivePunchStrength()
+			s.mu.Lock()
+			stillOn := effNow != PunchStrengthNone && isRelayRoute(s.activeRoute)
+			if s.hostNAT.Kind != "" && s.hostNAT.Kind != NATUnknown {
+				curHostNAT = s.hostNAT
 			}
-			if stp.dur > 2600*time.Millisecond {
-				stp.dur = 2600 * time.Millisecond
+			s.mu.Unlock()
+			if !stillOn {
+				return true
 			}
-		}
+			if latest := collectSessionDirectV4Targets(); len(latest) > 0 {
+				directTargets = latest
+			}
 
-		pid := NewNonceHex()[:16]
-		var seedBytes [4]byte
-		_, _ = rand.Read(seedBytes[:])
-		seed := binary.BigEndian.Uint32(seedBytes[:])
-
-		var res *aggressivePoolResult
-		var err error
-		if stp.reverse {
-			scanAct := "easy_sym"
-			coordSpan := stp.span
-			if stp.act == "host_pool" {
-				scanAct = "host_pool"
-				if isIdleUpgrade {
-					coordSpan = 160
-				} else {
-					coordSpan = aggressiveHostPoolMaxSize
+			if isIdleUpgrade {
+				if stp.span > 960 {
+					stp.span = 960
+				}
+				if stp.poolSz > 64 {
+					stp.poolSz = 64
+				}
+				if stp.dur > 2600*time.Millisecond {
+					stp.dur = 2600 * time.Millisecond
 				}
 			}
-			buildUpgradeScan := func() ([]*net.UDPAddr, string) {
-				s.mu.Lock()
-				hn := s.hostNAT
-				s.mu.Unlock()
-				if hn.Kind != "" && hn.Kind != NATUnknown {
-					curHostNAT = hn
+
+			pid := NewNonceHex()[:16]
+			var seedBytes [4]byte
+			_, _ = rand.Read(seedBytes[:])
+			seed := binary.BigEndian.Uint32(seedBytes[:])
+
+			var res *aggressivePoolResult
+			var err error
+			if stp.reverse {
+				scanAct := "easy_sym"
+				coordSpan := stp.span
+				if stp.act == "host_pool" {
+					scanAct = "host_pool"
+					if isIdleUpgrade {
+						coordSpan = 160
+					} else {
+						coordSpan = aggressiveHostPoolMaxSize
+					}
 				}
-				if latest := collectSessionDirectV4Targets(); len(latest) > 0 {
-					directTargets = latest
+				buildUpgradeScan := func() ([]*net.UDPAddr, string) {
+					s.mu.Lock()
+					hn := s.hostNAT
+					s.mu.Unlock()
+					if hn.Kind != "" && hn.Kind != NATUnknown {
+						curHostNAT = hn
+					}
+					if latest := collectSessionDirectV4Targets(); len(latest) > 0 {
+						directTargets = latest
+					}
+					seeds := collectHostSeedsForReverse(curHostNAT, directTargets)
+					if len(seeds) == 0 {
+						return nil, ""
+					}
+					addrs, uSeeds := buildMultiTargetReverseScanAddrs(seeds, scanAct, stp.stepDir, stp.span, stp.round, seed)
+					return addrs, joinHostSeedSig(uSeeds)
 				}
-				seeds := collectHostSeedsForReverse(curHostNAT, directTargets)
-				if len(seeds) == 0 {
-					return nil, ""
+				scanAddrs, _ := buildUpgradeScan()
+				if len(scanAddrs) == 0 {
+					continue
 				}
-				addrs, uSeeds := buildMultiTargetReverseScanAddrs(seeds, scanAct, stp.stepDir, stp.span, stp.round, seed)
-				return addrs, joinHostSeedSig(uSeeds)
+				var refreshFn func() ([]*net.UDPAddr, string)
+				if stp.act == "host_pool" {
+					refreshFn = buildUpgradeScan
+				}
+				res, err = runReverseAggressiveScanTargetsDynamicWithPurpose(
+					passCtx,
+					cfg.BindIP,
+					stp.dur,
+					cfg.Room,
+					s.identity.Fingerprint,
+					hostFP,
+					"ldq-punch",
+					cfg.Token,
+					pid,
+					scanAddrs,
+					stp.act == "host_pool",
+					srvProbe,
+					srvProbeSec,
+					stunSpecs,
+					buildCoordSender(pid, stp, seed, coordSpan),
+					refreshFn,
+				)
+			} else {
+				res, err = runAggressivePunchPoolMultiMappedWithPurpose(
+					passCtx,
+					cfg.BindIP,
+					stp.poolSz,
+					stp.dur,
+					cfg.Room,
+					s.identity.Fingerprint,
+					hostFP,
+					"ldq-punch",
+					cfg.Token,
+					pid,
+					directTargets,
+					srvProbe,
+					srvProbeSec,
+					stunSpecs,
+					buildCoordSender(pid, stp, seed, stp.span),
+				)
 			}
-			scanAddrs, _ := buildUpgradeScan()
-			if len(scanAddrs) == 0 {
+			if err != nil || res == nil || res.conn == nil || res.remote == nil {
 				continue
 			}
-			var refreshFn func() ([]*net.UDPAddr, string)
-			if stp.act == "host_pool" {
-				refreshFn = buildUpgradeScan
+
+			routeKind := classifyDirectCandidateKind(RouteP2PV4, res.remote)
+			parkPrePunchedSocketWithEnc(cfg.Room, hostFP, res.conn, res.remote, routeKind, s.identity.Fingerprint, cfg.Token, res.rttMs, res.encrypted)
+
+			norm := normalizeUDPAddr(res.remote)
+			if norm == nil {
+				norm = res.remote
 			}
-			res, err = runReverseAggressiveScanTargetsDynamicWithPurpose(
-				ctx,
-				cfg.BindIP,
-				stp.dur,
-				cfg.Room,
-				s.identity.Fingerprint,
-				hostFP,
-				"ldq-punch",
-				cfg.Token,
-				pid,
-				scanAddrs,
-				stp.act == "host_pool",
-				srvProbe,
-				srvProbeSec,
-				stunSpecs,
-				buildCoordSender(pid, stp, seed, coordSpan),
-				refreshFn,
-			)
-		} else {
-			res, err = runAggressivePunchPoolMultiMappedWithPurpose(
-				ctx,
-				cfg.BindIP,
-				stp.poolSz,
-				stp.dur,
-				cfg.Room,
-				s.identity.Fingerprint,
-				hostFP,
-				"ldq-punch",
-				cfg.Token,
-				pid,
-				directTargets,
-				srvProbe,
-				srvProbeSec,
-				stunSpecs,
-				buildCoordSender(pid, stp, seed, stp.span),
-			)
-		}
-		if err != nil || res == nil || res.conn == nil || res.remote == nil {
-			continue
-		}
+			addrStr := norm.String()
+			rk := routeKey(routeKind, addrStr)
 
-		routeKind := classifyDirectCandidateKind(RouteP2PV4, res.remote)
-		parkPrePunchedSocket(cfg.Room, hostFP, res.conn, res.remote, routeKind, s.identity.Fingerprint, cfg.Token, res.rttMs)
-
-		norm := normalizeUDPAddr(res.remote)
-		if norm == nil {
-			norm = res.remote
-		}
-		addrStr := norm.String()
-		rk := routeKey(routeKind, addrStr)
-
-		s.mu.Lock()
-		if existing, ok := s.probeRoutes[rk]; ok && existing != nil {
-			existing.rttMs = res.rttMs
-			existing.lossPct = 0
-			existing.score = res.rttMs
-			existing.reachable = true
-			existing.lastSeenAt = time.Now()
-		} else {
-			s.probeRoutes[rk] = &routeMonitorState{
-				cand:       CandidateEndpoint{Kind: routeKind, Addr: addrStr},
-				addr:       copyUDPAddr(norm),
-				rttMs:      res.rttMs,
-				score:      res.rttMs,
-				reachable:  true,
-				lastSeenAt: time.Now(),
+			effAfter := s.effectivePunchStrength()
+			s.mu.Lock()
+			if existing, ok := s.probeRoutes[rk]; ok && existing != nil {
+				existing.rttMs = res.rttMs
+				existing.lossPct = 0
+				existing.score = res.rttMs
+				existing.reachable = true
+				existing.lastSeenAt = time.Now()
+			} else {
+				s.probeRoutes[rk] = &routeMonitorState{
+					cand:       CandidateEndpoint{Kind: routeKind, Addr: addrStr},
+					addr:       copyUDPAddr(norm),
+					rttMs:      res.rttMs,
+					score:      res.rttMs,
+					reachable:  true,
+					lastSeenAt: time.Now(),
+				}
 			}
-		}
-		if s.cfg.AggressivePunch && isRelayRoute(s.activeRoute) {
-			s.aggressiveUpgradeReady = true
-			s.suggestSwitch = true
-			s.suggestRelay = false
-			s.recRoute = routeKind
-			s.recAddr = addrStr
-			s.switchReason = fmt.Sprintf("强力 P2P 打洞成功，升级为%s (%.0fms)", routeDisplayLabel(routeKind), res.rttMs)
-		}
-		s.mu.Unlock()
+			if effAfter != PunchStrengthNone && isRelayRoute(s.activeRoute) {
+				s.aggressiveUpgradeReady = true
+				s.suggestSwitch = true
+				s.suggestRelay = false
+				s.recRoute = routeKind
+				s.recAddr = addrStr
+				s.switchReason = fmt.Sprintf("强力 P2P 打洞成功，升级为%s (%.0fms)", routeDisplayLabel(routeKind), res.rttMs)
+			}
+			s.mu.Unlock()
 
-		log.Printf("[client] 🔁 后台强力 P2P 打洞打通 %s (%s, RTT=%.1fms)，准备无感升级", routeKind, addrStr, res.rttMs)
+			log.Printf("[client] 🔁 后台强力 P2P 打洞打通 %s (%s, RTT=%.1fms)，准备无感升级", routeKind, addrStr, res.rttMs)
+			return true
+		}
+		return false
+	}
+
+	if manualEscalate {
+		if runSteps(true) {
+			return
+		}
+		if baseCtx.Err() == nil {
+			log.Printf("[client] 温和升级未命中，按手动「强力」设置自动升级全速强力打洞")
+			_ = runSteps(false)
+		}
 		return
 	}
+	_ = runSteps(isGentle)
 }
 
 func extractIPv4FromObserved(raw string) string {

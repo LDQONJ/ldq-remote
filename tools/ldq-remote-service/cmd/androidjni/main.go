@@ -46,6 +46,10 @@ type jniStartRequest struct {
 	AllowRelayFallback    bool                     `json:"allowRelayFallback"`
 	AutoSwitchRelay       *bool                    `json:"autoSwitchRelay,omitempty"`
 	AggressivePunch       *bool                    `json:"aggressivePunch,omitempty"`
+	PunchStrength            string `json:"punchStrength,omitempty"`
+	PunchStrengthUpdatedAtMs int64  `json:"punchStrengthUpdatedAtMs,omitempty"`
+	IdlePrewarmMode          string `json:"idlePrewarmMode,omitempty"`
+	MeteredNetwork        bool                     `json:"meteredNetwork,omitempty"`
 	IdleStandby           bool                     `json:"idleStandby,omitempty"`
 	PunchTimeoutMs        int    `json:"punchTimeoutMs"`
 	DialTimeoutMs         int    `json:"dialTimeoutMs,omitempty"`
@@ -500,6 +504,10 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 		AllowRelayFallback:      req.AllowRelayFallback,
 		DisableAutoRelaySwitch:  req.AutoSwitchRelay != nil && !*req.AutoSwitchRelay,
 		AggressivePunch:         req.AggressivePunch != nil && *req.AggressivePunch && req.Mode == tunnel.ModeP2P,
+		PunchStrength:            req.PunchStrength,
+		PunchStrengthUpdatedAtMs: req.PunchStrengthUpdatedAtMs,
+		IdlePrewarmMode:          req.IdlePrewarmMode,
+		MeteredNetwork:          req.MeteredNetwork,
 		IdleStandby:             req.IdleStandby,
 		DeferForwardHubAttach:   req.IdleStandby && len(req.PortForwards) == 0,
 		PunchTimeout:            timeout,
@@ -573,6 +581,19 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAggressivePunch(env *C.JNIEnv
 	if sess := lookupSessionByHandle(int64(jhandle)); sess != nil {
 		sess.SetAggressivePunch(jenabled != 0)
 	}
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetPunchStrength
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetPunchStrength(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jstrength C.jstring, jupdatedAtMs C.jlong) {
+	if sess := lookupSessionByHandle(int64(jhandle)); sess != nil {
+		sess.SetPunchStrengthWithTimestamp(fromJString(env, jstrength), int64(jupdatedAtMs))
+		go sess.SyncPunchStrengthToPeer()
+	}
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetRoomPunchStrength
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetRoomPunchStrength(env *C.JNIEnv, cls C.jclass, jroom C.jstring, jstrength C.jstring, jupdatedAtMs C.jlong) {
+	setSharedRoomPunchStrength(fromJString(env, jroom), fromJString(env, jstrength), int64(jupdatedAtMs))
 }
 
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetIdleStandby
@@ -924,6 +945,72 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeKickRemoteSessionJson(env *C.JNI
 		Ok:          true,
 		KickedCount: res.KickedCount,
 		Controllers: res.Controllers,
+	})
+}
+
+type jniSyncPunchStrengthRequest struct {
+	ServerHost       string                    `json:"serverHost"`
+	ServerPort       int                       `json:"serverPort"`
+	ServerAddr       string                    `json:"serverAddr,omitempty"`
+	RelayServers     []tunnel.RelayServerEntry `json:"relayServers,omitempty"`
+	Room             string                    `json:"room"`
+	Token            string                    `json:"token"`
+	ServerToken      string                    `json:"serverToken,omitempty"`
+	PeerFingerprint  string                    `json:"peerFingerprint"`
+	IdentityDir      string                    `json:"identityDir"`
+	PunchStrength    string                    `json:"punchStrength"`
+	UpdatedAtMs      int64                     `json:"updatedAtMs"`
+	TimeoutMs        int                       `json:"timeoutMs,omitempty"`
+	LanDiscoveryPort int                       `json:"lanDiscoveryPort,omitempty"`
+}
+
+type jniSyncPunchStrengthResponse struct {
+	Ok            bool   `json:"ok"`
+	PunchStrength string `json:"punchStrength,omitempty"`
+	UpdatedAtMs   int64  `json:"updatedAtMs,omitempty"`
+	Error         string `json:"error,omitempty"`
+}
+
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSyncPunchStrengthJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSyncPunchStrengthJson(env *C.JNIEnv, cls C.jclass, jreq C.jstring) C.jstring {
+	reqJSON := fromJString(env, jreq)
+	var req jniSyncPunchStrengthRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return toJSONCString(env, jniSyncPunchStrengthResponse{Ok: false, Error: "同步参数解析失败: " + err.Error()})
+	}
+	srvAddr := strings.TrimSpace(req.ServerAddr)
+	if srvAddr == "" && strings.TrimSpace(req.ServerHost) != "" {
+		port := req.ServerPort
+		if port <= 0 || port > 65535 {
+			port = 34880
+		}
+		srvAddr = tunnel.MergeJNIServerAddr(req.ServerHost, port)
+	}
+	timeout := time.Duration(req.TimeoutMs) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 2600 * time.Millisecond
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	res, err := tunnel.SyncPeerPunchStrengthViaSignaling(ctx, tunnel.SyncPunchStrengthRequest{
+		ServerAddr:       srvAddr,
+		RelayServers:     req.RelayServers,
+		Room:             req.Room,
+		Token:            req.Token,
+		ServerToken:      req.ServerToken,
+		PeerFingerprint:  req.PeerFingerprint,
+		IdentityDir:      req.IdentityDir,
+		PunchStrength:    req.PunchStrength,
+		UpdatedAtMs:      req.UpdatedAtMs,
+		LanDiscoveryPort: req.LanDiscoveryPort,
+	})
+	if err != nil {
+		return toJSONCString(env, jniSyncPunchStrengthResponse{Ok: false, Error: err.Error()})
+	}
+	return toJSONCString(env, jniSyncPunchStrengthResponse{
+		Ok:            true,
+		PunchStrength: res.PunchStrength,
+		UpdatedAtMs:   res.UpdatedAtMs,
 	})
 }
 

@@ -97,7 +97,7 @@ class HudOverlay {
   int heroScrollXForTest() const { return heroScrollX_; }
   int heroMaxScrollXForTest() const { return heroMaxScrollX_; }
   void setActiveTab(int tab) {
-    activeTab_ = (tab >= 0 && tab <= 5) ? tab : 0;
+    activeTab_ = (tab >= 0 && tab <= 6) ? tab : 0;
     panelScrollY_ = 0;
     heroScrollX_ = 0;
     hoverPanelIdx_ = -1;
@@ -310,7 +310,8 @@ class HudOverlay {
       SET_DRAFT_PROTOCOL,
       SET_DRAFT_TRANSPORT,
       TOGGLE_AUTO_SWITCH_RELAY,
-      TOGGLE_AGGRESSIVE_PUNCH,
+      SET_IDLE_PREWARM_MODE,
+      SET_PUNCH_STRENGTH,
       TOGGLE_RELAY_POOL_NODE,
       EDIT_NETWORK_TEXT_PARAMS,
       RESET_NETWORK_DRAFT,

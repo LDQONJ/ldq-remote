@@ -1550,6 +1550,8 @@ final class ViewerCoreTests: XCTestCase {
           "transportMode":"P2P_FIRST",
           "autoSwitchRelay":false,
           "aggressivePunch":true,
+          "idlePrewarmMode":"full",
+          "punchStrength":"gentle",
           "tunnelRoom":"room-mac",
           "hasTunnelToken":true,
           "relayPoolIds":["rp-1"],
@@ -1562,6 +1564,8 @@ final class ViewerCoreTests: XCTestCase {
         let cfg = try JSONDecoder().decode(ViewerConfig.self, from: Data(initJSON.utf8))
         XCTAssertFalse(cfg.autoSwitchRelay)
         XCTAssertTrue(cfg.aggressivePunch)
+        XCTAssertEqual(cfg.idlePrewarmMode, "full")
+        XCTAssertEqual(cfg.punchStrength, "gentle")
         XCTAssertEqual(cfg.tunnelRoom, "room-mac")
         XCTAssertTrue(cfg.hasTunnelToken)
         XCTAssertEqual(cfg.relayPoolIds, ["rp-1"])
@@ -1569,7 +1573,7 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(cfg.relayPool[1].p2pOnly, true)
 
         // 2. Parse inbound stats message syncing network fields
-        let statsJSON = #"{"cmd":"stats","connected":true,"sessionProtocol":"DIRECT_STREAM","transportMode":"RELAY_ONLY","autoSwitchRelay":true,"aggressivePunch":false,"tunnelRoom":"room-next","hasTunnelToken":false,"relayPoolIds":["rp-2"]}"#
+        let statsJSON = #"{"cmd":"stats","connected":true,"sessionProtocol":"DIRECT_STREAM","transportMode":"RELAY_ONLY","autoSwitchRelay":true,"aggressivePunch":false,"idlePrewarmMode":"off","punchStrength":"gentle","tunnelRoom":"room-next","hasTunnelToken":false,"relayPoolIds":["rp-2"]}"#
         let msg = ViewerControlCodec.parseInboundJSONLine(statsJSON)
         guard case let .stats(tm, _, _) = msg else {
             return XCTFail("expected .stats")
@@ -1577,6 +1581,8 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(tm.transportMode, "RELAY_ONLY")
         XCTAssertEqual(tm.autoSwitchRelay, true)
         XCTAssertEqual(tm.aggressivePunch, false)
+        XCTAssertEqual(tm.idlePrewarmMode, "off")
+        XCTAssertEqual(tm.punchStrength, "gentle")
         XCTAssertEqual(tm.tunnelRoom, "room-next")
         XCTAssertEqual(tm.hasTunnelToken, false)
         XCTAssertEqual(tm.relayPoolIds, ["rp-2"])
@@ -1637,6 +1643,8 @@ final class ViewerCoreTests: XCTestCase {
             transportMode: "RELAY_ONLY",
             autoSwitchRelay: false,
             aggressivePunch: false,
+            idlePrewarmMode: "off",
+            punchStrength: "auto",
             relayPoolIds: ["rp-1", "rp-2"],
             tunnelRoom: "room-new"
         )
@@ -1644,6 +1652,8 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(jsonObj["cmd"] as? String, "apply_network_config")
         XCTAssertEqual(jsonObj["reconnectNow"] as? Bool, true)
         XCTAssertEqual(jsonObj["transportMode"] as? String, "RELAY_ONLY")
+        XCTAssertEqual(jsonObj["idlePrewarmMode"] as? String, "off")
+        XCTAssertEqual(jsonObj["punchStrength"] as? String, "auto")
         XCTAssertEqual(jsonObj["relayPoolIds"] as? [String], ["rp-1", "rp-2"])
         XCTAssertEqual(jsonObj["tunnelRoom"] as? String, "room-new")
 

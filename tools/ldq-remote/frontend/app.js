@@ -1078,6 +1078,7 @@ function getRelayPoolViewApi() {
   return window.LdqRelayPoolView || {
     FREE_P2P_GROUP_ID: "__ldq_free_p2p__",
     FREE_P2P_GROUP_NAME: "LDQ免费P2P节点",
+    hasFreeP2PEntries: (pool) => Array.isArray(pool) && pool.some((e) => Boolean(String(e?.presetKey || "").trim())),
     buildDisplayRelayPoolRows: (pool) => (Array.isArray(pool) ? pool.map((e) => ({ ...e, isFreeGroup: false, memberIds: [e.id] })) : []),
     isDisplayRelaySelected: (item, ids) => (Array.isArray(ids) ? ids.includes(item?.id) : false),
     toggleDisplayRelaySelection: (item, ids) => {
@@ -1213,8 +1214,17 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
 
   const getListEl = () => document.getElementById(listId);
 
+  const updateSyncBtnVisibility = (pool) => {
+    const syncBtn = syncBtnId ? document.getElementById(syncBtnId) : null;
+    if (!syncBtn) return;
+    const hasFree = getRelayPoolViewApi().hasFreeP2PEntries(pool);
+    syncBtn.hidden = hasFree;
+    syncBtn.style.display = hasFree ? "none" : "";
+  };
+
   const syncFromPool = (pool, force = false) => {
     const clean = Array.isArray(pool) ? pool : [];
+    updateSyncBtnVisibility(clean);
     if (!force && hasPendingEdits()) return;
     pendingConfirmDeleteId = "";
     const displayRows = getRelayPoolViewApi().buildDisplayRelayPoolRows(clean);
@@ -1538,7 +1548,7 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
     syncingFreeNodes = true;
     if (syncBtn) {
       syncBtn.disabled = true;
-      syncBtn.textContent = "同步中...";
+      syncBtn.textContent = "添加中...";
     }
     try {
       const res = await api.SyncFreeP2PNodes();
@@ -1558,15 +1568,16 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
       if (res.hostSyncPending) {
         setDirty(true);
       }
-      showToast(res.message || "已同步 LDQ 免费 P2P 节点");
+      showToast(res.message || "已添加 LDQ 免费 P2P 节点");
     } catch (err) {
-      showToast(`同步失败：${err?.message || err}`, true);
+      showToast(`添加失败：${err?.message || err}`, true);
     } finally {
       syncingFreeNodes = false;
       if (syncBtn) {
         syncBtn.disabled = false;
-        syncBtn.textContent = "同步LDQ免费P2P节点";
+        syncBtn.textContent = "添加LDQ免费P2P节点";
       }
+      updateSyncBtnVisibility(currentRelayPool);
     }
   };
 
@@ -1579,6 +1590,7 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
     if (syncBtn) {
       syncBtn.onclick = () => { void syncFreeNodes(); };
     }
+    updateSyncBtnVisibility(currentRelayPool);
   };
 
   return { wire, syncFromPool, hasPendingEdits, addDraftRow };
@@ -4855,6 +4867,7 @@ const REMOTE_EDITOR_SECTION_TITLES = {
   INPUT: "键鼠触控",
   SECURITY: "安全隐私",
   NETWORK: "网络线路",
+  P2P: "P2P 设置",
   MORE: "更多设置",
 };
 
@@ -4967,6 +4980,8 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     transportMode: "P2P_FIRST",
     autoSwitchRelay: true,
     aggressivePunch: true,
+    idlePrewarmMode: "light",
+    punchStrength: "aggressive",
     tunnelServer: currentClientSnap?.suggestedServer || currentSnapshot?.config?.serverAddr || "",
     relayServers: currentSnapshot?.config?.relayServers || null,
     tunnelPort: 34880,
@@ -5033,6 +5048,17 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     androidKeepUnlocked: resolvedHostOS === "android" && Boolean(p.androidKeepUnlocked),
     androidDimScreen: resolvedHostOS === "android" && Boolean(p.androidDimScreen),
     androidBottomNav: resolvedHostOS === "android" && Boolean(p.androidBottomNav),
+    idlePrewarmMode: (() => {
+      const v = String(p.idlePrewarmMode || "").toLowerCase();
+      if (v === "off" || v === "full") return v;
+      return "lan";
+    })(),
+    punchStrength: (() => {
+      const v = String(p.punchStrength || "").toLowerCase();
+      if (v === "auto" || v === "gentle" || v === "aggressive") return v;
+      if (v === "standard") return "gentle";
+      return p.aggressivePunch === false ? "gentle" : "auto";
+    })(),
     sessionProtocol: initialIsStream ? "DIRECT_STREAM" : "RDP",
     transportMode: (initialIsStream && p.transportMode === "DIRECT_TCP") ? "P2P_FIRST" : (p.transportMode || "P2P_FIRST"),
     fullscreen: p.fullscreen !== false,
@@ -5050,7 +5076,6 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   };
 
   document.getElementById("reAutoSwitchCheck").checked = p.autoSwitchRelay !== false;
-  document.getElementById("reAggressivePunchCheck").checked = p.aggressivePunch !== false;
   if (Array.isArray(currentClientSnap?.relayPool)) {
     currentRelayPool = currentClientSnap.relayPool;
   }
@@ -5116,11 +5141,13 @@ function applyRemoteEditorSectionScope(sectionKey, isStream) {
   if (!modal || !scrollBox) return;
 
   let rdpNotice = document.getElementById("reSecurityRdpNotice");
+  let p2pNotice = document.getElementById("reP2PModeNotice");
   if (sectionKey === "ALL" || !REMOTE_EDITOR_SECTION_TITLES[sectionKey]) {
     modal.querySelectorAll(".section-filtered-out").forEach((el) => {
       el.classList.remove("section-filtered-out");
     });
     if (rdpNotice) rdpNotice.classList.add("section-filtered-out");
+    if (p2pNotice) p2pNotice.classList.add("section-filtered-out");
     return;
   }
 
@@ -5155,9 +5182,22 @@ function applyRemoteEditorSectionScope(sectionKey, isStream) {
     allow(document.getElementById("reRdpCredSection"));
     allow(document.getElementById("reTransportChips")?.closest(".field"));
     allow(document.getElementById("reAutoSwitchRow"));
-    allow(document.getElementById("reAggressivePunchRow"));
     allow(document.getElementById("reTunnelSection"));
     allow(document.getElementById("reDirectTcpSection"));
+  } else if (sectionKey === "P2P") {
+    if (editorState.transportMode !== "P2P_FIRST") {
+      if (!p2pNotice) {
+        p2pNotice = document.createElement("div");
+        p2pNotice.id = "reP2PModeNotice";
+        p2pNotice.className = "inline-banner warn";
+        scrollBox.prepend(p2pNotice);
+      }
+      const modeLabel = editorState.transportMode === "RELAY_ONLY" ? "中继模式" : "RDP 直连";
+      p2pNotice.textContent = `当前传输模式为「${modeLabel}」，以下 P2P 策略仅在「P2P 直连」模式下生效。`;
+      p2pNotice.classList.remove("hidden");
+      allow(p2pNotice);
+    }
+    allow(document.getElementById("reAggressivePunchRow"));
   } else if (sectionKey === "MORE") {
     allow(document.getElementById("reNameInput")?.closest(".field"));
     allow(document.getElementById("reAudioCheck")?.closest(".switch-row"));
@@ -5267,7 +5307,22 @@ function syncRemoteEditorUI() {
   });
   const isDirectTcp = !isStream && editorState.transportMode === "DIRECT_TCP";
   document.getElementById("reAutoSwitchRow").classList.toggle("hidden", editorState.transportMode !== "P2P_FIRST");
-  document.getElementById("reAggressivePunchRow").classList.toggle("hidden", editorState.transportMode !== "P2P_FIRST");
+  const showP2PRow = editorState.transportMode === "P2P_FIRST" || editingRemoteSection === "P2P";
+  document.getElementById("reAggressivePunchRow").classList.toggle("hidden", !showP2PRow);
+  const curPrewarm = editorState.idlePrewarmMode || "lan";
+  const curStrength = editorState.punchStrength || "auto";
+  document.querySelectorAll("#reIdlePrewarmChips .chip").forEach((c) => {
+    c.classList.toggle("selected", c.dataset.val === curPrewarm);
+  });
+  document.querySelectorAll("#reIdlePrewarmHints .option-hint-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.val === curPrewarm);
+  });
+  document.querySelectorAll("#rePunchStrengthChips .chip").forEach((c) => {
+    c.classList.toggle("selected", c.dataset.val === curStrength);
+  });
+  document.querySelectorAll("#rePunchStrengthHints .option-hint-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.val === curStrength);
+  });
   document.getElementById("reTunnelSection").classList.toggle("hidden", isDirectTcp);
   document.getElementById("reDirectTcpSection").classList.toggle("hidden", !isDirectTcp);
   document.getElementById("rePortLabel").textContent = "RDP 端口 (默认 3389)";
@@ -5558,6 +5613,18 @@ function wireRemoteClientEvents() {
           document.getElementById("reHostInput").value = "";
         }
       }
+      syncRemoteEditorUI();
+    };
+  });
+  document.querySelectorAll("#reIdlePrewarmChips .chip").forEach((c) => {
+    c.onclick = () => {
+      editorState.idlePrewarmMode = c.dataset.val || "lan";
+      syncRemoteEditorUI();
+    };
+  });
+  document.querySelectorAll("#rePunchStrengthChips .chip").forEach((c) => {
+    c.onclick = () => {
+      editorState.punchStrength = c.dataset.val || "auto";
       syncRemoteEditorUI();
     };
   });
@@ -5890,7 +5957,9 @@ function wireRemoteClientEvents() {
       hostOs: editorState.hostOS || "",
       transportMode: effectiveTransport,
       autoSwitchRelay: document.getElementById("reAutoSwitchCheck").checked,
-      aggressivePunch: document.getElementById("reAggressivePunchCheck").checked,
+      idlePrewarmMode: editorState.idlePrewarmMode || "lan",
+      punchStrength: editorState.punchStrength || "auto",
+      aggressivePunch: (editorState.punchStrength || "auto") !== "gentle",
       tunnelServer: tunnelSrvVal,
       relayServers: relayEntries,
       relayPoolIds: expandedReIds,
@@ -6991,6 +7060,36 @@ function wireUpdateEvents() {
   document.getElementById("resetUpdateMirrorBtn")?.addEventListener("click", () => {
     void applyUpdateMirror("");
   });
+
+  const meteredSel = document.getElementById("meteredModeSelect");
+  if (meteredSel) {
+    const api = appApi();
+    if (api?.GetMeteredMode) {
+      Promise.resolve(api.GetMeteredMode())
+        .then((mode) => {
+          const norm = ["auto", "on", "off"].includes(String(mode || "").toLowerCase()) ? String(mode).toLowerCase() : "auto";
+          meteredSel.value = norm;
+        })
+        .catch(() => {});
+    }
+    meteredSel.addEventListener("change", async () => {
+      const apiNow = appApi();
+      if (!apiNow?.SetMeteredMode) return;
+      try {
+        const applied = await apiNow.SetMeteredMode(meteredSel.value);
+        meteredSel.value = applied || "auto";
+        showToast(
+          applied === "on"
+            ? "已强制开启蜂窝/热点保守模式"
+            : applied === "off"
+              ? "已关闭蜂窝/热点保守模式"
+              : "已设为自动识别蜂窝/计费热点"
+        );
+      } catch (err) {
+        showToast(`设置失败：${err?.message || err}`, true);
+      }
+    });
+  }
 
   document.getElementById("uninstallAppBtn")?.addEventListener("click", () => {
     if (uninstallInFlight) return;

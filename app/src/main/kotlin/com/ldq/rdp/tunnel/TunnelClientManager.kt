@@ -50,6 +50,10 @@ data class TunnelEndpointConfig(
   val allowRelayFallback: Boolean,
   val autoSwitchRelay: Boolean = true,
   val aggressivePunch: Boolean = true,
+  val punchStrength: String = "auto",
+  val punchStrengthUpdatedAtMs: Long = 0L,
+  val idlePrewarmMode: String = "lan",
+  val meteredNetwork: Boolean = false,
   val idleStandby: Boolean = false,
   val punchTimeoutMs: Int = 2800,
   val dialTimeoutMs: Int = 0,
@@ -217,6 +221,8 @@ data class HostTrustedClient(
   val idleAccessDenied: Boolean = false,
   val idleTerminalAllowed: Boolean = false,
   val peerHostFingerprint: String = "",
+  val punchStrength: String = "",
+  val punchStrengthUpdatedAtMs: Long = 0L,
 )
 
 data class RemoteTerminalShellOption(
@@ -404,6 +410,8 @@ data class TunnelStatusSnapshot(
   val candidateStats: List<RouteQualitySnapshot> = emptyList(),
   val debugNetemPreset: String = "",
   val relayDisabled: Boolean = false,
+  val punchStrength: String = "",
+  val punchStrengthUpdatedAtMs: Long = 0L,
   val hostUpdating: Boolean = false,
   val hostUpdatingReason: String = "",
   val sessionEndedReason: String = "",
@@ -447,6 +455,8 @@ interface TunnelBridge {
   fun getStatusJson(handle: Long): String
   fun setAutoSwitchRelay(handle: Long, enabled: Boolean) = Unit
   fun setAggressivePunch(handle: Long, enabled: Boolean) = Unit
+  fun setPunchStrength(handle: Long, strength: String, updatedAtMs: Long) = Unit
+  fun setRoomPunchStrength(room: String, strength: String, updatedAtMs: Long) = Unit
   fun setIdleStandby(handle: Long, idle: Boolean) = Unit
   fun closeControlStreams(handle: Long) = Unit
   fun closeStandbyTunnels() = Unit
@@ -474,6 +484,9 @@ interface TunnelBridge {
 
   fun unpairRemotePeerJson(requestJson: String): String =
     """{"ok":false,"error":"bridge does not support unpair notification"}"""
+
+  fun syncPunchStrengthJson(requestJson: String): String =
+    """{"ok":false,"error":"bridge does not support signaling policy sync"}"""
 
   fun startHostJson(configJson: String): String =
     """{"ok":false,"error":"bridge does not support android host"}"""
@@ -603,6 +616,12 @@ object JniTunnelBridge : TunnelBridge {
   override fun setAggressivePunch(handle: Long, enabled: Boolean) {
     runCatching { NativeTunnel.nativeSetAggressivePunch(handle, enabled) }
   }
+  override fun setPunchStrength(handle: Long, strength: String, updatedAtMs: Long) {
+    runCatching { NativeTunnel.nativeSetPunchStrength(handle, strength, updatedAtMs) }
+  }
+  override fun setRoomPunchStrength(room: String, strength: String, updatedAtMs: Long) {
+    runCatching { NativeTunnel.nativeSetRoomPunchStrength(room, strength, updatedAtMs) }
+  }
   override fun setIdleStandby(handle: Long, idle: Boolean) {
     runCatching { NativeTunnel.nativeSetIdleStandby(handle, idle) }
   }
@@ -648,6 +667,12 @@ object JniTunnelBridge : TunnelBridge {
     NativeTunnel.nativeUnpairRemotePeerJson(requestJson)
   }.getOrElse { err ->
     """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "通知对方解除配对失败")}}"""
+  }
+
+  override fun syncPunchStrengthJson(requestJson: String): String = runCatching {
+    NativeTunnel.nativeSyncPunchStrengthJson(requestJson)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "通过信令同步打洞能力失败")}}"""
   }
 
   override fun startHostJson(configJson: String): String = runCatching {
@@ -996,6 +1021,19 @@ class TunnelClientManager(
   fun setAggressivePunch(handle: Long, enabled: Boolean) {
     if (handle > 0L && bridge.isAvailable()) {
       bridge.setAggressivePunch(handle, enabled)
+    }
+  }
+
+  fun setPunchStrength(handle: Long, strength: String, updatedAtMs: Long) {
+    if (handle > 0L && bridge.isAvailable()) {
+      bridge.setPunchStrength(handle, strength, updatedAtMs)
+    }
+  }
+
+  fun setRoomPunchStrength(room: String, strength: String, updatedAtMs: Long) {
+    val cleanRoom = room.trim()
+    if (cleanRoom.isNotEmpty() && bridge.isAvailable()) {
+      bridge.setRoomPunchStrength(cleanRoom, strength, updatedAtMs)
     }
   }
 
@@ -1384,6 +1422,27 @@ class TunnelClientManager(
     )
     syncWifiNetworkHint()
     return parseUnpairRemotePeerResponse(bridge.unpairRemotePeerJson(reqJson))
+  }
+
+  fun syncPunchStrengthViaSignaling(
+    profile: ConnectionProfile,
+    identityDir: String,
+    strengthWire: String = profile.punchStrength.wireValue,
+    updatedAtMs: Long = profile.punchStrengthUpdatedAtMs,
+    timeoutMs: Int = 2600,
+  ): Result<Pair<String, Long>> {
+    if (!bridge.isAvailable()) {
+      return Result.failure(
+        IllegalStateException("P2P 隧道原生库加载失败: ${bridge.getLoadError() ?: "未找到 libldqtunnel.so"}")
+      )
+    }
+    val endpoint = resolveEndpointConfig(profile, identityDir)
+    if (endpoint.token.isBlank() || endpoint.peerFingerprint.trim().length != 64 || updatedAtMs <= 0L) {
+      return Result.failure(IllegalStateException("缺少对端证书指纹、密钥或同步时间戳"))
+    }
+    val reqJson = buildSyncPunchStrengthJson(endpoint, strengthWire, updatedAtMs, timeoutMs)
+    syncWifiNetworkHint()
+    return parseSyncPunchStrengthResponse(bridge.syncPunchStrengthJson(reqJson))
   }
 
   fun fetchWallpaper(
@@ -2024,6 +2083,8 @@ class TunnelClientManager(
       val isRelayOnly = profile.transportMode == TransportMode.RELAY_ONLY
       val isExplicitRelay = isRelayRoute(preferredRoute)
       val ovEnabled = runCatching { AndroidVpnNetworkHelper.isOverlayDiscoveryEnabled() }.getOrDefault(true)
+      val disableAggressive = isRelayOnly || isExplicitRelay || (!profile.aggressivePunch && profile.punchStrength != com.ldq.rdp.model.PunchStrength.GENTLE)
+      val effectivePunchStrengthWire = if (disableAggressive) "none" else profile.punchStrength.wireValue
       return TunnelEndpointConfig(
         serverHost = serverHost,
         serverPort = serverPort,
@@ -2034,7 +2095,11 @@ class TunnelClientManager(
         mode = if (isRelayOnly || isExplicitRelay) "relay" else "p2p",
         allowRelayFallback = if (isRelayOnly) false else (profile.autoSwitchRelay || isExplicitRelay),
         autoSwitchRelay = if (isRelayOnly) false else profile.autoSwitchRelay,
-        aggressivePunch = if (isRelayOnly || isExplicitRelay) false else profile.aggressivePunch,
+        aggressivePunch = !disableAggressive && profile.punchStrength != com.ldq.rdp.model.PunchStrength.GENTLE,
+        punchStrength = effectivePunchStrengthWire,
+        punchStrengthUpdatedAtMs = profile.punchStrengthUpdatedAtMs,
+        idlePrewarmMode = profile.idlePrewarmMode.wireValue,
+        meteredNetwork = runCatching { AndroidNetworkPolicy.isEffectiveMetered() }.getOrDefault(false),
         identityDir = identityDir,
         peerFingerprint = profile.peerCertFingerprint.trim(),
         preferredRoute = preferredRoute.trim(),
@@ -2081,6 +2146,18 @@ class TunnelClientManager(
       append("\"allowRelayFallback\":").append(cfg.allowRelayFallback).append(',')
       append("\"autoSwitchRelay\":").append(cfg.autoSwitchRelay).append(',')
       append("\"aggressivePunch\":").append(cfg.aggressivePunch).append(',')
+      if (cfg.punchStrength.isNotBlank()) {
+        append("\"punchStrength\":").append(quoteJson(cfg.punchStrength)).append(',')
+      }
+      if (cfg.punchStrengthUpdatedAtMs > 0L) {
+        append("\"punchStrengthUpdatedAtMs\":").append(cfg.punchStrengthUpdatedAtMs).append(',')
+      }
+      if (cfg.idlePrewarmMode.isNotBlank()) {
+        append("\"idlePrewarmMode\":").append(quoteJson(cfg.idlePrewarmMode)).append(',')
+      }
+      if (cfg.meteredNetwork) {
+        append("\"meteredNetwork\":true,")
+      }
       if (cfg.idleStandby) {
         append("\"idleStandby\":true,")
       }
@@ -2175,6 +2252,27 @@ class TunnelClientManager(
         throw IllegalStateException(asJsonString(rawObj["error"]).ifBlank { "通知对方解除配对失败" })
       }
       UnpairRemotePeerResult(acked = asJsonBool(rawObj["acked"]))
+    }
+
+    fun buildSyncPunchStrengthJson(
+      endpoint: TunnelEndpointConfig,
+      strengthWire: String,
+      updatedAtMs: Long,
+      timeoutMs: Int = 2600,
+    ): String = buildString {
+      append('{')
+      appendEndpointControlFields(this, endpoint, defaultAndroidDeviceName(), timeoutMs)
+      append(",\"punchStrength\":").append(quoteJson(strengthWire))
+      append(",\"updatedAtMs\":").append(updatedAtMs)
+      append('}')
+    }
+
+    fun parseSyncPunchStrengthResponse(rawJson: String): Result<Pair<String, Long>> = runCatching {
+      val rawObj = parseJsonObject(rawJson)
+      if (!asJsonBool(rawObj["ok"])) {
+        throw IllegalStateException(asJsonString(rawObj["error"]).ifBlank { "通过信令同步打洞能力失败" })
+      }
+      asJsonString(rawObj["punchStrength"]).trim() to asJsonLong(rawObj["updatedAtMs"])
     }
 
     fun parseKickRemoteSessionResponse(rawJson: String): Result<KickRemoteSessionResult> = runCatching {
@@ -2759,6 +2857,8 @@ class TunnelClientManager(
           idleAccessDenied = asJsonBool(m["controlDenied"]) || asJsonBool(m["idleAccessDenied"]),
           idleTerminalAllowed = !asJsonBool(m["controlDenied"]) && asJsonBool(m["idleTerminalAllowed"]),
           peerHostFingerprint = asJsonString(m["peerHostFingerprint"]).trim(),
+          punchStrength = asJsonString(m["punchStrength"]).trim(),
+          punchStrengthUpdatedAtMs = asJsonLong(m["punchStrengthUpdatedAtMs"]),
         )
       }
     }
@@ -3234,6 +3334,8 @@ class TunnelClientManager(
         candidateStats = parseRouteQualityList(rawObj["candidateStats"]),
         debugNetemPreset = rawObj["debugNetemPreset"]?.toString().orEmpty(),
         relayDisabled = rawObj["relayDisabled"]?.toString() == "true",
+        punchStrength = rawObj["punchStrength"]?.toString().orEmpty(),
+        punchStrengthUpdatedAtMs = rawObj["punchStrengthUpdatedAtMs"]?.toString()?.toLongOrNull() ?: 0L,
         hostUpdating = rawObj["hostUpdating"]?.toString() == "true",
         hostUpdatingReason = rawObj["hostUpdatingReason"]?.toString().orEmpty(),
         sessionEndedReason = rawObj["sessionEndedReason"]?.toString().orEmpty(),

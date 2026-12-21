@@ -60,6 +60,7 @@ type AggressivePunchPlan struct {
 	Round      int    `json:"rd,omitempty"`   // attempt round (1..N)
 	PortSeed   uint32 `json:"seed,omitempty"` // shuffled port table start offset
 	DurationMs int    `json:"dur,omitempty"`  // max coordination duration in ms
+	WireVer    int    `json:"wv,omitempty"`   // 2 = peer supports AES-GCM encrypted punch v2 & neutral ALPN
 }
 
 const ErrRelayDisabledByServer = "当前节点仅提供P2P打洞直连远控，暂不提供中继服务"
@@ -134,6 +135,7 @@ type ControlPacket struct {
 	AggressivePunch  bool                  `json:"ap,omitempty"`
 	PunchID          string                `json:"pid,omitempty"`
 	PunchPlan        *AggressivePunchPlan  `json:"pp,omitempty"`
+	WireCaps         string                `json:"wc,omitempty"`
 }
 
 // relayMuxMagic prefixes UDP datagrams multiplexed between a Relay server and a Host

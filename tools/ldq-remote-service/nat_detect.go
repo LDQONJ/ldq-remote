@@ -23,12 +23,7 @@ const (
 var defaultSTUNProbeAddrs = []string{
 	"stun.chat.bilibili.com:3478",
 	"stun.miwifi.com:3478",
-	"stun.cloudflare.com:3478",
-	"global.stun.twilio.com:3478",
-	"stun.l.google.com:19302",
-	"stun.nextcloud.com:443",
-	"stun.freeswitch.org:3478",
-	"stun.voip.blackberry.com:3478",
+	"stun.qq.com:3478",
 }
 
 type NATDetectionResult struct {
@@ -582,7 +577,6 @@ var directPublicDNSServers = []string{
 	"223.5.5.5:53",
 	"119.29.29.29:53",
 	"114.114.114.114:53",
-	"1.1.1.1:53",
 }
 
 func buildDNSAQuery(id uint16, host string) ([]byte, error) {
@@ -789,13 +783,8 @@ func cloneIPv4Slice(src []net.IP) []net.IP {
 }
 
 var fallbackSTUNDomainIPv4s = map[string][]net.IP{
-	"stun.miwifi.com":          {net.IPv4(111, 206, 174, 2).To4()},
-	"stun.chat.bilibili.com":   {net.IPv4(106, 12, 251, 52).To4(), net.IPv4(106, 12, 251, 31).To4(), net.IPv4(106, 13, 249, 54).To4()},
-	"stun.cloudflare.com":      {net.IPv4(162, 159, 207, 0).To4()},
-	"global.stun.twilio.com":   {net.IPv4(54, 65, 63, 229).To4()},
-	"stun.nextcloud.com":       {net.IPv4(46, 225, 95, 169).To4()},
-	"stun.freeswitch.org":      {net.IPv4(143, 198, 60, 79).To4()},
-	"stun.voip.blackberry.com": {net.IPv4(20, 93, 239, 167).To4()},
+	"stun.miwifi.com":        {net.IPv4(111, 206, 174, 2).To4()},
+	"stun.chat.bilibili.com": {net.IPv4(106, 12, 251, 52).To4(), net.IPv4(106, 12, 251, 31).To4(), net.IPv4(106, 13, 249, 54).To4()},
 }
 
 func resolveDomainIPv4sForBind(ctx context.Context, bindIP, host string) []net.IP {

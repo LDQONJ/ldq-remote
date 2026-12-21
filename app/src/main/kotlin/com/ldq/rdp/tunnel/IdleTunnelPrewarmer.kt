@@ -61,6 +61,7 @@ class IdleTunnelPrewarmScheduler(
 
     fun isProfileEligible(profile: ConnectionProfile, status: HostProbeStatus?): Boolean {
       if (profile.transportMode != TransportMode.P2P_FIRST) return false
+      if (profile.idlePrewarmMode == com.ldq.rdp.model.IdlePrewarmMode.OFF) return false
       if (profile.tunnelRoom.isBlank() || profile.tunnelToken.isBlank()) return false
       if (!profile.hasConfiguredRelayServer() && profile.tunnelServer.isBlank()) return false
       if (status == null || !status.online || status.controlDenied) return false

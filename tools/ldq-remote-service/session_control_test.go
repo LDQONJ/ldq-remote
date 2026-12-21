@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -790,5 +791,194 @@ func TestHostServiceKickControlSessionUsesHostDisplayNameWhenByEmpty(t *testing.
 	}
 	if endedReason != SessionEndedReasonKicked || endedBy != "HUAWEI Tab S9 Plus" {
 		t.Fatalf("expected reason=%q by=%q, got reason=%q by=%q", SessionEndedReasonKicked, "HUAWEI Tab S9 Plus", endedReason, endedBy)
+	}
+}
+
+func TestRegisterPacketRespectsSafeUDPMTUBudgetAndPriority(t *testing.T) {
+	room := "win-pc"
+	tok := "room-token-secret"
+	srvSecret := "relay-secret-123"
+	hostFP := strings.Repeat("E4", 32)
+	dir := t.TempDir()
+	authPath := filepath.Join(dir, "authorized_clients.json")
+	store := NewTrustedClientStore(authPath, nil)
+	macFP := strings.Repeat("28", 32)
+	tabFP := strings.Repeat("98", 32)
+	armFP := strings.Repeat("AE", 32)
+	hkFP := strings.Repeat("6F", 32)
+	phoneFP := strings.Repeat("C9", 32)
+	for _, fp := range []string{macFP, tabFP, armFP, hkFP, phoneFP} {
+		store.PinOrUpdatePeer(fp, "dev-"+fp[:4], "pc", "", true)
+	}
+	store.SetIdleAccessAllowed(macFP, false)
+	store.SetIdleTerminalAllowed(macFP, true)
+	store.SetIdleTerminalAllowed(tabFP, true)
+	store.SetIdleTerminalAllowed(phoneFP, true)
+	store.SetControlAllowed(armFP, false)
+	store.SetControlAllowed(hkFP, false)
+	for i := 1; i <= 4; i++ {
+		store.UnpinWithOptions(strings.Repeat(string(rune('0'+i))+"F", 32), true)
+	}
+	// Put 4 revoked tombstones directly on disk so they exercise oldest-first trimming.
+	rev := []RevokedClientRecord{
+		{Fingerprint: strings.Repeat("9E", 32), UnpairedAtMs: 1797607053596},
+		{Fingerprint: strings.Repeat("A0", 32), UnpairedAtMs: 1796996620115},
+		{Fingerprint: strings.Repeat("74", 32), UnpairedAtMs: 1796798004496},
+	}
+	persistJSONStateFileLocked(RevokedClientsFilePath(dir), rev)
+	store.Reload()
+
+	srvAddr, err := net.ResolveUDPAddr("udp4", "119.29.89.144:34890")
+	if err != nil {
+		t.Fatalf("ResolveUDPAddr: %v", err)
+	}
+	h := &HostService{
+		cfg: HostConfig{
+			Room:  room,
+			Token: tok,
+		},
+		identity:          &DeviceIdentity{Fingerprint: hostFP},
+		hostName:          "HUAWEI",
+		trusted:           store,
+		ctrlSessions:      make(map[string]*hostControlSession),
+		regNotifyCh:       make(chan struct{}, 1),
+		configuredSecrets: map[string]string{srvAddr.String(): srvSecret},
+		srvSecrets:        map[string]string{srvAddr.String(): srvSecret},
+		videoEncCaps: VideoEncoderCapabilities{
+			Supported:    true,
+			Detected:     true,
+			CPUAvailable: true,
+			HardwareEncoders: []HardwareEncoderInfo{
+				{ID: "gpu:nvidia", Vendor: "nvidia", AdapterName: "NVIDIA GeForce GTX 1070", SupportsHEVC: true, SupportsH264: true},
+				{ID: "gpu:intel", Vendor: "intel", AdapterName: "Intel(R) HD Graphics 630", SupportsHEVC: true, SupportsH264: true},
+			},
+		},
+	}
+	h.ctrlStatusGen.Store(1797831000000000)
+	h.ctrlSessions["s1-e31d"] = &hostControlSession{
+		id:          "s1-e31d",
+		clientFP:    tabFP,
+		deviceName:  "HUAWEI Tab S9 Plus",
+		deviceType:  "android",
+		hostOS:      "android",
+		protocol:    "stream",
+		startedAtMs: 1797830223109,
+	}
+
+	base := ControlPacket{
+		Type:           MsgRegister,
+		Room:           room,
+		Role:           "host",
+		CertFP:         hostFP,
+		HostName:       "HUAWEI",
+		WallpaperHash:  "de174a56a4fa825f",
+		HostOS:         "windows",
+		RelayMux:       true,
+		CtrlStatusBlob: h.sealedControlStatusBlob(),
+		LocalAddrs: []string{
+			"100.64.202.230:61316",
+			"192.168.1.4:61316",
+			"10.2.0.102:61316",
+			"10.3.0.102:61316",
+			"10.11.0.102:61316",
+			"10.16.0.3:61316",
+			"[240e:3b7:3245:25e0:25e2:e1ed:450c:c32e]:61317",
+		},
+		SentNs:     time.Now().UnixNano(),
+		RelayRttMs: 10,
+		WireCaps:   currentWireCaps,
+	}
+
+	raw, err := h.encodeRegisterPacketWithinLimit(base, srvAddr, safeRegisterDatagramBytes)
+	if err != nil {
+		t.Fatalf("encodeRegisterPacketWithinLimit(1400): %v", err)
+	}
+	if len(raw) > safeRegisterDatagramBytes {
+		t.Fatalf("expected MsgRegister <= %d bytes, got %d", safeRegisterDatagramBytes, len(raw))
+	}
+	dec, err := decodeControlPacket(raw)
+	if err != nil {
+		t.Fatalf("decodeControlPacket: %v", err)
+	}
+	if !VerifyControlHMAC(&dec, "ldq-server", srvSecret) {
+		t.Fatalf("expected re-signed MsgRegister HMAC to remain valid")
+	}
+	if dec.CtrlStatusBlob == "" {
+		t.Fatalf("expected non-empty CtrlStatusBlob in compacted MsgRegister")
+	}
+	_, _, _, _, _, ctrls, denied, _, idleTerm, _, _, ok := OpenHostControlStatusFullWithEncodersAndTerminal(room, hostFP, tok, dec.CtrlStatusBlob)
+	if !ok {
+		t.Fatalf("expected CtrlStatusBlob to decrypt cleanly")
+	}
+	if len(ctrls) != 1 || ctrls[0].SessionID != "s1-e31d" {
+		t.Fatalf("expected active controller s1-e31d preserved, got %+v", ctrls)
+	}
+	macShort := normalizeShortStatusFP(macFP)
+	for _, d := range denied {
+		if d == macShort {
+			t.Fatalf("expected allowed macFP %s absent from denied list %+v", macShort, denied)
+		}
+	}
+	foundMacTA := false
+	for _, ta := range idleTerm {
+		if ta == macShort {
+			foundMacTA = true
+			break
+		}
+	}
+	if !foundMacTA {
+		t.Fatalf("expected macFP %s present in idleTerminalAllowed list %+v", macShort, idleTerm)
+	}
+
+	rawSmall, err := h.encodeRegisterPacketWithinLimit(base, srvAddr, fallbackRegisterDatagramBytes)
+	if err != nil {
+		t.Fatalf("encodeRegisterPacketWithinLimit(1200): %v", err)
+	}
+	if len(rawSmall) > fallbackRegisterDatagramBytes {
+		t.Fatalf("expected fallback MsgRegister <= %d bytes, got %d", fallbackRegisterDatagramBytes, len(rawSmall))
+	}
+	decSmall, err := decodeControlPacket(rawSmall)
+	if err != nil {
+		t.Fatalf("decodeControlPacket(fallback): %v", err)
+	}
+	if !VerifyControlHMAC(&decSmall, "ldq-server", srvSecret) {
+		t.Fatalf("expected fallback MsgRegister HMAC to remain valid")
+	}
+}
+
+func TestTrustedClientStoreReloadIfChanged(t *testing.T) {
+	dir := t.TempDir()
+	authPath := filepath.Join(dir, "authorized_clients.json")
+	fp := strings.Repeat("28", 32)
+
+	writerA := NewTrustedClientStore(authPath, nil)
+	writerA.PinOrUpdatePeer(fp, "M4-Mac", "pc", "", false)
+
+	hostStore := NewTrustedClientStore(authPath, nil)
+	if hostStore.IsControlAllowed(fp) {
+		t.Fatalf("expected initial controlDenied=true")
+	}
+	if hostStore.ReloadIfChanged() {
+		t.Fatalf("expected ReloadIfChanged=false when file unchanged")
+	}
+
+	// Simulate an external writer (e.g. desktop fallback) flipping permissions on disk.
+	time.Sleep(15 * time.Millisecond)
+	writerB := NewTrustedClientStore(authPath, nil)
+	if !writerB.SetControlAllowed(fp, true) || !writerB.SetIdleTerminalAllowed(fp, true) {
+		t.Fatalf("expected external writer update to succeed")
+	}
+	// Ensure distinct modTime even on coarse filesystem timestamps.
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(authPath, future, future)
+
+	if !hostStore.ReloadIfChanged() {
+		t.Fatalf("expected ReloadIfChanged=true after external modification")
+	}
+	if !hostStore.IsControlAllowed(fp) || !hostStore.IsIdleTerminalAllowed(fp) {
+		t.Fatalf("expected reloaded permissions allowControl=true idleTerminal=true")
+	}
+	if hostStore.ReloadIfChanged() {
+		t.Fatalf("expected second ReloadIfChanged=false when unchanged")
 	}
 }

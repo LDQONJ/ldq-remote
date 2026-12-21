@@ -730,6 +730,23 @@ class FreeRdpEngine(
     }
   }
 
+  override fun setPunchStrength(strength: com.ldq.rdp.model.PunchStrength, updatedAtMs: Long) {
+    val agg = strength != com.ldq.rdp.model.PunchStrength.GENTLE
+    activeProfile = activeProfile?.copy(
+      punchStrength = strength,
+      aggressivePunch = agg,
+      punchStrengthUpdatedAtMs = updatedAtMs,
+    )
+    val h = activeTunnelHandle
+    if (h > 0L) {
+      if ((activeProfile?.transportMode ?: TransportMode.P2P_FIRST) == TransportMode.P2P_FIRST) {
+        tunnelManager.setPunchStrength(h, strength.wireValue, updatedAtMs)
+      } else {
+        tunnelManager.setAggressivePunch(h, false)
+      }
+    }
+  }
+
   override fun setPortForwards(
     rules: List<com.ldq.rdp.model.PortForwardRule>,
     onResult: (Result<List<com.ldq.rdp.model.PortForwardStatus>>) -> Unit,

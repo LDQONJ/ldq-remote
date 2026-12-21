@@ -646,6 +646,13 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		executeServiceAckPendingUnpairs(curCfg, h.getActiveHost(), req)
 		return PipeResponse{OK: true}
 
+	case PipeActionSetPeerPunchStrength:
+		curCfg, _ := h.currentConfig()
+		if ok, errMsg := executeServiceSetPeerPunchStrength(curCfg, h.getActiveHost(), req); !ok {
+			return PipeResponse{OK: false, Error: errMsg}
+		}
+		return PipeResponse{OK: true}
+
 	case PipeActionRenameClient:
 		targetFP := NormalizeFingerprint(req.Fingerprint)
 		cleanName := SanitizeDeviceName(req.ClientName)

@@ -60,6 +60,7 @@ type peerRecord struct {
 	slotID         uint32
 	relayActive    bool
 	lastRelayRecv  string // "v4" or "v6"
+	wireCaps       string
 	lastSeen       time.Time
 }
 
@@ -1036,6 +1037,7 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 			reply.WallpaperHash = rm.host.wallpaperHash
 			reply.HostOS = rm.host.hostOS
 			reply.CtrlStatusBlob = rm.host.ctrlStatusBlob
+			reply.WireCaps = rm.host.wireCaps
 			reply.HostLastSeenMs = now.Sub(rm.host.lastSeen).Milliseconds()
 			reply.RelayRttMs = hostSlotRelayRttMs(rm.host, fam, now, 60*time.Second)
 			reply.LocalAddrs = append([]string(nil), rm.host.locals...)
@@ -1274,6 +1276,9 @@ func (s *TunnelServer) handleControl(pkt ControlPacket, raw []byte, fam string, 
 		rm.host.wallpaperHash = strings.TrimSpace(pkt.WallpaperHash)
 		if hos := NormalizeHostOS(pkt.HostOS); hos != "" {
 			rm.host.hostOS = hos
+		}
+		if pkt.WireCaps != "" && len(pkt.WireCaps) <= 64 {
+			rm.host.wireCaps = pkt.WireCaps
 		}
 		rm.host.relayMux = pkt.RelayMux
 		if len(pkt.CtrlStatusBlob) <= maxCtrlStatusBlobLen {
@@ -1739,6 +1744,7 @@ func (s *TunnelServer) pushPeerPairForClientLocked(roomName string, rm *serverRo
 			LocalAddrs: rm.host.locals,
 			Candidates: hostCands,
 			Mode:       cli.mode,
+			WireCaps:   rm.host.wireCaps,
 		}, cli.v4.addr)
 	}
 	if cli.v6 != nil && now.Sub(cli.v6.lastSeen) < 45*time.Second {
@@ -1751,6 +1757,7 @@ func (s *TunnelServer) pushPeerPairForClientLocked(roomName string, rm *serverRo
 			LocalAddrs: rm.host.locals,
 			Candidates: hostCands,
 			Mode:       cli.mode,
+			WireCaps:   rm.host.wireCaps,
 		}, cli.v6.addr)
 	}
 

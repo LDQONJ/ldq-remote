@@ -38,6 +38,10 @@ object NativeTunnel {
 
   @JvmStatic external fun nativeSetAggressivePunch(handle: Long, enabled: Boolean)
 
+  @JvmStatic external fun nativeSetPunchStrength(handle: Long, strength: String, updatedAtMs: Long)
+
+  @JvmStatic external fun nativeSetRoomPunchStrength(room: String, strength: String, updatedAtMs: Long)
+
   @JvmStatic external fun nativeSetIdleStandby(handle: Long, idle: Boolean)
 
   @JvmStatic external fun nativeCloseControlStreams(handle: Long)
@@ -81,6 +85,8 @@ object NativeTunnel {
   @JvmStatic external fun nativeKickRemoteSessionJson(requestJson: String): String
 
   @JvmStatic external fun nativeUnpairRemotePeerJson(requestJson: String): String
+
+  @JvmStatic external fun nativeSyncPunchStrengthJson(requestJson: String): String
 
   @JvmStatic external fun nativeStartHostJson(configJson: String): String
 

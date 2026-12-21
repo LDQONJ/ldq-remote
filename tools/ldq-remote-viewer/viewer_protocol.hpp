@@ -69,12 +69,16 @@ struct ViewerTelemetry {
   bool hasNetworkConfig = false;
   bool hasAutoSwitchRelay = false;
   bool hasAggressivePunch = false;
+  bool hasIdlePrewarmMode = false;
+  bool hasPunchStrength = false;
   bool hasRelayPool = false;
   bool hasRelayPoolIds = false;
   std::string sessionProtocol;
   std::string transportMode;
   bool autoSwitchRelay = true;
   bool aggressivePunch = true;
+  std::string idlePrewarmMode;
+  std::string punchStrength;
   std::string tunnelServer;
   int tunnelPort = 34880;
   std::string tunnelRoom;
@@ -189,6 +193,8 @@ struct ViewerConfig {
   std::string uiFont;
   bool autoSwitchRelay = true;
   bool aggressivePunch = true;
+  std::string idlePrewarmMode = "lan";
+  std::string punchStrength = "auto";
   std::string tunnelServer;
   int tunnelPort = 34880;
   std::string tunnelRoom = "win-pc";
@@ -866,6 +872,8 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "uiFont") cfg.uiFont = normalizeViewerFontFamily(v);
     else if (k == "autoSwitchRelay") cfg.autoSwitchRelay = (v == "true");
     else if (k == "aggressivePunch") cfg.aggressivePunch = (v == "true");
+    else if (k == "idlePrewarmMode" && !v.empty()) cfg.idlePrewarmMode = v;
+    else if (k == "punchStrength" && !v.empty()) cfg.punchStrength = v;
     else if (k == "tunnelServer") cfg.tunnelServer = v;
     else if (k == "tunnelPort") cfg.tunnelPort = std::atoi(v.c_str());
     else if (k == "tunnelRoom" && !v.empty()) cfg.tunnelRoom = v;
@@ -994,6 +1002,12 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     } else if (k == "aggressivePunch") {
       msg.telemetry.aggressivePunch = (v == "true");
       msg.telemetry.hasAggressivePunch = true;
+    } else if (k == "idlePrewarmMode" && !v.empty()) {
+      msg.telemetry.idlePrewarmMode = v;
+      msg.telemetry.hasIdlePrewarmMode = true;
+    } else if (k == "punchStrength" && !v.empty()) {
+      msg.telemetry.punchStrength = v;
+      msg.telemetry.hasPunchStrength = true;
     } else if (k == "tunnelServer") {
       msg.telemetry.tunnelServer = v;
     } else if (k == "tunnelPort") {
@@ -1314,6 +1328,10 @@ class DesktopControlClient {
     bool autoSwitchRelay = true;
     bool hasAggressivePunch = false;
     bool aggressivePunch = true;
+    bool hasIdlePrewarmMode = false;
+    std::string idlePrewarmMode;
+    bool hasPunchStrength = false;
+    std::string punchStrength;
     bool hasRelayPoolIds = false;
     std::vector<std::string> relayPoolIds;
     bool hasTunnelRoom = false;
@@ -1337,6 +1355,8 @@ class DesktopControlClient {
     if (u.hasTransportMode) out += ",\"transportMode\":" + json_lite::escapeString(u.transportMode);
     if (u.hasAutoSwitchRelay) out += std::string(",\"autoSwitchRelay\":") + (u.autoSwitchRelay ? "true" : "false");
     if (u.hasAggressivePunch) out += std::string(",\"aggressivePunch\":") + (u.aggressivePunch ? "true" : "false");
+    if (u.hasIdlePrewarmMode && !u.idlePrewarmMode.empty()) out += ",\"idlePrewarmMode\":" + json_lite::escapeString(u.idlePrewarmMode);
+    if (u.hasPunchStrength && !u.punchStrength.empty()) out += ",\"punchStrength\":" + json_lite::escapeString(u.punchStrength);
     if (u.hasRelayPoolIds) {
       out += ",\"relayPoolIds\":[";
       for (size_t i = 0; i < u.relayPoolIds.size(); ++i) {

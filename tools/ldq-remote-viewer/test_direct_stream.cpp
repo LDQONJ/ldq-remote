@@ -2773,6 +2773,8 @@ void testFileTransferHudAndProtocolJson() {
   assert(hud.panelHitIndexForTest(L"网络与线路") >= 0);
   assert(hud.panelHitIndexForTest(L"更多设置") > hud.panelHitIndexForTest(L"网络与线路"));
   assert(hud.panelHitIndexForTest(L"文件传输") > hud.panelHitIndexForTest(L"网络与线路"));
+  assert(hud.panelHitIndexForTest(L"P2P 设置") > hud.panelHitIndexForTest(L"文件传输"));
+  assert(hud.panelHitIndexForTest(L"P2P 设置") < hud.panelHitIndexForTest(L"更多设置"));
   assert(hud.panelHitIndexForTest(L"文件传输") < hud.panelHitIndexForTest(L"更多设置"));
   assert(hud.clickPanelItemForTest(L"文件传输"));
   assert(openCount == 1);
@@ -2916,21 +2918,24 @@ void testNetworkChannelConfigHudAndJson() {
   // 1. JSON parsing & outbound payload serialization.
   ViewerConfig cfg{};
   const std::string initJson =
-      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","profileId":"p-net","sessionProtocol":"DIRECT_STREAM","transportMode":"P2P_FIRST","host":"10.0.0.5","port":3389,"username":"Administrator","tunnelRoom":"room-alpha","hasTunnelToken":true,"hasPassword":true,"autoSwitchRelay":true,"aggressivePunch":true,"relayPoolIds":["rp-1"],"relayPool":[{"id":"rp-1","name":"Relay HK","addr":"203.0.113.10:11010","p2pOnly":false},{"id":"rp-2","name":"Relay SG","addr":"203.0.113.11:11010","p2pOnly":false}]})";
+      R"({"ctrlAddr":"127.0.0.1:5000","ctrlToken":"tok","profileId":"p-net","sessionProtocol":"DIRECT_STREAM","transportMode":"P2P_FIRST","host":"10.0.0.5","port":3389,"username":"Administrator","tunnelRoom":"room-alpha","hasTunnelToken":true,"hasPassword":true,"autoSwitchRelay":true,"aggressivePunch":true,"idlePrewarmMode":"full","punchStrength":"gentle","relayPoolIds":["rp-1"],"relayPool":[{"id":"rp-1","name":"Relay HK","addr":"203.0.113.10:11010","p2pOnly":false},{"id":"rp-2","name":"Relay SG","addr":"203.0.113.11:11010","p2pOnly":false}]})";
   assert(parseViewerConfigJson(initJson, cfg));
   assert(cfg.tunnelRoom == "room-alpha");
   assert(cfg.hasTunnelToken && cfg.hasPassword);
   assert(cfg.autoSwitchRelay && cfg.aggressivePunch);
+  assert(cfg.idlePrewarmMode == "full" && cfg.punchStrength == "gentle");
   assert(cfg.relayPoolIds.size() == 1 && cfg.relayPoolIds[0] == "rp-1");
   assert(cfg.relayPool.size() == 2 && cfg.relayPool[1].name == "Relay SG");
 
   ControlMessage cm{};
   const std::string statsJson =
-      R"({"cmd":"stats","connected":true,"sessionProtocol":"DIRECT_STREAM","transportMode":"P2P_FIRST","autoSwitchRelay":false,"aggressivePunch":false,"tunnelRoom":"room-beta","hasTunnelToken":false,"hasPassword":false,"relayPoolIds":["rp-2"],"relayPool":[{"id":"rp-2","name":"Relay SG","addr":"203.0.113.11:11010","p2pOnly":true}]})";
+      R"({"cmd":"stats","connected":true,"sessionProtocol":"DIRECT_STREAM","transportMode":"P2P_FIRST","autoSwitchRelay":false,"aggressivePunch":false,"idlePrewarmMode":"off","punchStrength":"standard","tunnelRoom":"room-beta","hasTunnelToken":false,"hasPassword":false,"relayPoolIds":["rp-2"],"relayPool":[{"id":"rp-2","name":"Relay SG","addr":"203.0.113.11:11010","p2pOnly":true}]})";
   assert(parseControlMessageJson(statsJson, cm));
   assert(cm.cmd == "stats");
   assert(cm.telemetry.hasAutoSwitchRelay && !cm.telemetry.autoSwitchRelay);
   assert(cm.telemetry.hasAggressivePunch && !cm.telemetry.aggressivePunch);
+  assert(cm.telemetry.hasIdlePrewarmMode && cm.telemetry.idlePrewarmMode == "off");
+  assert(cm.telemetry.hasPunchStrength && cm.telemetry.punchStrength == "standard");
   assert(cm.telemetry.tunnelRoom == "room-beta");
   assert(cm.telemetry.hasRelayPoolIds && cm.telemetry.relayPoolIds.size() == 1 && cm.telemetry.relayPoolIds[0] == "rp-2");
   assert(cm.telemetry.hasRelayPool && cm.telemetry.relayPool.size() == 1 && cm.telemetry.relayPool[0].p2pOnly);
@@ -3038,7 +3043,7 @@ void testNetworkChannelConfigHudAndJson() {
   assert(hud.hasPanelHitLabel(L"UDP P2P"));
   assert(hud.hasPanelHitLabel(L"服务器中继"));
   assert(hud.hasPanelHitLabel(L"卡顿时自动切中继"));
-  assert(hud.hasPanelHitLabel(L"自动切换强力P2P打洞"));
+  assert(!hud.hasPanelHitLabel(L"自动切换强力P2P打洞"));
   assert(hud.hasPanelHitLabel(L"Relay HK"));
   assert(!hud.hasPanelHitLabel(L"修改房间"));
   assert(!hud.hasPanelText(L"房间"));
@@ -3062,20 +3067,39 @@ void testNetworkChannelConfigHudAndJson() {
   assert(!lastApplied.reconnectNow);
   assert(lastApplied.hasAutoSwitchRelay && !lastApplied.autoSwitchRelay);
 
-  assert(hud.clickPanelItemForTest(L"自动切换强力P2P打洞"));
-  assert(applyNetCount == 2);
-  assert(!lastApplied.reconnectNow);
-  assert(lastApplied.hasAggressivePunch && !lastApplied.aggressivePunch);
-
   assert(hud.clickPanelItemForTest(L"Relay SG"));
   assert(hud.clickPanelItemForTest(L"应用并重连"));
-  assert(applyNetCount == 3);
+  assert(applyNetCount == 2);
   assert(lastApplied.reconnectNow);
   assert(lastApplied.hasSessionProtocol && lastApplied.sessionProtocol == "RDP");
   assert(lastApplied.hasTransportMode && lastApplied.transportMode == "P2P_FIRST");
   assert(lastApplied.hasAutoSwitchRelay && !lastApplied.autoSwitchRelay);
-  assert(lastApplied.hasAggressivePunch && !lastApplied.aggressivePunch);
   assert(lastApplied.hasRelayPoolIds && lastApplied.relayPoolIds.size() == 2);
+
+  // Re-open panel (APPLY_NETWORK_DRAFT closes it) and navigate via "P2P 设置" row to page 6.
+  hud.openControlPanel();
+  hud.setActiveTab(0);
+  assert(hud.clickPanelItemForTest(L"P2P 设置"));
+  assert(hud.hasPanelHitLabel(L"关闭"));
+  assert(hud.hasPanelHitLabel(L"仅局域网"));
+  assert(hud.hasPanelHitLabel(L"完整"));
+  assert(hud.hasPanelHitLabel(L"自动"));
+  assert(hud.hasPanelHitLabel(L"温和"));
+  assert(hud.hasPanelHitLabel(L"强力"));
+  assert(hud.clickPanelItemForTest(L"关闭"));
+  assert(applyNetCount == 3);
+  assert(!lastApplied.reconnectNow);
+  assert(lastApplied.hasIdlePrewarmMode && lastApplied.idlePrewarmMode == "off");
+  assert(hud.clickPanelItemForTest(L"自动"));
+  assert(applyNetCount == 4);
+  assert(!lastApplied.reconnectNow);
+  assert(lastApplied.hasPunchStrength && lastApplied.punchStrength == "auto");
+  assert(lastApplied.hasAggressivePunch && lastApplied.aggressivePunch);
+  assert(hud.clickPanelItemForTest(L"温和"));
+  assert(applyNetCount == 5);
+  assert(!lastApplied.reconnectNow);
+  assert(lastApplied.hasPunchStrength && lastApplied.punchStrength == "gentle");
+  assert(lastApplied.hasAggressivePunch && !lastApplied.aggressivePunch);
 
   hud.destroy();
   ::DestroyWindow(owner);

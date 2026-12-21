@@ -64,6 +64,8 @@ type HostConfig struct {
 	ScreenWidth         int                        // Optional host physical screen width (e.g. mobile host display pixels)
 	ScreenHeight        int                        // Optional host physical screen height (e.g. mobile host display pixels)
 	HostOS              string                     // Optional override host OS tag for tests; defaults to CurrentHostOS()
+	MeteredNetwork          bool                                                 // True when running on cellular or metered hotspot (caps aggressive spray)
+	OnPeerPunchStrengthSync func(peerClientFP, strength string, updatedAtMs int64) // Optional hook invoked when a paired peer syncs a newer punch capability
 	StopEventHandle     uint64
 	SASEventHandle      uint64
 	SessionEventHandle  uint64
@@ -208,6 +210,8 @@ type HostService struct {
 	regProbeMu         sync.Mutex
 	regRttMs           map[string]int64
 	regFirstDone       bool
+	regSendErrMu       sync.Mutex
+	regSendErrAt       map[string]time.Time
 	healthMu           sync.Mutex
 	lastObservedPub    map[string]string
 	lastJoinLogs       map[string]joinLogRecord
@@ -253,6 +257,9 @@ type HostService struct {
 	desiredBindIPsFn   func(bindIP string, wantV4, wantV6 bool) (string, string, bool, bool)
 	rebindNewSlotFn    func(fam, bindIP string) (*familyTransportSlot, error)
 	runCtx             context.Context
+	metered            atomic.Bool
+	peerEncMu          sync.RWMutex
+	peerEncV2          map[string]bool
 	runTLSCfg          *tls.Config
 	runQCfg            *quic.Config
 	runOnControl       func(raw []byte, remote *net.UDPAddr, fam string)
@@ -2018,11 +2025,19 @@ func (h *HostService) refreshVideoEncodersAsync() {
 }
 
 func (h *HostService) sealedControlStatusBlob() string {
+	return h.sealedControlStatusBlobWithLimit(defaultMaxSealedCtrlStatusBlob)
+}
+
+func (h *HostService) sealedControlStatusBlobWithLimit(maxBlobLen int) string {
 	if h == nil || strings.TrimSpace(h.cfg.Token) == "" {
 		return ""
 	}
+	if h.trusted != nil && h.trusted.ReloadIfChanged() {
+		log.Printf("[host] 🔄 检测到 authorized_clients.json 外部变更，已自动重新加载")
+		h.ctrlStatusGen.Add(1)
+	}
 	sw, sh := h.currentScreenSize()
-	return SealHostControlStatusFullWithEncodersAndTerminal(
+	return sealHostControlStatusWithLimit(
 		h.cfg.Room,
 		h.identity.Fingerprint,
 		h.cfg.Token,
@@ -2037,6 +2052,7 @@ func (h *HostService) sealedControlStatusBlob() string {
 		h.trusted.IdleTerminalAllowedClientShortFPs(),
 		h.trusted.RevokedClients(),
 		h.currentVideoEncoderCaps(),
+		maxBlobLen,
 	)
 }
 
@@ -2298,6 +2314,31 @@ func (h *HostService) handleSessionKickPacket(pkt ControlPacket, udpRemote *net.
 			return
 		}
 		h.sendSessionKickAckReply(reply, udpRemote, isLan)
+	}
+
+	if req.Action == "p2p_policy_sync" {
+		if h.trusted == nil || !h.trusted.IsControlAllowed(normCallerFP) {
+			log.Printf("[policy-sync] 拒绝未授权控制端信令同步打洞能力: fp=%s", ShortFingerprint(normCallerFP))
+			sendAck(sessionKickAckWire{
+				Ok:    false,
+				Error: "对方未允许你控制此设备",
+			})
+			return
+		}
+		adopted, winStr, winTs := h.trusted.UpdatePeerPunchStrengthForPeer(normCallerFP, "", req.PunchStrength, req.PunchStrengthUpdatedAtMs)
+		if adopted {
+			log.Printf("[policy-sync] 已通过信令接收并保存对端打洞能力: fp=%s strength=%s ts=%d", ShortFingerprint(normCallerFP), winStr, winTs)
+			if h.cfg.OnPeerPunchStrengthSync != nil {
+				cb := h.cfg.OnPeerPunchStrengthSync
+				go cb(normCallerFP, winStr, winTs)
+			}
+		}
+		sendAck(sessionKickAckWire{
+			Ok:                       true,
+			PunchStrength:            winStr,
+			PunchStrengthUpdatedAtMs: winTs,
+		})
+		return
 	}
 
 	if req.Action == "unpair" {
@@ -2699,6 +2740,85 @@ func (h *HostService) recordRegisterAck(fam string, now time.Time) {
 	h.healthMu.Unlock()
 }
 
+const (
+	safeRegisterDatagramBytes     = 1400
+	fallbackRegisterDatagramBytes = 1200
+)
+
+func (h *HostService) encodeRegisterPacketWithinLimit(pkt ControlPacket, sa *net.UDPAddr, maxBytes int) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = safeRegisterDatagramBytes
+	}
+	resign := func(p *ControlPacket) {
+		p.Sig = ""
+		if sa != nil {
+			h.signServerPacketForAddr(p, sa)
+		}
+	}
+	resign(&pkt)
+	raw, err := encodeControlPacket(pkt)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) <= maxBytes {
+		return raw, nil
+	}
+	// Re-seal CtrlStatusBlob to fit inside the remaining UDP datagram budget (keeping
+	// room for DF-enabled sockets across Ethernet/PPPoE and IPv6 minimum-MTU paths).
+	basePkt := pkt
+	basePkt.CtrlStatusBlob = ""
+	if baseRaw, bErr := encodeControlPacket(basePkt); bErr == nil {
+		// Reserve bytes for JSON key/quotes around "csb".
+		avail := maxBytes - len(baseRaw) - 10
+		if avail > 0 {
+			pkt.CtrlStatusBlob = h.sealedControlStatusBlobWithLimit(avail)
+		} else {
+			pkt.CtrlStatusBlob = ""
+		}
+		resign(&pkt)
+		if raw2, e2 := encodeControlPacket(pkt); e2 == nil {
+			raw = raw2
+		}
+	}
+	// Last resort: drop trailing advertised local addresses if a host has many NICs.
+	for len(raw) > maxBytes && len(pkt.LocalAddrs) > 2 {
+		pkt.LocalAddrs = pkt.LocalAddrs[:len(pkt.LocalAddrs)-1]
+		resign(&pkt)
+		if raw2, e2 := encodeControlPacket(pkt); e2 == nil {
+			raw = raw2
+		} else {
+			break
+		}
+	}
+	if len(raw) > maxBytes && pkt.CtrlStatusBlob != "" {
+		pkt.CtrlStatusBlob = ""
+		resign(&pkt)
+		if raw2, e2 := encodeControlPacket(pkt); e2 == nil {
+			raw = raw2
+		}
+	}
+	return raw, nil
+}
+
+func (h *HostService) logRegisterSendErrRateLimited(target string, pktLen int, err error) {
+	if h == nil || err == nil {
+		return
+	}
+	now := time.Now()
+	h.regSendErrMu.Lock()
+	if h.regSendErrAt == nil {
+		h.regSendErrAt = make(map[string]time.Time)
+	}
+	last := h.regSendErrAt[target]
+	if !last.IsZero() && now.Sub(last) < 30*time.Second {
+		h.regSendErrMu.Unlock()
+		return
+	}
+	h.regSendErrAt[target] = now
+	h.regSendErrMu.Unlock()
+	log.Printf("[host] ⚠️ 发送心跳注册失败 (target=%s bytes=%d): %v", target, pktLen, err)
+}
+
 func (h *HostService) sendRegisterPerServer(base ControlPacket) {
 	ds := h.currentTransport()
 	if ds == nil {
@@ -2717,9 +2837,20 @@ func (h *HostService) sendRegisterPerServer(base ControlPacket) {
 			pkt := base
 			pkt.SentNs = time.Now().UnixNano()
 			pkt.RelayRttMs = h.getServerRegisterRTT(sa.String())
-			h.signServerPacketForAddr(&pkt, sa)
-			if raw, err := encodeControlPacket(pkt); err == nil {
-				_ = ds.writeRaw(raw, sa)
+			pkt.WireCaps = currentWireCaps
+			raw, err := h.encodeRegisterPacketWithinLimit(pkt, sa, safeRegisterDatagramBytes)
+			if err != nil {
+				continue
+			}
+			wErr := ds.writeRaw(raw, sa)
+			if wErr != nil && isDatagramTooLargeError(wErr) {
+				if compactRaw, cErr := h.encodeRegisterPacketWithinLimit(pkt, sa, fallbackRegisterDatagramBytes); cErr == nil && len(compactRaw) < len(raw) {
+					raw = compactRaw
+					wErr = ds.writeRaw(raw, sa)
+				}
+			}
+			if wErr != nil {
+				h.logRegisterSendErrRateLimited(sa.String(), len(raw), wErr)
 			}
 		}
 	}
@@ -2964,6 +3095,7 @@ func (h *HostService) rebindTransportFamily(fam string, consecutiveTimeoutBump b
 		h.hostNatSent = nil
 		h.hostNatLastLog = ""
 		h.hostNatMu.Unlock()
+		InvalidateServerDNSCache()
 		h.refreshUPnPAsync(newBound, newPort)
 	}
 	select {
@@ -2985,7 +3117,6 @@ func (h *HostService) evaluateTransportHealth(ctx context.Context) {
 	if h == nil || ctx == nil || ctx.Err() != nil || h.isClosed() || h.isUpdating() || h.hasActiveConns() || h.pairing.HasActiveSession() {
 		return
 	}
-	h.maybeRefreshHostNATAsync(false)
 	h.dsMu.RLock()
 	s4, s6 := h.slot4, h.slot6
 	h.dsMu.RUnlock()
@@ -3283,7 +3414,91 @@ func (h *HostService) Run(ctx context.Context) error {
 		if h.isUpdating() {
 			return
 		}
-		if (!h.isServerAddr(udpRemote) && h.limiter.IsBlocked(udpRemote)) || !isControlPacket(raw) {
+		isLegacyCtrl := isControlPacket(raw)
+		isCandEnc := !isLegacyCtrl && isCandidateEncryptedPunchPacket(raw)
+		if (!h.isServerAddr(udpRemote) && h.limiter.IsBlocked(udpRemote)) || (!isLegacyCtrl && !isCandEnc) {
+			return
+		}
+		var pkt ControlPacket
+		isEncPunch := false
+		if isCandEnc {
+			if h.ignorePunch {
+				return
+			}
+			strictNow := h.isStrictAllowlistActive()
+			pairingOpen := h.pairing.HasActiveSession()
+			var ok bool
+			var encPurpose, encSecret string
+			if p, _, decOK := decodePunchPacketCompat(raw, h.cfg.Room, "", "ldq-punch", h.cfg.Token); decOK {
+				peerTrusted := h.trusted.IsAllowed(p.CertFP)
+				if !strictNow || peerTrusted {
+					pkt = p
+					encPurpose = "ldq-punch"
+					encSecret = h.cfg.Token
+					ok = true
+				}
+			}
+			if !ok && pairingOpen {
+				if active, lanKeyHex, altLanKeyHex, qr, _ := h.pairing.ActiveLanPairKeys(); active {
+					for _, sec := range []string{qr, lanKeyHex, altLanKeyHex} {
+						if sec == "" {
+							continue
+						}
+						if p, _, decOK := decodePunchPacketCompat(raw, h.cfg.Room, "", "ldq-pair-punch", sec); decOK {
+							pkt = p
+							encPurpose = "ldq-pair-punch"
+							encSecret = sec
+							ok = true
+							break
+						}
+					}
+				}
+			}
+			if !ok || pkt.Type != MsgPunchPing {
+				return
+			}
+			if h.replay.ValidateFreshness(pkt.Timestamp, pkt.Nonce) != nil {
+				return
+			}
+			replayScope := "punch:" + ipKeyFromAddr(udpRemote)
+			if pkt.AggressivePunch && pkt.PunchID != "" {
+				if pid := sanitizePunchID(pkt.PunchID); pid != "" {
+					replayScope = "apunch:" + ipKeyFromAddr(udpRemote) + ":" + pid
+				}
+			}
+			if h.replay.CheckAndRecord(replayScope, pkt.Timestamp, pkt.Nonce) != nil {
+				return
+			}
+			isEncPunch = true
+			h.markPeerEncV2(pkt.CertFP, true)
+			peerTrusted := h.trusted.IsAllowed(pkt.CertFP)
+			if (!strictNow || peerTrusted) && encPurpose == "ldq-punch" {
+				h.recordAuthSuccess(udpRemote, pkt.CertFP)
+			}
+			pong := ControlPacket{
+				Type:            MsgPunchPong,
+				Room:            h.cfg.Room,
+				Role:            "host",
+				Mode:            pkt.Mode,
+				ProbeRoute:      pkt.ProbeRoute,
+				CertFP:          h.identity.Fingerprint,
+				HostOS:          h.effectiveHostOS(),
+				Seq:             pkt.Seq,
+				SentNs:          pkt.SentNs,
+				AggressivePunch: pkt.AggressivePunch,
+				PunchID:         pkt.PunchID,
+			}
+			if rawPong, eErr := encodePunchPacketCompat(pong, encPurpose, encSecret, true); eErr == nil {
+				if replySlot != nil {
+					_ = replySlot.writeRaw(rawPong, udpRemote)
+				} else if dsCur := h.currentTransport(); dsCur != nil {
+					_ = dsCur.writeRaw(rawPong, udpRemote)
+				}
+			}
+			if pkt.Seq <= 2 {
+				log.Printf("[host] 通过 AEAD 加密验签，已直连回包控制端 (真实来源=%s fp=%s)",
+					udpRemote, ShortFingerprint(pkt.CertFP))
+			}
 			return
 		}
 		pkt, decErr := decodeControlPacket(raw)
@@ -3293,6 +3508,7 @@ func (h *HostService) Run(ctx context.Context) error {
 		if pkt.Type != MsgLanPairDiscover && pkt.Room != h.cfg.Room {
 			return
 		}
+		_ = isEncPunch
 
 		switch pkt.Type {
 		case MsgRegistered, MsgPeerInfo, MsgPairPeerInfo, MsgPunchCoord:
@@ -3370,9 +3586,6 @@ func (h *HostService) Run(ctx context.Context) error {
 				if changed {
 					log.Printf("[host] 公网映射已确认 [%s]: %s (房间=%s -> 目标=%s)",
 						fam, pkt.Observed, h.cfg.Room, h.cfg.TargetAddr)
-				}
-				if fam != "v6" {
-					h.maybeRefreshHostNATAsync(changed)
 				}
 			} else {
 				peerAllowed := h.trusted.IsAllowed(pkt.PeerFP)
@@ -5147,6 +5360,7 @@ func (h *HostService) pushHostNATPacket(clientFP, punchID, signSec, pairKey stri
 		PairKey:         pairKey,
 		AggressivePunch: true,
 		PunchID:         pid,
+		WireCaps:        currentWireCaps,
 		LocalAddrs:      h.collectHostCoordLocalAddrs(nat),
 		Candidates:      h.collectHostAggressiveCandidates(),
 		PunchPlan: &AggressivePunchPlan{
@@ -5261,6 +5475,7 @@ func (h *HostService) launchHostPunchBurstAggressive(targets []*net.UDPAddr, pee
 	h.punchBursts[burstKey] = now
 	h.punchBurstsMu.Unlock()
 
+	useEnc := h.peerSupportsEncV2(normPeer)
 	sendRound := func(seq int) {
 		dsCur := h.currentTransport()
 		if dsCur == nil {
@@ -5278,8 +5493,9 @@ func (h *HostService) launchHostPunchBurstAggressive(targets []*net.UDPAddr, pee
 				AggressivePunch: true,
 				PunchID:         pid,
 			}
-			SignControlPacket(&ping, purpose, secret)
-			_ = dsCur.writeControl(ping, dst)
+			if raw, eErr := encodePunchPacketCompat(ping, purpose, secret, useEnc); eErr == nil {
+				_ = dsCur.writeRaw(raw, dst)
+			}
 		}
 	}
 
@@ -5344,6 +5560,9 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 	h.aggPunchSeen[dedupKey] = now
 	h.aggPunchMu.Unlock()
 
+	if plan.WireVer >= 2 {
+		h.markPeerEncV2(normFP, true)
+	}
 	if plan.Action == "burst" {
 		h.maybeRefreshStaleEasyHostNATWithSecret(normFP, pid, punchSecret)
 		go h.sendHostNATCoordReply(normFP, pid, punchSecret)
@@ -5475,7 +5694,16 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 		plan.Action, plan.ClientNat, ipLabels, len(ports), plan.Round, isPairing, pid)
 
 	seq := 200
+	isMetered := h.metered.Load()
+	useEnc := h.peerSupportsEncV2(normFP)
+	wireOpts := punchWireOpts{encrypt: useEnc, gentle: isMetered}
 	passes := 3
+	if isMetered {
+		passes = 1
+		if len(ports) > 280 {
+			ports = ports[:280]
+		}
+	}
 	sends := 0
 	for pass := 0; pass < passes; pass++ {
 		if slotCtx.Err() != nil || time.Now().After(deadline) || h.isClosed() || h.isUpdating() || h.ignorePunch {
@@ -5484,7 +5712,7 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 		if isPairing && !h.pairing.HasActiveSession() {
 			return
 		}
-		pacer := newPunchBurstPacer(2, 2*time.Millisecond)
+		pacer := newPunchPacerForOpts(wireOpts)
 		for _, port := range ports {
 			if sends%16 == 0 && (slotCtx.Err() != nil || time.Now().After(deadline) || h.isClosed() || h.isUpdating() || h.ignorePunch) {
 				return
@@ -5507,8 +5735,9 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 					AggressivePunch: true,
 					PunchID:         pid,
 				}
-				SignControlPacket(&ping, purpose, punchSecret)
-				_ = dsCur.writeControl(ping, dst)
+				if raw, eErr := encodePunchPacketCompat(ping, purpose, punchSecret, useEnc); eErr == nil {
+					_ = dsCur.writeRaw(raw, dst)
+				}
 
 				if !pacer.Pace(slotCtx) {
 					return
@@ -5642,9 +5871,13 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 	}
 	defer releaseSlot()
 
+	isMetered := h.metered.Load()
 	poolSize := plan.PortSpan
 	if poolSize <= 0 || poolSize > aggressiveHostPoolMaxSize {
 		poolSize = aggressiveHostPoolMaxSize
+	}
+	if isMetered && poolSize > 96 {
+		poolSize = 96
 	}
 	// Bound total CGNAT port allocations when probing 3-4+ distinct client public IPs so pool ports stay inside client's forward scan window.
 	if len(clientTargets) >= 4 && poolSize > 128 {
@@ -5786,8 +6019,9 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 	log.Printf("[host] 🔥 响应控制端主机侧对称打洞池协同: pool=%d targets=%v round=%d pairing=%v pid=%s",
 		poolSize, targetStrs, plan.Round, isPairing, pid)
 
+	poolCtx := withPunchWireOpts(slotCtx, h.peerSupportsEncV2(normFP), isMetered)
 	win, err := runHostPunchPoolMultiWithPurpose(
-		slotCtx,
+		poolCtx,
 		h.cfg.BindIP,
 		poolSize,
 		time.Duration(maxDurMs)*time.Millisecond,
@@ -5802,10 +6036,48 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 	if err != nil || win == nil || win.conn == nil {
 		return
 	}
-	go h.serveEphemeralPunchedSocket(win.conn, normFP, pid, purpose, punchSecret, win.remote, win.seq, win.sentNs)
+	go h.serveEphemeralPunchedSocketWithEnc(win.conn, normFP, pid, purpose, punchSecret, win.remote, win.seq, win.sentNs, win.encrypted)
+}
+
+func (h *HostService) SetMeteredNetwork(metered bool) {
+	if h == nil {
+		return
+	}
+	h.metered.Store(metered)
+}
+
+func (h *HostService) markPeerEncV2(fp string, yes bool) {
+	norm := NormalizeFingerprint(fp)
+	if h == nil || norm == "" {
+		return
+	}
+	h.peerEncMu.Lock()
+	if h.peerEncV2 == nil {
+		h.peerEncV2 = make(map[string]bool)
+	}
+	if len(h.peerEncV2) >= 256 {
+		clear(h.peerEncV2)
+	}
+	h.peerEncV2[norm] = yes
+	h.peerEncMu.Unlock()
+}
+
+func (h *HostService) peerSupportsEncV2(fp string) bool {
+	norm := NormalizeFingerprint(fp)
+	if h == nil || norm == "" {
+		return false
+	}
+	h.peerEncMu.RLock()
+	yes := h.peerEncV2[norm]
+	h.peerEncMu.RUnlock()
+	return yes
 }
 
 func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClientFP, punchID, purpose, punchSecret string, clientAddr *net.UDPAddr, hitSeq int, hitSentNs int64) {
+	h.serveEphemeralPunchedSocketWithEnc(winConn, normClientFP, punchID, purpose, punchSecret, clientAddr, hitSeq, hitSentNs, false)
+}
+
+func (h *HostService) serveEphemeralPunchedSocketWithEnc(winConn *net.UDPConn, normClientFP, punchID, purpose, punchSecret string, clientAddr *net.UDPAddr, hitSeq int, hitSentNs int64, encrypted bool) {
 	if purpose == "" {
 		purpose = "ldq-punch"
 	}
@@ -5877,17 +6149,11 @@ func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClie
 
 	pid := sanitizePunchID(punchID)
 	onEphemCtrl := func(raw []byte, udpRemote *net.UDPAddr, _ string) {
-		if h.isUpdating() || h.isClosed() || udpRemote == nil || !isControlPacket(raw) {
+		if h.isUpdating() || h.isClosed() || udpRemote == nil {
 			return
 		}
-		pkt, decErr := decodeControlPacket(raw)
-		if decErr != nil || pkt.Room != h.cfg.Room || pkt.Type != MsgPunchPing {
-			return
-		}
-		if normClientFP != "" && NormalizeFingerprint(pkt.CertFP) != normClientFP {
-			return
-		}
-		if !VerifyControlHMAC(&pkt, purpose, punchSecret) {
+		pkt, isEnc, ok := decodePunchPacketCompat(raw, h.cfg.Room, normClientFP, purpose, punchSecret)
+		if !ok || pkt.Type != MsgPunchPing {
 			return
 		}
 		scope := "ephem:" + ipKeyFromAddr(udpRemote)
@@ -5910,8 +6176,7 @@ func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClie
 			AggressivePunch: true,
 			PunchID:         punchID,
 		}
-		SignControlPacket(&pong, purpose, punchSecret)
-		if rawPong, eErr := encodeControlPacket(pong); eErr == nil {
+		if rawPong, eErr := encodePunchPacketCompat(pong, purpose, punchSecret, isEnc || encrypted); eErr == nil {
 			_, _ = tr.WriteTo(rawPong, udpRemote)
 		}
 	}
@@ -5931,8 +6196,7 @@ func (h *HostService) serveEphemeralPunchedSocket(winConn *net.UDPConn, normClie
 			AggressivePunch: true,
 			PunchID:         punchID,
 		}
-		SignControlPacket(&pong, purpose, punchSecret)
-		if rawPong, eErr := encodeControlPacket(pong); eErr == nil {
+		if rawPong, eErr := encodePunchPacketCompat(pong, purpose, punchSecret, encrypted); eErr == nil {
 			_, _ = tr.WriteTo(rawPong, clientAddr)
 		}
 	}
@@ -6115,6 +6379,10 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 
 	if stype == streamTypeClientMeta {
 		h.handleClientMetaStream(stream, clientFP)
+		return
+	}
+	if stype == streamTypeP2PPolicySync {
+		h.handleP2PPolicySyncStream(conn, stream, clientFP)
 		return
 	}
 	if stype == streamTypeWallpaper {

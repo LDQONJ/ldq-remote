@@ -151,6 +151,8 @@ public struct ViewerNetworkConfigUpdate: Equatable, Sendable {
     public var transportMode: String?
     public var autoSwitchRelay: Bool?
     public var aggressivePunch: Bool?
+    public var idlePrewarmMode: String?
+    public var punchStrength: String?
     public var relayPoolIds: [String]?
     public var tunnelRoom: String?
 
@@ -160,6 +162,8 @@ public struct ViewerNetworkConfigUpdate: Equatable, Sendable {
         transportMode: String? = nil,
         autoSwitchRelay: Bool? = nil,
         aggressivePunch: Bool? = nil,
+        idlePrewarmMode: String? = nil,
+        punchStrength: String? = nil,
         relayPoolIds: [String]? = nil,
         tunnelRoom: String? = nil
     ) {
@@ -168,6 +172,8 @@ public struct ViewerNetworkConfigUpdate: Equatable, Sendable {
         self.transportMode = transportMode
         self.autoSwitchRelay = autoSwitchRelay
         self.aggressivePunch = aggressivePunch
+        self.idlePrewarmMode = idlePrewarmMode
+        self.punchStrength = punchStrength
         self.relayPoolIds = relayPoolIds
         self.tunnelRoom = tunnelRoom
     }
@@ -178,6 +184,8 @@ public struct ViewerNetworkConfigUpdate: Equatable, Sendable {
         if let transportMode { obj["transportMode"] = transportMode }
         if let autoSwitchRelay { obj["autoSwitchRelay"] = autoSwitchRelay }
         if let aggressivePunch { obj["aggressivePunch"] = aggressivePunch }
+        if let idlePrewarmMode, !idlePrewarmMode.isEmpty { obj["idlePrewarmMode"] = idlePrewarmMode }
+        if let punchStrength, !punchStrength.isEmpty { obj["punchStrength"] = punchStrength }
         if let relayPoolIds { obj["relayPoolIds"] = relayPoolIds }
         if let tunnelRoom { obj["tunnelRoom"] = tunnelRoom }
         return obj
@@ -527,6 +535,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var portForwards: [ViewerPortForwardRule]?
     public var autoSwitchRelay: Bool = true
     public var aggressivePunch: Bool = true
+    public var idlePrewarmMode: String = "lan"
+    public var punchStrength: String = "auto"
     public var tunnelServer: String = ""
     public var tunnelPort: Int = 0
     public var tunnelRoom: String = ""
@@ -622,7 +632,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case redirectAudio, muteWhenUnfocused, redirectClipboard, dynamicResolution, interceptSystemKeys
         case streamFps, targetBitrateMbps, preferHevc, videoEncoder, hostVideoEncoders, useVirtualDisplay, privacyScreen
         case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, androidBottomNav, themeMode, lightTheme, uiFont
-        case portForwards, autoSwitchRelay, aggressivePunch, tunnelServer, tunnelPort
+        case portForwards, autoSwitchRelay, aggressivePunch, idlePrewarmMode, punchStrength, tunnelServer, tunnelPort
         case tunnelRoom, hasTunnelToken, hasPassword, relayPoolIds, relayPool
         case selectedDisplayId, displayOverrides
         case enableCursorCache, swapCmdCtrl
@@ -675,6 +685,14 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         portForwards = try? c.decodeIfPresent([ViewerPortForwardRule].self, forKey: .portForwards)
         autoSwitchRelay = (try? c.decodeIfPresent(Bool.self, forKey: .autoSwitchRelay)) ?? true
         aggressivePunch = (try? c.decodeIfPresent(Bool.self, forKey: .aggressivePunch)) ?? true
+        idlePrewarmMode = (try? c.decodeIfPresent(String.self, forKey: .idlePrewarmMode)) ?? "lan"
+        if idlePrewarmMode.isEmpty || idlePrewarmMode == "light" { idlePrewarmMode = "lan" }
+        let decodedStrength = try? c.decodeIfPresent(String.self, forKey: .punchStrength)
+        if let ds = decodedStrength, !ds.isEmpty {
+            punchStrength = (ds == "standard") ? "gentle" : ds
+        } else {
+            punchStrength = aggressivePunch ? "auto" : "gentle"
+        }
         tunnelServer = (try? c.decodeIfPresent(String.self, forKey: .tunnelServer)) ?? ""
         tunnelPort = (try? c.decodeIfPresent(Int.self, forKey: .tunnelPort)) ?? 0
         tunnelRoom = (try? c.decodeIfPresent(String.self, forKey: .tunnelRoom)) ?? ""
@@ -716,6 +734,8 @@ public struct ViewerTelemetry: Equatable, Sendable {
     public var transportMode: String?
     public var autoSwitchRelay: Bool?
     public var aggressivePunch: Bool?
+    public var idlePrewarmMode: String?
+    public var punchStrength: String?
     public var tunnelServer: String?
     public var tunnelPort: Int?
     public var tunnelRoom: String?
@@ -812,6 +832,8 @@ private struct RawControlEnvelope: Decodable {
     var transportMode: String?
     var autoSwitchRelay: Bool?
     var aggressivePunch: Bool?
+    var idlePrewarmMode: String?
+    var punchStrength: String?
     var tunnelServer: String?
     var tunnelPort: Int?
     var tunnelRoom: String?
@@ -888,6 +910,8 @@ public enum ViewerControlCodec {
             tm.transportMode = raw.transportMode
             tm.autoSwitchRelay = raw.autoSwitchRelay
             tm.aggressivePunch = raw.aggressivePunch
+            tm.idlePrewarmMode = raw.idlePrewarmMode
+            tm.punchStrength = raw.punchStrength
             tm.tunnelServer = raw.tunnelServer
             tm.tunnelPort = raw.tunnelPort
             tm.tunnelRoom = raw.tunnelRoom
@@ -4679,6 +4703,8 @@ public func hudNetworkPanelRequiresRebuild(prev: ViewerTelemetry, next: ViewerTe
     if prev.transportMode != next.transportMode { return true }
     if prev.autoSwitchRelay != next.autoSwitchRelay { return true }
     if prev.aggressivePunch != next.aggressivePunch { return true }
+    if prev.idlePrewarmMode != next.idlePrewarmMode { return true }
+    if prev.punchStrength != next.punchStrength { return true }
     if prev.tunnelRoom != next.tunnelRoom { return true }
     if prev.hasTunnelToken != next.hasTunnelToken { return true }
     if prev.relayPoolIds != next.relayPoolIds { return true }

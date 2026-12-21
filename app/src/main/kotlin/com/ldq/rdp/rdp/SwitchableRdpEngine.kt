@@ -372,6 +372,10 @@ class SwitchableRdpEngine(
     currentEngine().setAggressivePunch(enabled)
   }
 
+  override fun setPunchStrength(strength: com.ldq.rdp.model.PunchStrength, updatedAtMs: Long) {
+    currentEngine().setPunchStrength(strength, updatedAtMs)
+  }
+
   override fun setPortForwards(
     rules: List<com.ldq.rdp.model.PortForwardRule>,
     onResult: (Result<List<com.ldq.rdp.model.PortForwardStatus>>) -> Unit,

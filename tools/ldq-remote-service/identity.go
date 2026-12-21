@@ -164,6 +164,9 @@ func restrictIdentityFile(filePath string) error {
 
 func LoadOrCreateIdentity(filePath string, commonName string) (*DeviceIdentity, error) {
 	if filePath != "" {
+		if fi, statErr := os.Stat(filePath); statErr == nil && fi.IsDir() {
+			return nil, fmt.Errorf("身份证书路径不能是目录: %s", filePath)
+		}
 		data, err := os.ReadFile(filePath)
 		if err == nil {
 			var persisted persistedIdentityJSON
@@ -195,11 +198,16 @@ func LoadOrCreateIdentity(filePath string, commonName string) (*DeviceIdentity, 
 		tmpPath := filePath + ".tmp"
 		if wErr := os.WriteFile(tmpPath, blob, 0o600); wErr == nil {
 			_ = restrictIdentityFile(tmpPath)
-			if rErr := os.Rename(tmpPath, filePath); rErr != nil {
+			rErr := os.Rename(tmpPath, filePath)
+			if rErr != nil {
 				_ = os.Remove(filePath)
-				_ = os.Rename(tmpPath, filePath)
+				rErr = os.Rename(tmpPath, filePath)
 			}
-			_ = restrictIdentityFile(filePath)
+			if rErr == nil {
+				_ = restrictIdentityFile(filePath)
+			} else {
+				_ = os.Remove(tmpPath)
+			}
 		}
 	}
 	return id, nil
@@ -387,8 +395,10 @@ type AuthorizedClientRecord struct {
 	LastSeenMs          int64  `json:"lastSeenMs,omitempty"`
 	ControlDenied       bool   `json:"controlDenied,omitempty"`
 	IdleAccessDenied    bool   `json:"idleAccessDenied,omitempty"`
-	IdleTerminalAllowed bool   `json:"idleTerminalAllowed,omitempty"`
-	PeerHostFingerprint string `json:"peerHostFingerprint,omitempty"`
+	IdleTerminalAllowed      bool   `json:"idleTerminalAllowed,omitempty"`
+	PeerHostFingerprint      string `json:"peerHostFingerprint,omitempty"`
+	PunchStrength            string `json:"punchStrength,omitempty"`
+	PunchStrengthUpdatedAtMs int64  `json:"punchStrengthUpdatedAtMs,omitempty"`
 }
 
 // NormalizeDeviceType maps a raw device type identifier into "", "pc", "tablet", or "mobile".
@@ -517,13 +527,16 @@ func DefaultHostDisplayName() string {
 
 // TrustedClientStore persists pinned client SHA-256 certificate fingerprints and friendly device names.
 type TrustedClientStore struct {
-	mu              sync.RWMutex
-	filePath        string
-	static          map[string]bool
-	dynamic         map[string]AuthorizedClientRecord
-	revoked         map[string]RevokedClientRecord
-	pendingUnpairs  map[string]PendingUnpairRecord
-	lastMonotonicMs int64
+	mu                 sync.RWMutex
+	filePath           string
+	static             map[string]bool
+	dynamic            map[string]AuthorizedClientRecord
+	revoked            map[string]RevokedClientRecord
+	pendingUnpairs     map[string]PendingUnpairRecord
+	lastMonotonicMs    int64
+	lastDynamicModNano int64
+	lastDynamicSize    int64
+	lastDynamicKnown   bool
 }
 
 func NewTrustedClientStore(filePath string, staticList []string) *TrustedClientStore {
@@ -549,6 +562,10 @@ func NewTrustedClientStore(filePath string, staticList []string) *TrustedClientS
 func (s *TrustedClientStore) Reload() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.reloadLocked()
+}
+
+func (s *TrustedClientStore) reloadLocked() {
 	s.dynamic = make(map[string]AuthorizedClientRecord)
 	s.revoked = make(map[string]RevokedClientRecord)
 	s.pendingUnpairs = make(map[string]PendingUnpairRecord)
@@ -557,10 +574,53 @@ func (s *TrustedClientStore) Reload() {
 	s.loadPendingUnpairsLocked()
 }
 
+// ReloadIfChanged reloads dynamic trust state only when authorized_clients.json changed on disk.
+func (s *TrustedClientStore) ReloadIfChanged() bool {
+	if s == nil || s.filePath == "" {
+		return false
+	}
+	fi, err := os.Stat(s.filePath)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err != nil {
+		if os.IsNotExist(err) && s.lastDynamicKnown {
+			s.lastDynamicKnown = false
+			s.lastDynamicModNano = 0
+			s.lastDynamicSize = 0
+			s.reloadLocked()
+			return true
+		}
+		return false
+	}
+	modNano := fi.ModTime().UnixNano()
+	sz := fi.Size()
+	if s.lastDynamicKnown && s.lastDynamicModNano == modNano && s.lastDynamicSize == sz {
+		return false
+	}
+	s.reloadLocked()
+	return true
+}
+
+func (s *TrustedClientStore) recordDynamicFileStatLocked() {
+	if s.filePath == "" {
+		return
+	}
+	if fi, err := os.Stat(s.filePath); err == nil {
+		s.lastDynamicModNano = fi.ModTime().UnixNano()
+		s.lastDynamicSize = fi.Size()
+		s.lastDynamicKnown = true
+	} else if os.IsNotExist(err) {
+		s.lastDynamicModNano = 0
+		s.lastDynamicSize = 0
+		s.lastDynamicKnown = false
+	}
+}
+
 func (s *TrustedClientStore) loadDynamicLocked() {
 	if s.filePath == "" {
 		return
 	}
+	s.recordDynamicFileStatLocked()
 	raw, err := os.ReadFile(s.filePath)
 	if err != nil {
 		return
@@ -980,6 +1040,72 @@ func (s *TrustedClientStore) PinOrUpdatePeer(fp, deviceName, deviceType, peerHos
 	}
 	s.persistDynamicLocked()
 	return true
+}
+
+func (s *TrustedClientStore) findDynamicKeyByPeerLocked(clientFP, peerHostFP string) (string, bool) {
+	normCli := NormalizeFingerprint(clientFP)
+	if len(normCli) == 64 {
+		if _, ok := s.dynamic[normCli]; ok {
+			return normCli, true
+		}
+	}
+	normHost := NormalizeFingerprint(peerHostFP)
+	if len(normHost) == 64 {
+		for k, rec := range s.dynamic {
+			if NormalizeFingerprint(rec.PeerHostFingerprint) == normHost {
+				return k, true
+			}
+		}
+	}
+	return "", false
+}
+
+// GetPeerPunchStrength returns the persisted punch capability and LWW timestamp for a paired peer.
+func (s *TrustedClientStore) GetPeerPunchStrength(fp string) (string, int64) {
+	return s.GetPeerPunchStrengthForPeer(fp, "")
+}
+
+// GetPeerPunchStrengthForPeer matches a paired peer by client fingerprint first, then by peer host fingerprint.
+func (s *TrustedClientStore) GetPeerPunchStrengthForPeer(clientFP, peerHostFP string) (string, int64) {
+	if s == nil {
+		return "", 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	key, ok := s.findDynamicKeyByPeerLocked(clientFP, peerHostFP)
+	if !ok {
+		return "", 0
+	}
+	rec := s.dynamic[key]
+	return rec.PunchStrength, rec.PunchStrengthUpdatedAtMs
+}
+
+// UpdatePeerPunchStrength applies a last-write-wins punch capability update for an already-paired peer.
+func (s *TrustedClientStore) UpdatePeerPunchStrength(fp, strength string, updatedAtMs int64) (adopted bool, curStrength string, curUpdatedAtMs int64) {
+	return s.UpdatePeerPunchStrengthForPeer(fp, "", strength, updatedAtMs)
+}
+
+// UpdatePeerPunchStrengthForPeer applies an LWW punch capability update matching by client fingerprint or peer host fingerprint.
+func (s *TrustedClientStore) UpdatePeerPunchStrengthForPeer(clientFP, peerHostFP, strength string, updatedAtMs int64) (adopted bool, curStrength string, curUpdatedAtMs int64) {
+	if s == nil {
+		return false, "", 0
+	}
+	cleanStr := normalizeSyncablePunchStrength(strength)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key, ok := s.findDynamicKeyByPeerLocked(clientFP, peerHostFP)
+	if !ok {
+		return false, "", 0
+	}
+	rec := s.dynamic[key]
+	if cleanStr == "" || updatedAtMs <= 0 || updatedAtMs <= rec.PunchStrengthUpdatedAtMs {
+		return false, rec.PunchStrength, rec.PunchStrengthUpdatedAtMs
+	}
+	rec.PunchStrength = cleanStr
+	rec.PunchStrengthUpdatedAtMs = updatedAtMs
+	s.dynamic[key] = rec
+	s.persistDynamicLocked()
+	return true, rec.PunchStrength, rec.PunchStrengthUpdatedAtMs
 }
 
 func (s *TrustedClientStore) PairedAtMs(fp string) int64 {
@@ -1791,11 +1917,16 @@ func persistJSONStateFileLocked(path string, v any) {
 	tmpPath := path + ".tmp"
 	if err := os.WriteFile(tmpPath, blob, 0o600); err == nil {
 		_ = RestrictFileToServiceAdmins(tmpPath)
-		if rErr := os.Rename(tmpPath, path); rErr != nil {
+		rErr := os.Rename(tmpPath, path)
+		if rErr != nil {
 			_ = os.Remove(path)
-			_ = os.Rename(tmpPath, path)
+			rErr = os.Rename(tmpPath, path)
 		}
-		_ = RestrictFileToServiceAdmins(path)
+		if rErr == nil {
+			_ = RestrictFileToServiceAdmins(path)
+		} else {
+			_ = os.Remove(tmpPath)
+		}
 	}
 }
 
@@ -1840,4 +1971,5 @@ func (s *TrustedClientStore) persistDynamicLocked() {
 		return list[i].Fingerprint < list[j].Fingerprint
 	})
 	persistJSONStateFileLocked(s.filePath, list)
+	s.recordDynamicFileStatLocked()
 }

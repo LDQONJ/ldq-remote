@@ -534,6 +534,24 @@ textarea {
   margin-top: 2px;
 }
 
+.option-hint-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 4px;
+}
+
+.option-hint-item {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+
+.option-hint-item.active {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
 .switch-row input[type="checkbox"] {
   position: absolute;
   opacity: 0;

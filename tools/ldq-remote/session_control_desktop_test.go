@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -409,5 +410,72 @@ func TestTransientProbeOfflinePreservesControllersWithHealthySharedTunnel(t *tes
 	st3 := snap3.HostStatuses["host-ext"]
 	if !st3.Online || len(st3.ActiveControllers) != 0 {
 		t.Fatalf("expected online reply without controllers to clear tablet controller, got %+v", st3)
+	}
+}
+
+func TestIncomingActiveControllerKeepsProfileOnlineWhenProbeFails(t *testing.T) {
+	dir := t.TempDir()
+	app := NewApp()
+	app.stateDirOverride = dir
+
+	peerHostFP := strings.Repeat("E4", 32)
+	peerCliFP := strings.Repeat("46", 32)
+	prof := RemoteHostProfile{
+		ID:                  "pc-huawei",
+		Name:                "HUAWEI",
+		TransportMode:       "tunnel",
+		TunnelRoom:          "win-pc",
+		TunnelToken:         "tok",
+		PeerCertFingerprint: peerHostFP,
+		// PeerClientFingerprint intentionally omitted (matches real Mac profile data) so matching falls back via authorizedClients.
+	}
+	if err := saveRemoteProfilesAtomic(filepath.Join(dir, clientProfilesFileName), []RemoteHostProfile{prof}); err != nil {
+		t.Fatalf("saveRemoteProfilesAtomic: %v", err)
+	}
+
+	app.hostProbeFn = func(context.Context, []tunnel.HostProbeTarget) []tunnel.HostProbeResult {
+		return []tunnel.HostProbeResult{{
+			ProfileID: "pc-huawei",
+			Online:    false,
+			Error:     "probe timeout",
+		}}
+	}
+
+	// Simulate HUAWEI actively remote-controlling this Mac.
+	app.updateLocalIncomingHostState(
+		[]tunnel.RemoteControllerInfo{{
+			SessionID:  "s1-in",
+			ClientFP:   strings.ToLower(peerCliFP[:16]),
+			DeviceName: "HUAWEI",
+			DeviceType: "pc",
+			HostOS:     "windows",
+			Protocol:   "stream",
+		}},
+		[]tunnel.AuthorizedClientInfo{{
+			Fingerprint:         peerCliFP,
+			PeerHostFingerprint: peerHostFP,
+		}},
+	)
+
+	snap1, err := app.ProbeRemoteHosts()
+	if err != nil {
+		t.Fatalf("ProbeRemoteHosts: %v", err)
+	}
+	if !snap1.HostStatuses["pc-huawei"].Online {
+		t.Fatalf("expected profile actively controlling local host to stay online despite probe timeout, got %+v", snap1.HostStatuses["pc-huawei"])
+	}
+
+	// Clearing incoming active controllers allows subsequent offline probes to show offline again.
+	app.clearLocalIncomingHostState()
+	app.hostStateMu.Lock()
+	app.hostProbeAt = time.Time{}
+	app.hostStateMu.Unlock()
+
+	snap2, err := app.ProbeRemoteHosts()
+	if err != nil {
+		t.Fatalf("ProbeRemoteHosts #2: %v", err)
+	}
+	if snap2.HostStatuses["pc-huawei"].Online {
+		t.Fatalf("expected profile to turn offline once incoming controller disconnects and probe fails, got %+v", snap2.HostStatuses["pc-huawei"])
 	}
 }

@@ -414,7 +414,42 @@ func stopPrePunchedEntryLocked(ent *prePunchedEntry, closeConn bool) {
 	}
 }
 
+type punchWireCtxKey struct{}
+
+type punchWireOpts struct {
+	encrypt bool
+	gentle  bool
+}
+
+func withPunchWireOpts(ctx context.Context, encrypt, gentle bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, punchWireCtxKey{}, punchWireOpts{encrypt: encrypt, gentle: gentle})
+}
+
+func punchWireOptsFromCtx(ctx context.Context) punchWireOpts {
+	if ctx == nil {
+		return punchWireOpts{}
+	}
+	if v, ok := ctx.Value(punchWireCtxKey{}).(punchWireOpts); ok {
+		return v
+	}
+	return punchWireOpts{}
+}
+
+func newPunchPacerForOpts(opts punchWireOpts) *punchBurstPacer {
+	if opts.gentle {
+		return newPunchBurstPacer(1, 4*time.Millisecond)
+	}
+	return newPunchBurstPacer(2, 2*time.Millisecond)
+}
+
 func parkPrePunchedSocket(room, hostFP string, conn *net.UDPConn, remote *net.UDPAddr, routeKind, clientFP, token string, rttMs float64) {
+	parkPrePunchedSocketWithEnc(room, hostFP, conn, remote, routeKind, clientFP, token, rttMs, false)
+}
+
+func parkPrePunchedSocketWithEnc(room, hostFP string, conn *net.UDPConn, remote *net.UDPAddr, routeKind, clientFP, token string, rttMs float64, encrypted bool) {
 	if conn == nil || remote == nil {
 		if conn != nil {
 			_ = conn.Close()
@@ -492,8 +527,7 @@ func parkPrePunchedSocket(room, hostFP string, conn *net.UDPConn, remote *net.UD
 				SentNs:          time.Now().UnixNano(),
 				AggressivePunch: true,
 			}
-			SignControlPacket(&ping, "ldq-punch", token)
-			if raw, err := encodeControlPacket(ping); err == nil {
+			if raw, err := encodePunchPacketCompat(ping, "ldq-punch", token, encrypted); err == nil {
 				_, _ = ent.conn.WriteToUDP(raw, ent.remote)
 			}
 		}
@@ -571,9 +605,10 @@ func clearPrePunchedSocket(room, hostFP string) {
 }
 
 type aggressivePoolResult struct {
-	conn   *net.UDPConn
-	remote *net.UDPAddr
-	rttMs  float64
+	conn      *net.UDPConn
+	remote    *net.UDPAddr
+	rttMs     float64
+	encrypted bool
 }
 
 func buildSignedPunchPingWithPurpose(room, role, mode, probeRoute, certFP, purpose, secret, punchID string, seq int, sentNs int64) ControlPacket {
@@ -600,30 +635,23 @@ func buildSignedPunchPing(room, role, mode, probeRoute, certFP, token, punchID s
 	return buildSignedPunchPingWithPurpose(room, role, mode, probeRoute, certFP, "ldq-punch", token, punchID, seq, sentNs)
 }
 
-func decodeVerifiedPunchControlWithPurpose(raw []byte, room, expectedNormFP, purpose, secret string) (ControlPacket, bool) {
+func decodeVerifiedPunchControlWithEnc(raw []byte, room, expectedNormFP, purpose, secret string) (ControlPacket, bool, bool) {
 	if purpose == "" {
 		purpose = "ldq-punch"
 	}
-	if !isControlPacket(raw) {
-		return ControlPacket{}, false
-	}
-	pkt, decErr := decodeControlPacket(raw)
-	if decErr != nil || pkt.Room != room {
-		return ControlPacket{}, false
-	}
-	if pkt.Type != MsgPunchPing && pkt.Type != MsgPunchPong {
-		return ControlPacket{}, false
-	}
-	if expectedNormFP != "" && NormalizeFingerprint(pkt.CertFP) != expectedNormFP {
-		return ControlPacket{}, false
-	}
-	if !VerifyControlHMAC(&pkt, purpose, secret) {
-		return ControlPacket{}, false
+	pkt, isEnc, ok := decodePunchPacketCompat(raw, room, expectedNormFP, purpose, secret)
+	if !ok {
+		return ControlPacket{}, false, false
 	}
 	if (&ReplayGuard{}).ValidateFreshness(pkt.Timestamp, pkt.Nonce) != nil {
-		return ControlPacket{}, false
+		return ControlPacket{}, false, false
 	}
-	return pkt, true
+	return pkt, isEnc, true
+}
+
+func decodeVerifiedPunchControlWithPurpose(raw []byte, room, expectedNormFP, purpose, secret string) (ControlPacket, bool) {
+	pkt, _, ok := decodeVerifiedPunchControlWithEnc(raw, room, expectedNormFP, purpose, secret)
+	return pkt, ok
 }
 
 func decodeVerifiedPunchControl(raw []byte, room, expectedNormFP, token string) (ControlPacket, bool) {
@@ -799,6 +827,7 @@ func runAggressivePunchPoolMultiMappedWithPurpose(
 		return nil, errors.New("no aggressive punch pool targets")
 	}
 	defer acquireHighResTimer()()
+	wireOpts := punchWireOptsFromCtx(ctx)
 	var sampleTarget *net.UDPAddr
 	if serverProbeTarget != nil {
 		sampleTarget = serverProbeTarget
@@ -841,6 +870,7 @@ func runAggressivePunchPoolMultiMappedWithPurpose(
 		idx    int
 		remote *net.UDPAddr
 		sentNs int64
+		isEnc  bool
 	}
 	winCh := make(chan winEvent, 1)
 	poolCtx, poolCancel := context.WithTimeout(ctx, duration)
@@ -867,12 +897,12 @@ func runAggressivePunchPoolMultiMappedWithPurpose(
 				if normRemote == nil {
 					continue
 				}
-				pkt, ok := decodeVerifiedPunchControlWithPurpose(buf[:n], room, expectedNormFP, purpose, token)
+				pkt, isEnc, ok := decodeVerifiedPunchControlWithEnc(buf[:n], room, expectedNormFP, purpose, token)
 				if !ok {
 					continue
 				}
 				select {
-				case winCh <- winEvent{idx: idx, remote: copyUDPAddr(normRemote), sentNs: pkt.SentNs}:
+				case winCh <- winEvent{idx: idx, remote: copyUDPAddr(normRemote), sentNs: pkt.SentNs, isEnc: isEnc}:
 				default:
 				}
 				return
@@ -882,10 +912,10 @@ func runAggressivePunchPoolMultiMappedWithPurpose(
 
 	sendRound := func(seq int) {
 		sentNs := time.Now().UnixNano()
-		paceBurst := len(conns)*len(targets) > 16
+		paceBurst := len(conns)*len(targets) > 16 || wireOpts.gentle
 		var pacer *punchBurstPacer
 		if paceBurst {
-			pacer = newPunchBurstPacer(2, 2*time.Millisecond)
+			pacer = newPunchPacerForOpts(wireOpts)
 		}
 		for _, conn := range conns {
 			if poolCtx.Err() != nil {
@@ -896,7 +926,7 @@ func runAggressivePunchPoolMultiMappedWithPurpose(
 					continue
 				}
 				pkt := buildSignedPunchPingWithPurpose(room, "client", ModeP2P, RouteP2PV4, clientFP, purpose, token, punchID, seq, sentNs)
-				if raw, eErr := encodeControlPacket(pkt); eErr == nil {
+				if raw, eErr := encodePunchPacketCompat(pkt, purpose, token, wireOpts.encrypt); eErr == nil {
 					_, _ = conn.WriteToUDP(raw, dst)
 					if pacer != nil && !pacer.Pace(poolCtx) {
 						return
@@ -956,15 +986,17 @@ func runAggressivePunchPoolMultiMappedWithPurpose(
 	_ = winConn.SetReadDeadline(time.Time{})
 
 	// Confirm 2-way reachability on the winning NAT pinhole and measure real RTT.
-	rttMs := verifyTwoWayPunchedConnWithPurpose(ctx, winConn, won.remote, room, clientFP, expectedNormFP, purpose, token, punchID)
+	verifyCtx := withPunchWireOpts(ctx, wireOpts.encrypt || won.isEnc, wireOpts.gentle)
+	rttMs := verifyTwoWayPunchedConnWithPurpose(verifyCtx, winConn, won.remote, room, clientFP, expectedNormFP, purpose, token, punchID)
 	if rttMs < 0 {
 		_ = winConn.Close()
 		return nil, errors.New("aggressive punched socket failed 2-way confirmation")
 	}
 	return &aggressivePoolResult{
-		conn:   winConn,
-		remote: won.remote,
-		rttMs:  rttMs,
+		conn:      winConn,
+		remote:    won.remote,
+		rttMs:     rttMs,
+		encrypted: wireOpts.encrypt || won.isEnc,
 	}, nil
 }
 
@@ -1066,6 +1098,7 @@ func verifyTwoWayPunchedConnWithPurpose(
 	if conn == nil || remote == nil {
 		return -1
 	}
+	wireOpts := punchWireOptsFromCtx(ctx)
 	defer func() { _ = conn.SetReadDeadline(time.Time{}) }()
 	sentAt := make(map[int]time.Time, 3)
 	for seq := 1; seq <= 3; seq++ {
@@ -1083,8 +1116,7 @@ func verifyTwoWayPunchedConnWithPurpose(
 			AggressivePunch: true,
 			PunchID:         punchID,
 		}
-		SignControlPacket(&ping, purpose, token)
-		if raw, err := encodeControlPacket(ping); err == nil {
+		if raw, err := encodePunchPacketCompat(ping, purpose, token, wireOpts.encrypt); err == nil {
 			_, _ = conn.WriteToUDP(raw, remote)
 		}
 		time.Sleep(15 * time.Millisecond)
@@ -1101,17 +1133,8 @@ func verifyTwoWayPunchedConnWithPurpose(
 		if err != nil {
 			break
 		}
-		if !isControlPacket(buf[:n]) {
-			continue
-		}
-		pkt, decErr := decodeControlPacket(buf[:n])
-		if decErr != nil || pkt.Room != room || pkt.Type != MsgPunchPong {
-			continue
-		}
-		if expectedHostFP != "" && NormalizeFingerprint(pkt.CertFP) != expectedHostFP {
-			continue
-		}
-		if !VerifyControlHMAC(&pkt, purpose, token) {
+		pkt, _, ok := decodePunchPacketCompat(buf[:n], room, expectedHostFP, purpose, token)
+		if !ok || pkt.Type != MsgPunchPong {
 			continue
 		}
 		if srcNorm := normalizeUDPAddr(src); srcNorm != nil && srcNorm.String() == remote.String() {
@@ -1125,10 +1148,11 @@ func verifyTwoWayPunchedConnWithPurpose(
 }
 
 type hostPoolWin struct {
-	conn   *net.UDPConn
-	remote *net.UDPAddr
-	seq    int
-	sentNs int64
+	conn      *net.UDPConn
+	remote    *net.UDPAddr
+	seq       int
+	sentNs    int64
+	encrypted bool
 }
 
 func runReverseAggressiveScan(
@@ -1353,6 +1377,7 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 		return nil, errors.New("no reverse aggressive scan targets")
 	}
 	defer acquireHighResTimer()()
+	wireOpts := punchWireOptsFromCtx(ctx)
 
 	sampleTarget := serverProbeTarget
 	if sampleTarget == nil {
@@ -1374,6 +1399,7 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 	type winEvent struct {
 		remote *net.UDPAddr
 		sentNs int64
+		isEnc  bool
 	}
 	winCh := make(chan winEvent, 1)
 	scanCtx, scanCancel := context.WithTimeout(ctx, duration)
@@ -1401,10 +1427,11 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 			if normRemote == nil || (probeTargetKey != "" && normUDPAddrKey(normRemote) == probeTargetKey) {
 				continue
 			}
-			pkt, ok := decodeVerifiedPunchControlWithPurpose(buf[:n], room, expectedNormFP, purpose, token)
+			pkt, isEnc, ok := decodeVerifiedPunchControlWithEnc(buf[:n], room, expectedNormFP, purpose, token)
 			if !ok {
 				continue
 			}
+			useReplyEnc := isEnc || wireOpts.encrypt
 			if pkt.Type == MsgPunchPing {
 				pong := ControlPacket{
 					Type:       MsgPunchPong,
@@ -1417,20 +1444,19 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 					SentNs:     pkt.SentNs,
 					PunchID:    punchID,
 				}
-				SignControlPacket(&pong, purpose, token)
-				if rawPong, eErr := encodeControlPacket(pong); eErr == nil {
+				if rawPong, eErr := encodePunchPacketCompat(pong, purpose, token, useReplyEnc); eErr == nil {
 					_, _ = revConn.WriteToUDP(rawPong, normRemote)
 				}
 				if requirePong {
 					ping := buildSignedPunchPingWithPurpose(room, "client", ModeP2P, RouteP2PV4, clientFP, purpose, token, punchID, pkt.Seq+1, time.Now().UnixNano())
-					if rawPing, eErr := encodeControlPacket(ping); eErr == nil {
+					if rawPing, eErr := encodePunchPacketCompat(ping, purpose, token, useReplyEnc); eErr == nil {
 						_, _ = revConn.WriteToUDP(rawPing, normRemote)
 					}
 					continue
 				}
 			}
 			select {
-			case winCh <- winEvent{remote: copyUDPAddr(normRemote), sentNs: pkt.SentNs}:
+			case winCh <- winEvent{remote: copyUDPAddr(normRemote), sentNs: pkt.SentNs, isEnc: useReplyEnc}:
 			default:
 			}
 			return
@@ -1464,7 +1490,7 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 		}
 		sendPass := func() bool {
 			sentNs := time.Now().UnixNano()
-			pacer := newPunchBurstPacer(2, 2*time.Millisecond)
+			pacer := newPunchPacerForOpts(wireOpts)
 			for idx, dst := range curTargets {
 				if scanCtx.Err() != nil {
 					return false
@@ -1475,7 +1501,7 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 				}
 				seq++
 				pkt := buildSignedPunchPingWithPurpose(room, "client", ModeP2P, RouteP2PV4, clientFP, purpose, token, punchID, seq, sentNs)
-				if raw, eErr := encodeControlPacket(pkt); eErr == nil {
+				if raw, eErr := encodePunchPacketCompat(pkt, purpose, token, wireOpts.encrypt); eErr == nil {
 					_, _ = revConn.WriteToUDP(raw, dst)
 				}
 				if !pacer.Pace(scanCtx) {
@@ -1532,15 +1558,17 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 	}
 	_ = revConn.SetReadDeadline(time.Time{})
 
-	rttMs := verifyTwoWayPunchedConnWithPurpose(ctx, revConn, won.remote, room, clientFP, expectedNormFP, purpose, token, punchID)
+	verifyCtx := withPunchWireOpts(ctx, wireOpts.encrypt || won.isEnc, wireOpts.gentle)
+	rttMs := verifyTwoWayPunchedConnWithPurpose(verifyCtx, revConn, won.remote, room, clientFP, expectedNormFP, purpose, token, punchID)
 	if rttMs < 0 {
 		_ = revConn.Close()
 		return nil, errors.New("reverse aggressive punched socket failed 2-way confirmation")
 	}
 	return &aggressivePoolResult{
-		conn:   revConn,
-		remote: won.remote,
-		rttMs:  rttMs,
+		conn:      revConn,
+		remote:    won.remote,
+		rttMs:     rttMs,
+		encrypted: wireOpts.encrypt || won.isEnc,
 	}, nil
 }
 
@@ -1616,6 +1644,7 @@ func runHostPunchPoolMultiWithPurpose(
 		return nil, errors.New("no host punch pool target")
 	}
 	defer acquireHighResTimer()()
+	wireOpts := punchWireOptsFromCtx(ctx)
 	primaryTarget := cleanTargets[0]
 	if poolSize <= 0 {
 		poolSize = 1
@@ -1645,6 +1674,7 @@ func runHostPunchPoolMultiWithPurpose(
 		remote *net.UDPAddr
 		seq    int
 		sentNs int64
+		isEnc  bool
 	}
 	winCh := make(chan winEvent, 1)
 	poolCtx, poolCancel := context.WithTimeout(ctx, duration)
@@ -1671,12 +1701,12 @@ func runHostPunchPoolMultiWithPurpose(
 				if normRemote == nil {
 					continue
 				}
-				pkt, ok := decodeVerifiedPunchControlWithPurpose(buf[:n], room, expectedNormFP, purpose, token)
+				pkt, isEnc, ok := decodeVerifiedPunchControlWithEnc(buf[:n], room, expectedNormFP, purpose, token)
 				if !ok {
 					continue
 				}
 				select {
-				case winCh <- winEvent{idx: idx, remote: copyUDPAddr(normRemote), seq: pkt.Seq, sentNs: pkt.SentNs}:
+				case winCh <- winEvent{idx: idx, remote: copyUDPAddr(normRemote), seq: pkt.Seq, sentNs: pkt.SentNs, isEnc: isEnc}:
 				default:
 				}
 				return
@@ -1691,10 +1721,10 @@ func runHostPunchPoolMultiWithPurpose(
 		seq := 500
 		sendRound := func() {
 			sentNs := time.Now().UnixNano()
-			paceBurst := len(conns)*len(cleanTargets) > 16
+			paceBurst := len(conns)*len(cleanTargets) > 16 || wireOpts.gentle
 			var pacer *punchBurstPacer
 			if paceBurst {
-				pacer = newPunchBurstPacer(2, 2*time.Millisecond)
+				pacer = newPunchPacerForOpts(wireOpts)
 			}
 			for _, conn := range conns {
 				if poolCtx.Err() != nil {
@@ -1702,7 +1732,7 @@ func runHostPunchPoolMultiWithPurpose(
 				}
 				for _, dst := range cleanTargets {
 					pkt := buildSignedPunchPingWithPurpose(room, "host", "", "", hostFP, purpose, token, punchID, seq, sentNs)
-					if raw, eErr := encodeControlPacket(pkt); eErr == nil {
+					if raw, eErr := encodePunchPacketCompat(pkt, purpose, token, wireOpts.encrypt); eErr == nil {
 						_, _ = conn.WriteToUDP(raw, dst)
 						if pacer != nil && !pacer.Pace(poolCtx) {
 							return
@@ -1749,10 +1779,11 @@ func runHostPunchPoolMultiWithPurpose(
 	winConn := conns[won.idx]
 	_ = winConn.SetReadDeadline(time.Time{})
 	return &hostPoolWin{
-		conn:   winConn,
-		remote: won.remote,
-		seq:    won.seq,
-		sentNs: won.sentNs,
+		conn:      winConn,
+		remote:    won.remote,
+		seq:       won.seq,
+		sentNs:    won.sentNs,
+		encrypted: wireOpts.encrypt || won.isEnc,
 	}, nil
 }
 
@@ -1767,9 +1798,11 @@ type aggressiveOrchestratorConfig struct {
 	DirectV4Targets             []*net.UDPAddr
 	GetDirectV4Targets          func() []*net.UDPAddr
 	GetClientLocalAddrs         func() []string
-	NoUsableRelay               bool
-	AllowRelayDial              bool
-	IdleStandby                 bool
+	NoUsableRelay                bool
+	AllowRelayDial               bool
+	IdleStandby                  bool
+	Gentle                       bool
+	EncryptWire                  bool
 	ClientNAT                   NATDetectionResult
 	SrvProbe                    *net.UDPAddr
 	SrvProbeSecret              string
@@ -1892,6 +1925,11 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 	if logPrefix == "" {
 		logPrefix = "[client]"
 	}
+	ctx = withPunchWireOpts(ctx, cfg.EncryptWire, cfg.Gentle)
+	wireVer := 0
+	if cfg.EncryptWire {
+		wireVer = 2
+	}
 	stunSpecs := cfg.STUNSpecs
 	if stunSpecs == nil {
 		stunSpecs = defaultSTUNProbeAddrs
@@ -1952,6 +1990,7 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 			BasePort:   clientNAT.BasePort,
 			StepDir:    clientNAT.StepDir,
 			DurationMs: 1800,
+			WireVer:    wireVer,
 		}, nil, cfg.AllowRelayDial)
 		if cfg.WaitHostNAT != nil {
 			waitDur := 160 * time.Millisecond
@@ -2037,6 +2076,7 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 					Round:      rd,
 					PortSeed:   seed,
 					DurationMs: int(dur.Milliseconds()),
+					WireVer:    wireVer,
 				}, extraAddrs, cfg.AllowRelayDial)
 			},
 		)
@@ -2122,8 +2162,8 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 				}
 				effPortSpan := span
 				if act == "host_pool" {
-					if cfg.IdleStandby {
-						effPortSpan = 160
+					if cfg.Gentle {
+						effPortSpan = 96
 					} else {
 						effPortSpan = aggressiveHostPoolMaxSize
 					}
@@ -2139,6 +2179,7 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 					Round:      rd,
 					PortSeed:   seed,
 					DurationMs: int(dur.Milliseconds()),
+					WireVer:    wireVer,
 				}, extraAddrs, cfg.AllowRelayDial)
 			},
 			refreshFn,
@@ -2169,15 +2210,13 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 		hardSymPoolSz := aggressiveP2POnlyHardSymPoolSize
 		hostPoolRoundDur := 2600 * time.Millisecond
 		maxStandbyRounds := 4
-		if cfg.IdleStandby {
-			// Background prewarm uses 1 local socket for host_pool at the paced 1,000 pps ceiling:
-			// allow 2 moderate host_pool rounds (~960 pkts, host pool=160) while keeping local
-			// hard_sym socket pools small so symmetric NATs prewarm reliably without Wi-Fi blocking.
-			hostPoolScanSpan = 960
-			hardSymScanSpan = 720
-			hardSymPoolSz = 64
-			hostPoolRoundDur = 2400 * time.Millisecond
-			maxStandbyRounds = 2
+		if cfg.Gentle {
+			// Gentle punch: paced 250 pps, compact span, single round.
+			hostPoolScanSpan = 360
+			hardSymScanSpan = 280
+			hardSymPoolSz = 32
+			hostPoolRoundDur = 2200 * time.Millisecond
+			maxStandbyRounds = 1
 		}
 		const interRoundPause = 180 * time.Millisecond
 		pauseBetweenRounds := func() {
@@ -2215,7 +2254,7 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 			runHostPoolRounds(4)
 		case clientIsHardSym || clientIsEasySym:
 			maxSymRounds := 2
-			if cfg.IdleStandby {
+			if cfg.Gentle {
 				maxSymRounds = 1
 			}
 			for rd := 1; rd <= maxSymRounds && poolWon == nil && !aborted(); rd++ {
@@ -2226,13 +2265,13 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 				}
 				if hostHasMultiEgress {
 					poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur)
-					if !cfg.IdleStandby && poolWon == nil && !aborted() {
+					if !cfg.Gentle && poolWon == nil && !aborted() {
 						pauseBetweenRounds()
 						poolWon = tryPoolStep("hard_sym", hardSymPoolSz, hardSymScanSpan, 0, rd, hostPoolRoundDur)
 					}
 				} else {
 					poolWon = tryPoolStep("hard_sym", hardSymPoolSz, hardSymScanSpan, 0, rd, hostPoolRoundDur)
-					if !cfg.IdleStandby && poolWon == nil && !aborted() {
+					if !cfg.Gentle && poolWon == nil && !aborted() {
 						pauseBetweenRounds()
 						refreshHostNat()
 						poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur)
@@ -2248,11 +2287,11 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 				refreshHostNat()
 				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 2, hostPoolRoundDur)
 			}
-			if !cfg.IdleStandby && poolWon == nil && !aborted() {
+			if !cfg.Gentle && poolWon == nil && !aborted() {
 				pauseBetweenRounds()
 				poolWon = tryPoolStep("hard_sym", hardSymPoolSz, hardSymScanSpan, 0, 1, hostPoolRoundDur)
 			}
-			if !cfg.IdleStandby && poolWon == nil && !aborted() {
+			if !cfg.Gentle && poolWon == nil && !aborted() {
 				pauseBetweenRounds()
 				refreshHostNat()
 				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 3, hostPoolRoundDur)
@@ -2269,11 +2308,11 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 				runHostPoolRounds(3)
 			} else if poolWon == nil && !aborted() {
 				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 1, hostPoolRoundDur)
-				if !cfg.IdleStandby && poolWon == nil && !aborted() {
+				if !cfg.Gentle && poolWon == nil && !aborted() {
 					pauseBetweenRounds()
 					poolWon = tryPoolStep("hard_sym", hardSymPoolSz, hardSymScanSpan, 0, 1, hostPoolRoundDur)
 				}
-				if !cfg.IdleStandby && poolWon == nil && !aborted() {
+				if !cfg.Gentle && poolWon == nil && !aborted() {
 					pauseBetweenRounds()
 					poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 2, hostPoolRoundDur)
 				}

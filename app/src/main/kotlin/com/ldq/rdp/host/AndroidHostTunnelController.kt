@@ -83,6 +83,7 @@ internal object AndroidHostTunnelController {
   private var wallpaperColorsListener: WallpaperManager.OnColorsChangedListener? = null
   private var wallpaperChangedReceiver: BroadcastReceiver? = null
   private val pollWakeSignal = AtomicBoolean(false)
+  private val lastSyncedPunchTsByFp = java.util.concurrent.ConcurrentHashMap<String, Long>()
   @Volatile var lastCancelledConsentReqId: Long = 0L
     private set
 
@@ -954,6 +955,35 @@ internal object AndroidHostTunnelController {
     return cur.activeServiceConnCount > 0 || cur.controllers.isNotEmpty()
   }
 
+  private fun consumePeerPunchStrengthsIfNeeded(
+    appCtx: Context,
+    clients: List<com.ldq.rdp.tunnel.HostTrustedClient>,
+  ) {
+    val candidates = clients.filter {
+      it.punchStrengthUpdatedAtMs > 0L && it.punchStrength.isNotBlank()
+    }
+    if (candidates.isEmpty()) return
+    val repo by lazy { ProfileRepository(appCtx) }
+    for (tc in candidates) {
+      val key = tc.fingerprint.trim().uppercase()
+      if (key.length != 64) continue
+      val prev = lastSyncedPunchTsByFp[key] ?: 0L
+      if (tc.punchStrengthUpdatedAtMs <= prev) continue
+      lastSyncedPunchTsByFp[key] = tc.punchStrengthUpdatedAtMs
+      runCatching {
+        repo.applySyncedPunchStrengthByPeer(
+          peerClientFp = tc.fingerprint,
+          peerHostFp = tc.peerHostFingerprint,
+          strengthWire = tc.punchStrength,
+          updatedAtMs = tc.punchStrengthUpdatedAtMs,
+        )
+      }.onFailure {
+        lastSyncedPunchTsByFp.remove(key, tc.punchStrengthUpdatedAtMs)
+        Log.w(TAG, "consumePeerPunchStrengths failed: ${it.message}")
+      }
+    }
+  }
+
   private fun applyHostStatusSnapshot(
     appCtx: Context,
     handle: Long,
@@ -962,6 +992,7 @@ internal object AndroidHostTunnelController {
   ) {
     consumeBidirectionalPairingIfNeeded(appCtx, st.pairing)
     consumePendingUnpairsIfNeeded(appCtx, st.pendingUnpairs, handle)
+    consumePeerPunchStrengthsIfNeeded(appCtx, st.trustedClients)
     val firstControllerName = st.controllers.firstOrNull()?.deviceName?.trim().orEmpty()
     if (firstControllerName.isNotEmpty()) {
       lastActiveCallerName = firstControllerName

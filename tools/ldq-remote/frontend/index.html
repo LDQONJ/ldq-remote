@@ -235,7 +235,7 @@
                   <div class="switch-sub">统一配置中转服务器信息；可在本机被控、设备编辑与配对码配对中勾选使用</div>
                 </div>
                 <div class="relay-head-actions">
-                  <button id="poolSyncFreeP2PBtn" type="button" class="btn btn-xs btn-outline">同步LDQ免费P2P节点</button>
+                  <button id="poolSyncFreeP2PBtn" type="button" class="btn btn-xs btn-outline">添加LDQ免费P2P节点</button>
                   <button id="poolAddBtn" type="button" class="btn btn-xs btn-outline relay-add-btn" title="添加中转节点" aria-label="添加中转节点">+</button>
                 </div>
               </div>
@@ -337,6 +337,17 @@
               <input id="cfgOverlayDiscovery" type="checkbox" checked />
               <span class="slider-pill"></span>
             </label>
+            <div class="inline-action-row">
+              <div>
+                <div class="switch-title">蜂窝 / 热点保守模式</div>
+                <div class="switch-sub">检测到计费网络时限制后台预热扫端口与强力打洞速率（自动识别热点计费标记）</div>
+              </div>
+              <select id="meteredModeSelect" class="btn btn-outline" style="min-width:124px; padding:4px 8px;">
+                <option value="auto">自动识别</option>
+                <option value="on">始终开启</option>
+                <option value="off">关闭</option>
+              </select>
+            </div>
 
             <div id="hostVddDivider" class="divider"></div>
             <div id="hostVddRow" class="inline-action-row">
@@ -889,6 +900,17 @@
             <span class="dd-tile-label">端口映射</span>
           </button>
 
+          <button type="button" class="dd-tile" data-tile="P2P">
+            <span class="dd-tile-icon" aria-hidden="true">
+              <svg viewBox="0 0 1024 1024" width="22" height="22" fill="currentColor">
+                <g transform="translate(512 512) scale(1.02) translate(-512 -512)">
+                  <path d="M725.333333 256a42.666667 42.666667 0 1 1 0-85.333333 42.666667 42.666667 0 0 1 0 85.333333z m0 85.333333a128 128 0 1 0 0-256 128 128 0 0 0 0 256zM298.666667 128a170.666667 170.666667 0 0 0-170.666667 170.666667v85.333333h85.333333V298.666667a85.333333 85.333333 0 0 1 85.333334-85.333334h128V128H298.666667z m426.666666 768a170.666667 170.666667 0 0 0 170.666667-170.666667v-85.333333h-85.333333v85.333333a85.333333 85.333333 0 0 1-85.333334 85.333334h-128v85.333333h128z m-384-341.333333a42.666667 42.666667 0 1 0-85.333333 0 42.666667 42.666667 0 0 0 85.333333 0z m85.333334 0a128 128 0 1 1-256 0 128 128 0 0 1 256 0z m298.666666-85.333334a85.333333 85.333333 0 0 0-85.333333 85.333334h-85.333333a170.666667 170.666667 0 0 1 341.333333 0h-85.333333a85.333333 85.333333 0 0 0-85.333334-85.333334zM213.333333 896a85.333333 85.333333 0 1 1 170.666667 0h85.333333a170.666667 170.666667 0 0 0-341.333333 0h85.333333z"/>
+                </g>
+              </svg>
+            </span>
+            <span class="dd-tile-label">P2P 设置</span>
+          </button>
+
           <button type="button" class="dd-tile" data-tile="MORE">
             <span class="dd-tile-icon" aria-hidden="true">
               <svg viewBox="0 0 1024 1024" width="22" height="22" fill="currentColor">
@@ -995,14 +1017,34 @@
           <input id="reAutoSwitchCheck" type="checkbox" checked />
           <span class="slider-pill"></span>
         </label>
-        <label id="reAggressivePunchRow" class="switch-row">
-          <div>
-            <div class="switch-title">自动切换强力P2P打洞</div>
-            <div class="switch-sub">常规直连打洞失败后自动探测 NAT 并升级多端口穿透；无中继时前景自动接管，有中继时后台温和升级直连</div>
-          </div>
-          <input id="reAggressivePunchCheck" type="checkbox" checked />
-          <span class="slider-pill"></span>
-        </label>
+        <div id="reAggressivePunchRow" class="form-section" style="padding:0; gap:10px;">
+          <label class="field">
+            <span>预热策略</span>
+            <div id="reIdlePrewarmChips" class="chip-group">
+              <button type="button" class="chip" data-val="off">关闭</button>
+              <button type="button" class="chip selected" data-val="lan">仅局域网</button>
+              <button type="button" class="chip" data-val="full">完整</button>
+            </div>
+            <div id="reIdlePrewarmHints" class="option-hint-list">
+              <div class="option-hint-item" data-val="off">关闭：未远控时不建立后台长连接或预打洞，用到时再建立连接或打洞</div>
+              <div class="option-hint-item active" data-val="lan">仅局域网：在局域网或虚拟局域网内自动建立后台长连接，不在公网建立新连接或预打洞</div>
+              <div class="option-hint-item" data-val="full">完整：自动建立后台长连接或预打洞</div>
+            </div>
+          </label>
+          <label class="field">
+            <span>打洞能力</span>
+            <div id="rePunchStrengthChips" class="chip-group">
+              <button type="button" class="chip selected" data-val="auto">自动</button>
+              <button type="button" class="chip" data-val="gentle">温和</button>
+              <button type="button" class="chip" data-val="aggressive">强力</button>
+            </div>
+            <div id="rePunchStrengthHints" class="option-hint-list">
+              <div class="option-hint-item active" data-val="auto">自动：公网 IPv6 优先，蜂窝流量禁用强力打洞，否则自动强力打洞</div>
+              <div class="option-hint-item" data-val="gentle">温和：低速率小范围发包打洞，不自动升级强力打洞</div>
+              <div class="option-hint-item" data-val="aggressive">强力：先尝试温和打洞，失败后自动升级为强力打洞</div>
+            </div>
+          </label>
+        </div>
 
         <div id="reTunnelSection" class="form-section" style="padding:0; gap:10px;">
           <div class="collapsed-cred-box">

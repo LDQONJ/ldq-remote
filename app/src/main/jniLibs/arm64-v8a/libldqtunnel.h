@@ -114,6 +114,8 @@ extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(JNIEnv* env,
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeGetStatusJson(JNIEnv* env, jclass cls, jlong jhandle);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAutoSwitchRelay(JNIEnv* env, jclass cls, jlong jhandle, jboolean jenabled);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetAggressivePunch(JNIEnv* env, jclass cls, jlong jhandle, jboolean jenabled);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetPunchStrength(JNIEnv* env, jclass cls, jlong jhandle, jstring jstrength, jlong jupdatedAtMs);
+extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetRoomPunchStrength(JNIEnv* env, jclass cls, jstring jroom, jstring jstrength, jlong jupdatedAtMs);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSetIdleStandby(JNIEnv* env, jclass cls, jlong jhandle, jboolean jidle);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseControlStreams(JNIEnv* env, jclass cls, jlong jhandle);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeCloseStandbyTunnels(JNIEnv* env, jclass cls);
@@ -127,6 +129,7 @@ extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartExtendStandbyJson
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollExtendInviteJson(JNIEnv* env, jclass cls, jlong jhandle, jint jtimeoutMs);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStopExtendStandby(JNIEnv* env, jclass cls, jlong jhandle);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeKickRemoteSessionJson(JNIEnv* env, jclass cls, jstring jreq);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeSyncPunchStrengthJson(JNIEnv* env, jclass cls, jstring jreq);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeUnpairRemotePeerJson(JNIEnv* env, jclass cls, jstring jreq);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartHostJson(JNIEnv* env, jclass cls, jstring jcfg);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStopHost(JNIEnv* env, jclass cls, jlong jhandle);

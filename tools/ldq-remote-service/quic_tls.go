@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,7 +18,10 @@ import (
 	"github.com/quic-go/quic-go/qlogwriter"
 )
 
-const quicALPN = "ldq-rdp-v1"
+const (
+	quicALPNV2 = "qtp-1"
+	quicALPN   = "ldq-rdp-v1"
+)
 
 // serverMutualTLSConfig enforces mandatory TLS 1.3 client certificates (mTLS).
 // If strictAllowlist is true (or allowlist has static entries and token is empty),
@@ -39,7 +44,7 @@ func serverMutualTLSConfigWithPairing(
 		Certificates: []tls.Certificate{hostID.TLSCert},
 		ClientAuth:   tls.RequireAnyClientCert,
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{quicALPN},
+		NextProtos:   []string{quicALPNV2, quicALPN},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			_, clientFP, err := VerifyLeafCertificate(rawCerts)
 			if err != nil {
@@ -63,12 +68,24 @@ func clientMutualTLSConfig(
 	expectedHostFP string,
 	onVerifiedHostFP func(fp string),
 ) *tls.Config {
+	return clientMutualTLSConfigWithALPN(clientID, expectedHostFP, onVerifiedHostFP, quicALPNV2)
+}
+
+func clientMutualTLSConfigWithALPN(
+	clientID *DeviceIdentity,
+	expectedHostFP string,
+	onVerifiedHostFP func(fp string),
+	alpn string,
+) *tls.Config {
+	if alpn == "" {
+		alpn = quicALPNV2
+	}
 	wantFP := NormalizeFingerprint(expectedHostFP)
 	return &tls.Config{
 		Certificates:       []tls.Certificate{clientID.TLSCert},
 		InsecureSkipVerify: true, // Root CA skipped; cryptographic verification handled in VerifyPeerCertificate + TLS EKM binding
 		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{quicALPN},
+		NextProtos:         []string{alpn},
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			_, hostFP, err := VerifyLeafCertificate(rawCerts)
 			if err != nil {
@@ -92,6 +109,40 @@ func extractPeerCertFingerprint(conn *quic.Conn) (string, error) {
 		return "", errors.New("missing peer TLS certificate")
 	}
 	return CertFingerprint(certs[0].Raw), nil
+}
+
+// isALPNMismatchError detects TLS 1.3 alert 120 (no_application_protocol, 0x178) so clients
+// dialing with neutral quicALPNV2 fall back seamlessly to legacy hosts speaking quicALPN.
+func isALPNMismatchError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no application protocol") ||
+		strings.Contains(msg, "crypto_error 0x178") ||
+		strings.Contains(msg, "crypto_error 376")
+}
+
+// dialQUICWithALPNFallback dials using neutral quicALPNV2 ("qtp-1") first so "ldq-rdp-v1"
+// never appears in ClientHello against upgraded hosts, falling back once to legacy quicALPN
+// only when the peer explicitly rejects ALPN.
+func dialQUICWithALPNFallback(
+	ctx context.Context,
+	dialDS *dualStackTransport,
+	dst *net.UDPAddr,
+	clientID *DeviceIdentity,
+	expectedHostFP string,
+	onVerifiedHostFP func(fp string),
+	qCfg *quic.Config,
+	skipLegacyFallback bool,
+) (*quic.Conn, *mediaMuxPacketConn, error) {
+	v2TLS := clientMutualTLSConfigWithALPN(clientID, expectedHostFP, onVerifiedHostFP, quicALPNV2)
+	c, mux, err := dialDS.dial(ctx, dst, v2TLS, qCfg)
+	if err == nil || skipLegacyFallback || !isALPNMismatchError(err) || ctx.Err() != nil {
+		return c, mux, err
+	}
+	legacyTLS := clientMutualTLSConfigWithALPN(clientID, expectedHostFP, onVerifiedHostFP, quicALPN)
+	return dialDS.dial(ctx, dst, legacyTLS, qCfg)
 }
 
 func defaultQUICConfig() *quic.Config {

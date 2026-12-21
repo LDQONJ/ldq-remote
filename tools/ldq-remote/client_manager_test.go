@@ -2061,7 +2061,7 @@ func TestViewerNetworkConfigAndReconnectIPC(t *testing.T) {
 	if _, err := app.ConnectRemoteHost("net-cfg-1"); err != nil {
 		t.Fatalf("ConnectRemoteHost: %v", err)
 	}
-	if !initPayload.AutoSwitchRelay || !initPayload.AggressivePunch || !initPayload.HasTunnelToken || len(initPayload.RelayPool) == 0 {
+	if !initPayload.AutoSwitchRelay || !initPayload.AggressivePunch || initPayload.IdlePrewarmMode != tunnel.IdlePrewarmLan || initPayload.PunchStrength != tunnel.PunchStrengthAuto || !initPayload.HasTunnelToken || len(initPayload.RelayPool) == 0 {
 		t.Fatalf("expected initPayload network metadata & relayPool, got %+v", initPayload)
 	}
 
@@ -2087,19 +2087,32 @@ func TestViewerNetworkConfigAndReconnectIPC(t *testing.T) {
 		}
 	}()
 
-	// 1) Hot-toggle autoSwitchRelay=false and aggressivePunch=false without tunnel rebuild.
+	// 1) Hot-toggle autoSwitchRelay=false, idlePrewarmMode=off, punchStrength=gentle without tunnel rebuild.
 	autoOff := false
-	aggOff := false
+	prewarmOff := tunnel.IdlePrewarmOff
+	strengthGentle := tunnel.PunchStrengthGentle
 	if err := app.ApplyViewerNetworkConfig(viewerInboundCmd{
 		Cmd:             "apply_network_config",
 		AutoSwitchRelay: &autoOff,
-		AggressivePunch: &aggOff,
+		IdlePrewarmMode: &prewarmOff,
+		PunchStrength:   &strengthGentle,
 	}); err != nil {
 		t.Fatalf("ApplyViewerNetworkConfig toggle: %v", err)
 	}
 	snap1, err := app.GetRemoteClientSnapshot()
-	if err != nil || snap1.Session.AutoSwitchRelay || snap1.Session.AggressivePunch {
-		t.Fatalf("expected updated AutoSwitchRelay=false/AggressivePunch=false in session view, got %+v (err=%v)", snap1.Session, err)
+	if err != nil || snap1.Session.AutoSwitchRelay || snap1.Session.IdlePrewarmMode != tunnel.IdlePrewarmOff || snap1.Session.PunchStrength != tunnel.PunchStrengthGentle || snap1.Session.AggressivePunch {
+		t.Fatalf("expected updated AutoSwitchRelay=false/IdlePrewarmMode=off/PunchStrength=gentle in session view, got %+v (err=%v)", snap1.Session, err)
+	}
+	aggOff := false
+	if err := app.ApplyViewerNetworkConfig(viewerInboundCmd{
+		Cmd:             "apply_network_config",
+		AggressivePunch: &aggOff,
+	}); err != nil {
+		t.Fatalf("ApplyViewerNetworkConfig legacy agg off: %v", err)
+	}
+	snap1b, err := app.GetRemoteClientSnapshot()
+	if err != nil || snap1b.Session.AggressivePunch || snap1b.Session.PunchStrength != tunnel.PunchStrengthNone {
+		t.Fatalf("expected legacy AggressivePunch=false to sync PunchStrength=none, got %+v (err=%v)", snap1b.Session, err)
 	}
 
 	// 2) Switch to RELAY_ONLY + ReconnectNow must persist mode, rebuild tunnel, and notify viewer reconnect.
@@ -2984,5 +2997,142 @@ func TestStandalonePortForwardMultiDeviceAndRemoteDisconnectPreservation(t *test
 	if c, dErr := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwd1Port), 250*time.Millisecond); dErr == nil {
 		_ = c.Close()
 		t.Fatalf("expected p1 forward listener %d to close after RC disconnect", fwd1Port)
+	}
+}
+
+func TestDesktopPunchStrengthSyncPersistenceAndLWW(t *testing.T) {
+	dir := t.TempDir()
+	peerCliFP := strings.Repeat("a", 64)
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-policy-sync-test`,
+		stateDirOverride: dir,
+	}
+	hostStore := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(dir), []string{peerCliFP})
+	if !hostStore.PinOrUpdatePeer(peerCliFP, "Peer-PC", "pc", "", true) {
+		t.Fatal("PinOrUpdatePeer failed")
+	}
+
+	prof := normalizeRemoteProfile(RemoteHostProfile{
+		ID:                    "sync-dev-1",
+		Name:                  "Sync Device",
+		TransportMode:         TransportP2PFirst,
+		PunchStrength:         tunnel.PunchStrengthAuto,
+		TunnelServer:          "relay.example.com:34880",
+		TunnelPort:            34880,
+		TunnelRoom:            "sync-room",
+		TunnelToken:           "sync-tok",
+		PeerCertFingerprint:   strings.Repeat("b", 64),
+		PeerClientFingerprint: peerCliFP,
+	})
+	if _, err := app.SaveRemoteProfile(prof); err != nil {
+		t.Fatalf("SaveRemoteProfile initial: %v", err)
+	}
+	profPath := filepath.Join(dir, clientProfilesFileName)
+	list, err := loadRemoteProfilesFromPath(profPath)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("loadRemoteProfilesFromPath: len=%d err=%v", len(list), err)
+	}
+	if list[0].PunchStrengthUpdatedAtMs != 0 {
+		t.Fatalf("expected default auto profile timestamp=0, got %d", list[0].PunchStrengthUpdatedAtMs)
+	}
+
+	// Changing punchStrength bumps timestamp and writes local host TrustedClientStore.
+	edited := list[0]
+	edited.PunchStrength = tunnel.PunchStrengthGentle
+	if _, err := app.SaveRemoteProfile(edited); err != nil {
+		t.Fatalf("SaveRemoteProfile gentle: %v", err)
+	}
+	list, err = loadRemoteProfilesFromPath(profPath)
+	if err != nil {
+		t.Fatalf("reload after gentle: %v", err)
+	}
+	ts1 := list[0].PunchStrengthUpdatedAtMs
+	if list[0].PunchStrength != tunnel.PunchStrengthGentle || ts1 <= 0 {
+		t.Fatalf("expected gentle with positive timestamp, got %+v", list[0])
+	}
+	if hs, hts := hostStore.GetPeerPunchStrength(peerCliFP); hs != tunnel.PunchStrengthGentle || hts != ts1 {
+		// Re-open store because it caches dynamic records in memory.
+		reloadedHost := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(dir), []string{peerCliFP})
+		if gs, gts := reloadedHost.GetPeerPunchStrength(peerCliFP); gs != tunnel.PunchStrengthGentle || gts != ts1 {
+			t.Fatalf("expected host store (%q, %d), got (%q, %d)", tunnel.PunchStrengthGentle, ts1, gs, gts)
+		}
+	}
+
+	// Saving again without changing punchStrength preserves timestamp.
+	same := list[0]
+	same.Name = "Sync Device Renamed"
+	if _, err := app.SaveRemoteProfile(same); err != nil {
+		t.Fatalf("SaveRemoteProfile rename: %v", err)
+	}
+	list, _ = loadRemoteProfilesFromPath(profPath)
+	if list[0].PunchStrengthUpdatedAtMs != ts1 {
+		t.Fatalf("expected unchanged timestamp %d, got %d", ts1, list[0].PunchStrengthUpdatedAtMs)
+	}
+
+	// Remote tunnel sync ignores stale timestamp and adopts newer timestamp without re-bumping.
+	app.applySyncedPunchStrengthFromTunnel(prof.ID, tunnel.PunchStrengthAggressive, ts1-1)
+	list, _ = loadRemoteProfilesFromPath(profPath)
+	if list[0].PunchStrength != tunnel.PunchStrengthGentle || list[0].PunchStrengthUpdatedAtMs != ts1 {
+		t.Fatalf("stale sync must be ignored, got %+v", list[0])
+	}
+
+	ts2 := ts1 + 5000
+	app.applySyncedPunchStrengthFromTunnel(prof.ID, tunnel.PunchStrengthAggressive, ts2)
+	list, _ = loadRemoteProfilesFromPath(profPath)
+	if list[0].PunchStrength != tunnel.PunchStrengthAggressive || list[0].PunchStrengthUpdatedAtMs != ts2 || !list[0].AggressivePunch {
+		t.Fatalf("expected adopted aggressive/%d, got %+v", ts2, list[0])
+	}
+
+	// reconcilePunchStrengthFromHostStore pulls newer host-stored value before dialing.
+	ts3 := ts2 + 5000
+	reloadedHost := tunnel.NewTrustedClientStore(tunnel.AuthorizedClientsFilePath(dir), []string{peerCliFP})
+	if ok, _, _ := reloadedHost.UpdatePeerPunchStrength(peerCliFP, tunnel.PunchStrengthGentle, ts3); !ok {
+		t.Fatal("UpdatePeerPunchStrength ts3 failed")
+	}
+	cand := list[0]
+	app.reconcilePunchStrengthFromHostStore(dir, &cand)
+	if cand.PunchStrength != tunnel.PunchStrengthGentle || cand.PunchStrengthUpdatedAtMs != ts3 || cand.AggressivePunch {
+		t.Fatalf("expected reconciled gentle/%d, got %+v", ts3, cand)
+	}
+
+	// Legacy profile with empty PeerClientFingerprint still syncs via PeerCertFingerprint <-> PeerHostFingerprint.
+	peerHostFP := strings.Repeat("c", 64)
+	legacyCliFP := strings.Repeat("d", 64)
+	reloadedHost.PinOrUpdatePeer(legacyCliFP, "Legacy-Tab", "tablet", peerHostFP, true)
+	legacyProf := normalizeRemoteProfile(RemoteHostProfile{
+		ID:                  "sync-legacy-1",
+		Name:                "Legacy-Tab",
+		TransportMode:       TransportP2PFirst,
+		PunchStrength:       tunnel.PunchStrengthAuto,
+		TunnelServer:        "relay.example.com:34880",
+		TunnelPort:          34880,
+		TunnelRoom:          "legacy-room",
+		TunnelToken:         "legacy-tok",
+		PeerCertFingerprint: peerHostFP,
+	})
+	if _, err := app.SaveRemoteProfile(legacyProf); err != nil {
+		t.Fatalf("SaveRemoteProfile legacy: %v", err)
+	}
+	ts4 := ts3 + 5000
+	app.maybeConsumePeerPunchStrengths([]tunnel.AuthorizedClientInfo{
+		{
+			Fingerprint:              legacyCliFP,
+			PeerHostFingerprint:      peerHostFP,
+			PunchStrength:            tunnel.PunchStrengthGentle,
+			PunchStrengthUpdatedAtMs: ts4,
+		},
+	})
+	list, _ = loadRemoteProfilesFromPath(profPath)
+	foundLegacy := false
+	for _, p := range list {
+		if p.ID == "sync-legacy-1" {
+			foundLegacy = true
+			if p.PunchStrength != tunnel.PunchStrengthGentle || p.PunchStrengthUpdatedAtMs != ts4 || p.AggressivePunch {
+				t.Fatalf("expected legacy profile synced gentle/%d, got %+v", ts4, p)
+			}
+		}
+	}
+	if !foundLegacy {
+		t.Fatal("legacy profile missing after maybeConsumePeerPunchStrengths")
 	}
 }

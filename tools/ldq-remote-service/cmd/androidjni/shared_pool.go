@@ -39,10 +39,16 @@ type jniReadyRoomInfo struct {
 	RttMs       float64 `json:"rttMs,omitempty"`
 }
 
+type pendingRoomPunchUpdate struct {
+	strength    string
+	updatedAtMs int64
+}
+
 var (
-	sharedPoolMu sync.Mutex
-	sharedSlots  = make(map[string]*jniSharedSlot)
-	handleLeases = make(map[int64]*jniHandleLease)
+	sharedPoolMu     sync.Mutex
+	sharedSlots      = make(map[string]*jniSharedSlot)
+	handleLeases     = make(map[int64]*jniHandleLease)
+	pendingRoomPunch = make(map[string]pendingRoomPunchUpdate)
 )
 
 func normalizeJNIMode(mode string) string {
@@ -200,8 +206,19 @@ func tryReuseSharedSlot(req jniStartRequest) (int64, *tunnel.ClientSession, bool
 	if req.AutoSwitchRelay != nil {
 		sess.SetAutoSwitchRelay(*req.AutoSwitchRelay)
 	}
-	if req.AggressivePunch != nil {
-		sess.SetAggressivePunch(*req.AggressivePunch && normalizeJNIMode(req.Mode) == tunnel.ModeP2P)
+	if normalizeJNIMode(req.Mode) == tunnel.ModeP2P {
+		reqStrength := strings.TrimSpace(req.PunchStrength)
+		if reqStrength == "" && req.AggressivePunch != nil && !*req.AggressivePunch {
+			reqStrength = tunnel.PunchStrengthNone
+		}
+		if reqStrength != "" && !strings.EqualFold(reqStrength, tunnel.PunchStrengthNone) {
+			sess.SetPunchStrengthWithTimestamp(reqStrength, req.PunchStrengthUpdatedAtMs)
+			go sess.SyncPunchStrengthToPeer()
+		} else if req.AggressivePunch != nil {
+			sess.SetAggressivePunch(*req.AggressivePunch)
+		}
+	} else {
+		sess.SetAggressivePunch(false)
 	}
 	if len(req.PortForwards) > 0 {
 		_, _ = sess.SetPortForwardRules(req.PortForwards)
@@ -260,10 +277,27 @@ func registerNewSharedSlot(req jniStartRequest, sess *tunnel.ClientSession, sess
 		}
 		sharedSlots[roomKey] = slot
 	}
+	var pendingPunch *pendingRoomPunchUpdate
+	if roomKey != "" {
+		if p, ok := pendingRoomPunch[roomKey]; ok {
+			delete(pendingRoomPunch, roomKey)
+			_, curTs := sess.PunchStrengthState()
+			if p.updatedAtMs > curTs {
+				pCopy := p
+				pendingPunch = &pCopy
+				slot.req.PunchStrength = p.strength
+				slot.req.PunchStrengthUpdatedAtMs = p.updatedAtMs
+			}
+		}
+	}
 	sharedPoolMu.Unlock()
 
 	if closeReplaced != nil {
 		closeReplaced.closeDetached()
+	}
+	if pendingPunch != nil {
+		sess.SetPunchStrengthWithTimestamp(pendingPunch.strength, pendingPunch.updatedAtMs)
+		go sess.SyncPunchStrengthToPeer()
 	}
 	go monitorAndroidSharedSlot(monCtx, slot)
 	return h
@@ -398,6 +432,37 @@ func closeSharedRoomIfStandby(room string) {
 	if toClose != nil {
 		toClose.closeDetached()
 	}
+}
+
+func setSharedRoomPunchStrength(room, strength string, updatedAtMs int64) bool {
+	roomKey := strings.TrimSpace(room)
+	if roomKey == "" || updatedAtMs <= 0 {
+		return false
+	}
+	sharedPoolMu.Lock()
+	slot := sharedSlots[roomKey]
+	var sess *tunnel.ClientSession
+	if slot != nil && !slot.closed {
+		sess = slot.currentSession()
+		slot.req.PunchStrength = strength
+		slot.req.PunchStrengthUpdatedAtMs = updatedAtMs
+	}
+	if sess == nil {
+		// Buffer update so an in-flight dial applies and syncs it right after handshake completes.
+		if prev, ok := pendingRoomPunch[roomKey]; !ok || updatedAtMs > prev.updatedAtMs {
+			pendingRoomPunch[roomKey] = pendingRoomPunchUpdate{
+				strength:    strength,
+				updatedAtMs: updatedAtMs,
+			}
+		}
+		sharedPoolMu.Unlock()
+		return false
+	}
+	delete(pendingRoomPunch, roomKey)
+	sharedPoolMu.Unlock()
+	sess.SetPunchStrengthWithTimestamp(strength, updatedAtMs)
+	go sess.SyncPunchStrengthToPeer()
+	return true
 }
 
 func listReadySharedRooms() map[string]jniReadyRoomInfo {
@@ -553,7 +618,11 @@ func upgradeAndroidStandbySlotToP2P(slot *jniSharedSlot, recRoute, recAddr strin
 		PreferredAddr:           recAddr,
 		AllowRelayFallback:      false,
 		DisableAutoRelaySwitch:  req.AutoSwitchRelay != nil && !*req.AutoSwitchRelay,
-		AggressivePunch:         req.AggressivePunch != nil && *req.AggressivePunch,
+		AggressivePunch:          req.AggressivePunch != nil && *req.AggressivePunch,
+		PunchStrength:            req.PunchStrength,
+		PunchStrengthUpdatedAtMs: req.PunchStrengthUpdatedAtMs,
+		IdlePrewarmMode:          req.IdlePrewarmMode,
+		MeteredNetwork:           req.MeteredNetwork,
 		IdleStandby:             true,
 		DeferForwardHubAttach:   true,
 		PunchTimeout:            timeout,

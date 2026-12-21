@@ -29,6 +29,44 @@ enum class TransportMode(val displayName: String, val shortLabel: String) {
   }
 }
 
+enum class IdlePrewarmMode(
+  val wireValue: String,
+  val displayName: String,
+  val description: String,
+) {
+  OFF("off", "关闭", "未远控时不建立后台长连接或预打洞，用到时再建立连接或打洞"),
+  LAN("lan", "仅局域网", "在局域网或虚拟局域网内自动建立后台长连接，不在公网建立新连接或预打洞"),
+  FULL("full", "完整", "自动建立后台长连接或预打洞");
+
+  companion object {
+    fun fromWire(raw: String?): IdlePrewarmMode = when (raw?.trim()?.lowercase()) {
+      "off", "none", "disabled", "false" -> OFF
+      "full", "aggressive", "all" -> FULL
+      else -> LAN
+    }
+  }
+}
+
+enum class PunchStrength(
+  val wireValue: String,
+  val displayName: String,
+  val description: String,
+) {
+  AUTO("auto", "自动", "公网 IPv6 优先，蜂窝流量禁用强力打洞，否则自动强力打洞"),
+  GENTLE("gentle", "温和", "低速率小范围发包打洞，不自动升级强力打洞"),
+  AGGRESSIVE("aggressive", "强力", "先尝试温和打洞，失败后自动升级为强力打洞");
+
+  companion object {
+    fun fromWire(raw: String?, legacyAggressive: Boolean = true): PunchStrength =
+      when (raw?.trim()?.lowercase()) {
+        "auto" -> AUTO
+        "gentle", "medium", "moderate", "balanced", "standard", "normal", "low", "off", "false" -> GENTLE
+        "aggressive", "high", "full", "strong", "true" -> AGGRESSIVE
+        else -> if (legacyAggressive) AUTO else GENTLE
+      }
+  }
+}
+
 enum class SessionProtocol(val displayName: String, val shortLabel: String) {
   RDP("Windows RDP 桌面", "RDP"),
   DIRECT_STREAM("串流模式", "串流模式"),
@@ -784,6 +822,9 @@ data class ConnectionProfile(
   val transportMode: TransportMode = TransportMode.P2P_FIRST,
   val autoSwitchRelay: Boolean = true,
   val aggressivePunch: Boolean = true,
+  val idlePrewarmMode: IdlePrewarmMode = IdlePrewarmMode.LAN,
+  val punchStrength: PunchStrength = PunchStrength.AUTO,
+  val punchStrengthUpdatedAtMs: Long = 0L,
   val tunnelServer: String = "",
   val tunnelPort: Int = 34880,
   val tunnelRoom: String = "win-pc",

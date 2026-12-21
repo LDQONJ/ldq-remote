@@ -364,6 +364,36 @@ class FreeP2PNodeSyncTest {
     assertEquals(listOf("m1", "old-1", "new-1"), outcome.profiles.single().relayPoolIds)
   }
 
+  @Test
+  fun hasFreeP2PRelayNodesAndAutoSyncDelayBoundsWork() {
+    assertFalse(hasFreeP2PRelayNodes(emptyList()))
+    assertFalse(
+      hasFreeP2PRelayNodes(
+        listOf(RelayPoolEntry(id = "m1", name = "自建广州", addr = "gz.priv.test:34880")),
+      ),
+    )
+    assertTrue(
+      hasFreeP2PRelayNodes(
+        listOf(RelayPoolEntry(id = "f1", name = "Free", addr = "f1.test:34880", presetKey = "k1", p2pOnly = true)),
+      ),
+    )
+    assertTrue(
+      hasFreeP2PRelayNodes(
+        listOf(RelayPoolEntry(id = "old", name = "LDQ免费P2P节点-1", addr = "old.test:34880", p2pOnly = true)),
+      ),
+    )
+
+    assertEquals(FREE_P2P_AUTO_SYNC_INTERVAL_MS, nextFreeP2PAutoSyncDelayMs(randomFraction = 0.0))
+    assertEquals(
+      FREE_P2P_AUTO_SYNC_INTERVAL_MS + FREE_P2P_AUTO_SYNC_MAX_JITTER_MS,
+      nextFreeP2PAutoSyncDelayMs(randomFraction = 1.0),
+    )
+    assertEquals(
+      FREE_P2P_AUTO_SYNC_INTERVAL_MS + FREE_P2P_AUTO_SYNC_MAX_JITTER_MS / 2,
+      nextFreeP2PAutoSyncDelayMs(randomFraction = 0.5),
+    )
+  }
+
   private fun assertNullOrEmptyCheck(entry: RelayPoolEntry?) {
     assertTrue(entry == null)
   }

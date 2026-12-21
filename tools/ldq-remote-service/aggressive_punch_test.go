@@ -1125,19 +1125,13 @@ func TestHostSymmetricNATWithConeClientOnP2POnlyServer(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	prewarmDeadline := time.Now().Add(2500 * time.Millisecond)
-	prewarmedKind := ""
-	for time.Now().Before(prewarmDeadline) {
-		host.hostNatMu.Lock()
-		prewarmedKind = host.hostNatResult.Kind
-		host.hostNatMu.Unlock()
-		if prewarmedKind == NATHardSym {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if prewarmedKind != NATHardSym {
-		t.Fatalf("expected HostService to prewarm NAT kind %q proactively, got %q", NATHardSym, prewarmedKind)
+	// Idle host MUST NOT proactively run STUN/NAT probes before a client triggers punching.
+	time.Sleep(300 * time.Millisecond)
+	host.hostNatMu.Lock()
+	idleKind := host.hostNatResult.Kind
+	host.hostNatMu.Unlock()
+	if idleKind != "" {
+		t.Fatalf("expected HostService NOT to prewarm NAT proactively while idle, got %q", idleKind)
 	}
 
 	// Client-side Port-Restricted Cone NAT simulator:

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"unicode"
 
+	tunnel "com.ldq/ldq-tunnel"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -20,8 +21,9 @@ const (
 )
 
 type uiPreferences struct {
-	Theme      string `json:"theme"`
-	FontFamily string `json:"fontFamily,omitempty"`
+	Theme       string `json:"theme"`
+	FontFamily  string `json:"fontFamily,omitempty"`
+	MeteredMode string `json:"meteredMode,omitempty"` // "auto" | "on" | "off"
 }
 
 // SystemFontOption describes one installed OS font family available for UI rendering.
@@ -81,6 +83,7 @@ func (a *App) loadUIPrefsLocked() uiPreferences {
 	if err := json.Unmarshal(raw, &prefs); err == nil {
 		prefs.Theme = normalizeUIThemeMode(prefs.Theme)
 		prefs.FontFamily = normalizeUIFontFamily(prefs.FontFamily)
+		prefs.MeteredMode = tunnel.NormalizeMeteredMode(prefs.MeteredMode)
 		a.uiPrefs = prefs
 	}
 	return a.uiPrefs
@@ -89,6 +92,7 @@ func (a *App) loadUIPrefsLocked() uiPreferences {
 func (a *App) saveUIPrefsLocked(prefs uiPreferences) error {
 	prefs.Theme = normalizeUIThemeMode(prefs.Theme)
 	prefs.FontFamily = normalizeUIFontFamily(prefs.FontFamily)
+	prefs.MeteredMode = tunnel.NormalizeMeteredMode(prefs.MeteredMode)
 	a.uiPrefs = prefs
 	a.uiPrefsLoaded = true
 	stateDir := a.resolveClientStateDir()
@@ -295,4 +299,52 @@ func (a *App) syncActiveViewerFont(family string) {
 	for _, br := range bridges {
 		br.SendFont(family)
 	}
+}
+
+// GetMeteredMode returns the persisted cellular/hotspot conservative mode ("auto", "on", or "off").
+func (a *App) GetMeteredMode() string {
+	a.uiMu.Lock()
+	defer a.uiMu.Unlock()
+	return tunnel.NormalizeMeteredMode(a.loadUIPrefsLocked().MeteredMode)
+}
+
+// IsEffectiveMeteredNetwork resolves whether cellular/hotspot conservative policy is currently active.
+func (a *App) IsEffectiveMeteredNetwork() bool {
+	switch a.GetMeteredMode() {
+	case tunnel.MeteredModeOn:
+		return true
+	case tunnel.MeteredModeOff:
+		return false
+	default:
+		return detectSystemMeteredNetwork()
+	}
+}
+
+// SetMeteredMode persists the cellular/hotspot conservative mode and updates active sessions live.
+func (a *App) SetMeteredMode(mode string) string {
+	normalized := tunnel.NormalizeMeteredMode(mode)
+	a.uiMu.Lock()
+	prefs := a.loadUIPrefsLocked()
+	prefs.MeteredMode = normalized
+	_ = a.saveUIPrefsLocked(prefs)
+	a.uiMu.Unlock()
+
+	effMetered := a.IsEffectiveMeteredNetwork()
+	a.clientMu.Lock()
+	var sessions []*tunnel.ClientSession
+	for _, s := range a.activeClients {
+		if s != nil && !s.closed && s.sess != nil {
+			sessions = append(sessions, s.sess)
+		}
+	}
+	for _, slot := range a.sharedTunnels {
+		if slot != nil && !slot.closed && slot.sess != nil {
+			sessions = append(sessions, slot.sess)
+		}
+	}
+	a.clientMu.Unlock()
+	for _, sess := range sessions {
+		sess.SetMeteredNetwork(effMetered)
+	}
+	return normalized
 }

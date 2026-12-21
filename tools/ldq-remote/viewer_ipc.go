@@ -42,6 +42,8 @@ type viewerInitPayload struct {
 	TransportMode       string `json:"transportMode"`
 	AutoSwitchRelay     bool   `json:"autoSwitchRelay"`
 	AggressivePunch     bool   `json:"aggressivePunch"`
+	IdlePrewarmMode     string `json:"idlePrewarmMode,omitempty"`
+	PunchStrength       string `json:"punchStrength,omitempty"`
 	TunnelServer        string `json:"tunnelServer"`
 	TunnelPort          int    `json:"tunnelPort"`
 	TunnelRoom          string `json:"tunnelRoom"`
@@ -97,6 +99,8 @@ type viewerStatsPayload struct {
 	TransportMode             string                         `json:"transportMode,omitempty"`
 	AutoSwitchRelay           *bool                          `json:"autoSwitchRelay,omitempty"`
 	AggressivePunch           *bool                          `json:"aggressivePunch,omitempty"`
+	IdlePrewarmMode           string                         `json:"idlePrewarmMode,omitempty"`
+	PunchStrength             string                         `json:"punchStrength,omitempty"`
 	TunnelServer              string                         `json:"tunnelServer,omitempty"`
 	TunnelPort                int                            `json:"tunnelPort,omitempty"`
 	TunnelRoom                string                         `json:"tunnelRoom,omitempty"`
@@ -139,6 +143,8 @@ type viewerInboundCmd struct {
 	TransportMode       *string                  `json:"transportMode,omitempty"`
 	AutoSwitchRelay     *bool                    `json:"autoSwitchRelay,omitempty"`
 	AggressivePunch     *bool                    `json:"aggressivePunch,omitempty"`
+	IdlePrewarmMode     *string                  `json:"idlePrewarmMode,omitempty"`
+	PunchStrength       *string                  `json:"punchStrength,omitempty"`
 	TunnelServer        *string                  `json:"tunnelServer,omitempty"`
 	TunnelRoom          *string                  `json:"tunnelRoom,omitempty"`
 	RelayPoolIDs        *[]string                `json:"relayPoolIds,omitempty"`
@@ -464,6 +470,8 @@ func (b *viewerSessionBridge) SendStats(view RemoteClientSessionView) {
 		TransportMode:             view.TransportMode,
 		AutoSwitchRelay:           &autoSw,
 		AggressivePunch:           &aggPunch,
+		IdlePrewarmMode:           tunnel.NormalizeIdlePrewarmMode(view.IdlePrewarmMode),
+		PunchStrength:             tunnel.NormalizePunchStrength(view.PunchStrength, view.AggressivePunch),
 		TunnelServer:              view.TunnelServer,
 		TunnelPort:                view.TunnelPort,
 		TunnelRoom:                view.TunnelRoom,
@@ -664,6 +672,8 @@ func buildViewerInitPayloadWithPrefsAndPool(profile RemoteHostProfile, targetHos
 		TransportMode:       profile.TransportMode,
 		AutoSwitchRelay:     profile.AutoSwitchRelay,
 		AggressivePunch:     profile.AggressivePunch,
+		IdlePrewarmMode:     tunnel.NormalizeIdlePrewarmMode(profile.IdlePrewarmMode),
+		PunchStrength:       tunnel.NormalizePunchStrength(profile.PunchStrength, profile.AggressivePunch),
 		TunnelServer:        profile.TunnelServer,
 		TunnelPort:          profile.TunnelPort,
 		TunnelRoom:          profile.TunnelRoom,

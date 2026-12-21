@@ -626,6 +626,7 @@ enum HeroIconId {
   kIconAndroidNavRecents = 18,
   kIconAndroidNavHome = 19,
   kIconAndroidNavBack = 20,
+  kIconNavP2P = 21,
 };
 
 constexpr UINT_PTR kTimerFloatingAutoHide = 41;
@@ -899,6 +900,10 @@ ID2D1PathGeometry* resolveHeroSvgGeometry(int iconId, float& outOptScale) {
     case kIconNavFiles:
       outOptScale = 0.96f;
       if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavFiles);
+      return cached.Get();
+    case kIconNavP2P:
+      outOptScale = 1.02f;
+      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavP2P);
       return cached.Get();
     case kIconNavMore:
       outOptScale = 1.02f;
@@ -1890,6 +1895,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       else if (activeTab_ == 3) pageTitle = L"网络与线路";
       else if (activeTab_ == 4) pageTitle = L"更多设置";
       else if (activeTab_ == 5) pageTitle = L"键鼠与触控";
+      else if (activeTab_ == 6) pageTitle = L"P2P 设置";
       PanelText titlePt{};
       titlePt.rc = {pad + backW + scalePx(4, dpi), hy + scalePx(2, dpi), panelW_ - pad - btnW - scalePx(4, dpi), hy + scalePx(2, dpi) + btnH};
       titlePt.text = pageTitle;
@@ -2555,7 +2561,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         int iconId;
       };
       std::vector<NavSpec> navs;
-      navs.reserve(6);
+      navs.reserve(7);
       navs.push_back({L"显示与画质", HitItem::Action::NAV_PAGE, 1, kIconNavDisplay});
       navs.push_back({L"键鼠与触控", HitItem::Action::NAV_PAGE, 5, kIconNavInput});
       navs.push_back({L"安全与隐私", HitItem::Action::NAV_PAGE, 2, kIconNavSecurity});
@@ -2563,6 +2569,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       if (cfg_.transportMode != "DIRECT_TCP") {
         navs.push_back({L"文件传输", HitItem::Action::OPEN_FILE_TRANSFER, 0, kIconNavFiles});
       }
+      navs.push_back({L"P2P 设置", HitItem::Action::NAV_PAGE, 6, kIconNavP2P});
       navs.push_back({L"更多设置", HitItem::Action::NAV_PAGE, 4, kIconNavMore});
 
       for (const auto& spec : navs) {
@@ -3234,21 +3241,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           swAuto.subLabel = L"关闭后锁定 P2P 直连";
           swAuto.selected = cfg_.autoSwitchRelay;
           panelHits_.push_back(swAuto);
-          innerY += scalePx(46, dpi);
-
-          std::wstring aggSub = L"常规直连失败后自动探测 NAT 并升级穿透；中继下在后台温和尝试升级直连";
-          int subMaxW = max(scalePx(80, dpi), innerW - scalePx(56, dpi));
-          int subH = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(aggSub, fmtSubWrap.Get(), static_cast<float>(subMaxW)));
-          int aggRowH = scalePx(28, dpi) + subH;
-          HitItem swAgg{};
-          swAgg.rc = {inLeft, innerY, inRight, innerY + aggRowH};
-          swAgg.action = HitItem::Action::TOGGLE_AGGRESSIVE_PUNCH;
-          swAgg.style = HitItem::Style::SWITCH_ROW;
-          swAgg.label = L"自动切换强力P2P打洞";
-          swAgg.subLabel = aggSub;
-          swAgg.selected = cfg_.aggressivePunch;
-          panelHits_.push_back(swAgg);
-          innerY += aggRowH + scalePx(8, dpi);
+          innerY += scalePx(46, dpi) + scalePx(4, dpi);
         }
 
         if (draftTransportMode_ != "DIRECT_TCP") {
@@ -3591,6 +3584,106 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       resBtn.label = L"恢复全键盘拦截";
       panelHits_.push_back(resBtn);
       innerY += btnH + scalePx(10, dpi);
+    }
+
+    panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+    cy = innerY + scalePx(12, dpi);
+  } else if (activeTab_ == 6) {
+    // --- PAGE 6: P2P 设置 ---
+    int cardStart = cy;
+    int cardPadX = scalePx(12, dpi);
+    int inLeft = pad + cardPadX;
+    int inRight = panelW_ - pad - cardPadX;
+    int innerW = max(scalePx(80, dpi), inRight - inLeft);
+    int innerY = cy + scalePx(10, dpi);
+
+    if (cfg_.transportMode != "P2P_FIRST") {
+      std::wstring notice = L"当前传输模式非「UDP P2P」，以下 P2P 策略仅在「P2P 直连」模式下生效。";
+      int nh = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(notice, fmtSubWrapPanel.Get(), static_cast<float>(innerW)));
+      panelTexts_.push_back({{inLeft, innerY, inRight, innerY + nh}, notice, 2, 4, false, false, true, true});
+      innerY += nh + scalePx(10, dpi);
+    }
+
+    const std::string rawPrewarm = cfg_.idlePrewarmMode.empty() ? "lan" : cfg_.idlePrewarmMode;
+    const std::string curPrewarm = (rawPrewarm == "light") ? "lan" : rawPrewarm;
+    const std::string rawStrength = cfg_.punchStrength.empty()
+        ? (cfg_.aggressivePunch ? "auto" : "gentle")
+        : cfg_.punchStrength;
+    const std::string curStrength = (rawStrength == "standard") ? "gentle" : rawStrength;
+
+    {
+      panelTexts_.push_back({{inLeft, innerY, inRight, innerY + scalePx(18, dpi)}, L"预热策略", 1, 1, false});
+      innerY += scalePx(24, dpi);
+
+      struct OptSpec { const char* val; const wchar_t* label; const wchar_t* desc; };
+      const OptSpec opts[] = {
+          {"off", L"关闭", L"关闭：未远控时不建立后台长连接或预打洞，用到时再建立连接或打洞"},
+          {"lan", L"仅局域网", L"仅局域网：在局域网或虚拟局域网内自动建立后台长连接，不在公网建立新连接或预打洞"},
+          {"full", L"完整", L"完整：自动建立后台长连接或预打洞"},
+      };
+      int mx = inLeft;
+      for (const auto& o : opts) {
+        int cw = measureTextPxDWrite(o.label, fmtChip.Get()) + scalePx(20, dpi);
+        if (mx + cw > inRight && mx > inLeft) {
+          mx = inLeft;
+          innerY += chipH + chipGap;
+        }
+        HitItem chip{};
+        chip.rc = {mx, innerY, mx + cw, innerY + chipH};
+        chip.action = HitItem::Action::SET_IDLE_PREWARM_MODE;
+        chip.style = HitItem::Style::CHIP;
+        chip.str1 = o.val;
+        chip.label = o.label;
+        chip.selected = (curPrewarm == o.val);
+        panelHits_.push_back(chip);
+        mx += cw + chipGap;
+      }
+      innerY += chipH + scalePx(8, dpi);
+      for (const auto& o : opts) {
+        int dh = max(scalePx(16, dpi), measureWrappedTextHeightPxDWrite(o.desc, fmtSubWrapPanel.Get(), static_cast<float>(innerW)));
+        panelTexts_.push_back({{inLeft, innerY, inRight, innerY + dh}, o.desc, 2, (curPrewarm == o.val) ? 0 : 2, false, false, true, true});
+        innerY += dh + scalePx(4, dpi);
+      }
+      innerY += scalePx(6, dpi);
+    }
+
+    panelDividers_.push_back({inLeft, inRight, innerY});
+    innerY += scalePx(10, dpi);
+
+    {
+      panelTexts_.push_back({{inLeft, innerY, inRight, innerY + scalePx(18, dpi)}, L"打洞能力", 1, 1, false});
+      innerY += scalePx(24, dpi);
+
+      struct OptSpec { const char* val; const wchar_t* label; const wchar_t* desc; };
+      const OptSpec opts[] = {
+          {"auto", L"自动", L"自动：公网 IPv6 优先，蜂窝流量禁用强力打洞，否则自动强力打洞"},
+          {"gentle", L"温和", L"温和：低速率小范围发包打洞，不自动升级强力打洞"},
+          {"aggressive", L"强力", L"强力：先尝试温和打洞，失败后自动升级为强力打洞"},
+      };
+      int mx = inLeft;
+      for (const auto& o : opts) {
+        int cw = measureTextPxDWrite(o.label, fmtChip.Get()) + scalePx(20, dpi);
+        if (mx + cw > inRight && mx > inLeft) {
+          mx = inLeft;
+          innerY += chipH + chipGap;
+        }
+        HitItem chip{};
+        chip.rc = {mx, innerY, mx + cw, innerY + chipH};
+        chip.action = HitItem::Action::SET_PUNCH_STRENGTH;
+        chip.style = HitItem::Style::CHIP;
+        chip.str1 = o.val;
+        chip.label = o.label;
+        chip.selected = (curStrength == o.val);
+        panelHits_.push_back(chip);
+        mx += cw + chipGap;
+      }
+      innerY += chipH + scalePx(8, dpi);
+      for (const auto& o : opts) {
+        int dh = max(scalePx(16, dpi), measureWrappedTextHeightPxDWrite(o.desc, fmtSubWrapPanel.Get(), static_cast<float>(innerW)));
+        panelTexts_.push_back({{inLeft, innerY, inRight, innerY + dh}, o.desc, 2, (curStrength == o.val) ? 0 : 2, false, false, true, true});
+        innerY += dh + scalePx(4, dpi);
+      }
+      innerY += scalePx(4, dpi);
     }
 
     panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
@@ -5285,7 +5378,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
     case HitItem::Action::SELECT_TAB:
     case HitItem::Action::NAV_PAGE:
       if (activeTab_ != item.arg1) {
-        activeTab_ = std::clamp(item.arg1, 0, 5);
+        activeTab_ = std::clamp(item.arg1, 0, 6);
         panelScrollY_ = 0;
         heroScrollX_ = 0;
         hoverPanelIdx_ = -1;
@@ -5566,9 +5659,23 @@ void HudOverlay::handlePanelClick(POINT pt) {
       repositionPanel();
       return;
     }
-    case HitItem::Action::TOGGLE_AGGRESSIVE_PUNCH: {
-      cfg_.aggressivePunch = !cfg_.aggressivePunch;
+    case HitItem::Action::SET_IDLE_PREWARM_MODE: {
+      cfg_.idlePrewarmMode = item.str1;
       DesktopControlClient::NetworkConfigUpdate upd{};
+      upd.hasIdlePrewarmMode = true;
+      upd.idlePrewarmMode = cfg_.idlePrewarmMode;
+      upd.reconnectNow = false;
+      if (callbacks_.onApplyNetworkConfig) callbacks_.onApplyNetworkConfig(upd);
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    }
+    case HitItem::Action::SET_PUNCH_STRENGTH: {
+      cfg_.punchStrength = item.str1;
+      cfg_.aggressivePunch = (cfg_.punchStrength != "gentle");
+      DesktopControlClient::NetworkConfigUpdate upd{};
+      upd.hasPunchStrength = true;
+      upd.punchStrength = cfg_.punchStrength;
       upd.hasAggressivePunch = true;
       upd.aggressivePunch = cfg_.aggressivePunch;
       upd.reconnectNow = false;
@@ -5609,6 +5716,14 @@ void HudOverlay::handlePanelClick(POINT pt) {
       upd.autoSwitchRelay = cfg_.autoSwitchRelay;
       upd.hasAggressivePunch = true;
       upd.aggressivePunch = cfg_.aggressivePunch;
+      if (!cfg_.idlePrewarmMode.empty()) {
+        upd.hasIdlePrewarmMode = true;
+        upd.idlePrewarmMode = cfg_.idlePrewarmMode;
+      }
+      if (!cfg_.punchStrength.empty()) {
+        upd.hasPunchStrength = true;
+        upd.punchStrength = cfg_.punchStrength;
+      }
       if (draftTransportMode_ != "DIRECT_TCP") {
         upd.hasRelayPoolIds = true;
         upd.relayPoolIds = draftRelayPoolIds_;

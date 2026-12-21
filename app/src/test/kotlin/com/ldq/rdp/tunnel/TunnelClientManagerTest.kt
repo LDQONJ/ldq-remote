@@ -1085,10 +1085,25 @@ class TunnelClientManagerTest {
     assertFalse(defCfg.aggressivePunch)
     assertTrue(TunnelClientManager.buildStartConfigJson(defCfg).contains("\"aggressivePunch\":false"))
 
-    val aggProfile = baseProfile
+    val aggProfile = baseProfile.copy(punchStrengthUpdatedAtMs = 1730000001234L)
     val aggP2pCfg = TunnelClientManager.resolveEndpointConfig(aggProfile, "/tmp/id")
     assertTrue(aggP2pCfg.aggressivePunch)
-    assertTrue(TunnelClientManager.buildStartConfigJson(aggP2pCfg).contains("\"aggressivePunch\":true"))
+    assertEquals(1730000001234L, aggP2pCfg.punchStrengthUpdatedAtMs)
+    val aggStartJson = TunnelClientManager.buildStartConfigJson(aggP2pCfg)
+    assertTrue(aggStartJson.contains("\"aggressivePunch\":true"))
+    assertTrue(aggStartJson.contains("\"punchStrengthUpdatedAtMs\":1730000001234"))
+    val parsedPolicySnap = TunnelClientManager.parseStatusJson(
+      """{"connected":true,"punchStrength":"gentle","punchStrengthUpdatedAtMs":1730000005678}""",
+    )
+    assertEquals("gentle", parsedPolicySnap?.punchStrength)
+    assertEquals(1730000005678L, parsedPolicySnap?.punchStrengthUpdatedAtMs)
+    val sigReqJson = TunnelClientManager.buildSyncPunchStrengthJson(aggP2pCfg, "gentle", 1730000009999L)
+    assertTrue(sigReqJson.contains("\"punchStrength\":\"gentle\""))
+    assertTrue(sigReqJson.contains("\"updatedAtMs\":1730000009999"))
+    val sigResp = TunnelClientManager.parseSyncPunchStrengthResponse(
+      """{"ok":true,"punchStrength":"aggressive","updatedAtMs":1730000012345}""",
+    ).getOrThrow()
+    assertEquals("aggressive" to 1730000012345L, sigResp)
 
     val aggRelayOnlyCfg = TunnelClientManager.resolveEndpointConfig(
       aggProfile.copy(transportMode = TransportMode.RELAY_ONLY),

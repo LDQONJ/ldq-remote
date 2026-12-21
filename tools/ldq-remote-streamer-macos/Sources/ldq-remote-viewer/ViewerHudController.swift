@@ -12,6 +12,7 @@ enum HudTab: Int, CaseIterable {
     case network = 3
     case more = 4
     case input = 5
+    case p2p = 6
 
     var title: String {
         switch self {
@@ -19,6 +20,7 @@ enum HudTab: Int, CaseIterable {
         case .display: return "显示与画质"
         case .security: return "安全与隐私"
         case .network: return "网络与线路"
+        case .p2p: return "P2P 设置"
         case .more: return "更多设置"
         case .input: return "键鼠与触控"
         }
@@ -2757,6 +2759,7 @@ final class ViewerHudController: NSObject {
         case .display: buildDisplayPage()
         case .security: buildSecurityPage()
         case .network: buildNetworkPage()
+        case .p2p: buildP2PPage()
         case .more: buildMorePage()
         case .input: buildInputPage()
         }
@@ -3067,6 +3070,11 @@ final class ViewerHudController: NSObject {
                     }
                 )
             }
+            rows.append(
+                HudNavRowView(title: "P2P 设置", icon: .navP2P, palette: palette) { [weak self] in
+                    self?.navigateTo(.p2p)
+                }
+            )
             rows.append(
                 HudNavRowView(title: "更多设置", icon: .navMore, palette: palette) { [weak self] in
                     self?.navigateTo(.more)
@@ -3905,21 +3913,6 @@ final class ViewerHudController: NSObject {
             }
             stack.addArrangedSubview(autoSwRow)
             autoSwRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-
-            let aggRow = HudUiFactory.makeToggleRow(
-                title: "自动切换强力P2P打洞",
-                subtitle: "常规打洞失败时自动尝试多端口并发打洞，成功率更高但耗时略长",
-                isOn: config.aggressivePunch,
-                palette: palette
-            ) { [weak self] on in
-                guard let self else { return }
-                self.config.aggressivePunch = on
-                self.delegate?.hudDidRequestApplyNetworkConfig(
-                    ViewerNetworkConfigUpdate(reconnectNow: false, aggressivePunch: on)
-                )
-            }
-            stack.addArrangedSubview(aggRow)
-            aggRow.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
 
         // 4. 中转节点 multi-select chip selector (matches Android RelayPoolChipSelector)
@@ -4063,6 +4056,8 @@ final class ViewerHudController: NSObject {
                 transportMode: self.draftTransportMode,
                 autoSwitchRelay: self.config.autoSwitchRelay,
                 aggressivePunch: self.config.aggressivePunch,
+                idlePrewarmMode: self.config.idlePrewarmMode,
+                punchStrength: self.config.punchStrength,
                 relayPoolIds: self.draftRelayPoolIds
             )
             self.networkDraftDirty = false
@@ -4892,6 +4887,110 @@ final class ViewerHudController: NSObject {
             liveMetricValueLabels[i].stringValue = values[i]
             liveMetricValueLabels[i].textColor = alertFlags[i] ? palette.statusDanger : palette.textPrimary
             liveMetricDetailLabels[i].stringValue = details[i]
+        }
+    }
+
+    // MARK: - PAGE 6: P2P 设置
+
+    private func buildP2PPage() {
+        let rawPrewarm = config.idlePrewarmMode.isEmpty ? "lan" : config.idlePrewarmMode
+        let curPrewarm = (rawPrewarm == "light") ? "lan" : rawPrewarm
+        let rawStrength = config.punchStrength.isEmpty
+            ? (config.aggressivePunch ? "auto" : "gentle")
+            : config.punchStrength
+        let curStrength = (rawStrength == "standard") ? "gentle" : rawStrength
+        let isP2PMode = (config.transportMode.isEmpty || config.transportMode == "P2P_FIRST")
+
+        addCard(paddingH: 12, paddingV: 10) { stack in
+            if !isP2PMode {
+                let notice = HudUiFactory.makeWrappingLabel(
+                    "当前传输模式非「UDP P2P」，以下 P2P 策略仅在「P2P 直连」模式下生效。",
+                    size: 11.5,
+                    color: palette.statusWarning
+                )
+                stack.addArrangedSubview(notice)
+                notice.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+
+            let preTitle = HudUiFactory.makeLabel("预热策略", size: 13, weight: .medium, color: palette.textPrimary)
+            stack.addArrangedSubview(preTitle)
+            preTitle.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            let preOptions: [(String, String, String)] = [
+                ("off", "关闭", "未远控时不建立后台长连接或预打洞，用到时再建立连接或打洞"),
+                ("lan", "仅局域网", "在局域网或虚拟局域网内自动建立后台长连接，不在公网建立新连接或预打洞"),
+                ("full", "完整", "自动建立后台长连接或预打洞"),
+            ]
+            let preBar = HudSegmentedBar(
+                options: preOptions.map { val, title, _ in
+                    HudSegmentedBar.Option(title: title, selected: curPrewarm == val) { [weak self] in
+                        guard let self else { return }
+                        self.config.idlePrewarmMode = val
+                        self.delegate?.hudDidRequestApplyNetworkConfig(
+                            ViewerNetworkConfigUpdate(reconnectNow: false, idlePrewarmMode: val)
+                        )
+                        self.rebuildCurrentTabBody()
+                    }
+                },
+                palette: palette
+            )
+            stack.addArrangedSubview(preBar)
+            preBar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            for (val, title, desc) in preOptions {
+                let selected = (curPrewarm == val)
+                let hint = HudUiFactory.makeWrappingLabel(
+                    "\(title)：\(desc)",
+                    size: 11,
+                    weight: selected ? .medium : .regular,
+                    color: selected ? palette.textPrimary : palette.textMuted
+                )
+                stack.addArrangedSubview(hint)
+                hint.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
+
+            let div = HudUiFactory.makeDivider(palette: palette)
+            stack.addArrangedSubview(div)
+            div.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            let strTitle = HudUiFactory.makeLabel("打洞能力", size: 13, weight: .medium, color: palette.textPrimary)
+            stack.addArrangedSubview(strTitle)
+            strTitle.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            let strOptions: [(String, String, String)] = [
+                ("auto", "自动", "公网 IPv6 优先，蜂窝流量禁用强力打洞，否则自动强力打洞"),
+                ("gentle", "温和", "低速率小范围发包打洞，不自动升级强力打洞"),
+                ("aggressive", "强力", "先尝试温和打洞，失败后自动升级为强力打洞"),
+            ]
+            let strBar = HudSegmentedBar(
+                options: strOptions.map { val, title, _ in
+                    HudSegmentedBar.Option(title: title, selected: curStrength == val) { [weak self] in
+                        guard let self else { return }
+                        let agg = (val != "gentle")
+                        self.config.punchStrength = val
+                        self.config.aggressivePunch = agg
+                        self.delegate?.hudDidRequestApplyNetworkConfig(
+                            ViewerNetworkConfigUpdate(reconnectNow: false, aggressivePunch: agg, punchStrength: val)
+                        )
+                        self.rebuildCurrentTabBody()
+                    }
+                },
+                palette: palette
+            )
+            stack.addArrangedSubview(strBar)
+            strBar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+
+            for (val, title, desc) in strOptions {
+                let selected = (curStrength == val)
+                let hint = HudUiFactory.makeWrappingLabel(
+                    "\(title)：\(desc)",
+                    size: 11,
+                    weight: selected ? .medium : .regular,
+                    color: selected ? palette.textPrimary : palette.textMuted
+                )
+                stack.addArrangedSubview(hint)
+                hint.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            }
         }
     }
 

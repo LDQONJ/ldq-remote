@@ -160,7 +160,12 @@ type App struct {
 	hostProbeFn          func(context.Context, []tunnel.HostProbeTarget) []tunnel.HostProbeResult
 	wallpaperFetchFn     func(context.Context, tunnel.ClientConfig, string) (tunnel.WallpaperSnapshot, bool, error)
 
+	localHostStateMu       sync.RWMutex
+	localActiveControllers []tunnel.RemoteControllerInfo
+	localAuthClients       []tunnel.AuthorizedClientInfo
+
 	updateMu            sync.Mutex
+	freeP2PSyncMu       sync.Mutex
 	updateState         AppUpdateStatus
 	updatePrefsLoaded   bool
 	updatePrefs         updatePreferences
@@ -285,6 +290,7 @@ func (a *App) startup(ctx context.Context) {
 	}()
 	go a.trayMonitorLoop(ctx)
 	go a.triggerStartupUpdateCheck()
+	go a.freeP2PAutoSyncLoop(ctx)
 	a.StartIdleTunnelPrewarm(ctx)
 }
 
@@ -321,6 +327,7 @@ func (a *App) refreshControlStateFast() {
 
 	if pipeErr == nil && pipeReply.OK && pipeReply.Status != nil {
 		st := pipeReply.Status
+		a.updateLocalIncomingHostState(st.ActiveControllers, st.AuthorizedClients)
 		if a.tray != nil {
 			a.tray.UpdateStatus(st.ServiceRunning || st.HostRunning, "", "")
 		}
@@ -328,6 +335,7 @@ func (a *App) refreshControlStateFast() {
 		a.maybeNotifyRemoteControlled(remoteControlled, st.ActiveControllers)
 		return
 	}
+	a.clearLocalIncomingHostState()
 	a.maybeNotifyRemoteControlled(a.isHostRemoteControlled(false, nil), nil)
 }
 
@@ -348,6 +356,7 @@ func (a *App) refreshTrayLightweight() {
 	cancel()
 
 	if pipeErr == nil && pipeReply.OK && pipeReply.Status != nil {
+		a.updateLocalIncomingHostState(pipeReply.Status.ActiveControllers, pipeReply.Status.AuthorizedClients)
 		snap.PipeConnected = true
 		snap.ServiceRunning = pipeReply.Status.ServiceRunning
 		snap.HostRunning = pipeReply.Status.HostRunning
@@ -635,6 +644,7 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 
 	if pipeErr == nil && pipeReply.OK && pipeReply.Status != nil {
 		st := pipeReply.Status
+		a.updateLocalIncomingHostState(st.ActiveControllers, st.AuthorizedClients)
 		snap.PipeConnected = true
 		snap.ServiceRunning = st.ServiceRunning
 		snap.HostRunning = st.HostRunning
@@ -670,6 +680,7 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 		if names := a.maybeConsumePendingUnpairs(st.PendingUnpairs, false, ""); len(names) > 0 {
 			snap.PeerUnpairedNames = names
 		}
+		a.maybeConsumePeerPunchStrengths(snap.AuthorizedClients)
 		go a.syncLocalClientFingerprintToServiceOnce()
 		a.recordRedactedSecretFlags(st.SecretsRedacted, snap.TokenConfigured, snap.ServerTokenConfigured)
 		a.recordRedactedRelayFlags(st.SecretsRedacted, snap.Config.RelayServers)
@@ -701,6 +712,7 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 		if names := a.maybeConsumePendingUnpairs(nil, true, snap.StateDir); len(names) > 0 {
 			snap.PeerUnpairedNames = names
 		}
+		a.maybeConsumePeerPunchStrengths(snap.AuthorizedClients)
 		a.recordRedactedSecretFlags(snap.SecretsRedacted, snap.TokenConfigured, snap.ServerTokenConfigured)
 		a.recordRedactedRelayFlags(snap.SecretsRedacted, snap.Config.RelayServers)
 	}

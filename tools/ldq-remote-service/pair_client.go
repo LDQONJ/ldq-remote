@@ -1031,14 +1031,13 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 
 	enrollOverQUICWithDS := func(dialCtx context.Context, customDS *dualStackTransport, dst *net.UDPAddr, pinHostFP string) (*PairHostResult, error) {
 		var actualHostFP string
-		tlsCfg := clientMutualTLSConfig(identity, pinHostFP, func(fp string) {
-			actualHostFP = fp
-		})
 		dialDS := customDS
 		if dialDS == nil {
 			dialDS = selectTransportForTargetWithOverlay(ds, lanDS, overlayPool, dst, "", wifiHint)
 		}
-		qConn, _, dErr := dialDS.dial(dialCtx, dst, tlsCfg, defaultQUICConfig())
+		qConn, _, dErr := dialQUICWithALPNFallback(dialCtx, dialDS, dst, identity, pinHostFP, func(fp string) {
+			actualHostFP = fp
+		}, defaultQUICConfig(), false)
 		if dErr != nil {
 			return nil, dErr
 		}

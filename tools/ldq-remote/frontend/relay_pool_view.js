@@ -129,10 +129,15 @@
     return out;
   }
 
+  function hasFreeP2PEntries(pool) {
+    return Array.isArray(pool) && pool.some(isFreeP2PEntry);
+  }
+
   const exported = {
     FREE_P2P_GROUP_ID,
     FREE_P2P_GROUP_NAME,
     isFreeP2PEntry,
+    hasFreeP2PEntries,
     buildDisplayRelayPoolRows,
     isDisplayRelaySelected,
     toggleDisplayRelaySelection,

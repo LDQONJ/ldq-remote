@@ -1924,6 +1924,12 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (m.telemetry.hasAggressivePunch) {
               app->cfg.aggressivePunch = m.telemetry.aggressivePunch;
             }
+            if (m.telemetry.hasIdlePrewarmMode) {
+              app->cfg.idlePrewarmMode = m.telemetry.idlePrewarmMode;
+            }
+            if (m.telemetry.hasPunchStrength) {
+              app->cfg.punchStrength = m.telemetry.punchStrength;
+            }
             if (!m.telemetry.tunnelServer.empty()) {
               app->cfg.tunnelServer = m.telemetry.tunnelServer;
             }
@@ -2613,6 +2619,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     }
     if (upd.hasAggressivePunch) {
       app->cfg.aggressivePunch = upd.aggressivePunch;
+    }
+    if (upd.hasIdlePrewarmMode) {
+      app->cfg.idlePrewarmMode = upd.idlePrewarmMode;
+    }
+    if (upd.hasPunchStrength) {
+      app->cfg.punchStrength = upd.punchStrength;
     }
     if (!upd.reconnectNow) {
       setTransientStatusNotice(app.get(), "通道参数已保存生效", 3500);

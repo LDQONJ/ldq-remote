@@ -455,6 +455,75 @@ func (a *App) loadHostWallpapersLocked(stateDir string, profiles []RemoteHostPro
 	return out
 }
 
+func shortFP16Hex(raw string) string {
+	norm := strings.ToLower(tunnel.NormalizeFingerprint(raw))
+	if len(norm) > 16 {
+		return norm[:16]
+	}
+	return norm
+}
+
+func matchIncomingControllerForProfile(p RemoteHostProfile, activeControllers []tunnel.RemoteControllerInfo, authClients []tunnel.AuthorizedClientInfo) bool {
+	if len(activeControllers) == 0 {
+		return false
+	}
+	candidates := make(map[string]struct{}, 2)
+	if cli := tunnel.NormalizeFingerprint(p.PeerClientFingerprint); len(cli) == 64 {
+		candidates[shortFP16Hex(cli)] = struct{}{}
+	}
+	if hostFP := tunnel.NormalizeFingerprint(p.PeerCertFingerprint); len(hostFP) == 64 {
+		for _, rec := range authClients {
+			if tunnel.NormalizeFingerprint(rec.PeerHostFingerprint) == hostFP {
+				if recFP := tunnel.NormalizeFingerprint(rec.Fingerprint); len(recFP) == 64 {
+					candidates[shortFP16Hex(recFP)] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+	for _, ctrl := range activeControllers {
+		if short := shortFP16Hex(ctrl.ClientFP); short != "" {
+			if _, ok := candidates[short]; ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (a *App) updateLocalIncomingHostState(ctrls []tunnel.RemoteControllerInfo, authClients []tunnel.AuthorizedClientInfo) {
+	a.localHostStateMu.Lock()
+	defer a.localHostStateMu.Unlock()
+	if len(ctrls) > 0 {
+		a.localActiveControllers = append([]tunnel.RemoteControllerInfo(nil), ctrls...)
+	} else {
+		a.localActiveControllers = nil
+	}
+	if authClients != nil {
+		a.localAuthClients = append([]tunnel.AuthorizedClientInfo(nil), authClients...)
+	}
+}
+
+func (a *App) clearLocalIncomingHostState() {
+	a.localHostStateMu.Lock()
+	a.localActiveControllers = nil
+	a.localHostStateMu.Unlock()
+}
+
+func (a *App) getLocalIncomingHostState() ([]tunnel.RemoteControllerInfo, []tunnel.AuthorizedClientInfo) {
+	a.localHostStateMu.RLock()
+	defer a.localHostStateMu.RUnlock()
+	return append([]tunnel.RemoteControllerInfo(nil), a.localActiveControllers...),
+		append([]tunnel.AuthorizedClientInfo(nil), a.localAuthClients...)
+}
+
+func (a *App) hasIncomingControllerForProfile(p RemoteHostProfile) bool {
+	ctrls, authClients := a.getLocalIncomingHostState()
+	return matchIncomingControllerForProfile(p, ctrls, authClients)
+}
+
 func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSessions []RemoteClientSessionView, localFingerprint string) map[string]RemoteHostLiveStatus {
 	out := make(map[string]RemoteHostLiveStatus, len(profiles))
 	activeByID := make(map[string]RemoteClientSessionView, len(activeSessions))
@@ -465,14 +534,16 @@ func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSessions 
 	}
 	stateDir := a.resolveClientStateDir()
 	sharedSummaries := a.collectSharedTunnelSummaries(profiles)
+	incomingCtrls, incomingAuth := a.getLocalIncomingHostState()
 	a.hostStateMu.Lock()
 	defer a.hostStateMu.Unlock()
 	a.ensureHostStatusesLoadedLocked(stateDir, localFingerprint)
 	for _, p := range profiles {
+		incomingOnline := matchIncomingControllerForProfile(p, incomingCtrls, incomingAuth)
 		if st, ok := a.hostStatuses[p.ID]; ok {
 			_, isActive := activeByID[p.ID]
 			sum, okSum := sharedSummaries[p.ID]
-			effectiveOnline := st.Online || (okSum && sum.ready)
+			effectiveOnline := st.Online || (okSum && sum.ready) || incomingOnline
 			if effectiveOnline {
 				st.ActiveControllers = visibleControllersForDesktopHost(st.ActiveControllers, localFingerprint, isActive)
 			} else {
@@ -500,6 +571,14 @@ func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSessions 
 				st.TunnelRoute = ""
 				st.TunnelModeLabel = ""
 			}
+			if incomingOnline {
+				st.Online = true
+				st.Probed = true
+				st.Checking = false
+				if st.ProbedAtMs == 0 {
+					st.ProbedAtMs = time.Now().UnixMilli()
+				}
+			}
 			out[p.ID] = st
 		} else if sum, okSum := sharedSummaries[p.ID]; okSum && sum.ready {
 			var latMs int64
@@ -518,6 +597,14 @@ func (a *App) snapshotHostStatuses(profiles []RemoteHostProfile, activeSessions 
 				TunnelReady:     true,
 				TunnelRoute:     sum.route,
 				TunnelModeLabel: sum.modeLabel,
+			}
+		} else if incomingOnline {
+			out[p.ID] = RemoteHostLiveStatus{
+				ProfileID:  p.ID,
+				Online:     true,
+				Probed:     true,
+				Checking:   false,
+				ProbedAtMs: time.Now().UnixMilli(),
 			}
 		}
 	}
@@ -679,16 +766,22 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 		isActive := sessionView.Active && sessionView.ProfileID == r.ProfileID
 		online := r.Online || isActive
 		prevSt, hasPrev := a.hostStatuses[r.ProfileID]
+		profForIncoming, hasProf := profileByID[r.ProfileID]
+		incomingOnline := hasProf && a.hasIncomingControllerForProfile(profForIncoming)
 		// Preserve last probed online status and active controllers when an ephemeral UDP
-		// probe times out, provided we still hold a live authenticated shared tunnel to the host.
-		if !online && !r.PeerUnpaired && hasPrev && prevSt.Online && a.getHealthySharedSession(r.ProfileID) != nil {
-			preserved := prevSt
+		// probe times out, provided we still hold a live authenticated shared tunnel to the host
+		// or the host is actively remote-controlling this machine.
+		if !online && !r.PeerUnpaired && ((hasPrev && prevSt.Online && a.getHealthySharedSession(r.ProfileID) != nil) || incomingOnline) {
+			var preserved RemoteHostLiveStatus
+			if hasPrev && prevSt.Online {
+				preserved = prevSt
+				preserved.ActiveControllers = visibleControllersForDesktopHost(prevSt.ActiveControllers, localFP, isActive)
+			}
 			preserved.ProfileID = r.ProfileID
 			preserved.Online = true
 			preserved.Probed = true
 			preserved.Checking = false
 			preserved.ProbedAtMs = nowMs
-			preserved.ActiveControllers = visibleControllersForDesktopHost(prevSt.ActiveControllers, localFP, isActive)
 			if r.Error != "" {
 				preserved.Error = r.Error
 			}

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -10,6 +13,7 @@ import (
 	"time"
 
 	tunnel "com.ldq/ldq-tunnel"
+	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 func isLegacyFreeP2PDisplayName(name string) bool {
@@ -33,6 +37,35 @@ func needsFreeP2PPresetBackfill(st relayPoolDiskState) bool {
 const defaultFreeP2PNodesURL = tunnel.DefaultFreeP2PNodesURL
 
 const maxFreeP2PManifestBytes = tunnel.MaxFreeP2PManifestBytes
+
+const (
+	freeP2PAutoSyncBaseInterval = 10 * time.Minute
+	freeP2PAutoSyncMaxJitter    = 2 * time.Minute
+)
+
+func hasFreeP2PRelayNodes(st relayPoolDiskState) bool {
+	for _, e := range st.Entries {
+		if isFreeP2PRelayEntry(e) || isLegacyFreeP2PRelayCandidate(e) {
+			return true
+		}
+	}
+	return false
+}
+
+func nextFreeP2PAutoSyncDelay(base, maxJitter time.Duration) time.Duration {
+	if base < 0 {
+		base = 0
+	}
+	if maxJitter <= 0 {
+		return base
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return base
+	}
+	n := binary.LittleEndian.Uint64(b[:]) % uint64(maxJitter+1)
+	return base + time.Duration(n)
+}
 
 // FreeP2PNodeSpec describes a single managed free P2P node in the cloud manifest JSON.
 type FreeP2PNodeSpec = tunnel.FreeP2PNodeSpec
@@ -385,6 +418,9 @@ func isPlaceholderHostError(rawURL string) bool {
 // SyncFreeP2PNodes fetches the remote free P2P node manifest, upserts entries into
 // relay_pool.json preserving existing node IDs, and propagates changes to bound profiles.
 func (a *App) SyncFreeP2PNodes() (FreeP2PSyncResult, error) {
+	a.freeP2PSyncMu.Lock()
+	defer a.freeP2PSyncMu.Unlock()
+
 	a.updateMu.Lock()
 	prefs := a.loadUpdatePrefsLocked()
 	mirrorPrefix := prefs.MirrorPrefix
@@ -521,4 +557,62 @@ func (a *App) maybeAutoBackfillFreeP2PPresets() bool {
 		return false
 	}
 	return a.runAutoBackfillFreeP2PPresets()
+}
+
+func (a *App) hasFreeP2PRelayNodes() bool {
+	if a == nil {
+		return false
+	}
+	a.relayPoolMu.Lock()
+	st, _, err := loadRelayPoolStateFromPath(a.relayPoolFilePath())
+	a.relayPoolMu.Unlock()
+	if err != nil {
+		return false
+	}
+	return hasFreeP2PRelayNodes(st)
+}
+
+func (a *App) runPeriodicFreeP2PSyncOnce() (FreeP2PSyncResult, bool, error) {
+	if a == nil || a.quitting.Load() || !a.hasFreeP2PRelayNodes() {
+		return FreeP2PSyncResult{}, false, nil
+	}
+	res, err := a.SyncFreeP2PNodes()
+	if err != nil {
+		return FreeP2PSyncResult{}, true, err
+	}
+	if a.ctx != nil && (res.Added > 0 || res.Updated > 0 || res.Removed > 0) {
+		runtime.EventsEmit(a.ctx, "ldq:dashboard-refresh", true)
+		runtime.EventsEmit(a.ctx, "ldq:remote-hosts-updated", res.ClientSnapshot)
+	}
+	return res, true, nil
+}
+
+func (a *App) freeP2PAutoSyncLoop(ctx context.Context) {
+	if a == nil || a.usesCustomTestPipe() || strings.TrimSpace(a.stateDirOverride) != "" {
+		return
+	}
+	for {
+		delay := nextFreeP2PAutoSyncDelay(freeP2PAutoSyncBaseInterval, freeP2PAutoSyncMaxJitter)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		if a.quitting.Load() {
+			return
+		}
+		res, ran, err := a.runPeriodicFreeP2PSyncOnce()
+		if !ran {
+			continue
+		}
+		if err != nil {
+			log.Printf("[free-p2p-sync] 定时自动同步失败: %v", err)
+			continue
+		}
+		if res.Added > 0 || res.Updated > 0 || res.Removed > 0 {
+			log.Printf("[free-p2p-sync] 定时自动同步完成: %s", res.Message)
+		}
+	}
 }

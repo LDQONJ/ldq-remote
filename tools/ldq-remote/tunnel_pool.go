@@ -260,7 +260,12 @@ func (a *App) acquireSharedTunnelForHolder(
 
 				reusedSess.SetIdleStandby(false)
 				reusedSess.SetAutoSwitchRelay(profile.AutoSwitchRelay)
-				reusedSess.SetAggressivePunch(profile.AggressivePunch && profile.TransportMode == TransportP2PFirst)
+				if profile.TransportMode == TransportP2PFirst {
+					reusedSess.SetPunchStrengthWithTimestamp(profile.PunchStrength, profile.PunchStrengthUpdatedAtMs)
+					go reusedSess.SyncPunchStrengthToPeer()
+				} else {
+					reusedSess.SetAggressivePunch(false)
+				}
 				if fwdHub != nil {
 					reusedSess.SetForwardHub(fwdHub)
 				}
@@ -286,9 +291,12 @@ func (a *App) acquireSharedTunnelForHolder(
 	}
 
 	stateDir := a.resolveClientStateDir()
+	a.reconcilePunchStrengthFromHostStore(stateDir, &enriched)
 	newCtx, newCancel := context.WithCancel(context.Background())
 	dialCfg := buildClientTunnelConfig(enriched, stateDir, "", "", "127.0.0.1:0")
 	dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profileID)
+	dialCfg.MeteredNetwork = a.IsEffectiveMeteredNetwork()
+	a.attachPunchStrengthSyncCallback(&dialCfg, profileID)
 	dialCfg.ForwardHub = fwdHub
 	dialCfg.DeferForwardHubAttach = true
 	dialCfg.FileHub = fileHub
@@ -346,6 +354,15 @@ func (a *App) acquireSharedTunnelForHolder(
 
 	if replaced != nil {
 		a.closeSharedSlotDetached(replaced)
+	}
+	if profiles, pErr := loadRemoteProfilesFromPath(a.clientProfilesFilePath()); pErr == nil {
+		for _, p := range profiles {
+			if p.ID == profileID && p.TransportMode == TransportP2PFirst && p.PunchStrengthUpdatedAtMs > dialCfg.PunchStrengthUpdatedAtMs {
+				started.SetPunchStrengthWithTimestamp(p.PunchStrength, p.PunchStrengthUpdatedAtMs)
+				go started.SyncPunchStrengthToPeer()
+				break
+			}
+		}
 	}
 	a.resetPrewarmBackoff(profileID)
 	go a.monitorSharedTunnel(monCtx, newSlot)
@@ -707,10 +724,13 @@ func (a *App) upgradeSharedTunnelToP2P(slot *sharedTunnelSlot, recRoute, recAddr
 
 	enriched := a.enrichProfileRelaysFromPool(profile)
 	stateDir := a.resolveClientStateDir()
+	a.reconcilePunchStrengthFromHostStore(stateDir, &enriched)
 	nextCtx, nextCancel := context.WithCancel(context.Background())
 	dialCfg := buildClientTunnelConfig(enriched, stateDir, recRoute, recAddr, "127.0.0.1:0")
 	dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(slot.profileID)
 	dialCfg.IdleStandby = isStandbyOnly
+	dialCfg.MeteredNetwork = a.IsEffectiveMeteredNetwork()
+	a.attachPunchStrengthSyncCallback(&dialCfg, slot.profileID)
 	dialCfg.ForwardHub = pfHub
 	dialCfg.DeferForwardHubAttach = true
 	dialCfg.FileHub = fileHub
@@ -1008,6 +1028,9 @@ func isProfileEligibleForIdlePrewarmBasic(p RemoteHostProfile, st RemoteHostLive
 	if p.TransportMode != TransportP2PFirst {
 		return false
 	}
+	if tunnel.NormalizeIdlePrewarmMode(p.IdlePrewarmMode) == tunnel.IdlePrewarmOff {
+		return false
+	}
 	if strings.TrimSpace(p.TunnelToken) == "" {
 		return false
 	}
@@ -1173,9 +1196,12 @@ func (a *App) runOneSerialPrewarm(parentCtx context.Context, profileID string) {
 	}
 	a.clientMu.Unlock()
 
+	a.reconcilePunchStrengthFromHostStore(stateDir, &enriched)
 	dialCfg := buildClientTunnelConfig(enriched, stateDir, "", "", "127.0.0.1:0")
 	dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profileID)
 	dialCfg.IdleStandby = true
+	dialCfg.MeteredNetwork = a.IsEffectiveMeteredNetwork()
+	a.attachPunchStrengthSyncCallback(&dialCfg, profileID)
 	dialCfg.DeferForwardHubAttach = true
 	dialCfg.MaxTotalTimeout = 18 * time.Second
 
@@ -1222,6 +1248,16 @@ func (a *App) runOneSerialPrewarm(parentCtx context.Context, profileID string) {
 		dialCancel()
 		_ = started.Close()
 		return
+	}
+
+	if profiles, pErr := loadRemoteProfilesFromPath(a.clientProfilesFilePath()); pErr == nil {
+		for _, p := range profiles {
+			if p.ID == profileID && p.TransportMode == TransportP2PFirst && p.PunchStrengthUpdatedAtMs > dialCfg.PunchStrengthUpdatedAtMs {
+				started.SetPunchStrengthWithTimestamp(p.PunchStrength, p.PunchStrengthUpdatedAtMs)
+				go started.SyncPunchStrengthToPeer()
+				break
+			}
+		}
 	}
 
 	a.resetPrewarmBackoff(profileID)

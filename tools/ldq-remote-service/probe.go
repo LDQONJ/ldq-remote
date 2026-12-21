@@ -839,7 +839,10 @@ func probeTunnelTargets(
 	}
 
 	handleProbePacket := func(raw []byte, udpRemote *net.UDPAddr, _ string) {
-		if !isControlPacket(raw) || udpRemote == nil {
+		if (!isControlPacket(raw) && !isCandidateEncryptedPunchPacket(raw)) || udpRemote == nil {
+			return
+		}
+		if isCandidateEncryptedPunchPacket(raw) {
 			return
 		}
 		pkt, decErr := decodeControlPacket(raw)

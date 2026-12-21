@@ -238,6 +238,9 @@ fun HomeScreen(
   var overlayDiscoveryEnabled by remember {
     mutableStateOf(repository.isOverlayDiscoveryEnabled())
   }
+  var meteredMode by remember {
+    mutableStateOf(repository.getMeteredMode())
+  }
   var editingDetailSection by rememberSaveable { mutableStateOf<ProfileSettingsSection?>(null) }
   var detailProfileId by rememberSaveable { mutableStateOf<String?>(null) }
   var portForwardProfileId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -857,7 +860,7 @@ fun HomeScreen(
         }
       }.onFailure { err ->
         freeP2PSyncIsError = true
-        freeP2PSyncStatus = "同步失败：${err.message ?: "请检查网络或云端节点地址"}"
+        freeP2PSyncStatus = "添加失败：${err.message ?: "请检查网络或云端节点地址"}"
       }
       freeP2PSyncing = false
     }
@@ -950,6 +953,43 @@ fun HomeScreen(
         }
       }.onFailure { err ->
         Log.i("HomeScreen", "auto bootstrap/backfill free P2P nodes deferred: ${err.message}")
+      }
+    }
+  }
+
+  val hasFreeP2PNodesInPool = remember(relayPoolState.entries) {
+    com.ldq.rdp.update.hasFreeP2PRelayNodes(relayPoolState.entries)
+  }
+  LaunchedEffect(lifecycleOwner, hasFreeP2PNodesInPool, updateMirrorPrefix) {
+    if (!hasFreeP2PNodesInPool) return@LaunchedEffect
+    lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+      while (true) {
+        delay(com.ldq.rdp.update.nextFreeP2PAutoSyncDelayMs())
+        if (freeP2PSyncing) continue
+        val stillHasFree = withContext(Dispatchers.IO) { repository.hasFreeP2PRelayNodes() }
+        if (!stillHasFree) break
+        val curHostRelayIds = AndroidHostCoordinator.settings.value.relayPoolIds
+        val allowAutoMount = !AndroidHostPreferences.isHostRelayUserModified(context)
+        val res = withContext(Dispatchers.IO) {
+          repository.syncFreeP2PNodes(
+            mirrorPrefix = updateMirrorPrefix,
+            currentHostRelayIds = curHostRelayIds,
+            autoMountHostIfEmpty = allowAutoMount,
+            markAutoBootstrapDone = true,
+          )
+        }
+        res.onSuccess { outcome ->
+          relayPoolState = outcome.poolState
+          profiles = outcome.profiles
+          if (outcome.hostRelayPoolChanged) {
+            AndroidHostCoordinator.applySyncedHostRelayPoolIds(context, outcome.hostRelayPoolIds)
+          }
+          if (outcome.profilesChanged) {
+            triggerProbeAndWallpaperSync(outcome.profiles, forceImmediate = true)
+          }
+        }.onFailure { err ->
+          Log.i("HomeScreen", "periodic free P2P nodes sync deferred: ${err.message}")
+        }
       }
     }
   }
@@ -1193,6 +1233,11 @@ fun HomeScreen(
         repository.setOverlayDiscoveryEnabled(enabled)
         triggerProbeAndWallpaperSync(profiles, forceImmediate = true)
       },
+      meteredMode = meteredMode,
+      onChangeMeteredMode = { mode ->
+        meteredMode = mode
+        repository.setMeteredMode(mode)
+      },
       onBack = {
         showSettingsScreen = false
         startSettingsWithAddDraft = false
@@ -1219,6 +1264,12 @@ fun HomeScreen(
         val merged = repository.updateOverlayHintIps(syncedTarget.id, ips)
         if (merged.isNotEmpty()) {
           profiles = profiles.map { if (it.id == syncedTarget.id) it.copy(overlayHintIps = merged) else it }
+        }
+      },
+      onPunchStrengthSynced = { strengthWire, updatedAtMs ->
+        val adopted = repository.applySyncedPunchStrength(syncedTarget.id, strengthWire, updatedAtMs)
+        if (adopted != null) {
+          profiles = profiles.map { if (it.id == adopted.id) adopted else it }
         }
       },
       onClose = { standaloneFileTransferProfileId = null },
@@ -1743,6 +1794,36 @@ fun HomeScreen(
     val updated = profiles.map { if (it.id == cleanSaved.id) cleanSaved else it }
     profiles = updated
     repository.saveProfiles(updated)
+    if (cleanSaved.punchStrength != current.punchStrength || cleanSaved.punchStrengthUpdatedAtMs > current.punchStrengthUpdatedAtMs) {
+      val live = RemoteSessionCoordinator.getSession(cleanSaved.id)
+      if (live != null) {
+        RemoteSessionCoordinator.updateProfile(live.sessionId, cleanSaved)
+      } else if (cleanSaved.transportMode != TransportMode.DIRECT_TCP) {
+        val room = cleanSaved.tunnelRoom
+        val wire = cleanSaved.punchStrength.wireValue
+        val ts = cleanSaved.punchStrengthUpdatedAtMs
+        val targetProf = cleanSaved
+        val idDir = tunnelIdentityDir
+        Thread({
+          val tm = TunnelClientManager()
+          if (cleanSaved.transportMode == TransportMode.P2P_FIRST && room.isNotBlank()) {
+            runCatching { tm.setRoomPunchStrength(room, wire, ts) }
+          }
+          runCatching {
+            tm.syncPunchStrengthViaSignaling(targetProf, idDir, wire, ts).onSuccess { (peerStr, peerTs) ->
+              if (peerTs > ts && peerStr.isNotBlank()) {
+                val adopted = repository.applySyncedPunchStrength(targetProf.id, peerStr, peerTs)
+                if (adopted != null) {
+                  android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    profiles = profiles.map { if (it.id == adopted.id) adopted else it }
+                  }
+                }
+              }
+            }
+          }
+        }, "ldq-policy-sync").start()
+      }
+    }
     StandalonePortForwardManager.syncProfileUpdate(context, cleanSaved)
     triggerProbeAndWallpaperSync(updated, forceImmediate = true)
   }
@@ -3564,6 +3645,7 @@ internal enum class ProfileSettingsSection(
   INPUT("键鼠触控", "键鼠与触控", MinimalGlyph.NAV_INPUT),
   SECURITY("安全隐私", "安全与隐私", MinimalGlyph.NAV_SECURITY),
   NETWORK("网络线路", "网络与线路", MinimalGlyph.NAV_NETWORK),
+  P2P("P2P 设置", "P2P 设置", MinimalGlyph.NAV_P2P),
   MORE("更多设置", "更多设置", MinimalGlyph.NAV_MORE),
 }
 
@@ -3575,6 +3657,7 @@ internal enum class DeviceDetailTileKind {
   SETTING_INPUT,
   SETTING_SECURITY,
   SETTING_NETWORK,
+  SETTING_P2P,
   SETTING_MORE,
 }
 
@@ -3626,6 +3709,12 @@ internal fun buildDeviceDetailTileSpecs(): List<DeviceDetailTileSpec> = listOf(
     glyph = MinimalGlyph.NAV_PORT_FORWARD,
   ),
   DeviceDetailTileSpec(
+    kind = DeviceDetailTileKind.SETTING_P2P,
+    label = ProfileSettingsSection.P2P.tileLabel,
+    glyph = ProfileSettingsSection.P2P.glyph,
+    section = ProfileSettingsSection.P2P,
+  ),
+  DeviceDetailTileSpec(
     kind = DeviceDetailTileKind.SETTING_MORE,
     label = ProfileSettingsSection.MORE.tileLabel,
     glyph = ProfileSettingsSection.MORE.glyph,
@@ -3653,6 +3742,7 @@ private fun StandaloneFileTransferRoute(
   identityDir: String,
   onPinPeerFingerprint: (String) -> Unit,
   onOverlayIpsDiscovered: (List<String>) -> Unit = {},
+  onPunchStrengthSynced: (String, Long) -> Unit = { _, _ -> },
   onClose: () -> Unit,
 ) {
   val tunnelManager = remember { TunnelClientManager() }
@@ -3667,6 +3757,8 @@ private fun StandaloneFileTransferRoute(
   val disposedRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
   val latestOnPin by rememberUpdatedState(onPinPeerFingerprint)
   val latestOnOverlayIps by rememberUpdatedState(onOverlayIpsDiscovered)
+  val latestOnPunchStrengthSynced by rememberUpdatedState(onPunchStrengthSynced)
+  val latestPunchStrengthUpdatedAtMs by rememberUpdatedState(profile.punchStrengthUpdatedAtMs)
 
   fun stopOwnedHandleAsync(handleToStop: Long) {
     if (handleToStop <= 0L) return
@@ -3778,6 +3870,13 @@ private fun StandaloneFileTransferRoute(
       val nextLabel = resolveStandaloneTunnelRouteLabel(snap)
       if (nextLabel.isNotBlank()) {
         routeBadge = nextLabel
+      }
+      if (snap.punchStrengthUpdatedAtMs > latestPunchStrengthUpdatedAtMs &&
+        snap.punchStrength.trim().lowercase() in setOf("auto", "gentle", "standard", "aggressive")
+      ) {
+        withContext(Dispatchers.IO) {
+          latestOnPunchStrengthSynced(snap.punchStrength, snap.punchStrengthUpdatedAtMs)
+        }
       }
     }
   }
@@ -4629,6 +4728,8 @@ private class ProfileEditorFormState(
   )
   var autoSwitchRelay by mutableStateOf(initial.autoSwitchRelay)
   var aggressivePunch by mutableStateOf(initial.aggressivePunch)
+  var idlePrewarmMode by mutableStateOf(initial.idlePrewarmMode)
+  var punchStrength by mutableStateOf(initial.punchStrength)
   var selectedPoolIds by mutableStateOf(initialEditorRelayPoolIds(initial, relayPool, defaultRelayIds))
   var tunnelRoom by mutableStateOf(initial.tunnelRoom)
   var tunnelToken by mutableStateOf(initial.tunnelToken)
@@ -4766,7 +4867,14 @@ private class ProfileEditorFormState(
       targetBitrateMbps = targetBitrateMbps,
       transportMode = effective,
       autoSwitchRelay = autoSwitchRelay,
-      aggressivePunch = aggressivePunch,
+      aggressivePunch = punchStrength != com.ldq.rdp.model.PunchStrength.GENTLE,
+      idlePrewarmMode = idlePrewarmMode,
+      punchStrength = punchStrength,
+      punchStrengthUpdatedAtMs = if (punchStrength != initial.punchStrength) {
+        maxOf(System.currentTimeMillis(), initial.punchStrengthUpdatedAtMs + 1L)
+      } else {
+        initial.punchStrengthUpdatedAtMs
+      },
       tunnelPort = resolvedTunnelPort,
       tunnelRoom = resolvedRoom,
       tunnelToken = tunnelToken,
@@ -5391,12 +5499,6 @@ private fun ProfileSectionEditorFields(
           checked = form.autoSwitchRelay,
           onCheckedChange = { form.autoSwitchRelay = it },
         )
-        MinimalSwitchRow(
-          title = "自动切换强力P2P打洞",
-          subtitle = "常规打洞失败后自动检测 NAT 并升级多端口穿透；无中继时前景自动穿透，有中继时后台温和升级直连",
-          checked = form.aggressivePunch,
-          onCheckedChange = { form.aggressivePunch = it },
-        )
       }
       val effectiveTransport = form.effectiveTransport()
       val selectedNodeCount = form.selectedNodeCount()
@@ -5542,6 +5644,69 @@ private fun ProfileSectionEditorFields(
             colors = textFieldColors,
             modifier = Modifier.weight(1f),
           )
+        }
+      }
+    }
+
+    ProfileSettingsSection.P2P -> {
+      if (form.transportMode != TransportMode.P2P_FIRST) {
+        Text(
+          text = "当前传输模式为「${form.transportMode.displayName}」，以下 P2P 策略仅在「P2P 直连」模式下生效。",
+          style = MaterialTheme.typography.bodySmall,
+          color = TextMuted,
+        )
+      }
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+          text = "预热策略",
+          style = MaterialTheme.typography.bodyMedium,
+          color = TextPrimary,
+        )
+        val prewarmOpts = com.ldq.rdp.model.IdlePrewarmMode.entries
+        com.ldq.rdp.ui.components.SegmentedControl(
+          options = prewarmOpts.map { it.displayName },
+          selectedIndex = prewarmOpts.indexOf(form.idlePrewarmMode).coerceAtLeast(0),
+          onSelect = { idx -> form.idlePrewarmMode = prewarmOpts[idx] },
+          modifier = Modifier.fillMaxWidth(),
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+          prewarmOpts.forEach { opt ->
+            val selected = form.idlePrewarmMode == opt
+            Text(
+              text = "${opt.displayName}：${opt.description}",
+              style = MaterialTheme.typography.bodySmall,
+              fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+              color = if (selected) TextPrimary else TextMuted,
+            )
+          }
+        }
+      }
+      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+          text = "打洞能力",
+          style = MaterialTheme.typography.bodyMedium,
+          color = TextPrimary,
+        )
+        val strengthOpts = com.ldq.rdp.model.PunchStrength.entries
+        com.ldq.rdp.ui.components.SegmentedControl(
+          options = strengthOpts.map { it.displayName },
+          selectedIndex = strengthOpts.indexOf(form.punchStrength).coerceAtLeast(0),
+          onSelect = { idx ->
+            form.punchStrength = strengthOpts[idx]
+            form.aggressivePunch = strengthOpts[idx] != com.ldq.rdp.model.PunchStrength.GENTLE
+          },
+          modifier = Modifier.fillMaxWidth(),
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+          strengthOpts.forEach { opt ->
+            val selected = form.punchStrength == opt
+            Text(
+              text = "${opt.displayName}：${opt.description}",
+              style = MaterialTheme.typography.bodySmall,
+              fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+              color = if (selected) TextPrimary else TextMuted,
+            )
+          }
         }
       }
     }
@@ -5815,6 +5980,21 @@ private fun ProfileEditorDialog(
           MinimalSectionTitle(ProfileSettingsSection.SECURITY.dialogTitle)
           ProfileSectionEditorFields(
             section = ProfileSettingsSection.SECURITY,
+            form = form,
+            resolutionPresets = resolutionPresets,
+            relayPool = relayPool,
+            accessibilityEnabled = accessibilityEnabled,
+            multiControlEnabled = multiControlEnabled,
+            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+            onOpenPoolSettings = onOpenPoolSettings,
+            onDismissForSubAction = onDismiss,
+            onShowA11yGuide = { showA11yGuideInEditor = true },
+          )
+
+          HorizontalDivider(color = HairlineBorder)
+          MinimalSectionTitle(ProfileSettingsSection.P2P.dialogTitle)
+          ProfileSectionEditorFields(
+            section = ProfileSettingsSection.P2P,
             form = form,
             resolutionPresets = resolutionPresets,
             relayPool = relayPool,

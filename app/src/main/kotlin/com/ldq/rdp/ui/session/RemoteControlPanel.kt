@@ -165,6 +165,7 @@ internal enum class ControlPanelPage(val title: String) {
   SECURITY("安全与隐私"),
   NETWORK("网络与线路"),
   PORT_FORWARD_EDIT("端口映射规则"),
+  P2P("P2P 设置"),
   MORE("更多设置"),
 }
 
@@ -407,6 +408,8 @@ internal fun RemoteSessionControlPanelCard(
   }
   var pendingAutoSwitchRelay by remember(profile.autoSwitchRelay) { mutableStateOf(profile.autoSwitchRelay) }
   var pendingAggressivePunch by remember(profile.aggressivePunch) { mutableStateOf(profile.aggressivePunch) }
+  var pendingIdlePrewarmMode by remember(profile.idlePrewarmMode) { mutableStateOf(profile.idlePrewarmMode) }
+  var pendingPunchStrength by remember(profile.punchStrength) { mutableStateOf(profile.punchStrength) }
   var sessionRelayPool by remember(profile.id) {
     mutableStateOf(
       ProfileRepository(panelContext).peekCachedRelayPoolState()?.entries.orEmpty(),
@@ -930,6 +933,12 @@ internal fun RemoteSessionControlPanelCard(
                         },
                       )
                     }
+                    HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                    PanelNavRow(
+                      title = "P2P 设置",
+                      leadingGlyph = MinimalGlyph.NAV_P2P,
+                      onClick = { panelPage = ControlPanelPage.P2P },
+                    )
                     HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                     PanelNavRow(
                       title = "更多设置",
@@ -1914,15 +1923,6 @@ internal fun RemoteSessionControlPanelCard(
                               onApplySettings(profile.copy(autoSwitchRelay = enabled), false)
                             },
                           )
-                          MinimalSwitchRow(
-                            title = "自动切换强力P2P打洞",
-                            subtitle = "常规直连失败后自动探测 NAT 并升级穿透；中继下在后台温和尝试升级直连",
-                            checked = pendingAggressivePunch,
-                            onCheckedChange = { enabled ->
-                              pendingAggressivePunch = enabled
-                              onApplySettings(profile.copy(aggressivePunch = enabled), false)
-                            },
-                          )
                         }
                         if (pendingTransportMode != TransportMode.DIRECT_TCP) {
                           Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2183,6 +2183,103 @@ internal fun RemoteSessionControlPanelCard(
                 }
               }
 
+              ControlPanelPage.P2P -> {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = SurfaceSubtle,
+                    border = BorderStroke(1.dp, HairlineBorder),
+                  ) {
+                    Column(
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                      verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                      if (pendingTransportMode != TransportMode.P2P_FIRST) {
+                        Text(
+                          text = "当前传输模式为「${pendingTransportMode.displayName}」，以下 P2P 策略仅在「P2P 直连」模式下生效。",
+                          style = MaterialTheme.typography.bodySmall,
+                          color = TextMuted,
+                        )
+                      }
+                      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                          text = "预热策略",
+                          style = MaterialTheme.typography.bodyMedium,
+                          color = TextPrimary,
+                        )
+                        val prewarmOpts = com.ldq.rdp.model.IdlePrewarmMode.entries
+                        com.ldq.rdp.ui.components.SegmentedControl(
+                          options = prewarmOpts.map { it.displayName },
+                          selectedIndex = prewarmOpts.indexOf(pendingIdlePrewarmMode).coerceAtLeast(0),
+                          onSelect = { idx ->
+                            val next = prewarmOpts[idx]
+                            pendingIdlePrewarmMode = next
+                            onApplySettings(profile.copy(idlePrewarmMode = next), false)
+                          },
+                          modifier = Modifier.fillMaxWidth(),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                          prewarmOpts.forEach { opt ->
+                            val selected = pendingIdlePrewarmMode == opt
+                            Text(
+                              text = "${opt.displayName}：${opt.description}",
+                              style = MaterialTheme.typography.bodySmall,
+                              fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                              color = if (selected) TextPrimary else TextMuted,
+                            )
+                          }
+                        }
+                      }
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                          text = "打洞能力",
+                          style = MaterialTheme.typography.bodyMedium,
+                          color = TextPrimary,
+                        )
+                        val strengthOpts = com.ldq.rdp.model.PunchStrength.entries
+                        com.ldq.rdp.ui.components.SegmentedControl(
+                          options = strengthOpts.map { it.displayName },
+                          selectedIndex = strengthOpts.indexOf(pendingPunchStrength).coerceAtLeast(0),
+                          onSelect = { idx ->
+                            val next = strengthOpts[idx]
+                            pendingPunchStrength = next
+                            val agg = next != com.ldq.rdp.model.PunchStrength.GENTLE
+                            pendingAggressivePunch = agg
+                            val nextTs = if (next != profile.punchStrength) {
+                              maxOf(System.currentTimeMillis(), profile.punchStrengthUpdatedAtMs + 1L)
+                            } else {
+                              profile.punchStrengthUpdatedAtMs
+                            }
+                            onApplySettings(
+                              profile.copy(
+                                punchStrength = next,
+                                aggressivePunch = agg,
+                                punchStrengthUpdatedAtMs = nextTs,
+                              ),
+                              false,
+                            )
+                          },
+                          modifier = Modifier.fillMaxWidth(),
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                          strengthOpts.forEach { opt ->
+                            val selected = pendingPunchStrength == opt
+                            Text(
+                              text = "${opt.displayName}：${opt.description}",
+                              style = MaterialTheme.typography.bodySmall,
+                              fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                              color = if (selected) TextPrimary else TextMuted,
+                            )
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
               ControlPanelPage.MORE -> {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                   Surface(
@@ -2311,6 +2408,8 @@ internal fun RemoteSessionControlPanelCard(
                 pendingTransportMode = profile.transportMode
                 pendingAutoSwitchRelay = profile.autoSwitchRelay
                 pendingAggressivePunch = profile.aggressivePunch
+                pendingIdlePrewarmMode = profile.idlePrewarmMode
+                pendingPunchStrength = profile.punchStrength
                 val baseServer = profile.tunnelServer.ifBlank { profile.relayServers.joinToString(",") { it.addr } }
                 pendingRelayPoolIds = matchRelayPoolIdsForProfile(profile, sessionRelayPool)
                 pendingTunnelServer = if (profile.transportMode != TransportMode.DIRECT_TCP && profile.tunnelToken.isBlank()) {
@@ -2390,7 +2489,14 @@ internal fun RemoteSessionControlPanelCard(
                   hostVideoEncoders = if (encoderList.caps.detected) encoderList.caps else profile.hostVideoEncoders,
                   transportMode = effectivePendingTransport,
                   autoSwitchRelay = pendingAutoSwitchRelay,
-                  aggressivePunch = pendingAggressivePunch,
+                  aggressivePunch = pendingPunchStrength != com.ldq.rdp.model.PunchStrength.GENTLE,
+                  idlePrewarmMode = pendingIdlePrewarmMode,
+                  punchStrength = pendingPunchStrength,
+                  punchStrengthUpdatedAtMs = if (pendingPunchStrength != profile.punchStrength) {
+                    maxOf(System.currentTimeMillis(), profile.punchStrengthUpdatedAtMs + 1L)
+                  } else {
+                    profile.punchStrengthUpdatedAtMs
+                  },
                   tunnelServer = cleanServer,
                   useVirtualDisplay = pendingVirtualDisplay,
                   privacyScreen = pendingPrivacyScreen,

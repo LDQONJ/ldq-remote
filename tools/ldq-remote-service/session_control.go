@@ -22,11 +22,13 @@ import (
 )
 
 const (
-	maxCtrlStatusBlobLen   = 1400
-	maxE2EBlobLen          = 1200
-	ctrlStatusBucketBytes  = 256
-	maxReportedControllers = 6
-	ctrlStatusAEADNonceLen = 12
+	maxCtrlStatusBlobLen           = 1400
+	defaultMaxSealedCtrlStatusBlob = 920
+	maxE2EBlobLen                  = 1200
+	ctrlStatusMinBucketBytes       = 256
+	ctrlStatusBucketBytes          = 128
+	maxReportedControllers         = 6
+	ctrlStatusAEADNonceLen         = 12
 )
 
 type revokedClientWire struct {
@@ -108,12 +110,23 @@ func SealHostControlStatusFullWithScreenAndDenied(room, hostFP, roomToken string
 }
 
 func ctrlStatusWireFits(plainLen int) bool {
+	return ctrlStatusWireFitsLimit(plainLen, maxCtrlStatusBlobLen)
+}
+
+func ctrlStatusBucketLen(plainLen int) int {
 	totalLen := 2 + plainLen
-	bucketLen := ((totalLen + ctrlStatusBucketBytes - 1) / ctrlStatusBucketBytes) * ctrlStatusBucketBytes
-	if bucketLen < ctrlStatusBucketBytes {
-		bucketLen = ctrlStatusBucketBytes
+	if totalLen <= ctrlStatusMinBucketBytes {
+		return ctrlStatusMinBucketBytes
 	}
-	return base64.RawStdEncoding.EncodedLen(ctrlStatusAEADNonceLen+bucketLen+16) <= maxCtrlStatusBlobLen
+	return ((totalLen + ctrlStatusBucketBytes - 1) / ctrlStatusBucketBytes) * ctrlStatusBucketBytes
+}
+
+func ctrlStatusWireFitsLimit(plainLen, maxBlobLen int) bool {
+	if maxBlobLen <= 0 || maxBlobLen > maxCtrlStatusBlobLen {
+		maxBlobLen = maxCtrlStatusBlobLen
+	}
+	bucketLen := ctrlStatusBucketLen(plainLen)
+	return base64.RawStdEncoding.EncodedLen(ctrlStatusAEADNonceLen+bucketLen+16) <= maxBlobLen
 }
 
 // SealHostControlStatusFullWithScreenDeniedAndRevoked end-to-end encrypts host OS metadata, shutdown-updating status,
@@ -136,6 +149,16 @@ func SealHostControlStatusFullWithEncoders(room, hostFP, roomToken string, gen u
 // SealHostControlStatusFullWithEncodersAndTerminal extends SealHostControlStatusFullWithEncoders with
 // idle remote terminal allowed client short fingerprints.
 func SealHostControlStatusFullWithEncodersAndTerminal(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, idleTerminalAllowedShortFPs []string, revoked []RevokedClientRecord, encCaps VideoEncoderCapabilities) string {
+	return sealHostControlStatusWithLimit(room, hostFP, roomToken, gen, hostOS, updating, screenW, screenH, controllers, deniedShortFPs, idleDeniedShortFPs, idleTerminalAllowedShortFPs, revoked, encCaps, defaultMaxSealedCtrlStatusBlob)
+}
+
+func sealHostControlStatusWithLimit(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, idleTerminalAllowedShortFPs []string, revoked []RevokedClientRecord, encCaps VideoEncoderCapabilities, maxBlobLen int) string {
+	if maxBlobLen <= 0 {
+		return ""
+	}
+	if maxBlobLen > maxCtrlStatusBlobLen {
+		maxBlobLen = maxCtrlStatusBlobLen
+	}
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
 		return ""
@@ -260,14 +283,15 @@ func SealHostControlStatusFullWithEncodersAndTerminal(room, hostFP, roomToken st
 	if err != nil {
 		return ""
 	}
-	for !ctrlStatusWireFits(len(rawJSON)) && len(encEntries) > 0 {
+	fits := func(n int) bool { return ctrlStatusWireFitsLimit(n, maxBlobLen) }
+	for !fits(len(rawJSON)) && len(encEntries) > 0 {
 		encEntries = encEntries[:len(encEntries)-1]
 		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanIdleTermAllowed, cleanRevoked, encDetected, encEntries)
 		if err != nil {
 			return ""
 		}
 	}
-	if !ctrlStatusWireFits(len(rawJSON)) && encDetected {
+	if !fits(len(rawJSON)) && encDetected {
 		encDetected = false
 		encEntries = nil
 		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanIdleTermAllowed, cleanRevoked, encDetected, encEntries)
@@ -275,36 +299,37 @@ func SealHostControlStatusFullWithEncodersAndTerminal(room, hostFP, roomToken st
 			return ""
 		}
 	}
-	for !ctrlStatusWireFits(len(rawJSON)) && len(trimmed) > 0 {
+	// Drop oldest unpair tombstones (sorted newest-first) before shedding live controller state or permission lists.
+	for !fits(len(rawJSON)) && len(cleanRevoked) > 0 {
+		cleanRevoked = cleanRevoked[:len(cleanRevoked)-1]
+		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanIdleTermAllowed, cleanRevoked, encDetected, encEntries)
+		if err != nil {
+			return ""
+		}
+	}
+	for !fits(len(rawJSON)) && len(trimmed) > 0 {
 		trimmed = trimmed[:len(trimmed)-1]
 		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanIdleTermAllowed, cleanRevoked, encDetected, encEntries)
 		if err != nil {
 			return ""
 		}
 	}
-	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanIdleTermAllowed) > 0 {
+	for !fits(len(rawJSON)) && len(cleanIdleTermAllowed) > 0 {
 		cleanIdleTermAllowed = cleanIdleTermAllowed[:len(cleanIdleTermAllowed)-1]
 		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanIdleTermAllowed, cleanRevoked, encDetected, encEntries)
 		if err != nil {
 			return ""
 		}
 	}
-	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanIdleDenied) > 0 {
+	for !fits(len(rawJSON)) && len(cleanIdleDenied) > 0 {
 		cleanIdleDenied = cleanIdleDenied[:len(cleanIdleDenied)-1]
 		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanIdleTermAllowed, cleanRevoked, encDetected, encEntries)
 		if err != nil {
 			return ""
 		}
 	}
-	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanDenied) > 0 {
+	for !fits(len(rawJSON)) && len(cleanDenied) > 0 {
 		cleanDenied = cleanDenied[:len(cleanDenied)-1]
-		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanIdleTermAllowed, cleanRevoked, encDetected, encEntries)
-		if err != nil {
-			return ""
-		}
-	}
-	for !ctrlStatusWireFits(len(rawJSON)) && len(cleanRevoked) > 0 {
-		cleanRevoked = cleanRevoked[:len(cleanRevoked)-1]
 		rawJSON, err = marshalWire(trimmed, cleanDenied, cleanIdleDenied, cleanIdleTermAllowed, cleanRevoked, encDetected, encEntries)
 		if err != nil {
 			return ""
@@ -312,11 +337,7 @@ func SealHostControlStatusFullWithEncodersAndTerminal(room, hostFP, roomToken st
 	}
 
 	plainLen := len(rawJSON)
-	totalLen := 2 + plainLen
-	bucketLen := ((totalLen + ctrlStatusBucketBytes - 1) / ctrlStatusBucketBytes) * ctrlStatusBucketBytes
-	if bucketLen < ctrlStatusBucketBytes {
-		bucketLen = ctrlStatusBucketBytes
-	}
+	bucketLen := ctrlStatusBucketLen(plainLen)
 	padded := make([]byte, bucketLen)
 	binary.BigEndian.PutUint16(padded[0:2], uint16(plainLen))
 	copy(padded[2:], rawJSON)
@@ -330,7 +351,7 @@ func SealHostControlStatusFullWithEncodersAndTerminal(room, hostFP, roomToken st
 	copy(wire[:ctrlStatusAEADNonceLen], nonce[:])
 	copy(wire[ctrlStatusAEADNonceLen:], ct)
 	encoded := base64.RawStdEncoding.EncodeToString(wire)
-	if len(encoded) > maxCtrlStatusBlobLen {
+	if len(encoded) > maxBlobLen {
 		return ""
 	}
 	return encoded
@@ -492,18 +513,22 @@ func minInt(a, b int) int {
 }
 
 type sessionKickReqWire struct {
-	Action       string `json:"act"` // "kick" | "unpair"
-	SessionID    string `json:"sid"` // "*" or specific sessionId (for kick)
-	ByDeviceName string `json:"by,omitempty"`
-	PeerHostFP   string `json:"hfp,omitempty"`
-	UnpairedAtMs int64  `json:"ts,omitempty"`
+	Action                   string `json:"act"` // "kick" | "unpair" | "p2p_policy_sync"
+	SessionID                string `json:"sid"` // "*" or specific sessionId (for kick)
+	ByDeviceName             string `json:"by,omitempty"`
+	PeerHostFP               string `json:"hfp,omitempty"`
+	UnpairedAtMs             int64  `json:"ts,omitempty"`
+	PunchStrength            string `json:"ps,omitempty"`
+	PunchStrengthUpdatedAtMs int64  `json:"pts,omitempty"`
 }
 
 type sessionKickAckWire struct {
-	Ok          bool                   `json:"ok"`
-	KickedCount int                    `json:"kicked"`
-	Controllers []RemoteControllerInfo `json:"s,omitempty"`
-	Error       string                 `json:"err,omitempty"`
+	Ok                       bool                   `json:"ok"`
+	KickedCount              int                    `json:"kicked"`
+	Controllers              []RemoteControllerInfo `json:"s,omitempty"`
+	PunchStrength            string                 `json:"ps,omitempty"`
+	PunchStrengthUpdatedAtMs int64                  `json:"pts,omitempty"`
+	Error                    string                 `json:"err,omitempty"`
 }
 
 func sessionKickAAD(pkt *ControlPacket) []byte {
@@ -941,6 +966,65 @@ func KickRemoteSession(parentCtx context.Context, req KickRemoteSessionRequest) 
 	return KickRemoteSessionResult{
 		KickedCount: ack.KickedCount,
 		Controllers: ack.Controllers,
+	}, nil
+}
+
+// SyncPunchStrengthRequest carries parameters to sync punch capability to an online peer
+// over LAN and/or signaling nodes (including -p2p-only servers) without requiring a QUIC tunnel.
+type SyncPunchStrengthRequest struct {
+	ServerAddr       string
+	RelayServers     []RelayServerEntry
+	Room             string
+	Token            string
+	ServerToken      string
+	PeerFingerprint  string
+	IdentityDir      string
+	BindIP           string
+	LanDiscoveryPort int
+	PunchStrength    string
+	UpdatedAtMs      int64
+}
+
+type SyncPunchStrengthResult struct {
+	PunchStrength string
+	UpdatedAtMs   int64
+}
+
+// SyncPeerPunchStrengthViaSignaling sends an E2E-encrypted, PeerSig-authenticated punch capability
+// update over LAN and/or signaling nodes (including -p2p-only servers) using LWW timestamps.
+func SyncPeerPunchStrengthViaSignaling(parentCtx context.Context, req SyncPunchStrengthRequest) (SyncPunchStrengthResult, error) {
+	cleanStr := normalizeSyncablePunchStrength(req.PunchStrength)
+	if cleanStr == "" || req.UpdatedAtMs <= 0 {
+		return SyncPunchStrengthResult{}, errors.New("无效打洞能力同步参数")
+	}
+	ack, err := sendSessionControlCommand(parentCtx, sessionControlTarget{
+		ServerAddr:       req.ServerAddr,
+		RelayServers:     req.RelayServers,
+		Room:             req.Room,
+		Token:            req.Token,
+		ServerToken:      req.ServerToken,
+		PeerFingerprint:  req.PeerFingerprint,
+		IdentityDir:      req.IdentityDir,
+		BindIP:           req.BindIP,
+		LanDiscoveryPort: req.LanDiscoveryPort,
+		Timeout:          2500 * time.Millisecond,
+		MissingTokenErr:  "缺少房间连接密钥，无法通过信令同步打洞能力",
+		MissingHostFPErr: "主机证书指纹缺失，无法通过信令同步打洞能力",
+		TimeoutErr:       "等待对端响应打洞能力同步超时",
+		RejectFallback:   "打洞能力同步被对端拒绝",
+	}, func() sessionKickReqWire {
+		return sessionKickReqWire{
+			Action:                   "p2p_policy_sync",
+			PunchStrength:            cleanStr,
+			PunchStrengthUpdatedAtMs: req.UpdatedAtMs,
+		}
+	})
+	if err != nil {
+		return SyncPunchStrengthResult{}, err
+	}
+	return SyncPunchStrengthResult{
+		PunchStrength: normalizeSyncablePunchStrength(ack.PunchStrength),
+		UpdatedAtMs:   ack.PunchStrengthUpdatedAtMs,
 	}, nil
 }
 

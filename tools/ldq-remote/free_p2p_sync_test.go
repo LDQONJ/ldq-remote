@@ -477,3 +477,98 @@ func TestAutoBackfillLegacyFreeP2PWithoutPresetKeyMergesAutomatically(t *testing
 		t.Fatalf("expected no backfill once free group deleted leaving only manual node")
 	}
 }
+
+func TestPeriodicFreeP2PAutoSyncOnlyRunsWhenFreeNodesExist(t *testing.T) {
+	tmpDir := t.TempDir()
+	var reqCount atomic.Int32
+	var addr atomic.Value
+	addr.Store("p2p-v1.auto.test:34880")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"schemaVersion": 1,
+			"nodes": [
+				{"presetKey": "free-1", "name": "LDQ免费1", "addr": "` + addr.Load().(string) + `", "token": "t1", "p2pOnly": true}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	app := NewApp()
+	app.stateDirOverride = tmpDir
+	app.freeP2PNodesURL = srv.URL
+	app.updateHTTPClient = srv.Client()
+
+	// Empty pool -> must NOT fetch upstream.
+	if _, ran, err := app.runPeriodicFreeP2PSyncOnce(); ran || err != nil || reqCount.Load() != 0 {
+		t.Fatalf("expected empty pool to skip periodic sync: ran=%v err=%v req=%d", ran, err, reqCount.Load())
+	}
+
+	// Only manual node -> must NOT fetch upstream.
+	if _, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
+		Name:  "自建节点",
+		Addr:  "priv.example.com:34880",
+		Token: "ptok",
+	}); err != nil {
+		t.Fatalf("SaveRelayPoolEntry: %v", err)
+	}
+	if _, ran, err := app.runPeriodicFreeP2PSyncOnce(); ran || err != nil || reqCount.Load() != 0 {
+		t.Fatalf("expected manual-only pool to skip periodic sync: ran=%v err=%v req=%d", ran, err, reqCount.Load())
+	}
+
+	// Add free P2P node -> periodic sync runs and rotates domain.
+	if _, err := app.SyncFreeP2PNodes(); err != nil {
+		t.Fatalf("SyncFreeP2PNodes: %v", err)
+	}
+	before := reqCount.Load()
+	addr.Store("p2p-v2.auto.test:35880")
+	res, ran, err := app.runPeriodicFreeP2PSyncOnce()
+	if !ran || err != nil || reqCount.Load() != before+1 || res.Updated != 1 {
+		t.Fatalf("expected periodic sync rotation: ran=%v err=%v updated=%d req=%d->%d", ran, err, res.Updated, before, reqCount.Load())
+	}
+
+	// Delete free group -> periodic sync stops fetching again.
+	if _, err := app.DeleteRelayPoolEntry(FreeP2PRelayGroupID); err != nil {
+		t.Fatalf("DeleteRelayPoolEntry: %v", err)
+	}
+	beforeDel := reqCount.Load()
+	if _, ran, err := app.runPeriodicFreeP2PSyncOnce(); ran || err != nil || reqCount.Load() != beforeDel {
+		t.Fatalf("expected deleted free group to disable periodic sync: ran=%v err=%v req=%d->%d", ran, err, beforeDel, reqCount.Load())
+	}
+}
+
+func TestNextFreeP2PAutoSyncDelayBounds(t *testing.T) {
+	for i := 0; i < 64; i++ {
+		d := nextFreeP2PAutoSyncDelay(freeP2PAutoSyncBaseInterval, freeP2PAutoSyncMaxJitter)
+		if d < freeP2PAutoSyncBaseInterval || d > freeP2PAutoSyncBaseInterval+freeP2PAutoSyncMaxJitter {
+			t.Fatalf("delay out of bounds: %v", d)
+		}
+	}
+	if d := nextFreeP2PAutoSyncDelay(freeP2PAutoSyncBaseInterval, 0); d != freeP2PAutoSyncBaseInterval {
+		t.Fatalf("expected exact base delay when jitter=0, got %v", d)
+	}
+}
+
+func TestDarwinMeteredHotspotParsers(t *testing.T) {
+	routeSample := "   route to: default\ndestination: default\n  interface: en0\n"
+	if got := parseDarwinDefaultRouteInterface(routeSample); got != "en0" {
+		t.Fatalf("expected en0, got %q", got)
+	}
+	if got := parseDarwinDefaultRouteInterface("interface: en0;bad\n"); got != "" {
+		t.Fatalf("expected invalid interface rejected, got %q", got)
+	}
+	if !isDarwinDHCPVendorSpecificMetered("ANDROID_METERED") {
+		t.Fatal("expected ASCII ANDROID_METERED to match")
+	}
+	if !isDarwinDHCPVendorSpecificMetered("41:4e:44:52:4f:49:44:5f:4d:45:54:45:52:45:44") {
+		t.Fatal("expected colon-hex ANDROID_METERED to match")
+	}
+	if !isDarwinDHCPVendorSpecificMetered("data { 0x41, 0x4e, 0x44, 0x52, 0x4f, 0x49, 0x44, 0x5f, 0x4d, 0x45, 0x54, 0x45, 0x52, 0x45, 0x44 }") {
+		t.Fatal("expected brace-hex ANDROID_METERED to match")
+	}
+	if isDarwinDHCPVendorSpecificMetered("0x0102030405060708090a0b0c0d0e0f") {
+		t.Fatal("expected unrelated vendor option not to match")
+	}
+}

@@ -6,6 +6,7 @@ const require = createRequire(import.meta.url);
 const {
   FREE_P2P_GROUP_ID,
   FREE_P2P_GROUP_NAME,
+  hasFreeP2PEntries,
   buildDisplayRelayPoolRows,
   isDisplayRelaySelected,
   toggleDisplayRelaySelection,
@@ -53,4 +54,11 @@ test("toggling merged LDQ free P2P chip enables or disables all free P2P nodes a
 
   assert.deepEqual(expandPoolIdsWithFreeGroup([FREE_P2P_GROUP_ID, "priv-2"], SAMPLE_POOL), ["free-1", "free-2", "priv-2"]);
   assert.deepEqual(expandPoolIdsWithFreeGroup(["priv-1", "free-1"], SAMPLE_POOL), ["priv-1", "free-1", "free-2"]);
+});
+
+test("hasFreeP2PEntries reflects whether relay pool contains any managed free P2P node", () => {
+  assert.equal(hasFreeP2PEntries([]), false);
+  assert.equal(hasFreeP2PEntries([SAMPLE_POOL[0], SAMPLE_POOL[3]]), false);
+  assert.equal(hasFreeP2PEntries(SAMPLE_POOL), true);
+  assert.equal(hasFreeP2PEntries([SAMPLE_POOL[1]]), true);
 });

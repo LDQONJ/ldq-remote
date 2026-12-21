@@ -622,6 +622,7 @@ enum class MinimalGlyph {
   NAV_TERMINAL,
   NAV_FILES,
   NAV_PORT_FORWARD,
+  NAV_P2P,
   NAV_MORE,
   CONTROLLED,
   OS_ANDROID,
@@ -657,6 +658,7 @@ fun MinimalVectorIcon(
     MinimalGlyph.NAV_TERMINAL -> R.drawable.ic_nav_terminal
     MinimalGlyph.NAV_FILES -> R.drawable.ic_nav_files
     MinimalGlyph.NAV_PORT_FORWARD -> R.drawable.ic_nav_port_forward
+    MinimalGlyph.NAV_P2P -> R.drawable.ic_nav_p2p
     MinimalGlyph.NAV_MORE -> R.drawable.ic_nav_more
     MinimalGlyph.CONTROLLED -> R.drawable.ic_controlled
     MinimalGlyph.OS_ANDROID -> R.drawable.ic_os_android

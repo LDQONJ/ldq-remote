@@ -106,19 +106,19 @@ func routeKindBiasMs(kind string) float64 {
 	case RouteLanV4, RouteLanV6:
 		return 0.0
 	case RouteP2PV6:
-		return 2.0
+		return 0.5
 	case RouteP2PV4:
-		return 2.5
+		return 3.0
 	case RouteOverlayV6:
-		return 3.5
+		return 4.5
 	case RouteOverlayV4:
-		return 4.0
+		return 5.0
 	case RouteRelayV6:
 		return 28.0
 	case RouteRelayV4:
 		return 28.5
 	default:
-		return 5.0
+		return 6.0
 	}
 }
 
@@ -261,7 +261,7 @@ func collectLocalIPv6Prefixes() [][8]byte {
 
 	// Android 11+ SELinux may block net.Interfaces(); fall back to a zero-packet UDP route lookup.
 	if len(prefixes) == 0 {
-		for _, probeTarget := range []string{"[2400:3200::1]:53", "[2606:4700:4700::1111]:53"} {
+		for _, probeTarget := range []string{"[2400:3200::1]:53", "[2402:4e00::]:53"} {
 			if c, err := net.Dial("udp6", probeTarget); err == nil {
 				if ua, ok := c.LocalAddr().(*net.UDPAddr); ok {
 					addIP(ua.IP)
@@ -502,11 +502,57 @@ func splitHostPortOrIP(raw string, defPort int) (string, int) {
 	return bare, defPort
 }
 
+type serverDNSCacheEntry struct {
+	ips       []net.IP
+	expiresAt time.Time
+}
+
+const serverDNSCacheTTL = 3 * time.Minute
+
+var (
+	serverDNSCacheMu sync.Mutex
+	serverDNSCache   = make(map[string]serverDNSCacheEntry)
+)
+
+// InvalidateServerDNSCache clears cached dual-stack node hostname resolutions (e.g. after network change).
+func InvalidateServerDNSCache() {
+	serverDNSCacheMu.Lock()
+	clear(serverDNSCache)
+	serverDNSCacheMu.Unlock()
+}
+
+func cloneIPSlice(src []net.IP) []net.IP {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]net.IP, len(src))
+	for i, ip := range src {
+		if ip == nil {
+			continue
+		}
+		cp := make(net.IP, len(ip))
+		copy(cp, ip)
+		out[i] = cp
+	}
+	return out
+}
+
 var dnsLookupDualStackFn = lookupDualStackIPsDefault
 
 func lookupDualStackIPsDefault(ctx context.Context, host string) ([]net.IP, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	cacheKey := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if cacheKey != "" {
+		now := time.Now()
+		serverDNSCacheMu.Lock()
+		if ent, ok := serverDNSCache[cacheKey]; ok && len(ent.ips) > 0 && now.Before(ent.expiresAt) {
+			cloned := cloneIPSlice(ent.ips)
+			serverDNSCacheMu.Unlock()
+			return cloned, nil
+		}
+		serverDNSCacheMu.Unlock()
 	}
 	type res struct {
 		ips []net.IP
@@ -549,6 +595,9 @@ func lookupDualStackIPsDefault(ctx context.Context, host string) ([]net.IP, erro
 		add(ip)
 	}
 	if len(combined) > 0 {
+		if cacheKey != "" {
+			storeServerDNSCache(cacheKey, combined)
+		}
 		return combined, nil
 	}
 	if ctx.Err() != nil {
@@ -561,12 +610,38 @@ func lookupDualStackIPsDefault(ctx context.Context, host string) ([]net.IP, erro
 		for _, ip := range ips {
 			add(ip)
 		}
+		if cacheKey != "" && len(combined) > 0 {
+			storeServerDNSCache(cacheKey, combined)
+		}
 		return combined, nil
 	}
 	if r4.err != nil {
 		return nil, r4.err
 	}
 	return nil, r6.err
+}
+
+func storeServerDNSCache(cacheKey string, ips []net.IP) {
+	now := time.Now()
+	serverDNSCacheMu.Lock()
+	if len(serverDNSCache) >= 128 {
+		for k, ent := range serverDNSCache {
+			if !now.Before(ent.expiresAt) {
+				delete(serverDNSCache, k)
+			}
+		}
+		if len(serverDNSCache) >= 128 {
+			for k := range serverDNSCache {
+				delete(serverDNSCache, k)
+				break
+			}
+		}
+	}
+	serverDNSCache[cacheKey] = serverDNSCacheEntry{
+		ips:       cloneIPSlice(ips),
+		expiresAt: now.Add(serverDNSCacheTTL),
+	}
+	serverDNSCacheMu.Unlock()
 }
 
 func normalizeServerSpec(raw string, defPort int) string {
@@ -1177,6 +1252,14 @@ func (s *familyTransportSlot) port() int {
 		return ua.Port
 	}
 	return 0
+}
+
+func (s *familyTransportSlot) writeRaw(raw []byte, dst *net.UDPAddr) error {
+	if s == nil || dst == nil || s.tr == nil || len(raw) == 0 {
+		return net.ErrClosed
+	}
+	_, err := s.tr.WriteTo(raw, dst)
+	return err
 }
 
 func (s *familyTransportSlot) writeControl(pkt ControlPacket, dst *net.UDPAddr) error {

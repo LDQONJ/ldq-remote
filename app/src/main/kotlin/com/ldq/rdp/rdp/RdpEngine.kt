@@ -143,6 +143,8 @@ interface RdpEngine {
 
   fun setAggressivePunch(enabled: Boolean) = Unit
 
+  fun setPunchStrength(strength: com.ldq.rdp.model.PunchStrength, updatedAtMs: Long) = Unit
+
   fun setPortForwards(
     rules: List<com.ldq.rdp.model.PortForwardRule>,
     onResult: (Result<List<com.ldq.rdp.model.PortForwardStatus>>) -> Unit = {},

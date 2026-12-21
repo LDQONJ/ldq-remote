@@ -640,6 +640,13 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         if let agg = update.aggressivePunch {
             config.aggressivePunch = agg
         }
+        if let pre = update.idlePrewarmMode, !pre.isEmpty {
+            config.idlePrewarmMode = pre
+        }
+        if let str = update.punchStrength, !str.isEmpty {
+            config.punchStrength = str
+            config.aggressivePunch = (str != "gentle")
+        }
         if update.reconnectNow {
             if let proto = update.sessionProtocol, !proto.isEmpty {
                 config.sessionProtocol = proto
@@ -1126,6 +1133,12 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 }
                 if let agg = tm.aggressivePunch {
                     self.config.aggressivePunch = agg
+                }
+                if let pre = tm.idlePrewarmMode, !pre.isEmpty {
+                    self.config.idlePrewarmMode = pre
+                }
+                if let str = tm.punchStrength, !str.isEmpty {
+                    self.config.punchStrength = str
                 }
                 if let srv = tm.tunnelServer {
                     self.config.tunnelServer = srv

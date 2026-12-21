@@ -623,6 +623,7 @@ func TestStandbyRelayTunnelAutoUpgradesToP2P(t *testing.T) {
 		PeerCertFingerprint: host.Fingerprint(),
 		AutoSwitchRelay:     true,
 		AggressivePunch:     true,
+		IdlePrewarmMode:     tunnel.IdlePrewarmFull,
 	}
 	if _, err := app.SaveRemoteProfile(prof); err != nil {
 		t.Fatalf("SaveRemoteProfile: %v", err)
@@ -738,6 +739,7 @@ func TestSharedTunnelStandbyLatencySurvivesRemoteDisconnect(t *testing.T) {
 		PeerCertFingerprint: hostID.Fingerprint,
 		AutoSwitchRelay:     true,
 		AggressivePunch:     true,
+		IdlePrewarmMode:     tunnel.IdlePrewarmFull,
 	}
 
 	app := &App{

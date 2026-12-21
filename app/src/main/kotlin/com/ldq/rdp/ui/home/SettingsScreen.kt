@@ -241,6 +241,8 @@ fun SettingsScreen(
   onManualAddHost: () -> Unit,
   overlayDiscoveryEnabled: Boolean = true,
   onToggleOverlayDiscovery: (Boolean) -> Unit = {},
+  meteredMode: String = "auto",
+  onChangeMeteredMode: (String) -> Unit = {},
   scrollToHostOnOpen: Boolean = false,
   onConsumeScrollToHost: () -> Unit = {},
   onBack: () -> Unit,
@@ -448,26 +450,31 @@ fun SettingsScreen(
                   color = TextMuted,
                 )
               }
+              val hasFreeP2PNodes = relayPool.any { it.presetKey.trim().isNotEmpty() }
               Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
               ) {
-                OutlinedButton(
-                  onClick = onSyncFreeP2PNodes,
-                  enabled = !freeP2PSyncing,
-                  modifier = Modifier.weight(1f).height(36.dp),
-                  shape = RoundedCornerShape(9.dp),
-                  border = BorderStroke(1.dp, BorderStrong),
-                  contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                ) {
-                  Text(
-                    text = if (freeP2PSyncing) "同步中..." else "同步 LDQ 免费 P2P 节点",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                  )
+                if (!hasFreeP2PNodes) {
+                  OutlinedButton(
+                    onClick = onSyncFreeP2PNodes,
+                    enabled = !freeP2PSyncing,
+                    modifier = Modifier.weight(1f).height(36.dp),
+                    shape = RoundedCornerShape(9.dp),
+                    border = BorderStroke(1.dp, BorderStrong),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                  ) {
+                    Text(
+                      text = if (freeP2PSyncing) "添加中..." else "添加LDQ免费P2P节点",
+                      style = MaterialTheme.typography.labelMedium,
+                      color = TextPrimary,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                } else {
+                  Spacer(modifier = Modifier.weight(1f))
                 }
                 OutlinedButton(
                   onClick = {
@@ -634,7 +641,7 @@ fun SettingsScreen(
                 border = BorderStroke(1.dp, HairlineBorder),
               ) {
                 Text(
-                  text = "暂未配置全局中转节点，可点击「同步LDQ免费P2P节点」或「+ 添加」新建节点",
+                  text = "暂未配置全局中转节点，可点击「添加LDQ免费P2P节点」或「+ 添加」新建节点",
                   style = MaterialTheme.typography.bodySmall,
                   color = TextMuted,
                   modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
@@ -815,6 +822,26 @@ fun SettingsScreen(
               checked = overlayDiscoveryEnabled,
               onCheckedChange = onToggleOverlayDiscovery,
             )
+            HorizontalDivider(color = HairlineBorder)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              Text(
+                text = "蜂窝 / 热点保守模式",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TextPrimary,
+              )
+              Text(
+                text = "检测到蜂窝流量或计费热点时限制后台预热扫端口与强力打洞速率",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+              )
+              val meteredOptions = listOf("auto", "on", "off")
+              com.ldq.rdp.ui.components.SegmentedControl(
+                options = listOf("自动识别", "始终开启", "关闭"),
+                selectedIndex = meteredOptions.indexOf(meteredMode).coerceAtLeast(0),
+                onSelect = { idx -> onChangeMeteredMode(meteredOptions[idx]) },
+                modifier = Modifier.fillMaxWidth(),
+              )
+            }
             HorizontalDivider(color = HairlineBorder)
             Row(
               modifier = Modifier.fillMaxWidth(),

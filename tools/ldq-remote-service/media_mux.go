@@ -470,7 +470,7 @@ func (m *mediaMuxPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 		}
 		if n > relayMuxHeaderBytes && isRelayMuxPacket(rxBuf[:n]) && m.shouldUnwrapRelayMux(addr) {
 			if slotID, inner, ok := unwrapRelayMuxPacket(rxBuf[:n]); ok {
-				if m.ctrlEnabled.Load() && isControlPacket(inner) {
+				if m.ctrlEnabled.Load() && (isControlPacket(inner) || isCandidateEncryptedPunchPacket(inner)) {
 					m.dispatchControlSlot(inner, addr, slotID)
 					continue
 				}
@@ -486,7 +486,7 @@ func (m *mediaMuxPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			m.submitInboundMedia(rxBuf[:n], addr, 0)
 			continue
 		}
-		if m.ctrlEnabled.Load() && isControlPacket(rxBuf[:n]) {
+		if m.ctrlEnabled.Load() && (isControlPacket(rxBuf[:n]) || isCandidateEncryptedPunchPacket(rxBuf[:n])) {
 			m.dispatchControl(rxBuf[:n], addr)
 			continue
 		}
@@ -525,7 +525,7 @@ func (m *mediaMuxPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 		}
 		return len(p), nil
 	}
-	if ua, ok := addr.(*net.UDPAddr); ok && !isControlPacket(p) {
+	if ua, ok := addr.(*net.UDPAddr); ok && !isControlPacket(p) && !isCandidateEncryptedPunchPacket(p) {
 		if nc := m.netem.Load(); nc != nil && nc.matchesPeer(ua) {
 			cp := make([]byte, len(p))
 			copy(cp, p)
