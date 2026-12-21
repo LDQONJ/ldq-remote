@@ -632,7 +632,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
     private func drawChevron(ctx: CGContext, cx: CGFloat, cy: CGFloat, color: NSColor, left: Bool = false) {
         ctx.saveGState()
         ctx.setStrokeColor(color.cgColor)
-        ctx.setLineWidth(1.5)
+        ctx.setLineWidth(1.35)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
         let dir: CGFloat = left ? -1.0 : 1.0

@@ -679,7 +679,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
             }
             ctx.saveGState()
             ctx.setStrokeColor(nsColor(rgb: closeHover || item.active ? self.scheme.textPrimary : self.scheme.textMuted).cgColor)
-            ctx.setLineWidth(1.3)
+            ctx.setLineWidth(1.25)
             ctx.setLineCap(.round)
             let ccx = cr.midX
             let ccy = cr.midY
@@ -746,7 +746,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
         }
         ctx.saveGState()
         ctx.setStrokeColor(nsColor(rgb: hoveredNew ? scheme.textPrimary : scheme.textMuted).cgColor)
-        ctx.setLineWidth(1.5)
+        ctx.setLineWidth(1.35)
         ctx.setLineCap(.round)
         ctx.move(to: CGPoint(x: newBtnRect.midX - 5.0, y: newBtnRect.midY))
         ctx.addLine(to: CGPoint(x: newBtnRect.midX + 5.0, y: newBtnRect.midY))
@@ -761,7 +761,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
         }
         ctx.saveGState()
         ctx.setStrokeColor(nsColor(rgb: hoveredMenu ? scheme.textPrimary : scheme.textMuted).cgColor)
-        ctx.setLineWidth(1.4)
+        ctx.setLineWidth(1.3)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
         ctx.move(to: CGPoint(x: menuBtnRect.midX - 4.0, y: menuBtnRect.midY - 1.5))

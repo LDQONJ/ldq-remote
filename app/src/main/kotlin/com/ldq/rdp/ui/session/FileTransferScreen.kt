@@ -2691,7 +2691,7 @@ private fun PaneActionVectorIcon(
   Canvas(modifier = modifier) {
     val w = size.width
     val h = size.height
-    val strokePx = (minOf(w, h) * 0.11f).coerceAtLeast(1.8f)
+    val strokePx = (minOf(w, h) * 0.082f).coerceAtLeast(1.25.dp.toPx())
     val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
     when (glyph) {
       PaneActionGlyph.SEARCH -> {
@@ -2845,7 +2845,7 @@ private fun FileTypeVectorIcon(
     val h = size.height
     when {
       isDrive -> {
-        val stroke = Stroke(width = 1.6f)
+        val stroke = Stroke(width = 1.15.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         drawRoundRect(
           color = driveTint,
           topLeft = Offset(w * 0.1f, h * 0.24f),
@@ -2873,7 +2873,7 @@ private fun FileTypeVectorIcon(
         drawPath(
           path = path,
           color = dirStrokeTint,
-          style = Stroke(width = 1.7f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+          style = Stroke(width = 1.15.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
       }
       else -> {
@@ -2888,19 +2888,21 @@ private fun FileTypeVectorIcon(
         drawPath(
           path = docPath,
           color = docStrokeTint,
-          style = Stroke(width = 1.6f, cap = StrokeCap.Round, join = StrokeJoin.Round),
+          style = Stroke(width = 1.15.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
         drawLine(
           color = docLineTint,
           start = Offset(w * 0.33f, h * 0.50f),
           end = Offset(w * 0.68f, h * 0.50f),
-          strokeWidth = 1.4f,
+          strokeWidth = 1.0.dp.toPx(),
+          cap = StrokeCap.Round,
         )
         drawLine(
           color = docLineTint,
           start = Offset(w * 0.33f, h * 0.67f),
           end = Offset(w * 0.62f, h * 0.67f),
-          strokeWidth = 1.4f,
+          strokeWidth = 1.0.dp.toPx(),
+          cap = StrokeCap.Round,
         )
       }
     }

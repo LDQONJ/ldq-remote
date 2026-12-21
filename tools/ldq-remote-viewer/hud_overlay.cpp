@@ -206,12 +206,21 @@ struct D2DContext {
   bool ok = false;
   int ownerRefs = 0;
   std::wstring preferredUiFont;
-  std::array<ComPtr<ID2D1PathGeometry>, 24> svgIconCache;
+  struct CachedSvgIcon {
+    ComPtr<ID2D1PathGeometry> strokeGeom;
+    ComPtr<ID2D1PathGeometry> fillGeom;
+    float strokeWidth = 0.0f;
+  };
+  std::array<CachedSvgIcon, 24> svgIconCache;
+  ComPtr<ID2D1StrokeStyle> roundStrokeStyle;
 
   void clearSvgCache() {
     for (auto& g : svgIconCache) {
-      g.Reset();
+      g.strokeGeom.Reset();
+      g.fillGeom.Reset();
+      g.strokeWidth = 0.0f;
     }
+    roundStrokeStyle.Reset();
   }
 
   bool init() {
@@ -827,8 +836,8 @@ bool appendSvgPathToSink(const char* d, ID2D1GeometrySink* sink) {
   return true;
 }
 
-template <size_t N>
-ComPtr<ID2D1PathGeometry> buildCachedSvgGeometry(const char* const (&paths)[N]) {
+ComPtr<ID2D1PathGeometry> buildCachedSvgGeometry(const char* const* paths, size_t count) {
+  if (!paths || count == 0) return nullptr;
   D2DContext& ctx = getD2D();
   if (!ctx.init() || !ctx.d2dFactory) return nullptr;
   ComPtr<ID2D1PathGeometry> geom;
@@ -836,7 +845,7 @@ ComPtr<ID2D1PathGeometry> buildCachedSvgGeometry(const char* const (&paths)[N]) 
   ComPtr<ID2D1GeometrySink> sink;
   if (FAILED(geom->Open(&sink)) || !sink) return nullptr;
   sink->SetFillMode(D2D1_FILL_MODE_WINDING);
-  for (size_t i = 0; i < N; ++i) {
+  for (size_t i = 0; i < count; ++i) {
     if (!appendSvgPathToSink(paths[i], sink.Get())) {
       sink->Close();
       return nullptr;
@@ -846,152 +855,97 @@ ComPtr<ID2D1PathGeometry> buildCachedSvgGeometry(const char* const (&paths)[N]) 
   return geom;
 }
 
-ID2D1PathGeometry* resolveHeroSvgGeometry(int iconId, float& outOptScale) {
-  outOptScale = 1.0f;
+const D2DContext::CachedSvgIcon* resolveHeroSvgIcon(int iconId) {
   D2DContext& ctx = getD2D();
   if (iconId <= 0 || static_cast<size_t>(iconId) >= ctx.svgIconCache.size()) return nullptr;
-  auto& cached = ctx.svgIconCache[static_cast<size_t>(iconId)];
+  const SvgStrokeIconSpec* spec = nullptr;
   switch (iconId) {
-    case kIconPower:
-      outOptScale = 0.94f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsPower);
-      return cached.Get();
-    case kIconFullscreen:
-      outOptScale = 1.40f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsFullscreen);
-      return cached.Get();
-    case kIconAudioOn:
-      outOptScale = 1.00f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsAudioOn);
-      return cached.Get();
-    case kIconAudioOff:
-      outOptScale = 1.00f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsAudioSpeakerOnly);
-      return cached.Get();
+    case kIconPower: spec = &kSvgIconPower; break;
+    case kIconFullscreen: spec = &kSvgIconFullscreen; break;
+    case kIconAudioOn: spec = &kSvgIconAudioOn; break;
+    case kIconAudioOff: spec = &kSvgIconAudioOff; break;
     case kIconRefresh:
-    case kIconReconnect:
-      outOptScale = 1.00f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsRefresh);
-      return cached.Get();
-    case kIconKey:
-      outOptScale = 1.00f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsKeyboard);
-      return cached.Get();
-    case kIconControlPanel:
-      outOptScale = 1.08f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsControlPanel);
-      return cached.Get();
-    case kIconNavDisplay:
-      outOptScale = 0.92f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavDisplay);
-      return cached.Get();
-    case kIconNavInput:
-      outOptScale = 1.00f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavInput);
-      return cached.Get();
-    case kIconNavSecurity:
-      outOptScale = 0.94f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavSecurity);
-      return cached.Get();
-    case kIconNavNetwork:
-      outOptScale = 0.96f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavNetwork);
-      return cached.Get();
-    case kIconNavFiles:
-      outOptScale = 0.96f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavFiles);
-      return cached.Get();
-    case kIconNavP2P:
-      outOptScale = 1.02f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavP2P);
-      return cached.Get();
-    case kIconNavMore:
-      outOptScale = 1.02f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsNavMore);
-      return cached.Get();
-    case kIconPip:
-      outOptScale = 1.00f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsPip);
-      return cached.Get();
-    case kIconRotateScreen:
-      outOptScale = 0.96f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsRotateScreen);
-      return cached.Get();
-    case kIconViewOnly:
-      outOptScale = 1.00f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsViewOnly);
-      return cached.Get();
-    case kIconAndroidNavRecents:
-      outOptScale = 1.40f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsAndroidNavRecents);
-      return cached.Get();
-    case kIconAndroidNavHome:
-      outOptScale = 0.70f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsAndroidNavHome);
-      return cached.Get();
-    case kIconAndroidNavBack:
-      outOptScale = 0.72f;
-      if (!cached) cached = buildCachedSvgGeometry(kSvgPathsAndroidNavBack);
-      return cached.Get();
-    default:
-      return nullptr;
+    case kIconReconnect: spec = &kSvgIconRefresh; break;
+    case kIconKey: spec = &kSvgIconKeyboard; break;
+    case kIconControlPanel: spec = &kSvgIconControlPanel; break;
+    case kIconNavDisplay: spec = &kSvgIconNavDisplay; break;
+    case kIconNavInput: spec = &kSvgIconNavInput; break;
+    case kIconNavSecurity: spec = &kSvgIconNavSecurity; break;
+    case kIconNavNetwork: spec = &kSvgIconNavNetwork; break;
+    case kIconNavFiles: spec = &kSvgIconNavFiles; break;
+    case kIconNavP2P: spec = &kSvgIconNavP2P; break;
+    case kIconNavMore: spec = &kSvgIconNavMore; break;
+    case kIconPip: spec = &kSvgIconPip; break;
+    case kIconRotateScreen: spec = &kSvgIconRotateScreen; break;
+    case kIconViewOnly: spec = &kSvgIconViewOnly; break;
+    case kIconAndroidNavRecents: spec = &kSvgIconAndroidNavRecents; break;
+    case kIconAndroidNavHome: spec = &kSvgIconAndroidNavHome; break;
+    case kIconAndroidNavBack: spec = &kSvgIconAndroidNavBack; break;
+    default: return nullptr;
   }
+  auto& cached = ctx.svgIconCache[static_cast<size_t>(iconId)];
+  if (!cached.strokeGeom && spec->strokeCount > 0) {
+    cached.strokeGeom = buildCachedSvgGeometry(spec->strokePaths, spec->strokeCount);
+    cached.fillGeom = buildCachedSvgGeometry(spec->fillPaths, spec->fillCount);
+    cached.strokeWidth = spec->strokeWidth;
+  }
+  if (!ctx.roundStrokeStyle && ctx.d2dFactory) {
+    D2D1_STROKE_STYLE_PROPERTIES props{};
+    props.startCap = D2D1_CAP_STYLE_ROUND;
+    props.endCap = D2D1_CAP_STYLE_ROUND;
+    props.lineJoin = D2D1_LINE_JOIN_ROUND;
+    ctx.d2dFactory->CreateStrokeStyle(props, nullptr, 0, &ctx.roundStrokeStyle);
+  }
+  return cached.strokeGeom ? &cached : nullptr;
 }
 
 void drawHeroIcon(ID2D1RenderTarget* rt, int iconId, float cx, float cy, float size, D2D1_COLOR_F color) {
-  if (!rt || iconId == kIconNone) return;
+  if (!rt || iconId == kIconNone || size <= 1.0f) return;
   ComPtr<ID2D1SolidColorBrush> br;
   if (FAILED(rt->CreateSolidColorBrush(color, &br)) || !br) return;
 
-  float optScale = 1.0f;
-  ID2D1PathGeometry* geom = resolveHeroSvgGeometry(iconId, optScale);
-  if (!geom) return;
+  const D2DContext::CachedSvgIcon* icon = resolveHeroSvgIcon(iconId);
+  if (!icon) return;
 
-  const float s = (size / 1024.0f) * optScale;
-  const float pivotX = 512.0f;
-  const float pivotY = (iconId == kIconAndroidNavRecents) ? 554.67f : 512.0f;
+  const float s = size / 1024.0f;
+  // Subtle optical floor keeps 15px nav-row strokes legible without thickening 20-24px icons.
+  const float minGridStroke = (1.18f / size) * 1024.0f;
+  const float drawStrokeW = max(icon->strokeWidth, minGridStroke);
+
   D2D1::Matrix3x2F oldXf{};
   rt->GetTransform(&oldXf);
   rt->SetTransform(
-      D2D1::Matrix3x2F::Translation(-pivotX, -pivotY) *
+      D2D1::Matrix3x2F::Translation(-512.0f, -512.0f) *
       D2D1::Matrix3x2F::Scale(s, s) *
       D2D1::Matrix3x2F::Translation(cx, cy) *
       oldXf);
-  rt->FillGeometry(geom, br.Get());
-  rt->SetTransform(oldXf);
-
-  if (iconId == kIconAudioOff) {
-    const float strokeW = max(1.4f, (64.0f / 1024.0f) * size);
-    auto toPxX = [&](float u) { return cx + (u - 512.0f) * (size / 1024.0f); };
-    auto toPxY = [&](float v) { return cy + (v - 512.0f) * (size / 1024.0f); };
-    ComPtr<ID2D1StrokeStyle> roundStyle;
-    if (getD2D().d2dFactory) {
-      D2D1_STROKE_STYLE_PROPERTIES props{};
-      props.startCap = D2D1_CAP_STYLE_ROUND;
-      props.endCap = D2D1_CAP_STYLE_ROUND;
-      getD2D().d2dFactory->CreateStrokeStyle(props, nullptr, 0, &roundStyle);
-    }
-    rt->DrawLine(D2D1::Point2F(toPxX(672.0f), toPxY(396.0f)),
-                 D2D1::Point2F(toPxX(892.0f), toPxY(628.0f)),
-                 br.Get(), strokeW, roundStyle.Get());
-    rt->DrawLine(D2D1::Point2F(toPxX(892.0f), toPxY(396.0f)),
-                 D2D1::Point2F(toPxX(672.0f), toPxY(628.0f)),
-                 br.Get(), strokeW, roundStyle.Get());
+  rt->DrawGeometry(icon->strokeGeom.Get(), br.Get(), drawStrokeW, getD2D().roundStrokeStyle.Get());
+  if (icon->fillGeom) {
+    rt->FillGeometry(icon->fillGeom.Get(), br.Get());
   }
+  rt->SetTransform(oldXf);
 }
 
 void drawChevron(ID2D1RenderTarget* rt, float cx, float cy, float size, bool down, D2D1_COLOR_F color) {
   if (!rt) return;
   ComPtr<ID2D1SolidColorBrush> br;
   if (FAILED(rt->CreateSolidColorBrush(color, &br)) || !br) return;
-  float stroke = max(1.3f, size * 0.16f);
+  D2DContext& ctx = getD2D();
+  if (!ctx.roundStrokeStyle && ctx.d2dFactory) {
+    D2D1_STROKE_STYLE_PROPERTIES props{};
+    props.startCap = D2D1_CAP_STYLE_ROUND;
+    props.endCap = D2D1_CAP_STYLE_ROUND;
+    props.lineJoin = D2D1_LINE_JOIN_ROUND;
+    ctx.d2dFactory->CreateStrokeStyle(props, nullptr, 0, &ctx.roundStrokeStyle);
+  }
+  float stroke = max(1.3f, size * 0.14f);
   float half = size * 0.36f;
   if (down) {
-    rt->DrawLine({cx - half * 1.15f, cy - half * 0.45f}, {cx, cy + half * 0.55f}, br.Get(), stroke);
-    rt->DrawLine({cx, cy + half * 0.55f}, {cx + half * 1.15f, cy - half * 0.45f}, br.Get(), stroke);
+    rt->DrawLine({cx - half * 1.15f, cy - half * 0.45f}, {cx, cy + half * 0.55f}, br.Get(), stroke, ctx.roundStrokeStyle.Get());
+    rt->DrawLine({cx, cy + half * 0.55f}, {cx + half * 1.15f, cy - half * 0.45f}, br.Get(), stroke, ctx.roundStrokeStyle.Get());
   } else {
-    rt->DrawLine({cx - half * 0.45f, cy - half * 1.15f}, {cx + half * 0.55f, cy}, br.Get(), stroke);
-    rt->DrawLine({cx + half * 0.55f, cy}, {cx - half * 0.45f, cy + half * 1.15f}, br.Get(), stroke);
+    rt->DrawLine({cx - half * 0.45f, cy - half * 1.15f}, {cx + half * 0.55f, cy}, br.Get(), stroke, ctx.roundStrokeStyle.Get());
+    rt->DrawLine({cx + half * 0.55f, cy}, {cx - half * 0.45f, cy + half * 1.15f}, br.Get(), stroke, ctx.roundStrokeStyle.Get());
   }
 }
 
@@ -1007,7 +961,7 @@ void drawSideChevron(ID2D1RenderTarget* rt, float cx, float cy, float size, bool
     props.lineJoin = D2D1_LINE_JOIN_ROUND;
     getD2D().d2dFactory->CreateStrokeStyle(props, nullptr, 0, &roundStyle);
   }
-  const float stroke = max(1.8f, size * 0.22f);
+  const float stroke = max(1.5f, size * 0.16f);
   const float dx = size * 0.26f;
   const float dy = size * 0.44f;
   const float dir = pointingRight ? 1.0f : -1.0f;
@@ -8367,7 +8321,7 @@ void drawSideChevron(ID2D1RenderTarget* rt, float cx, float cy, float size, bool
     props.lineJoin = D2D1_LINE_JOIN_ROUND;
     getD2D().d2dFactory->CreateStrokeStyle(props, nullptr, 0, &roundStyle);
   }
-  const float stroke = max(1.8f, size * 0.22f);
+  const float stroke = max(1.5f, size * 0.16f);
   const float dx = size * 0.26f;
   const float dy = size * 0.44f;
   const float dir = pointingRight ? 1.0f : -1.0f;

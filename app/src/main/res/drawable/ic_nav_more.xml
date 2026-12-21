@@ -3,16 +3,16 @@
     android:height="24dp"
     android:viewportWidth="1024"
     android:viewportHeight="1024">
-    <group
-        android:pivotX="512"
-        android:pivotY="512"
-        android:scaleX="1.02"
-        android:scaleY="1.02">
-        <path
-            android:fillColor="#FFFFFFFF"
-            android:pathData="M527.317333 951.722667L170.666667 745.813333V333.952l356.650666-205.909333 356.650667 205.909333v411.861333z m-291.797333-243.2l291.797333 168.448 291.797334-168.448v-337.066667l-291.797334-168.490667L235.52 371.456z" />
-        <path
-            android:fillColor="#FFFFFFFF"
-            android:pathData="M527.402667 677.504a137.642667 137.642667 0 1 1 119.125333-68.821333 137.984 137.984 0 0 1-119.125333 68.821333z m0-210.346667a72.533333 72.533333 0 1 0 62.976 36.352 73.002667 73.002667 0 0 0-62.976-36.352z" />
-    </group>
+    <path
+        android:pathData="M 512 119.5 L 849.1 315.7 V 708.3 L 512 904.5 L 174.9 708.3 V 315.7 Z"
+        android:strokeWidth="73.39"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M 384 512 A 128 128 0 1 0 640 512 A 128 128 0 1 0 384 512 Z"
+        android:strokeWidth="73.39"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
 </vector>

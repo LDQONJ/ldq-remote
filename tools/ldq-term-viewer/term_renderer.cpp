@@ -176,17 +176,16 @@ bool appendSvgPathToSink(const char* d, ID2D1GeometrySink* sink) {
   return true;
 }
 
-template <size_t N>
-ComRef<ID2D1PathGeometry> buildSvgGeom(ID2D1Factory* factory, const char* const (&paths)[N]) {
+ComRef<ID2D1PathGeometry> buildSvgGeom(ID2D1Factory* factory, const char* const* paths, size_t count) {
   ComRef<ID2D1PathGeometry> geom;
-  if (!factory || FAILED(factory->CreatePathGeometry(geom.put()))) return geom;
+  if (!factory || !paths || count == 0 || FAILED(factory->CreatePathGeometry(geom.put()))) return geom;
   ComRef<ID2D1GeometrySink> sink;
   if (FAILED(geom->Open(sink.put()))) {
     geom.reset();
     return geom;
   }
   sink->SetFillMode(D2D1_FILL_MODE_WINDING);
-  for (size_t i = 0; i < N; ++i) {
+  for (size_t i = 0; i < count; ++i) {
     if (!appendSvgPathToSink(paths[i], sink.get())) {
       sink->Close();
       geom.reset();
@@ -312,6 +311,10 @@ bool TermRenderer::init(HWND hwnd) {
       D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
       D2D1_LINE_JOIN_MITER, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f);
   d2dFactory_->CreateStrokeStyle(&ssp, dashes, 2, dashedStyle_.put());
+  D2D1_STROKE_STYLE_PROPERTIES rsp = D2D1::StrokeStyleProperties(
+      D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+      D2D1_LINE_JOIN_ROUND);
+  d2dFactory_->CreateStrokeStyle(&rsp, nullptr, 0, roundStyle_.put());
   rebuildTextFormats();
   return ensureTarget();
 }
@@ -1230,35 +1233,27 @@ void TermRenderer::drawScrollbar(const RenderFrameState& st) {
 }
 
 void TermRenderer::drawSvgIcon(int iconIdx, float cx, float cy, float size, uint32_t color, float alpha) {
-  if (!d2dFactory_ || !rt_ || !brush_ || iconIdx < 0 || iconIdx >= 5) return;
-  auto& cached = svgIcons_[iconIdx];
-  float optScale = 1.0f;
-  switch (iconIdx) {
-    case kSvgControlPanel:
-      optScale = 1.08f;
-      if (!cached) cached = buildSvgGeom(d2dFactory_.get(), ldq_viewer::kSvgPathsControlPanel);
-      break;
-    case kSvgPower:
-      optScale = 0.94f;
-      if (!cached) cached = buildSvgGeom(d2dFactory_.get(), ldq_viewer::kSvgPathsPower);
-      break;
-    case kSvgRefresh:
-      optScale = 1.00f;
-      if (!cached) cached = buildSvgGeom(d2dFactory_.get(), ldq_viewer::kSvgPathsRefresh);
-      break;
-    case kSvgNavDisplay:
-      optScale = 0.92f;
-      if (!cached) cached = buildSvgGeom(d2dFactory_.get(), ldq_viewer::kSvgPathsNavDisplay);
-      break;
-    case kSvgNavSecurity:
-      optScale = 0.94f;
-      if (!cached) cached = buildSvgGeom(d2dFactory_.get(), ldq_viewer::kSvgPathsNavSecurity);
-      break;
-    default:
-      return;
+  if (!d2dFactory_ || !rt_ || !brush_ || iconIdx < 0 || iconIdx >= 5 || size <= 1.0f) return;
+  auto& cachedStroke = svgStrokeIcons_[iconIdx];
+  auto& cachedFill = svgFillIcons_[iconIdx];
+  if (!cachedStroke) {
+    const ldq_viewer::SvgStrokeIconSpec* spec = nullptr;
+    switch (iconIdx) {
+      case kSvgControlPanel: spec = &ldq_viewer::kSvgIconControlPanel; break;
+      case kSvgPower: spec = &ldq_viewer::kSvgIconPower; break;
+      case kSvgRefresh: spec = &ldq_viewer::kSvgIconRefresh; break;
+      case kSvgNavDisplay: spec = &ldq_viewer::kSvgIconNavDisplay; break;
+      case kSvgNavSecurity: spec = &ldq_viewer::kSvgIconNavSecurity; break;
+      default: return;
+    }
+    cachedStroke = buildSvgGeom(d2dFactory_.get(), spec->strokePaths, spec->strokeCount);
+    cachedFill = buildSvgGeom(d2dFactory_.get(), spec->fillPaths, spec->fillCount);
+    svgStrokeWidths_[iconIdx] = spec->strokeWidth;
   }
-  if (!cached) return;
-  float s = (size / 1024.0f) * optScale;
+  if (!cachedStroke) return;
+  float s = size / 1024.0f;
+  float minGridStroke = (1.18f / size) * 1024.0f;
+  float drawStrokeW = std::max(svgStrokeWidths_[iconIdx], minGridStroke);
   D2D1::Matrix3x2F oldXf{};
   rt_->GetTransform(&oldXf);
   rt_->SetTransform(
@@ -1267,21 +1262,24 @@ void TermRenderer::drawSvgIcon(int iconIdx, float cx, float cy, float size, uint
       D2D1::Matrix3x2F::Translation(cx, cy) *
       oldXf);
   brush_->SetColor(rgb(color, alpha));
-  rt_->FillGeometry(cached.get(), brush_.get());
+  rt_->DrawGeometry(cachedStroke.get(), brush_.get(), drawStrokeW, roundStyle_.get());
+  if (cachedFill) {
+    rt_->FillGeometry(cachedFill.get(), brush_.get());
+  }
   rt_->SetTransform(oldXf);
 }
 
 void TermRenderer::drawChevron(float cx, float cy, float size, bool down, uint32_t color, float alpha) {
   if (!rt_ || !brush_) return;
   brush_->SetColor(rgb(color, alpha));
-  float stroke = std::max(1.3f, size * 0.16f);
+  float stroke = std::max(1.3f, size * 0.14f);
   float half = size * 0.36f;
   if (down) {
-    rt_->DrawLine(D2D1::Point2F(cx - half * 1.15f, cy - half * 0.45f), D2D1::Point2F(cx, cy + half * 0.55f), brush_.get(), stroke);
-    rt_->DrawLine(D2D1::Point2F(cx, cy + half * 0.55f), D2D1::Point2F(cx + half * 1.15f, cy - half * 0.45f), brush_.get(), stroke);
+    rt_->DrawLine(D2D1::Point2F(cx - half * 1.15f, cy - half * 0.45f), D2D1::Point2F(cx, cy + half * 0.55f), brush_.get(), stroke, roundStyle_.get());
+    rt_->DrawLine(D2D1::Point2F(cx, cy + half * 0.55f), D2D1::Point2F(cx + half * 1.15f, cy - half * 0.45f), brush_.get(), stroke, roundStyle_.get());
   } else {
-    rt_->DrawLine(D2D1::Point2F(cx - half * 0.45f, cy - half * 1.15f), D2D1::Point2F(cx + half * 0.55f, cy), brush_.get(), stroke);
-    rt_->DrawLine(D2D1::Point2F(cx + half * 0.55f, cy), D2D1::Point2F(cx - half * 0.45f, cy + half * 1.15f), brush_.get(), stroke);
+    rt_->DrawLine(D2D1::Point2F(cx - half * 0.45f, cy - half * 1.15f), D2D1::Point2F(cx + half * 0.55f, cy), brush_.get(), stroke, roundStyle_.get());
+    rt_->DrawLine(D2D1::Point2F(cx + half * 0.55f, cy), D2D1::Point2F(cx - half * 0.45f, cy + half * 1.15f), brush_.get(), stroke, roundStyle_.get());
   }
 }
 

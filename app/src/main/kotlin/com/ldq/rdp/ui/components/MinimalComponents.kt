@@ -687,7 +687,7 @@ fun MinimalVectorIcon(
   Canvas(modifier = modifier) {
     val w = size.width
     val h = size.height
-    val strokePx = (minOf(w, h) * 0.095f).coerceAtLeast(2.2f)
+    val strokePx = (minOf(w, h) * 0.078f).coerceAtLeast(1.2f.dp.toPx())
     val stroke = Stroke(width = strokePx, cap = StrokeCap.Round, join = StrokeJoin.Round)
 
     when (glyph) {

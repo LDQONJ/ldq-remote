@@ -277,7 +277,10 @@ private:
   ComRef<ID2D1HwndRenderTarget> rt_;
   ComRef<ID2D1SolidColorBrush> brush_;
   ComRef<ID2D1StrokeStyle> dashedStyle_;
-  ComRef<ID2D1PathGeometry> svgIcons_[5];
+  ComRef<ID2D1StrokeStyle> roundStyle_;
+  ComRef<ID2D1PathGeometry> svgStrokeIcons_[5];
+  ComRef<ID2D1PathGeometry> svgFillIcons_[5];
+  float svgStrokeWidths_[5]{};
 
   ComRef<IDWriteTextFormat> termFmt_;
   ComRef<IDWriteTextFormat> termBoldFmt_;

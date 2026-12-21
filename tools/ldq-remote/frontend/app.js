@@ -621,7 +621,7 @@ function isTerminalWindowOpenForProfile(profileId, snap = currentClientSnap) {
 }
 
 function terminalSvgIcon(size = 15, fill = "currentColor") {
-  return `<svg viewBox="0 0 1024 1024" width="${size}" height="${size}" fill="${fill}" aria-hidden="true"><path d="M800 128h-576A160 160 0 0 0 64 288v448A160 160 0 0 0 224 896h576a160 160 0 0 0 160-160v-448A160 160 0 0 0 800 128z m-576 64h576A96 96 0 0 1 896 288v448a96 96 0 0 1-96 96h-576A96 96 0 0 1 128 736v-448A96 96 0 0 1 224 192z"/><path d="M284.8 335.488a32 32 0 0 0-3.648 40.832l3.712 4.48L416 512l-131.2 131.2a32 32 0 0 0-3.712 40.832l3.712 4.48a32 32 0 0 0 40.768 3.712l4.48-3.712L474.88 543.68a44.8 44.8 0 0 0 4.032-58.752l-4.032-4.608-144.768-144.832a32 32 0 0 0-45.248 0zM736 640a32 32 0 0 1 5.76 63.488L736 704h-192a32 32 0 0 1-5.76-63.488L544 640h192z"/></svg>`;
+  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="${fill}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M 5.2 4 H 18.8 A 2.6 2.6 0 0 1 21.4 6.6 V 17.4 A 2.6 2.6 0 0 1 18.8 20 H 5.2 A 2.6 2.6 0 0 1 2.6 17.4 V 6.6 A 2.6 2.6 0 0 1 5.2 4 Z"/><path d="M 7.2 8.8 L 10.8 12.0 L 7.2 15.2"/><path d="M 12.6 15.6 H 16.8"/></svg>`;
 }
 
 async function setPeerControlAllowed(fp, allowed, controlEl = null) {
@@ -3268,7 +3268,7 @@ function renderControlledStatusPanel(profileId, panelPrefix = "dd") {
 }
 
 function controlledStatusSvgIcon(size = 12, color = "#38bdf8") {
-  return `<svg viewBox="0 0 1024 1024" width="${size}" height="${size}" fill="${color}" aria-hidden="true"><path d="M704 512a128 128 0 0 1 128 128v128a128 128 0 0 1-128 128H320a128 128 0 0 1-128-128v-128a128 128 0 0 1 128-128h384z m-336 128a48 48 0 1 0 0 96 48 48 0 0 0 0-96zM512 313.6c61.632 0 119.552 24.32 162.368 66.944a38.4 38.4 0 1 1-54.08 54.528A152.96 152.96 0 0 0 512 390.4a152.96 152.96 0 0 0-108.928 45.312 38.4 38.4 0 1 1-54.528-54.08A229.76 229.76 0 0 1 512 313.6z m0-192c113.28 0 219.52 44.8 298.24 123.264a38.4 38.4 0 1 1-54.272 54.4A344.32 344.32 0 0 0 512 198.4a344.32 344.32 0 0 0-244.8 101.632 38.4 38.4 0 1 1-54.4-54.208A421.12 421.12 0 0 1 512 121.6z"/></svg>`;
+  return `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="${color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M 7 13 H 17 A 2.4 2.4 0 0 1 19.4 15.4 V 18 A 2.4 2.4 0 0 1 17 20.4 H 7 A 2.4 2.4 0 0 1 4.6 18 V 15.4 A 2.4 2.4 0 0 1 7 13 Z"/><path d="M 8.7 8.7 A 4.6 4.6 0 0 1 15.3 8.7"/><path d="M 5.9 5.9 A 8.6 8.6 0 0 1 18.1 5.9"/><path d="M 7.4 16.7 A 1.1 1.1 0 1 0 9.5 16.7 A 1.1 1.1 0 1 0 7.4 16.7 Z" fill="${color}" stroke="none"/></svg>`;
 }
 
 function findRemoteProfileById(profileId) {
@@ -4547,11 +4547,11 @@ function androidOsSvgIcon(size = 14) {
 }
 
 function controlledSvgIcon(size = 12) {
-  return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024" fill="currentColor" aria-hidden="true"><path d="M704 512a128 128 0 0 1 128 128v128a128 128 0 0 1-128 128H320a128 128 0 0 1-128-128v-128a128 128 0 0 1 128-128h384z m-336 128a48 48 0 1 0 0 96 48 48 0 0 0 0-96zM512 313.6c61.632 0 119.552 24.32 162.368 66.944a38.4 38.4 0 1 1-54.08 54.528A152.96 152.96 0 0 0 512 390.4a152.96 152.96 0 0 0-108.928 45.312 38.4 38.4 0 1 1-54.528-54.08A229.76 229.76 0 0 1 512 313.6z m0-192c113.28 0 219.52 44.8 298.24 123.264a38.4 38.4 0 1 1-54.272 54.4A344.32 344.32 0 0 0 512 198.4a344.32 344.32 0 0 0-244.8 101.632 38.4 38.4 0 1 1-54.4-54.208A421.12 421.12 0 0 1 512 121.6z"/></svg>`;
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M 7 13 H 17 A 2.4 2.4 0 0 1 19.4 15.4 V 18 A 2.4 2.4 0 0 1 17 20.4 H 7 A 2.4 2.4 0 0 1 4.6 18 V 15.4 A 2.4 2.4 0 0 1 7 13 Z"/><path d="M 8.7 8.7 A 4.6 4.6 0 0 1 15.3 8.7"/><path d="M 5.9 5.9 A 8.6 8.6 0 0 1 18.1 5.9"/><path d="M 7.4 16.7 A 1.1 1.1 0 1 0 9.5 16.7 A 1.1 1.1 0 1 0 7.4 16.7 Z" fill="currentColor" stroke="none"/></svg>`;
 }
 
 function portForwardSvgIcon(size = 13) {
-  return `<svg width="${size}" height="${size}" viewBox="0 0 1024 1024" fill="currentColor" aria-hidden="true"><path d="M804.48 163.568V92.16H624.848v71.408H544v233.536h341.328V163.568H804.48zM592.768 212.32h80.848V140.928h82.112v71.408h80.864v136h-243.84v-136h0.016z m-163.248-4.224h0.016a30.128 30.128 0 0 0-12.48-58.976c-78.16 16.56-243.376 95.84-270.048 284.688l-3.408 24.288h-67.52c-11.36 0-16.432 14.288-7.568 21.44l101.248 81.872a12.048 12.048 0 0 0 15.04 0.08l103.472-81.888a12.048 12.048 0 0 0-7.488-21.504h-76.352l2.24-15.84c21.616-153.008 156.832-220.192 222.848-234.16z m518.4 414.08c11.36 0 16.432-14.304 7.568-21.44L854.24 518.88a12.048 12.048 0 0 0-15.04-0.064l-103.456 81.872a12.048 12.048 0 0 0 7.488 21.504h76.352l-2.24 15.872c-21.616 152.992-156.832 220.16-222.848 234.16a30.128 30.128 0 0 0 12.48 58.944c78.144-16.528 243.36-95.84 270.032-284.688l3.408-24.288h67.52z m-548.768 3.296v71.408H480v233.536H138.672V696.896h80.848v-71.408h179.632z m-130.88 120.16h-80.864v136.032h243.84v-136.016H350.4V674.24h-82.128v71.408z"/></svg>`;
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M 14.8 3.8 H 19.6 A 1.2 1.2 0 0 1 20.8 5 V 8.4 A 1.2 1.2 0 0 1 19.6 9.6 H 14.8 A 1.2 1.2 0 0 1 13.6 8.4 V 5 A 1.2 1.2 0 0 1 14.8 3.8 Z"/><path d="M 15.8 3.8 V 2.8 H 18.6 V 3.8"/><path d="M 4.4 14.4 H 9.2 A 1.2 1.2 0 0 1 10.4 15.6 V 19 A 1.2 1.2 0 0 1 9.2 20.2 H 4.4 A 1.2 1.2 0 0 1 3.2 19 V 15.6 A 1.2 1.2 0 0 1 4.4 14.4 Z"/><path d="M 5.4 14.4 V 13.4 H 8.2 V 14.4"/><path d="M 10.4 4.8 C 6.8 5 4.6 7 4.6 10"/><path d="M 3 8.2 L 4.6 10.2 L 6.2 8.2"/><path d="M 13.6 19.2 C 17.2 19 19.4 17 19.4 14"/><path d="M 17.8 15.8 L 19.4 13.8 L 21 15.8"/></svg>`;
 }
 
 function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wallpapers = {}) {
@@ -4734,7 +4734,7 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
     const chevron = document.createElement("span");
     chevron.className = "device-row-chevron";
     chevron.setAttribute("aria-hidden", "true");
-    chevron.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
+    chevron.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
 
     const dropPill = document.createElement("span");
     dropPill.className = `device-drop-pill${dropCheck.ok ? "" : " is-blocked"}`;
@@ -8198,15 +8198,15 @@ function handleRemoteFileSyncedEvent(ev) {
 
 function buildFileEntrySvg(entry) {
   if (entry.isDrive) {
-    return `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="1.75" y="4" width="12.5" height="8" rx="1.75" stroke="#60a5fa" stroke-width="1.35"/><circle cx="11.3" cy="8" r="0.95" fill="#60a5fa"/></svg>`;
+    return `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="1.75" y="4" width="12.5" height="8" rx="1.75" stroke="#60a5fa" stroke-width="1.3"/><circle cx="11.3" cy="8" r="0.95" fill="#60a5fa"/></svg>`;
   }
   if (entry.isDir) {
-    return `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M1.75 3.6c0-.55.45-1 1-1h3.15c.3 0 .58.14.77.38l.83 1.02h5.75c.55 0 1 .45 1 1v6.9c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1V3.6z" fill="rgba(245,158,11,0.18)" stroke="#f59e0b" stroke-width="1.3" stroke-linejoin="round"/></svg>`;
+    return `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M1.75 3.6c0-.55.45-1 1-1h3.15c.3 0 .58.14.77.38l.83 1.02h5.75c.55 0 1 .45 1 1v6.9c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1V3.6z" fill="rgba(245,158,11,0.18)" stroke="#f59e0b" stroke-width="1.25" stroke-linejoin="round"/></svg>`;
   }
   const lower = String(entry.name || "").toLowerCase();
   const isMedia = /\.(png|jpe?g|gif|webp|bmp|svg|mp4|mkv|mov|avi|webm)$/.test(lower);
   const strokeColor = isMedia ? "#7dd3fc" : "#a1a1aa";
-  return `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M3.5 1.8h5.6L12.5 5.2v9a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1V2.8a1 1 0 0 1 1-1z" stroke="${strokeColor}" stroke-width="1.25" stroke-linejoin="round"/><path d="M8.8 1.9v3.4h3.5" stroke="${strokeColor}" stroke-width="1.15" stroke-linejoin="round"/></svg>`;
+  return `<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M3.5 1.8h5.6L12.5 5.2v9a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1V2.8a1 1 0 0 1 1-1z" stroke="${strokeColor}" stroke-width="1.25" stroke-linejoin="round"/><path d="M8.8 1.9v3.4h3.5" stroke="${strokeColor}" stroke-width="1.2" stroke-linejoin="round"/></svg>`;
 }
 
 function escapeHtmlSimple(s) {
