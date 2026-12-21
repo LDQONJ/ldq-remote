@@ -1701,7 +1701,7 @@ havePeer:
 		prefRouteCheck = strings.TrimSpace(prefRouteCheck[:idx])
 	}
 	isExplicitRelayReq := cfg.Mode == ModeRelay || isRelayRoute(prefRouteCheck)
-	prewarmLanOnly := cfg.IdleStandby && NormalizeIdlePrewarmMode(cfg.IdlePrewarmMode) == IdlePrewarmLan
+	prewarmLanOnly := cfg.IdleStandby && !isExplicitRelayReq && NormalizeIdlePrewarmMode(cfg.IdlePrewarmMode) == IdlePrewarmLan
 	allowRelayDial := !prewarmLanOnly && (isExplicitRelayReq || (cfg.AllowRelayFallback && !cfg.DisableAutoRelaySwitch))
 	if isExplicitRelayReq {
 		if prefAddrCheck != "" {
