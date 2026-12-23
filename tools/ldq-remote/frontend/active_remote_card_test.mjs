@@ -327,3 +327,13 @@ test("collapsing details removes details pane and re-expanding starts fresh", ()
   assert.ok(newRouteList);
   assert.equal(newRouteList.scrollTop, 0);
 });
+
+test("shows disconnectAllRemoteBtn for a single active session and hides it when empty", () => {
+  const h = createHarness();
+  const btn = h.byId.get("disconnectAllRemoteBtn");
+  h.render([makeSession()]);
+  assert.equal(btn.classList.contains("hidden"), false);
+
+  h.render([]);
+  assert.equal(btn.classList.contains("hidden"), true);
+});

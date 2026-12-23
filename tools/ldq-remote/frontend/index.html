@@ -75,13 +75,18 @@
 
         <div class="remote-scroll">
           <div id="localControlledCard" class="card controlled-card local-controlled-card hidden">
-            <div class="controlled-card-head">
+            <div id="localControlledCardHead" class="controlled-card-head top-banner-collapsible-head local-controlled-head" title="点击收起被控列表">
               <div class="controlled-title-wrap">
                 <span id="localControlledIcon" class="controlled-icon" aria-hidden="true"></span>
-                <span class="controlled-title">本机正在被控</span>
+                <span class="controlled-title">本机正在被远控</span>
                 <span id="localControlledCountTag" class="tag tag-controlled hidden">1 台</span>
               </div>
-              <button id="kickAllLocalControllersBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部断开</button>
+              <div class="btn-row">
+                <button id="kickAllLocalControllersBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部断开</button>
+                <button id="toggleLocalControlledBtn" type="button" class="banner-toggle-btn local-controlled-toggle-btn" aria-expanded="true" aria-controls="localControlledList" aria-label="收起被控列表" title="收起列表">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                </button>
+              </div>
             </div>
             <div id="localControlledList" class="controlled-list local-controlled-list"></div>
           </div>
@@ -105,7 +110,7 @@
           </div>
 
           <div id="activeRemoteCard" class="card active-remote-card hidden">
-            <div class="active-remote-card-head">
+            <div id="activeRemoteCardHead" class="active-remote-card-head top-banner-collapsible-head active-remote-head" title="点击收起远控列表">
               <div class="utility-title-row">
                 <span id="activeRemoteIcon" class="active-remote-icon" aria-hidden="true"></span>
                 <span id="activeRemoteCountTitle" class="card-title active-remote-title">正在进行的远控</span>
@@ -113,13 +118,16 @@
               </div>
               <div class="btn-row">
                 <button id="disconnectAllRemoteBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部断开</button>
+                <button id="toggleActiveRemoteBtn" type="button" class="banner-toggle-btn active-remote-toggle-btn" aria-expanded="true" aria-controls="activeRemoteSessionList" aria-label="收起远控列表" title="收起列表">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                </button>
               </div>
             </div>
             <div id="activeRemoteSessionList" class="active-remote-session-list"></div>
           </div>
 
           <div id="activePortForwardCard" class="card active-pf-card hidden">
-            <div class="active-pf-card-head">
+            <div id="activePortForwardCardHead" class="active-pf-card-head top-banner-collapsible-head active-pf-head" title="点击收起端口映射列表">
               <div class="utility-title-row">
                 <span id="activePortForwardIcon" class="active-pf-icon" aria-hidden="true"></span>
                 <span id="activePortForwardTitle" class="card-title active-pf-title">端口映射运行中</span>
@@ -127,6 +135,9 @@
               </div>
               <div class="btn-row">
                 <button id="stopAllPortForwardBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部断开</button>
+                <button id="toggleActivePortForwardBtn" type="button" class="banner-toggle-btn active-pf-toggle-btn" aria-expanded="true" aria-controls="activePortForwardList" aria-label="收起端口映射列表" title="收起列表">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                </button>
               </div>
             </div>
             <div id="activePortForwardList" class="active-pf-list"></div>

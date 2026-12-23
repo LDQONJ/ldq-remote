@@ -4723,6 +4723,7 @@ select.file-toolbar-select:focus {
   border-color: rgba(220, 38, 38, 0.28);
 }
 
+.top-banner-collapsible-head,
 .local-terminals-head {
   cursor: pointer;
   -webkit-user-select: none;
@@ -4730,14 +4731,25 @@ select.file-toolbar-select:focus {
   transition: background-color 0.15s ease;
 }
 
+.active-pf-head:hover,
 .local-terminals-head:hover {
   background: rgba(167, 139, 250, 0.08);
 }
 
+.local-controlled-head:hover {
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.active-remote-head:hover {
+  background: rgba(52, 199, 89, 0.08);
+}
+
+.card.is-collapsed .top-banner-collapsible-head,
 .local-terminals-card.is-collapsed .local-terminals-head {
   border-bottom-color: transparent;
 }
 
+.banner-toggle-btn,
 .local-terms-toggle-btn {
   display: inline-flex;
   align-items: center;
@@ -4754,33 +4766,98 @@ select.file-toolbar-select:focus {
   transition: transform 0.15s ease, background-color 0.15s ease;
 }
 
+.active-pf-toggle-btn:hover,
 .local-terms-toggle-btn:hover {
   background: rgba(167, 139, 250, 0.16);
 }
 
+.active-pf-toggle-btn:focus-visible,
 .local-terms-toggle-btn:focus-visible {
   outline: 2px solid rgba(167, 139, 250, 0.55);
   outline-offset: 1px;
 }
 
+.local-controlled-toggle-btn {
+  color: #38bdf8;
+}
+
+.local-controlled-toggle-btn:hover {
+  background: rgba(56, 189, 248, 0.16);
+}
+
+.local-controlled-toggle-btn:focus-visible {
+  outline: 2px solid rgba(56, 189, 248, 0.55);
+  outline-offset: 1px;
+}
+
+.active-remote-toggle-btn {
+  color: var(--success);
+}
+
+.active-remote-toggle-btn:hover {
+  background: rgba(52, 199, 89, 0.16);
+}
+
+.active-remote-toggle-btn:focus-visible {
+  outline: 2px solid rgba(52, 199, 89, 0.55);
+  outline-offset: 1px;
+}
+
+.banner-toggle-btn.is-collapsed,
 .local-terms-toggle-btn.is-collapsed {
   transform: rotate(-90deg);
 }
 
+:root[data-theme="light"] .active-pf-head:hover,
 :root[data-theme="light"] .local-terminals-head:hover {
   background: rgba(124, 58, 237, 0.07);
 }
 
+:root[data-theme="light"] .active-pf-toggle-btn,
 :root[data-theme="light"] .local-terms-toggle-btn {
   color: #7c3aed;
 }
 
+:root[data-theme="light"] .active-pf-toggle-btn:hover,
 :root[data-theme="light"] .local-terms-toggle-btn:hover {
   background: rgba(124, 58, 237, 0.14);
 }
 
+:root[data-theme="light"] .active-pf-toggle-btn:focus-visible,
 :root[data-theme="light"] .local-terms-toggle-btn:focus-visible {
   outline-color: rgba(124, 58, 237, 0.5);
+}
+
+:root[data-theme="light"] .local-controlled-head:hover {
+  background: rgba(2, 132, 199, 0.07);
+}
+
+:root[data-theme="light"] .local-controlled-toggle-btn {
+  color: #0284c7;
+}
+
+:root[data-theme="light"] .local-controlled-toggle-btn:hover {
+  background: rgba(2, 132, 199, 0.14);
+}
+
+:root[data-theme="light"] .local-controlled-toggle-btn:focus-visible {
+  outline-color: rgba(2, 132, 199, 0.5);
+}
+
+:root[data-theme="light"] .active-remote-head:hover {
+  background: rgba(22, 163, 74, 0.07);
+}
+
+:root[data-theme="light"] .active-remote-toggle-btn {
+  color: #16a34a;
+}
+
+:root[data-theme="light"] .active-remote-toggle-btn:hover {
+  background: rgba(22, 163, 74, 0.14);
+}
+
+:root[data-theme="light"] .active-remote-toggle-btn:focus-visible {
+  outline-color: rgba(22, 163, 74, 0.5);
 }
 
 .local-term-item {

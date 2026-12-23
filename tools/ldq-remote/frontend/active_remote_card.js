@@ -51,6 +51,8 @@
       formatRouteAddrForDisplay,
       controlledStatusSvgIcon,
       onToggleDetails,
+      isCollapsed = () => false,
+      onApplyCollapse = null,
     } = deps;
 
     function el(tag, className = "", text = null) {
@@ -423,6 +425,7 @@
         card.classList.add("hidden");
         listEl.innerHTML = "";
         if (countTag) countTag.classList.add("hidden");
+        if (disconnectAllBtn) disconnectAllBtn.classList.add("hidden");
         return;
       }
 
@@ -446,7 +449,13 @@
         countTag.classList.remove("hidden");
       }
       if (disconnectAllBtn) {
-        disconnectAllBtn.classList.toggle("hidden", sessions.length <= 1);
+        disconnectAllBtn.classList.toggle("hidden", sessions.length === 0);
+      }
+      if (typeof onApplyCollapse === "function") {
+        onApplyCollapse();
+      }
+      if (typeof isCollapsed === "function" && isCollapsed()) {
+        return;
       }
 
       const existingByKey = new Map();

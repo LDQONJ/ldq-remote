@@ -296,7 +296,7 @@ function renderStatusOverview(snap) {
   const hostDisplay = snap.hostName || "本机设备";
   const headingEl = document.getElementById("hostTitleHeading");
   if (headingEl) {
-    headingEl.textContent = snap.hostName ? `${hostDisplay} · 设备` : "设备";
+    headingEl.textContent = snap.hostName ? `${hostDisplay} · 我的设备` : "我的设备";
   }
   const controlledTag = document.getElementById("hostControlledTag");
   if (controlledTag) {
@@ -2733,6 +2733,99 @@ async function kickLocalController(sessionId = "") {
   }
 }
 
+function readStoredCollapseFlag(storageKey) {
+  try {
+    return localStorage.getItem(storageKey) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeStoredCollapseFlag(storageKey, collapsed) {
+  try {
+    localStorage.setItem(storageKey, collapsed ? "1" : "0");
+  } catch {}
+}
+
+function applyBannerCollapseUI({ cardId, headId, listId, toggleId, collapsed, itemLabel }) {
+  const card = document.getElementById(cardId);
+  const headEl = document.getElementById(headId);
+  const listEl = document.getElementById(listId);
+  const toggleBtn = document.getElementById(toggleId);
+  const isCollapsed = Boolean(collapsed);
+  if (card) card.classList.toggle("is-collapsed", isCollapsed);
+  if (listEl) listEl.classList.toggle("hidden", isCollapsed);
+  if (headEl) headEl.title = isCollapsed ? `点击展开${itemLabel}` : `点击收起${itemLabel}`;
+  if (toggleBtn) {
+    const label = isCollapsed ? `展开${itemLabel}` : `收起${itemLabel}`;
+    toggleBtn.classList.toggle("is-collapsed", isCollapsed);
+    toggleBtn.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
+    toggleBtn.setAttribute("aria-label", label);
+    toggleBtn.title = isCollapsed ? "展开列表" : "收起列表";
+  }
+}
+
+let localControlledCollapsed = readStoredCollapseFlag("ldq_local_controlled_collapsed");
+let activeRemoteCollapsed = readStoredCollapseFlag("ldq_active_remote_collapsed");
+let activePortForwardCollapsed = readStoredCollapseFlag("ldq_active_port_forward_collapsed");
+
+function applyLocalControlledCollapseUI() {
+  applyBannerCollapseUI({
+    cardId: "localControlledCard",
+    headId: "localControlledCardHead",
+    listId: "localControlledList",
+    toggleId: "toggleLocalControlledBtn",
+    collapsed: localControlledCollapsed,
+    itemLabel: "被控列表",
+  });
+}
+
+function toggleLocalControlledCollapsed() {
+  localControlledCollapsed = !localControlledCollapsed;
+  writeStoredCollapseFlag("ldq_local_controlled_collapsed", localControlledCollapsed);
+  applyLocalControlledCollapseUI();
+  if (!localControlledCollapsed && currentSnapshot) {
+    renderLocalControlledCard(currentSnapshot);
+  }
+}
+
+function applyActiveRemoteCollapseUI() {
+  applyBannerCollapseUI({
+    cardId: "activeRemoteCard",
+    headId: "activeRemoteCardHead",
+    listId: "activeRemoteSessionList",
+    toggleId: "toggleActiveRemoteBtn",
+    collapsed: activeRemoteCollapsed,
+    itemLabel: "远控列表",
+  });
+}
+
+function toggleActiveRemoteCollapsed() {
+  activeRemoteCollapsed = !activeRemoteCollapsed;
+  writeStoredCollapseFlag("ldq_active_remote_collapsed", activeRemoteCollapsed);
+  applyActiveRemoteCollapseUI();
+  if (!activeRemoteCollapsed) {
+    renderActiveRemoteCard(getActiveSessions());
+  }
+}
+
+function applyActivePortForwardCollapseUI() {
+  applyBannerCollapseUI({
+    cardId: "activePortForwardCard",
+    headId: "activePortForwardCardHead",
+    listId: "activePortForwardList",
+    toggleId: "toggleActivePortForwardBtn",
+    collapsed: activePortForwardCollapsed,
+    itemLabel: "端口映射列表",
+  });
+}
+
+function toggleActivePortForwardCollapsed() {
+  activePortForwardCollapsed = !activePortForwardCollapsed;
+  writeStoredCollapseFlag("ldq_active_port_forward_collapsed", activePortForwardCollapsed);
+  applyActivePortForwardCollapseUI();
+}
+
 function renderLocalControlledCard(snap) {
   const card = document.getElementById("localControlledCard");
   const iconEl = document.getElementById("localControlledIcon");
@@ -2746,10 +2839,12 @@ function renderLocalControlledCard(snap) {
   if (!controlled) {
     card.classList.add("hidden");
     listEl.innerHTML = "";
+    if (kickAllBtn) kickAllBtn.classList.add("hidden");
     syncControlledElapsedTimer();
     return;
   }
 
+  const canKickFallback = Boolean(snap?.pipeConnected && snap?.hostRunning);
   card.classList.remove("hidden");
   if (iconEl) {
     iconEl.innerHTML = controlledStatusSvgIcon(15, "currentColor");
@@ -2763,11 +2858,17 @@ function renderLocalControlledCard(snap) {
     }
   }
   if (kickAllBtn) {
-    const showAll = ctrls.length > 1;
+    const showAll = ctrls.length > 0 || canKickFallback;
     kickAllBtn.classList.toggle("hidden", !showAll);
     kickAllBtn.disabled = Boolean(localKickingSessionId);
     kickAllBtn.textContent = localKickingSessionId === "__ALL__" ? "断开中..." : "全部断开";
     kickAllBtn.onclick = () => void kickLocalController("");
+  }
+
+  applyLocalControlledCollapseUI();
+  if (localControlledCollapsed) {
+    syncControlledElapsedTimer();
+    return;
   }
 
   const localFp = currentClientSnap?.localFingerprint || "";
@@ -2787,7 +2888,6 @@ function renderLocalControlledCard(snap) {
       listEl.appendChild(row);
     });
   } else {
-    const canKickFallback = Boolean(snap?.pipeConnected && snap?.hostRunning);
     const fallbackRow = buildControllerRowElement({
       deviceName: "远程控制端",
       deviceType: "pc",
@@ -4072,6 +4172,8 @@ function renderActiveRemoteCard(sessionsOrSession) {
       onToggleDetails: () => {
         renderActiveRemoteCard(getActiveSessions());
       },
+      isCollapsed: () => activeRemoteCollapsed,
+      onApplyCollapse: applyActiveRemoteCollapseUI,
     });
   }
   activeRemoteCardRenderer.renderActiveRemoteCard(sessionsOrSession);
@@ -4114,6 +4216,7 @@ function renderActivePortForwardCard(list) {
   if (stopAllBtn) {
     stopAllBtn.classList.toggle("hidden", items.length <= 1);
   }
+  applyActivePortForwardCollapseUI();
 
   listEl.innerHTML = "";
   items.forEach((pf) => {
@@ -5497,11 +5600,26 @@ function wireRemoteClientEvents() {
     const { legacyClients } = computeUnifiedClientMatches(profiles, clients);
     applyLegacyClientsCollapseUI(legacyClients.length > 0);
   });
+  document.getElementById("localControlledCardHead")?.addEventListener("click", (ev) => {
+    if (ev.target && ev.target.closest("#kickAllLocalControllersBtn")) return;
+    toggleLocalControlledCollapsed();
+  });
   document.getElementById("localTerminalsCardHead")?.addEventListener("click", (ev) => {
     if (ev.target && ev.target.closest("#installWtProfileBtn, #killAllLocalTerminalsBtn")) return;
     toggleLocalTerminalsCollapsed();
   });
+  document.getElementById("activeRemoteCardHead")?.addEventListener("click", (ev) => {
+    if (ev.target && ev.target.closest("#disconnectAllRemoteBtn")) return;
+    toggleActiveRemoteCollapsed();
+  });
+  document.getElementById("activePortForwardCardHead")?.addEventListener("click", (ev) => {
+    if (ev.target && ev.target.closest("#stopAllPortForwardBtn")) return;
+    toggleActivePortForwardCollapsed();
+  });
+  applyLocalControlledCollapseUI();
   applyLocalTerminalsCollapseUI();
+  applyActiveRemoteCollapseUI();
+  applyActivePortForwardCollapseUI();
 
   // Pairing modal handlers
   document.querySelectorAll("#addDeviceTabChips .chip").forEach((c) => {
