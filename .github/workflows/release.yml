@@ -579,6 +579,49 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      - name: Verify expected release artifacts are complete
+        shell: bash
+        env:
+          COMPONENT: ${{ needs.prepare.outputs.component }}
+          ARTIFACT_TAG: ${{ needs.prepare.outputs.artifact_tag }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          missing=0
+          require_file() {
+            if [[ ! -f "$1" ]]; then
+              echo "::error::Missing expected release artifact: $1"
+              missing=1
+            fi
+          }
+          if [[ "$COMPONENT" == "all" || "$COMPONENT" == "darwin" ]]; then
+            for arch in arm64 amd64; do
+              require_file "ldq-remote-${ARTIFACT_TAG}-darwin-${arch}.dmg"
+              require_file "ldq-remote-${ARTIFACT_TAG}-darwin-${arch}.pkg"
+              require_file "ldq-remote-${ARTIFACT_TAG}-darwin-${arch}-portable.zip"
+            done
+          fi
+          if [[ "$COMPONENT" == "all" || "$COMPONENT" == "windows" ]]; then
+            for arch in amd64 arm64; do
+              require_file "ldq-remote-${ARTIFACT_TAG}-windows-${arch}-setup.exe"
+              require_file "ldq-remote-${ARTIFACT_TAG}-windows-${arch}-portable.zip"
+            done
+          fi
+          if [[ "$COMPONENT" == "all" || "$COMPONENT" == "android" ]]; then
+            if [[ ! -f "ldq-remote-${ARTIFACT_TAG}-android-arm64.apk" && ! -f "ldq-remote-${ARTIFACT_TAG}-android-arm64-debug.apk" ]]; then
+              echo "::error::Missing expected Android APK for ${ARTIFACT_TAG}"
+              missing=1
+            fi
+          fi
+          if [[ "$COMPONENT" == "all" || "$COMPONENT" == "relay" ]]; then
+            require_file "ldq-remote-relay-${ARTIFACT_TAG}-linux-amd64"
+            require_file "ldq-remote-relay-${ARTIFACT_TAG}-linux-arm64"
+          fi
+          if [[ "$missing" -ne 0 ]]; then
+            ls -la
+            exit 1
+          fi
+
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: |

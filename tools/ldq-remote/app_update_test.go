@@ -742,7 +742,13 @@ func TestInstallAppUpdateInstallerCutoverNotification(t *testing.T) {
 
 	pipeName := fmt.Sprintf(`\\.\pipe\ldq-update-cutover-%d`, time.Now().UnixNano())
 	if stdruntime.GOOS != "windows" {
-		pipeName = filepath.Join(t.TempDir(), "update-cutover.sock")
+		// macOS t.TempDir() paths can exceed the 104-byte sockaddr_un.sun_path limit.
+		sockDir, err := os.MkdirTemp("/tmp", "ldq-upd-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		pipeName = filepath.Join(sockDir, "u.sock")
 	}
 	spy := &updatingSpyPipeHandler{}
 	ctx, cancel := context.WithCancel(context.Background())
