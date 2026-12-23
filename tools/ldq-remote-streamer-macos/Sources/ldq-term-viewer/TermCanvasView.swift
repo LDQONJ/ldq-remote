@@ -14,15 +14,16 @@ protocol TermCanvasDelegate: AnyObject {
     func canvasDidResetFontSize()
     func canvasDidOpenURL(_ url: URL)
     func canvasDidClickCanvas()
+    func canvasDidScrollWheel()
 }
 
 /// Native macOS CoreText + CoreGraphics terminal canvas with full `NSTextInputClient` IME,
 /// Windows-Terminal-aligned cell height, unclipped italic glyphs, high-contrast selection,
 /// borderless overlay scrollbar, and Windows-aligned key translation (`Ctrl+Backspace` -> `\x08`).
 final class TermCanvasView: NSView, NSTextInputClient {
-    static let padLeft: CGFloat = 12.0
+    static let padLeft: CGFloat = 8.0
     static let padTop: CGFloat = 8.0
-    static let padRight: CGFloat = 10.0
+    static let padRight: CGFloat = 8.0
     static let padBottom: CGFloat = 8.0
 
     weak var delegate: TermCanvasDelegate?
@@ -45,6 +46,7 @@ final class TermCanvasView: NSView, NSTextInputClient {
     private(set) var resolvedLatinFamily: String = "Menlo"
     private(set) var cellWidth: CGFloat = 8.4
     private(set) var cellHeight: CGFloat = 17.0
+    private(set) var naturalCellWidthFactor: CGFloat = 0.60
     private var baselineOffset: CGFloat = 13.0 // distance from top of cell (flipped) to text baseline
 
     private var rowScratch: [LdqTermCell] = Array(repeating: LdqTermCell(), count: 160)
@@ -92,8 +94,9 @@ final class TermCanvasView: NSView, NSTextInputClient {
     func configure(buffer: TermBuffer?, scheme: TermColorScheme, prefs: TermPrefs,
                    cursorBlinkOn: Bool, windowFocused: Bool) {
         let bufferChanged = (buffer !== self.buffer)
-        let fontChanged = (prefs.fontSize != self.prefs.fontSize)
+        let fontChanged = (abs(prefs.fontSizePt - self.prefs.fontSizePt) > 0.001)
             || (abs(prefs.lineHeight - self.prefs.lineHeight) > 0.001)
+            || (abs(prefs.cellWidth - self.prefs.cellWidth) > 0.001)
             || (prefs.termFontLatin != self.prefs.termFontLatin)
             || (prefs.termFontCjk != self.prefs.termFontCjk)
         if bufferChanged {
@@ -169,10 +172,52 @@ final class TermCanvasView: NSView, NSTextInputClient {
 
     // MARK: - Font Management
 
+    private static var bundledFontsRegistered = false
+
+    static func registerBundledFontsIfNeeded() {
+        guard !bundledFontsRegistered else { return }
+        bundledFontsRegistered = true
+
+        let fm = FileManager.default
+        var candidateDirs: [URL] = []
+        if let resURL = Bundle.main.resourceURL {
+            candidateDirs.append(resURL.appendingPathComponent("fonts", isDirectory: true))
+        }
+        if let execURL = Bundle.main.executableURL {
+            let execDir = execURL.deletingLastPathComponent()
+            // Packaged layout: LDQ远程.app/Contents/Helpers/ldq-term-viewer -> Contents/Resources/fonts
+            candidateDirs.append(
+                execDir.deletingLastPathComponent()
+                    .appendingPathComponent("Resources/fonts", isDirectory: true)
+            )
+            // SwiftPM build layout: <bin>/LdqRemoteStreamerMacOS_ldq-term-viewer.bundle/fonts
+            candidateDirs.append(
+                execDir.appendingPathComponent("LdqRemoteStreamerMacOS_ldq-term-viewer.bundle/fonts", isDirectory: true)
+            )
+        }
+
+        let fontNames = [
+            "JetBrainsMono-Regular.ttf",
+            "JetBrainsMono-Bold.ttf",
+            "JetBrainsMono-Italic.ttf",
+            "JetBrainsMono-BoldItalic.ttf",
+        ]
+        for dir in candidateDirs {
+            let urls = fontNames.map { dir.appendingPathComponent($0) }.filter { fm.fileExists(atPath: $0.path) }
+            guard urls.count == fontNames.count else { continue }
+            for url in urls {
+                var cfErr: Unmanaged<CFError>?
+                CTFontManagerRegisterFontsForURL(url as CFURL, .process, &cfErr)
+            }
+            break
+        }
+    }
+
     private static func makeLatinFont(family: String, size: CGFloat, traits: NSFontTraitMask) -> CTFont {
+        registerBundledFontsIfNeeded()
         let candidates: [String] = family.isEmpty
-            ? ["SF Mono", "Menlo", "Monaco", "Courier New"]
-            : [family, "SF Mono", "Menlo", "Monaco"]
+            ? ["JetBrains Mono", "SF Mono", "Menlo", "Monaco", "Courier New"]
+            : [family, "JetBrains Mono", "SF Mono", "Menlo", "Monaco"]
         var base: NSFont?
         for name in candidates {
             if let f = NSFont(name: name, size: size) {
@@ -202,8 +247,17 @@ final class TermCanvasView: NSView, NSTextInputClient {
         return converted as CTFont
     }
 
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        rebuildFonts()
+        notifyGridSizeIfNeeded()
+        needsDisplay = true
+    }
+
     private func rebuildFonts() {
-        let sz = CGFloat(min(26, max(10, prefs.fontSize)))
+        let scale = max(1.0, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        func snapPx(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
+        let sz = CGFloat(clampSnapFontSizePt(prefs.fontSizePt))
         latinFont = Self.makeLatinFont(family: prefs.termFontLatin, size: sz, traits: [])
         latinBoldFont = Self.makeLatinFont(family: prefs.termFontLatin, size: sz, traits: [.boldFontMask])
         latinItalicFont = Self.makeLatinFont(family: prefs.termFontLatin, size: sz, traits: [.italicFontMask])
@@ -221,14 +275,20 @@ final class TermCanvasView: NSView, NSTextInputClient {
         if CTFontGetGlyphsForCharacters(latinFont, &uniChar, &glyph, 1) {
             CTFontGetAdvancesForGlyphs(latinFont, .horizontal, &glyph, &adv, 1)
         }
-        cellWidth = max(4.0, adv.width)
-        // Exact Windows Terminal multiple of font size so JetBrains Mono / SF Mono stay crisp and compact.
-        cellHeight = max(sz * 0.9, (sz * CGFloat(prefs.lineHeight)).rounded())
-
+        if sz > 1.0 {
+            naturalCellWidthFactor = min(0.90, max(0.46, adv.width / sz))
+        }
+        let rawCw = prefs.cellWidth > 0.0 ? (sz * CGFloat(prefs.cellWidth)) : adv.width
+        cellWidth = max(4.0, snapPx(rawCw))
+        // Match Windows Terminal (AtlasEngine): unset (0) uses font advanceHeight (ascent+descent+leading);
+        // explicit multiplier multiplies font size, then snaps to physical pixels.
         let ascent = CTFontGetAscent(latinFont)
         let descent = CTFontGetDescent(latinFont)
-        let textH = ascent + descent
-        baselineOffset = (cellHeight - textH) * 0.5 + ascent
+        let leading = max(0.0, CTFontGetLeading(latinFont))
+        let advanceHeight = ascent + descent + leading
+        let rawCh = prefs.lineHeight > 0.0 ? (sz * CGFloat(prefs.lineHeight)) : advanceHeight
+        cellHeight = max(sz * 0.9, snapPx(rawCh))
+        baselineOffset = snapPx(ascent + (leading + cellHeight - advanceHeight) * 0.5)
     }
 
     private func pickFont(isCjk: Bool, bold: Bool, italic: Bool) -> CTFont {
@@ -414,12 +474,21 @@ final class TermCanvasView: NSView, NSTextInputClient {
                                 attributes: [
                                     NSAttributedString.Key(kCTFontAttributeName as String): font,
                                     NSAttributedString.Key(kCTForegroundColorAttributeName as String): fgColor.cgColor,
+                                    NSAttributedString.Key(kCTLigatureAttributeName as String): 0,
                                 ]
                             )
                             let line = CTLineCreateWithAttributedString(attr)
+                            // Center wide (CJK) glyphs inside their 2-cell slot to match Windows Terminal / Windows viewer.
+                            var drawX = x
+                            if span >= 2 {
+                                let glyphW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+                                if glyphW > 0.0 && glyphW < w {
+                                    drawX = x + (w - glyphW) * 0.5
+                                }
+                            }
                             // Draw with local Y flip because TermCanvasView uses isFlipped = true.
                             ctx.saveGState()
-                            ctx.translateBy(x: x, y: baselineY)
+                            ctx.translateBy(x: drawX, y: baselineY)
                             ctx.scaleBy(x: 1.0, y: -1.0)
                             ctx.textPosition = .zero
                             CTLineDraw(line, ctx)
@@ -1131,6 +1200,7 @@ final class TermCanvasView: NSView, NSTextInputClient {
         let st = buffer.state()
         let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : (event.scrollingDeltaY * 3.0)
         guard abs(dy) > 0.01 else { return }
+        delegate?.canvasDidScrollWheel()
         let lines = dy > 0 ? max(1, Int((abs(dy) / (event.hasPreciseScrollingDeltas ? 12.0 : 1.0)).rounded()))
                            : -max(1, Int((abs(dy) / (event.hasPreciseScrollingDeltas ? 12.0 : 1.0)).rounded()))
         if st.mouseMode != LDQ_TERM_MOUSE_NONE {

@@ -390,6 +390,12 @@ class RemoteSessionActivity : ComponentActivity() {
         }
       }
     }
+
+    override fun releasePointerCaptureForDemote() {
+      runOnUiThread {
+        surfaceView?.releasePointerCaptureForTransition("demote")
+      }
+    }
   }
 
   private fun setActiveKeyboardMode(mode: ActiveScreenKeyboardMode) {
@@ -1262,15 +1268,20 @@ class RemoteSessionActivity : ComponentActivity() {
         sessionEndedOrError = sessionEndedOrError,
       )
     ) {
-      if (session.isFloatingFlow.value) {
+      val cleanRequestedSessionId = requestedSessionId?.takeIf { it.isNotBlank() }
+      val cleanRequestedProfileId = requestedProfileId?.takeIf { it.isNotBlank() }
+      val switchingToDifferentSession =
+        (cleanRequestedSessionId != null && cleanRequestedSessionId != session.sessionId) ||
+          (cleanRequestedSessionId == null && cleanRequestedProfileId != null && cleanRequestedProfileId != profile.id)
+      if (!switchingToDifferentSession && session.isFloatingFlow.value) {
         RemoteSessionCoordinator.exitFloatingOverlayToFullscreen(applicationContext, session.sessionId)
-      } else if (!extendUiState.value.enabled) {
-        val nextKey = requestedSessionId?.takeIf { it.isNotBlank() }
-          ?: requestedProfileId?.takeIf { it.isNotBlank() }
-        if (nextKey != null && nextKey != session.sessionId) {
-          RemoteSessionCoordinator.demoteFullscreenSessionToFloating(applicationContext, keepFullscreenSessionId = null)
-        }
+      } else if (switchingToDifferentSession && !extendUiState.value.enabled) {
+        RemoteSessionCoordinator.demoteFullscreenSessionToFloating(
+          applicationContext,
+          keepFullscreenSessionId = cleanRequestedSessionId,
+        )
       }
+      surfaceView?.releasePointerCaptureForTransition("new_intent_recreate")
       recreate()
       return
     }
@@ -1335,6 +1346,7 @@ class RemoteSessionActivity : ComponentActivity() {
     mainHandler.removeCallbacks(bridgeDismissRunnable)
     RemoteSessionCoordinator.dismissFullscreenTransitionBridge()
     if (::session.isInitialized) {
+      surfaceView?.releasePointerCaptureForTransition("pause")
       accessoryKeyController.releaseAll()
       pcKeyboardController.releaseAll()
       if (!session.isFloatingFlow.value) {
@@ -1429,6 +1441,7 @@ class RemoteSessionActivity : ComponentActivity() {
     }
     debugNetemReceiver = null
     if (::session.isInitialized) {
+      surfaceView?.releasePointerCaptureForTransition("destroy")
       accessoryKeyController.releaseAll()
       pcKeyboardController.releaseAll()
       engine.setSurfaceFrameRenderedListener(null)

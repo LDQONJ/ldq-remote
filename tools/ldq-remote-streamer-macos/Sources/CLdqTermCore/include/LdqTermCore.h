@@ -110,6 +110,7 @@ void ldq_term_buffer_set_callbacks(LdqTermBuffer* buf,
                                    void* user_data);
 
 void ldq_term_buffer_apply_scheme(LdqTermBuffer* buf, const LdqTermColorScheme* scheme);
+void ldq_term_buffer_set_contrast_boost(LdqTermBuffer* buf, int32_t mode);
 void ldq_term_buffer_write(LdqTermBuffer* buf, const void* data, size_t len);
 void ldq_term_buffer_append_local_text(LdqTermBuffer* buf, const char* utf8_text);
 void ldq_term_buffer_resize(LdqTermBuffer* buf, int32_t cols, int32_t rows);

@@ -76,11 +76,13 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         case tileExit, tileNewTab, tileSync
         case chipCtrlC, chipCopy, chipPaste, chipSelectAll
         case navDisplay, navSession
-        case fontDec, fontInc, fontSlider, lhDec, lhInc
+        case fontDec, fontInc, fontSlider, lhDec, lhInc, lhReset, cwDec, cwInc, cwReset
         case navFontLatin, navFontCjk, searchClear
         case fontItemLatin(String), fontItemCjk(String)
         case cursorBar, cursorBlock, cursorUnderline, autoCopy
-        case themeFollow, themeDark, themeLight, schemeChip(String)
+        case themeFollow, themeDark, themeLight
+        case contrastOff, contrastBalanced, contrastHigh
+        case schemeChip(String)
         case credManage, forceLogon, sessionSync
     }
 
@@ -420,13 +422,41 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         case .navSession:
             setPanelPage(.session)
         case .fontDec:
-            updatePrefs { $0.fontSize = max(10, $0.fontSize - 1) }
+            updatePrefs { $0.fontSizePt = clampSnapFontSizePt($0.fontSizePt - 0.5) }
         case .fontInc:
-            updatePrefs { $0.fontSize = min(26, $0.fontSize + 1) }
+            updatePrefs { $0.fontSizePt = clampSnapFontSizePt($0.fontSizePt + 0.5) }
         case .lhDec:
-            updatePrefs { $0.lineHeight = max(0.90, (($0.lineHeight - 0.05) * 20.0).rounded() / 20.0) }
+            updatePrefs { p in
+                let base = p.lineHeight > 0.0 ? p.lineHeight : 1.30
+                let snapped = (base * 20.0).rounded() / 20.0
+                p.lineHeight = clampSnapLineHeight(max(0.90, snapped - 0.05))
+            }
         case .lhInc:
-            updatePrefs { $0.lineHeight = min(2.20, (($0.lineHeight + 0.05) * 20.0).rounded() / 20.0) }
+            updatePrefs { p in
+                let base = p.lineHeight > 0.0 ? p.lineHeight : 1.30
+                let snapped = (base * 20.0).rounded() / 20.0
+                p.lineHeight = clampSnapLineHeight(min(2.20, snapped + 0.05))
+            }
+        case .lhReset:
+            if prefs.lineHeight > 0.0 {
+                updatePrefs { $0.lineHeight = 0.0 }
+            }
+        case .cwDec:
+            updatePrefs { p in
+                let base = p.cellWidth > 0.0 ? p.cellWidth : 0.60
+                let snapped = (base * 50.0).rounded() / 50.0
+                p.cellWidth = clampSnapCellWidth(max(0.46, snapped - 0.02))
+            }
+        case .cwInc:
+            updatePrefs { p in
+                let base = p.cellWidth > 0.0 ? p.cellWidth : 0.60
+                let snapped = (base * 50.0).rounded() / 50.0
+                p.cellWidth = clampSnapCellWidth(min(0.90, snapped + 0.02))
+            }
+        case .cwReset:
+            if prefs.cellWidth > 0.0 {
+                updatePrefs { $0.cellWidth = 0.0 }
+            }
         case .navFontLatin:
             setPanelPage(.fontLatin)
         case .navFontCjk:
@@ -455,6 +485,12 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             updatePrefs { $0.themeOverride = "dark"; $0.colorSchemeId = "auto" }
         case .themeLight:
             updatePrefs { $0.themeOverride = "light"; $0.colorSchemeId = "auto" }
+        case .contrastOff:
+            updatePrefs { $0.contrastBoost = "off" }
+        case .contrastBalanced:
+            updatePrefs { $0.contrastBoost = "balanced" }
+        case .contrastHigh:
+            updatePrefs { $0.contrastBoost = "high" }
         case let .schemeChip(sid):
             updatePrefs { $0.colorSchemeId = sid }
         case .credManage:
@@ -539,9 +575,9 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         guard fontSliderRect.width > 16 else { return }
         let thumbR: CGFloat = 7.0
         let frac = max(0.0, min(1.0, (x - (fontSliderRect.minX + thumbR)) / (fontSliderRect.width - thumbR * 2.0)))
-        let sz = 10 + Int((frac * 16.0).rounded())
-        if sz != prefs.fontSize {
-            updatePrefs { $0.fontSize = sz }
+        let sz = clampSnapFontSizePt(5.0 + Double(frac) * 19.0)
+        if abs(sz - prefs.fontSizePt) > 0.001 {
+            updatePrefs { $0.fontSizePt = sz }
         }
     }
 
@@ -681,7 +717,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             drawRoundRect(ctx: ctx, rect: rBadge, radius: 5.0, fill: pal.surfaceElevated, stroke: pal.hairlineBorder)
             drawText(badge, in: rBadge, size: 10.5, color: pal.textSecondary, align: .center)
 
-            drawText("\(tabCount) 个标签 · \(gridCols)×\(gridRows)",
+            drawText("\(tabCount) 个标签页 · \(gridCols)×\(gridRows)",
                      in: NSRect(x: tx, y: panel.minY + 32.0, width: rCollapse.minX - tx - 4.0, height: 17.0),
                      size: 11.0, color: pal.textSecondary)
         } else {
@@ -699,7 +735,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             let title: String
             switch panelPage {
             case .display: title = "显示与外观"
-            case .session: title = "账户与后台会话"
+            case .session: title = "账户与会话"
             case .fontLatin: title = "选择英文字体"
             case .fontCjk: title = "选择中文字体"
             case .home: title = ""
@@ -771,7 +807,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         if panelPage == .display || isFontPage {
             let contentH: CGFloat
             if panelPage == .display {
-                contentH = 557.0
+                contentH = 678.0
             } else if filteredFonts.isEmpty {
                 contentH = 68.0
             } else {
@@ -854,8 +890,8 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             let rNav = NSRect(x: ix0, y: cy, width: iw, height: 92.0)
             drawRoundRect(ctx: ctx, rect: rNav, radius: 12.0, fill: pal.surfaceSubtle, stroke: pal.hairlineBorder)
             let rows: [(CGFloat, CGFloat, HudIconId, String, String, HitKind)] = [
-                (cy + 2.0, 44.0, .navDisplay, "显示与外观", "\(prefs.fontSize)px · \(scheme.name)", .navDisplay),
-                (cy + 47.0, 43.0, .navSecurity, "账户与后台会话", credLabel, .navSession),
+                (cy + 2.0, 44.0, .navDisplay, "显示与外观", "\(formatFontSizePt(prefs.fontSizePt)) · \(scheme.name)", .navDisplay),
+                (cy + 47.0, 43.0, .navSecurity, "账户与会话", credLabel, .navSession),
             ]
             for (idx, row) in rows.enumerated() {
                 let rr = NSRect(x: ix0 + 4.0, y: row.0, width: iw - 8.0, height: row.1)
@@ -877,20 +913,20 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             }
 
         case .display:
-            let rC1 = NSRect(x: ix0, y: cy, width: iw, height: 277.0)
+            let rC1 = NSRect(x: ix0, y: cy, width: iw, height: 312.0)
             drawRoundRect(ctx: ctx, rect: rC1, radius: 12.0, fill: pal.surfaceSubtle, stroke: pal.hairlineBorder)
             drawText("字体与光标", in: NSRect(x: ix0 + 12, y: cy + 8, width: iw - 24, height: 18), size: 11.5, color: pal.textSecondary)
 
             drawText("终端字号", in: NSRect(x: ix0 + 12, y: cy + 28, width: 84, height: 26), size: 12.5, color: pal.textPrimary)
-            let rDec = NSRect(x: ix0 + iw - 120, y: cy + 29, width: 36, height: 24)
-            let rVal = NSRect(x: ix0 + iw - 82, y: cy + 29, width: 34, height: 24)
-            let rInc = NSRect(x: ix0 + iw - 46, y: cy + 29, width: 34, height: 24)
+            let rDec = NSRect(x: ix0 + iw - 124, y: cy + 29, width: 30, height: 24)
+            let rVal = NSRect(x: ix0 + iw - 92, y: cy + 29, width: 48, height: 24)
+            let rInc = NSRect(x: ix0 + iw - 42, y: cy + 29, width: 30, height: 24)
             drawRoundRect(ctx: ctx, rect: rDec, radius: 8, fill: hoveredKind == .fontDec ? pal.chipHoverBg : pal.surfaceElevated,
                           stroke: hoveredKind == .fontDec ? pal.textSecondary : pal.hairlineBorder)
             drawRoundRect(ctx: ctx, rect: rInc, radius: 8, fill: hoveredKind == .fontInc ? pal.chipHoverBg : pal.surfaceElevated,
                           stroke: hoveredKind == .fontInc ? pal.textSecondary : pal.hairlineBorder)
             drawText("A-", in: rDec, size: 11.0, color: pal.textPrimary, align: .center)
-            drawText("\(prefs.fontSize)px", in: rVal, size: 11.5, color: pal.textPrimary, align: .center,
+            drawText(formatFontSizePt(prefs.fontSizePt), in: rVal, size: 11.5, color: pal.textPrimary, align: .center,
                      fontOverride: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular))
             drawText("A+", in: rInc, size: 11.0, color: pal.textPrimary, align: .center)
             pushClippedHit(rDec, .fontDec)
@@ -900,7 +936,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             let thumbR: CGFloat = 7.0
             let trackL = fontSliderRect.minX + thumbR
             let trackR = fontSliderRect.maxX - thumbR
-            let sFrac = CGFloat(prefs.fontSize - 10) / 16.0
+            let sFrac = CGFloat((prefs.fontSizePt - 5.0) / 19.0)
             let trackY = cy + 65.0
             let thumbX = trackL + (trackR - trackL) * sFrac
             drawRoundRect(ctx: ctx, rect: NSRect(x: trackL, y: trackY - 2, width: trackR - trackL, height: 4),
@@ -915,23 +951,53 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             ctx.restoreGState()
             pushClippedHit(fontSliderRect, .fontSlider)
 
-            // Line height row
+            // Line height row (0 = auto, step 0.05, click center value to reset)
             pal.hairlineBorder.setFill()
             NSRect(x: ix0 + 12, y: cy + 77, width: iw - 24, height: 1).fill()
             drawText("行高", in: NSRect(x: ix0 + 12, y: cy + 79, width: 84, height: 34), size: 12.5, color: pal.textPrimary)
-            let rLhDec = NSRect(x: ix0 + iw - 120, y: cy + 84, width: 36, height: 24)
-            let rLhVal = NSRect(x: ix0 + iw - 82, y: cy + 84, width: 34, height: 24)
-            let rLhInc = NSRect(x: ix0 + iw - 46, y: cy + 84, width: 34, height: 24)
+            let rLhDec = NSRect(x: ix0 + iw - 124, y: cy + 84, width: 30, height: 24)
+            let rLhVal = NSRect(x: ix0 + iw - 92, y: cy + 84, width: 48, height: 24)
+            let rLhInc = NSRect(x: ix0 + iw - 42, y: cy + 84, width: 30, height: 24)
             drawRoundRect(ctx: ctx, rect: rLhDec, radius: 8, fill: hoveredKind == .lhDec ? pal.chipHoverBg : pal.surfaceElevated,
                           stroke: hoveredKind == .lhDec ? pal.textSecondary : pal.hairlineBorder)
+            if hoveredKind == .lhReset && prefs.lineHeight > 0.0 {
+                drawRoundRect(ctx: ctx, rect: rLhVal, radius: 6, fill: pal.rowHoverBg)
+            }
             drawRoundRect(ctx: ctx, rect: rLhInc, radius: 8, fill: hoveredKind == .lhInc ? pal.chipHoverBg : pal.surfaceElevated,
                           stroke: hoveredKind == .lhInc ? pal.textSecondary : pal.hairlineBorder)
             drawText("−", in: rLhDec, size: 13.0, color: pal.textPrimary, align: .center)
-            drawText(formatLineHeight(prefs.lineHeight), in: rLhVal, size: 11.5, color: pal.textPrimary, align: .center,
-                     fontOverride: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular))
+            drawText(formatLineHeight(prefs.lineHeight), in: rLhVal, size: 11.5,
+                     color: (hoveredKind == .lhReset && prefs.lineHeight > 0.0) ? pal.accentPrimary : pal.textPrimary,
+                     align: .center,
+                     fontOverride: prefs.lineHeight > 0.0 ? NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular) : nil)
             drawText("+", in: rLhInc, size: 13.0, color: pal.textPrimary, align: .center)
             pushClippedHit(rLhDec, .lhDec)
+            pushClippedHit(rLhVal, .lhReset)
             pushClippedHit(rLhInc, .lhInc)
+
+            // Cell width row (0 = auto, step 0.02, click center value to reset)
+            pal.hairlineBorder.setFill()
+            NSRect(x: ix0 + 12, y: cy + 112, width: iw - 24, height: 1).fill()
+            drawText("单元格宽度", in: NSRect(x: ix0 + 12, y: cy + 114, width: 96, height: 34), size: 12.5, color: pal.textPrimary)
+            let rCwDec = NSRect(x: ix0 + iw - 124, y: cy + 119, width: 30, height: 24)
+            let rCwVal = NSRect(x: ix0 + iw - 92, y: cy + 119, width: 48, height: 24)
+            let rCwInc = NSRect(x: ix0 + iw - 42, y: cy + 119, width: 30, height: 24)
+            drawRoundRect(ctx: ctx, rect: rCwDec, radius: 8, fill: hoveredKind == .cwDec ? pal.chipHoverBg : pal.surfaceElevated,
+                          stroke: hoveredKind == .cwDec ? pal.textSecondary : pal.hairlineBorder)
+            if hoveredKind == .cwReset && prefs.cellWidth > 0.0 {
+                drawRoundRect(ctx: ctx, rect: rCwVal, radius: 6, fill: pal.rowHoverBg)
+            }
+            drawRoundRect(ctx: ctx, rect: rCwInc, radius: 8, fill: hoveredKind == .cwInc ? pal.chipHoverBg : pal.surfaceElevated,
+                          stroke: hoveredKind == .cwInc ? pal.textSecondary : pal.hairlineBorder)
+            drawText("−", in: rCwDec, size: 13.0, color: pal.textPrimary, align: .center)
+            drawText(formatCellWidth(prefs.cellWidth), in: rCwVal, size: 11.5,
+                     color: (hoveredKind == .cwReset && prefs.cellWidth > 0.0) ? pal.accentPrimary : pal.textPrimary,
+                     align: .center,
+                     fontOverride: prefs.cellWidth > 0.0 ? NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular) : nil)
+            drawText("+", in: rCwInc, size: 13.0, color: pal.textPrimary, align: .center)
+            pushClippedHit(rCwDec, .cwDec)
+            pushClippedHit(rCwVal, .cwReset)
+            pushClippedHit(rCwInc, .cwInc)
 
             let drawFontNav: (CGFloat, String, String, HitKind) -> Void = { ry, lbl, val, hk in
                 let rr = NSRect(x: ix0 + 4, y: ry, width: iw - 8, height: 34)
@@ -944,16 +1010,16 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
                 pushClippedHit(rr, hk)
             }
             pal.hairlineBorder.setFill()
-            NSRect(x: ix0 + 12, y: cy + 112, width: iw - 24, height: 1).fill()
-            drawFontNav(cy + 114, "英文字体", prefs.termFontLatin.isEmpty ? "自动 (\(resolvedLatinFamily))" : prefs.termFontLatin, .navFontLatin)
-            pal.hairlineBorder.setFill()
-            NSRect(x: ix0 + 12, y: cy + 148, width: iw - 24, height: 1).fill()
-            drawFontNav(cy + 149, "中文字体", prefs.termFontCjk.isEmpty ? "自动（默认）" : prefs.termFontCjk, .navFontCjk)
+            NSRect(x: ix0 + 12, y: cy + 147, width: iw - 24, height: 1).fill()
+            drawFontNav(cy + 149, "英文字体", prefs.termFontLatin.isEmpty ? "自动 (\(resolvedLatinFamily))" : prefs.termFontLatin, .navFontLatin)
             pal.hairlineBorder.setFill()
             NSRect(x: ix0 + 12, y: cy + 183, width: iw - 24, height: 1).fill()
+            drawFontNav(cy + 184, "中文字体", prefs.termFontCjk.isEmpty ? "自动（默认）" : prefs.termFontCjk, .navFontCjk)
+            pal.hairlineBorder.setFill()
+            NSRect(x: ix0 + 12, y: cy + 218, width: iw - 24, height: 1).fill()
 
-            drawText("光标样式", in: NSRect(x: ix0 + 12, y: cy + 188, width: iw - 24, height: 18), size: 11.5, color: pal.textSecondary)
-            let rCS = NSRect(x: ix0 + 12, y: cy + 208, width: iw - 24, height: 30)
+            drawText("光标样式", in: NSRect(x: ix0 + 12, y: cy + 223, width: iw - 24, height: 18), size: 11.5, color: pal.textSecondary)
+            let rCS = NSRect(x: ix0 + 12, y: cy + 243, width: iw - 24, height: 30)
             drawRoundRect(ctx: ctx, rect: rCS, radius: 9, fill: pal.appBg, stroke: pal.hairlineBorder)
             let csDefs: [(String, String, HitKind)] = [("bar", "竖线", .cursorBar), ("block", "方块", .cursorBlock), ("underline", "下划线", .cursorUnderline)]
             let sw = (rCS.width - 8) / 3.0
@@ -968,9 +1034,9 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
                 pushClippedHit(rb, cs.2)
             }
 
-            let rAuto = NSRect(x: ix0 + 4, y: cy + 243, width: iw - 8, height: 30)
+            let rAuto = NSRect(x: ix0 + 4, y: cy + 278, width: iw - 8, height: 30)
             if hoveredKind == .autoCopy { drawRoundRect(ctx: ctx, rect: rAuto, radius: 8, fill: pal.rowHoverBg) }
-            drawText("划词后自动复制", in: NSRect(x: ix0 + 12, y: rAuto.minY, width: iw - 60, height: rAuto.height), size: 12.5, color: pal.textPrimary)
+            drawText("选中文本时复制", in: NSRect(x: ix0 + 12, y: rAuto.minY, width: iw - 60, height: rAuto.height), size: 12.5, color: pal.textPrimary)
             let rSw = NSRect(x: ix0 + iw - 52, y: rAuto.midY - 11, width: 40, height: 22)
             drawRoundRect(ctx: ctx, rect: rSw, radius: 11,
                           fill: prefs.autoCopySelection ? pal.accentPrimary : pal.appBg,
@@ -981,10 +1047,10 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             ctx.fillEllipse(in: CGRect(x: knobX, y: rSw.midY - 7, width: 14, height: 14))
             ctx.restoreGState()
             pushClippedHit(rAuto, .autoCopy)
-            cy += 289.0
+            cy += 324.0
 
-            // Card 2: Appearance & 12 presets
-            let rC2 = NSRect(x: ix0, y: cy, width: iw, height: 244.0)
+            // Card 2: Appearance, 12 presets & contrast boost
+            let rC2 = NSRect(x: ix0, y: cy, width: iw, height: 330.0)
             drawRoundRect(ctx: ctx, rect: rC2, radius: 12, fill: pal.surfaceSubtle, stroke: pal.hairlineBorder)
             drawText("终端外观与配色", in: NSRect(x: ix0 + 12, y: cy + 8, width: iw - 24, height: 18), size: 11.5, color: pal.textSecondary)
 
@@ -1030,6 +1096,28 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
                          size: 10.5, color: sel ? pal.accentOnPrimary : pal.textSecondary)
                 pushClippedHit(rc, .schemeChip(sc.id))
             }
+
+            let cby = cy + 240.0
+            ctx.saveGState()
+            ctx.setFillColor(pal.hairlineBorder.cgColor)
+            ctx.fill(CGRect(x: ix0 + 12.0, y: cby, width: iw - 24.0, height: 1.0))
+            ctx.restoreGState()
+            drawText("对比度增强", in: NSRect(x: ix0 + 12, y: cby + 8, width: iw - 24, height: 18), size: 11.5, color: pal.textSecondary)
+            let rCB = NSRect(x: ix0 + 12, y: cby + 30, width: iw - 24, height: 30)
+            drawRoundRect(ctx: ctx, rect: rCB, radius: 9, fill: pal.appBg, stroke: pal.hairlineBorder)
+            let cbDefs: [(String, String, HitKind)] = [("off", "关闭", .contrastOff), ("balanced", "适中", .contrastBalanced), ("high", "强", .contrastHigh)]
+            for (i, cb) in cbDefs.enumerated() {
+                let act = (prefs.contrastBoost == cb.0)
+                let hov = (hoveredKind == cb.2)
+                let rb = NSRect(x: rCB.minX + 2 + CGFloat(i) * (sw + 2), y: rCB.minY + 2, width: sw, height: rCB.height - 4)
+                if act { drawRoundRect(ctx: ctx, rect: rb, radius: 7, fill: pal.accentPrimary) }
+                else if hov { drawRoundRect(ctx: ctx, rect: rb, radius: 7, fill: pal.segHoverBg) }
+                drawText(cb.1, in: rb, size: 11.5, weight: act ? .semibold : .regular,
+                         color: act ? pal.accentOnPrimary : (hov ? pal.textPrimary : pal.textSecondary), align: .center)
+                pushClippedHit(rb, cb.2)
+            }
+            drawText("适中 3.0:1，强 4.5:1",
+                     in: NSRect(x: ix0 + 12, y: cby + 65, width: iw - 24, height: 19), size: 10.5, color: pal.textMuted)
 
         case .session:
             let rS1 = NSRect(x: ix0, y: cy, width: iw, height: 102.0)

@@ -46,3 +46,28 @@ func TestVTModeTrackerRISAndNoise(t *testing.T) {
 		t.Fatalf("RIS did not reset tracked modes")
 	}
 }
+
+func TestVTModeTrackerRestorePrefix(t *testing.T) {
+	var tr VTModeTracker
+	if got := tr.RestorePrefix(); len(got) != 0 {
+		t.Fatalf("expected empty prefix on default state, got %q", string(got))
+	}
+	tr.Feed([]byte("\x1b[?1049h\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?25l"))
+	got := string(tr.RestorePrefix())
+	for _, want := range []string{"\x1b[?1049h\x1b[2J\x1b[H", "\x1b[?1h", "\x1b[?2004h", "\x1b[?1002h", "\x1b[?1006h", "\x1b[?25l"} {
+		if !containsSubstr(got, want) {
+			t.Fatalf("RestorePrefix missing %q: %q", want, got)
+		}
+	}
+}
+
+func containsSubstr(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && func() bool {
+		for i := 0; i <= len(s)-len(sub); i++ {
+			if s[i:i+len(sub)] == sub {
+				return true
+			}
+		}
+		return false
+	}())
+}

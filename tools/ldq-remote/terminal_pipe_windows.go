@@ -311,7 +311,7 @@ func waitNamedPipeClient(h windows.Handle, timeout time.Duration) error {
 	return nil
 }
 
-func (b *desktopTerminalBridge) resolveNativeViewerExePath() string {
+func FindTermViewerBinaryPath() string {
 	exePath, err := os.Executable()
 	if err != nil {
 		return ""
@@ -321,6 +321,10 @@ func (b *desktopTerminalBridge) resolveNativeViewerExePath() string {
 		return cand
 	}
 	return ""
+}
+
+func (b *desktopTerminalBridge) resolveNativeViewerExePath() string {
+	return FindTermViewerBinaryPath()
 }
 
 func (b *desktopTerminalBridge) launchNativeTerminalWindow(profileID string, sess *tunnel.ClientSession) (*exec.Cmd, *nativeTermUIProc, error) {

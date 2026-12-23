@@ -344,6 +344,10 @@ func (b *termHostBackend) IsDetached() bool {
 	return b.detached.Load()
 }
 
+func (b *termHostBackend) SawExit() bool {
+	return b.exitSeen.Load()
+}
+
 func (b *termHostBackend) Detach() error {
 	b.detached.Store(true)
 	b.closed.Store(true)
@@ -377,6 +381,42 @@ func (b *termHostBackend) SetSortOrder(order int64) bool {
 	b.meta = *resp.Info
 	b.metaMu.Unlock()
 	return true
+}
+
+func (b *termHostBackend) Snapshot() ([]byte, bool) {
+	p, err := dialTermHostPipe(b.sessionID, 3*time.Second)
+	if err != nil {
+		return nil, false
+	}
+	defer p.Close()
+	if err := termhostproto.WriteJSONFrame(p, termhostproto.MsgHello, termhostproto.HelloRequest{
+		Action:     "snapshot",
+		RenderMode: "vt",
+	}); err != nil {
+		return nil, false
+	}
+	var resp termhostproto.HelloResponse
+	if err := termhostproto.ReadJSONFrame(p, termhostproto.MsgHelloResp, &resp); err != nil || !resp.OK {
+		return nil, false
+	}
+	var out []byte
+	for {
+		mt, payload, err := termhostproto.ReadFrame(p)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return out, len(out) > 0
+			}
+			return nil, false
+		}
+		if mt != termhostproto.MsgData || len(payload) <= 8 {
+			continue
+		}
+		chunk := payload[8:]
+		if len(out)+len(chunk) > termMaxFramePayload {
+			return nil, false
+		}
+		out = append(out, chunk...)
+	}
 }
 
 func (b *termHostBackend) Read(p []byte) (int, error) {

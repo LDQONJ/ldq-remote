@@ -132,6 +132,10 @@ type detachableTerminalBackend interface {
 	IsDetached() bool
 }
 
+type exitReportedTerminalBackend interface {
+	SawExit() bool
+}
+
 type renamableTerminalBackend interface {
 	Rename(title string) (TerminalSessionInfo, bool)
 }
@@ -146,6 +150,10 @@ type titleCallbackBackend interface {
 
 type forceResizableBackend interface {
 	ForceResize(cols, rows uint16) error
+}
+
+type snapshottableTerminalBackend interface {
+	Snapshot() ([]byte, bool)
 }
 
 func sessionMetaToInfo(m termhostproto.SessionMeta) TerminalSessionInfo {
@@ -500,6 +508,7 @@ type TerminalSession struct {
 	backend terminalProcessBackend
 	ring    *termRingBuffer
 	osc     oscTitleScanner
+	modes   termhostproto.VTModeTracker
 	subs    map[uint64]*termSubscriber
 	subSeq  uint64
 	doneCh  chan struct{}
@@ -750,6 +759,7 @@ func (s *TerminalSession) readLoop() {
 
 			s.mu.Lock()
 			seqEnd := s.ring.Write(chunk)
+			s.modes.Feed(chunk)
 			s.lastActiveMs = nowMs
 			var newTitle string
 			if !isExternal {
@@ -785,6 +795,45 @@ func (s *TerminalSession) readLoop() {
 	}
 
 	if db, ok := s.backend.(detachableTerminalBackend); ok && db.IsDetached() {
+		return
+	}
+	if eb, ok := s.backend.(exitReportedTerminalBackend); ok && !eb.SawExit() {
+		// External daemon pipe/socket ended without MsgExit (e.g. slow subscriber detach).
+		// Never fabricate exitCode=0: close subscriber streams so clients reconnect, and let
+		// the hub immediately re-discover and re-attach if the daemon is still running.
+		s.mu.Lock()
+		backend := s.backend
+		killed := s.killed
+		subs := make([]*termSubscriber, 0, len(s.subs))
+		for _, sub := range s.subs {
+			subs = append(subs, sub)
+		}
+		s.subs = make(map[uint64]*termSubscriber)
+		s.mu.Unlock()
+
+		if backend != nil {
+			_ = backend.Close()
+		}
+		for _, sub := range subs {
+			if sub.closed.CompareAndSwap(false, true) {
+				close(sub.ch)
+			}
+		}
+		if s.hub != nil {
+			removed := false
+			s.hub.mu.Lock()
+			if cur, exists := s.hub.sessions[s.id]; exists && cur == s {
+				delete(s.hub.sessions, s.id)
+				removed = true
+			}
+			s.hub.mu.Unlock()
+			if removed {
+				s.hub.notifyChange()
+			}
+			if !killed {
+				go s.hub.SyncExternalSessions()
+			}
+		}
 		return
 	}
 
@@ -823,12 +872,36 @@ func (s *TerminalSession) readLoop() {
 	}
 }
 
-func (s *TerminalSession) attachSubscriber(sinceSeq uint64) (sub *termSubscriber, info TerminalSessionInfo, replay []byte, replayBase, endSeq uint64, exited bool, exitCode int) {
+func (s *TerminalSession) attachSubscriber(sinceSeq uint64) (sub *termSubscriber, info TerminalSessionInfo, snapPrefix []byte, replay []byte, replayBase, endSeq uint64, exited bool, exitCode int) {
+	s.mu.Lock()
+	backend := s.backend
+	needSnap := s.state == "running" && ((sinceSeq == 0 && s.ring.length > 0) || sinceSeq < s.ring.baseSeq)
+	ringSeqBefore := s.ring.endSeq
+	s.mu.Unlock()
+
+	var authSnap []byte
+	if needSnap {
+		if sb, ok := backend.(snapshottableTerminalBackend); ok {
+			if data, okSnap := sb.Snapshot(); okSnap && len(data) > 0 {
+				authSnap = data
+			}
+		}
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	replay, replayBase, endSeq = s.ring.SnapshotFrom(sinceSeq)
 	exited = s.state != "running"
 	exitCode = s.exitCode
+	if len(authSnap) > 0 && !exited {
+		snapPrefix = authSnap
+		replay, _, endSeq = s.ring.SnapshotFrom(ringSeqBefore)
+		replayBase = ringSeqBefore
+	} else {
+		replay, replayBase, endSeq = s.ring.SnapshotFrom(sinceSeq)
+		if sinceSeq < s.ring.baseSeq {
+			snapPrefix = s.modes.RestorePrefix()
+		}
+	}
 	if !exited {
 		s.subSeq++
 		sub = &termSubscriber{
@@ -838,7 +911,7 @@ func (s *TerminalSession) attachSubscriber(sinceSeq uint64) (sub *termSubscriber
 		s.subs[sub.id] = sub
 	}
 	info = s.infoLocked()
-	return sub, info, replay, replayBase, endSeq, exited, exitCode
+	return sub, info, snapPrefix, replay, replayBase, endSeq, exited, exitCode
 }
 
 func (s *TerminalSession) detachSubscriber(sub *termSubscriber) {
@@ -1492,7 +1565,7 @@ func (h *TerminalHub) HandleStream(rw io.ReadWriter, clientFP, clientName string
 }
 
 func (h *TerminalHub) serveAttachedSession(rw io.ReadWriter, sess *TerminalSession, req TerminalOpenRequest) {
-	sub, info, replay, replayBase, endSeq, exited, exitCode := sess.attachSubscriber(req.LastSeq)
+	sub, info, snapPrefix, replay, replayBase, endSeq, exited, exitCode := sess.attachSubscriber(req.LastSeq)
 	if sub != nil {
 		defer func() {
 			sess.detachSubscriber(sub)
@@ -1518,24 +1591,42 @@ func (h *TerminalHub) serveAttachedSession(rw io.ReadWriter, sess *TerminalSessi
 		defer writeMu.Unlock()
 		return writeTermFrame(rw, msgType, payload)
 	}
+	writeReplayLocked := func() error {
+		// Snapshot/mode-restore prefix bytes are synthetic and must NOT advance the ring sequence cursor.
+		for offset := 0; offset < len(snapPrefix); offset += termReplayChunkBytes {
+			end := offset + termReplayChunkBytes
+			if end > len(snapPrefix) {
+				end = len(snapPrefix)
+			}
+			chunk := snapPrefix[offset:end]
+			pkt := make([]byte, 8+len(chunk))
+			binary.BigEndian.PutUint64(pkt[:8], replayBase)
+			copy(pkt[8:], chunk)
+			if err := writeFrameLocked(termMsgData, pkt); err != nil {
+				return err
+			}
+		}
+		sentOffset := replayBase
+		for offset := 0; offset < len(replay); offset += termReplayChunkBytes {
+			end := offset + termReplayChunkBytes
+			if end > len(replay) {
+				end = len(replay)
+			}
+			chunk := replay[offset:end]
+			sentOffset += uint64(len(chunk))
+			pkt := make([]byte, 8+len(chunk))
+			binary.BigEndian.PutUint64(pkt[:8], sentOffset)
+			copy(pkt[8:], chunk)
+			if err := writeFrameLocked(termMsgData, pkt); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 
 	if exited || sub == nil {
-		if len(replay) > 0 {
-			sentOffset := replayBase
-			for offset := 0; offset < len(replay); offset += termReplayChunkBytes {
-				end := offset + termReplayChunkBytes
-				if end > len(replay) {
-					end = len(replay)
-				}
-				chunk := replay[offset:end]
-				sentOffset += uint64(len(chunk))
-				pkt := make([]byte, 8+len(chunk))
-				binary.BigEndian.PutUint64(pkt[:8], sentOffset)
-				copy(pkt[8:], chunk)
-				if err := writeFrameLocked(termMsgData, pkt); err != nil {
-					return
-				}
-			}
+		if err := writeReplayLocked(); err != nil {
+			return
 		}
 		var codeBuf [4]byte
 		binary.BigEndian.PutUint32(codeBuf[:], uint32(int32(exitCode)))
@@ -1545,22 +1636,8 @@ func (h *TerminalHub) serveAttachedSession(rw io.ReadWriter, sess *TerminalSessi
 
 	// Stream replay + live output concurrently so client input/resize/kill frames are never blocked.
 	go func() {
-		if len(replay) > 0 {
-			sentOffset := replayBase
-			for offset := 0; offset < len(replay); offset += termReplayChunkBytes {
-				end := offset + termReplayChunkBytes
-				if end > len(replay) {
-					end = len(replay)
-				}
-				chunk := replay[offset:end]
-				sentOffset += uint64(len(chunk))
-				pkt := make([]byte, 8+len(chunk))
-				binary.BigEndian.PutUint64(pkt[:8], sentOffset)
-				copy(pkt[8:], chunk)
-				if err := writeFrameLocked(termMsgData, pkt); err != nil {
-					return
-				}
-			}
+		if err := writeReplayLocked(); err != nil {
+			return
 		}
 		if req.Cols > 0 && req.Rows > 0 {
 			_ = sess.ForceResize(req.Cols, req.Rows)

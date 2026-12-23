@@ -34,3 +34,28 @@ func TestFrameAndRingBufferAndOSC(t *testing.T) {
 		t.Fatalf("expected title, got %q %v", title, ok)
 	}
 }
+
+func TestNormalizeAutoTitle(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{`管理员:C:\Program Files\PowerShell\7\pwsh.exe`, `管理员:PowerShell`},
+		{`管理员: C:\Program Files\PowerShell\7\pwsh.exe`, `管理员:PowerShell`},
+		{`管理员："C:\Program Files\PowerShell\7\pwsh.exe"`, `管理员:PowerShell`},
+		{`C:\Program Files\PowerShell\7\pwsh.exe`, `PowerShell`},
+		{`管理员: C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, `管理员:Windows PowerShell`},
+		{`管理员: C:\Windows\System32\cmd.exe`, `管理员:命令提示符`},
+		{`管理员: C:\Windows\System32\cmd.exe - ping 1.1.1.1`, `管理员:命令提示符 - ping 1.1.1.1`},
+		{`Administrator: C:\Program Files\Git\bin\bash.exe`, `Administrator:bash`},
+		{`管理员:PowerShell`, `管理员:PowerShell`},
+		{`chuzu@Mac: ~/00.Dev`, `chuzu@Mac: ~/00.Dev`},
+		{`C:\Users\foo\notes.txt`, `C:\Users\foo\notes.txt`},
+		{`mac`, `mac`},
+	}
+	for _, tc := range cases {
+		if got := NormalizeAutoTitle(tc.in); got != tc.want {
+			t.Errorf("NormalizeAutoTitle(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

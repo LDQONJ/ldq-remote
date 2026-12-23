@@ -129,6 +129,9 @@ let package = Package(
         .executableTarget(
             name: "ldq-term-viewer",
             dependencies: ["CLdqTermCore", "LdqStreamerCore"],
+            resources: [
+                .copy("Resources/fonts"),
+            ],
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("CoreText"),

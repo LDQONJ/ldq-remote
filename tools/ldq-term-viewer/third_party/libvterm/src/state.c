@@ -283,7 +283,9 @@ static int on_text(const char bytes[], size_t len, void *user)
 
   VTermEncodingInstance *encoding =
     state->gsingle_set     ? &state->encoding[state->gsingle_set] :
-    !(bytes[eaten] & 0x80) ? &state->encoding[state->gl_set] :
+    !(bytes[eaten] & 0x80) ? ((state->vt->mode.utf8 && state->encoding[state->gl_set].enc == state->encoding_utf8.enc)
+                                ? &state->encoding_utf8
+                                : &state->encoding[state->gl_set]) :
     state->vt->mode.utf8   ? &state->encoding_utf8 :
                              &state->encoding[state->gr_set];
 
@@ -793,11 +795,20 @@ static void set_dec_mode(VTermState *state, int num, int val)
   case 1000:
   case 1002:
   case 1003:
-    settermprop_int(state, VTERM_PROP_MOUSE,
-        !val          ? VTERM_PROP_MOUSE_NONE  :
-        (num == 1000) ? VTERM_PROP_MOUSE_CLICK :
-        (num == 1002) ? VTERM_PROP_MOUSE_DRAG  :
-                        VTERM_PROP_MOUSE_MOVE);
+    if(val) {
+      settermprop_int(state, VTERM_PROP_MOUSE,
+          (num == 1000) ? VTERM_PROP_MOUSE_CLICK :
+          (num == 1002) ? VTERM_PROP_MOUSE_DRAG  :
+                          VTERM_PROP_MOUSE_MOVE);
+    }
+    else {
+      int active_match =
+          (num == 1000) ? (state->mouse_flags == MOUSE_WANT_CLICK) :
+          (num == 1002) ? (state->mouse_flags == (MOUSE_WANT_CLICK|MOUSE_WANT_DRAG)) :
+                          (state->mouse_flags == (MOUSE_WANT_CLICK|MOUSE_WANT_MOVE));
+      if(active_match)
+        settermprop_int(state, VTERM_PROP_MOUSE, VTERM_PROP_MOUSE_NONE);
+    }
     break;
 
   case 1004:
@@ -2123,6 +2134,8 @@ void vterm_state_reset(VTermState *state, int hard)
     if(default_enc->init)
       (*default_enc->init)(default_enc, state->encoding[i].data);
   }
+  if(state->encoding_utf8.enc && state->encoding_utf8.enc->init)
+    (*state->encoding_utf8.enc->init)(state->encoding_utf8.enc, state->encoding_utf8.data);
 
   state->gl_set = 0;
   state->gr_set = 1;

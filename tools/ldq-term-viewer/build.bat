@@ -33,7 +33,7 @@ cl /nologo /O2 /EHsc /std:c++20 /utf-8 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEA
   tools\ldq-term-viewer\term_renderer.cpp ^
   build\obj\ldq-term-viewer\vterm\*.obj ^
   /link /SUBSYSTEM:WINDOWS build\obj\ldq-term-viewer\ldq_term_viewer.res ^
-  user32.lib gdi32.lib d2d1.lib dwrite.lib dwmapi.lib imm32.lib ole32.lib shell32.lib || exit /b 1
+  user32.lib gdi32.lib d2d1.lib dwrite.lib dwmapi.lib imm32.lib ole32.lib shell32.lib advapi32.lib || exit /b 1
 
 echo Built build\stage\windows-amd64\ldq-term-viewer.exe
 exit /b 0

@@ -33,7 +33,7 @@ protocol TermTabBarDelegate: AnyObject {
 
 /// Custom Chrome/Windows-Terminal-inspired tab strip integrated with macOS traffic-light buttons.
 final class TermTabBarView: NSView, NSTextFieldDelegate {
-    static let barHeight: CGFloat = 40.0
+    static let barHeight: CGFloat = 32.0
     var leadingTrafficLightInset: CGFloat = 84.0
 
     weak var delegate: TermTabBarDelegate?
@@ -41,6 +41,9 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
     private var tabs: [TermTabDisplayItem] = []
     private var scheme: TermColorScheme = TermColorScheme.resolve(schemeId: "auto", themeOverride: "follow", appTheme: "dark")
     private var spinnerAngle: CGFloat = 0.0
+    private var deviceName: String = ""
+    private var routeBadge: String = ""
+    private var tunnelConnected: Bool = false
     private var hoveredTabIndex: Int = -1
     private var hoveredTabClose = false
     private var hoveredNew = false
@@ -51,6 +54,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
     private var tabViewRect: NSRect = .zero
     private var scrollLeftRect: NSRect = .zero
     private var scrollRightRect: NSRect = .zero
+    private var pillRect: NSRect = .zero
     private var tabOverflow = false
     private var tabScrollX: CGFloat = 0
     private var tabMaxScrollX: CGFloat = 0
@@ -98,7 +102,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
             if let box = renameContainer, box.frame.contains(pt) {
                 return false
             }
-            // Swallow right-click over the unifiedCompact toolbar area so AppKit never shows "Customize Toolbar...".
+            // Swallow right-click over the titlebar tab strip so AppKit never shows a system toolbar menu.
             return true
         }
         if event.type == .scrollWheel {
@@ -178,7 +182,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
         computeLayout()
 
         // Forward clicks inside the active rename box directly to its field editor so
-        // NSTitlebarView (which overlaps y=0..40) cannot steal focus or dismiss editing.
+        // NSTitlebarView (which overlaps y=0..32) cannot steal focus or dismiss editing.
         if let box = renameContainer, box.frame.contains(pt), let tf = renameField {
             switch event.type {
             case .leftMouseDown:
@@ -233,7 +237,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
             tabScrollX = 0
             return
         }
-        let step = tabWidthCurrent + 2.0
+        let step = tabWidthCurrent
         let relLeft = CGFloat(idx) * step
         let relRight = relLeft + tabWidthCurrent
         if relLeft < tabScrollX {
@@ -298,7 +302,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
                     dragStartX = pt.x
                     dragAnchorX = pt.x
                     dragOffsetX = 0
-                    dragStepX = max(1.0, entry.rect.width + 2.0)
+                    dragStepX = max(1.0, entry.rect.width)
                 }
                 delegate?.tabBarDidSelect(localId: entry.localId)
             }
@@ -329,12 +333,22 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
         return true
     }
 
-    func update(tabs: [TermTabDisplayItem], scheme: TermColorScheme, spinnerAngle: CGFloat) {
+    func update(
+        tabs: [TermTabDisplayItem],
+        scheme: TermColorScheme,
+        spinnerAngle: CGFloat,
+        deviceName: String,
+        routeBadge: String,
+        tunnelConnected: Bool
+    ) {
         let prevActiveId = self.tabs.first(where: { $0.active })?.localId ?? 0
         let prevCount = self.tabs.count
         self.tabs = tabs
         self.scheme = scheme
         self.spinnerAngle = spinnerAngle
+        self.deviceName = deviceName
+        self.routeBadge = routeBadge
+        self.tunnelConnected = tunnelConnected
         let nextActiveId = tabs.first(where: { $0.active })?.localId ?? 0
         if nextActiveId != prevActiveId || tabs.count > prevCount {
             ensureActiveTabVisible()
@@ -346,6 +360,20 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
             dismissRenameField(commit: false)
         }
         needsDisplay = true
+    }
+
+    private func hasStatusDot(_ status: TermTabStatus) -> Bool {
+        status == .reconnecting || status == .detached || status == .exited || status == .error
+    }
+
+    private func formattedPillText() -> String {
+        var pillText = deviceName.isEmpty ? "远程设备" : deviceName
+        if !routeBadge.isEmpty && routeBadge != deviceName {
+            pillText += "  " + routeBadge
+        } else if !tunnelConnected {
+            pillText += "  已断开"
+        }
+        return pillText
     }
 
     func triggerInlineRename(localId: UInt32) {
@@ -367,12 +395,12 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
 
         // Borderless NSTextFieldCell top-aligns its text and field editor inside a tall frame,
         // so host a single-line-height NSTextField centered inside a rounded container view.
-        let boxH = max(20.0, entry.rect.height - 10.0)
-        let boxW = max(32.0, entry.closeRect.minX - entry.rect.minX - 24.0)
-        let boxFrame = NSRect(x: entry.rect.minX + 20.0,
-                              y: entry.rect.minY + (entry.rect.height - boxH) * 0.5,
-                              width: boxW,
-                              height: boxH)
+        let status = tabs.first(where: { $0.localId == localId })?.status ?? .connected
+        let rightTextEdge = entry.closeRect.minX - 4.0 - (hasStatusDot(status) ? 14.0 : 0.0)
+        let boxLeft = entry.rect.minX + 30.0
+        let boxH: CGFloat = 22.0
+        let boxW = max(40.0, rightTextEdge - boxLeft)
+        let boxFrame = NSRect(x: boxLeft, y: 7.0, width: boxW, height: boxH)
         let box = FlippedContainerView(frame: boxFrame)
         let bgColor = nsColor(rgb: scheme.stripBg)
         box.wantsLayer = true
@@ -381,7 +409,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
         box.layer?.borderWidth = 1.0
         box.layer?.borderColor = nsColor(rgb: scheme.textMuted).withAlphaComponent(0.75).cgColor
 
-        let editFont = NSFont.systemFont(ofSize: 12.2, weight: .medium)
+        let editFont = NSFont.systemFont(ofSize: 12.0, weight: .regular)
         let refHeight = ceil(("管理员Ag" as NSString).size(withAttributes: [.font: editFont]).height)
         let tfH = min(boxH - 2.0, max(16.0, refHeight))
         let tfFrame = NSRect(x: 4.0, y: (boxH - tfH) * 0.5, width: max(20.0, boxW - 8.0), height: tfH)
@@ -483,23 +511,37 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
     private func computeLayout() {
         tabRects.removeAll(keepingCapacity: true)
         let startX = leadingTrafficLightInset
-        let rightLimit = bounds.width - 14.0
-        let btnSpace: CGFloat = 62.0
-        let stripEnd = max(startX + 120.0, rightLimit - btnSpace)
+        let pillRight = bounds.width - 10.0
+        let pillText = formattedPillText()
+        let pillFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+        let measuredPillTextW = (pillText as NSString).size(withAttributes: [.font: pillFont]).width
+        let pillW = min(260.0, max(48.0, ceil(measuredPillTextW) + 31.0))
+        let pillAnchorLeft = startX + 180.0
+        let minPillLeft = max(pillAnchorLeft, pillRight - min(pillW, max(48.0, pillRight - pillAnchorLeft)))
+        let pillLeft = max(minPillLeft, pillRight - pillW)
+        if pillRight > pillLeft + 48.0 {
+            pillRect = NSRect(x: pillLeft, y: 4.0, width: pillRight - pillLeft, height: 24.0)
+        } else {
+            pillRect = .zero
+        }
+
+        let stripEnd = pillRect.isEmpty
+            ? max(startX + 120.0, pillRight - 62.0)
+            : max(startX + 120.0, pillRect.minX - 68.0)
         let availW = stripEnd - startX
         let minTabW: CGFloat = 112.0
-        let maxTabW: CGFloat = 220.0
+        let maxTabW: CGFloat = 198.0
         let arrowW: CGFloat = 24.0
         let count = tabs.count
-        let totalAtMin = CGFloat(count) * minTabW + CGFloat(max(0, count - 1)) * 2.0
+        let totalAtMin = CGFloat(count) * minTabW
         tabOverflow = count > 0 && totalAtMin > availW + 0.5
 
         let viewLeft: CGFloat
         let viewRight: CGFloat
         let tabW: CGFloat
         if tabOverflow {
-            scrollLeftRect = NSRect(x: startX, y: 8.0, width: arrowW, height: 26.0)
-            scrollRightRect = NSRect(x: stripEnd - arrowW, y: 8.0, width: arrowW, height: 26.0)
+            scrollLeftRect = NSRect(x: startX, y: 6.0, width: arrowW, height: 24.0)
+            scrollRightRect = NSRect(x: stripEnd - arrowW, y: 6.0, width: arrowW, height: 24.0)
             viewLeft = startX + arrowW + 2.0
             viewRight = max(viewLeft + 40.0, stripEnd - arrowW - 2.0)
             tabW = minTabW
@@ -520,14 +562,14 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
 
         var x = viewLeft - tabScrollX
         for item in tabs {
-            let r = NSRect(x: x, y: 6.0, width: tabW, height: bounds.height - 6.0)
-            let cr = NSRect(x: r.maxX - 24.0, y: r.minY + (r.height - 18.0) * 0.5, width: 18.0, height: 18.0)
+            let r = NSRect(x: x, y: 4.0, width: tabW, height: bounds.height - 4.0)
+            let cr = NSRect(x: r.maxX - 26.0, y: 8.0, width: 20.0, height: 20.0)
             tabRects.append((item.localId, r, cr))
-            x += tabW + 2.0
+            x += tabW
         }
-        let groupX = tabOverflow ? (stripEnd + 6.0) : (viewLeft + CGFloat(count) * (tabW + 2.0) + 2.0)
-        newBtnRect = NSRect(x: groupX, y: 8.0, width: 26.0, height: 24.0)
-        menuBtnRect = NSRect(x: newBtnRect.maxX + 2.0, y: 8.0, width: 22.0, height: 24.0)
+        let groupX = tabOverflow ? (stripEnd + 6.0) : (viewLeft + CGFloat(count) * tabW + 6.0)
+        newBtnRect = NSRect(x: groupX, y: 6.0, width: 28.0, height: 24.0)
+        menuBtnRect = NSRect(x: groupX + 29.0, y: 6.0, width: 24.0, height: 24.0)
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -576,19 +618,46 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
 
     override func draw(_ dirtyRect: NSRect) {
         _ = dirtyRect
+        _ = spinnerAngle
         computeLayout()
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
 
-        let pal = TermHudPalette.forTheme(isLight: scheme.isLight)
+        let sepRgb: UInt32 = scheme.isLight ? 0x000000 : 0xFFFFFF
         nsColor(rgb: scheme.stripBg).setFill()
         bounds.fill()
 
-        // Bottom hairline under inactive region
-        pal.hairlineBorder.withAlphaComponent(0.65).setFill()
-        NSRect(x: 0, y: bounds.height - 1, width: bounds.width, height: 1).fill()
+        // Route status pill on right (aligned with Windows term-viewer metrics)
+        if !pillRect.isEmpty {
+            let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: 12.0, yRadius: 12.0)
+            nsColor(rgb: sepRgb, alpha: 0.08).setFill()
+            pillPath.fill()
 
-        let textFont = NSFont.systemFont(ofSize: 12.2, weight: .regular)
-        let activeFont = NSFont.systemFont(ofSize: 12.2, weight: .medium)
+            let dotRgb: UInt32 = tunnelConnected ? 0x22C55E : 0xF59E0B
+            ctx.saveGState()
+            ctx.setFillColor(nsColor(rgb: dotRgb).cgColor)
+            ctx.fillEllipse(in: CGRect(x: pillRect.minX + 12.0 - 3.5, y: 16.0 - 3.5, width: 7.0, height: 7.0))
+            ctx.restoreGState()
+
+            let pillFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+            let pillPStyle = NSMutableParagraphStyle()
+            pillPStyle.lineBreakMode = .byTruncatingTail
+            let pillAttrs: [NSAttributedString.Key: Any] = [
+                .font: pillFont,
+                .foregroundColor: nsColor(rgb: scheme.textMuted),
+                .paragraphStyle: pillPStyle,
+            ]
+            let pillStr = formattedPillText() as NSString
+            let pillSz = pillStr.size(withAttributes: pillAttrs)
+            let textW = max(0.0, pillRect.maxX - 8.0 - (pillRect.minX + 21.0))
+            let pillTextRect = NSRect(x: pillRect.minX + 21.0,
+                                      y: pillRect.midY - pillSz.height * 0.5,
+                                      width: textW,
+                                      height: pillSz.height + 1.0)
+            pillStr.draw(in: pillTextRect, withAttributes: pillAttrs)
+        }
+
+        let textFont = NSFont.systemFont(ofSize: 12.0, weight: .regular)
+        let activeFont = NSFont.systemFont(ofSize: 12.0, weight: .semibold)
 
         let drawOneTab: (Int, TermTabDisplayItem, CGFloat, Bool) -> Void = { idx, item, offsetX, isDragged in
             let entry = self.tabRects[idx]
@@ -597,62 +666,75 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
             let isHover = (idx == self.hoveredTabIndex) || isDragged
 
             if isDragged {
-                let path = NSBezierPath(roundedRect: r.insetBy(dx: 0, dy: 1), xRadius: 7, yRadius: 7)
+                let fillPath = NSBezierPath(roundedRect: NSRect(x: r.minX, y: r.minY, width: r.width, height: r.height + 8.0),
+                                            xRadius: 7.0, yRadius: 7.0)
                 nsColor(rgb: item.active ? self.scheme.bg : self.scheme.tabHoverBg).setFill()
-                path.fill()
-                nsColor(rgb: self.scheme.textMuted).withAlphaComponent(0.45).setStroke()
-                path.lineWidth = 1.0
-                path.stroke()
+                fillPath.fill()
+                let strokePath = NSBezierPath(roundedRect: NSRect(x: r.minX, y: r.minY, width: r.width, height: r.height + 4.0),
+                                              xRadius: 7.0, yRadius: 7.0)
+                nsColor(rgb: self.scheme.textMuted, alpha: 0.45).setStroke()
+                strokePath.lineWidth = 1.0
+                strokePath.stroke()
             } else if item.active {
-                let path = NSBezierPath()
-                let rad: CGFloat = 8.0
-                path.move(to: NSPoint(x: r.minX, y: r.maxY))
-                path.line(to: NSPoint(x: r.minX, y: r.minY + rad))
-                path.appendArc(withCenter: NSPoint(x: r.minX + rad, y: r.minY + rad), radius: rad, startAngle: 180, endAngle: 270, clockwise: false)
-                path.line(to: NSPoint(x: r.maxX - rad, y: r.minY))
-                path.appendArc(withCenter: NSPoint(x: r.maxX - rad, y: r.minY + rad), radius: rad, startAngle: 270, endAngle: 0, clockwise: false)
-                path.line(to: NSPoint(x: r.maxX, y: r.maxY))
-                path.close()
+                let path = NSBezierPath(roundedRect: NSRect(x: r.minX, y: r.minY, width: r.width, height: r.height + 8.0),
+                                        xRadius: 7.0, yRadius: 7.0)
                 nsColor(rgb: self.scheme.bg).setFill()
                 path.fill()
             } else if isHover {
-                let path = NSBezierPath(roundedRect: r.insetBy(dx: 0, dy: 2), xRadius: 7, yRadius: 7)
+                let path = NSBezierPath(roundedRect: NSRect(x: r.minX, y: r.minY, width: r.width, height: r.height + 8.0),
+                                        xRadius: 7.0, yRadius: 7.0)
                 nsColor(rgb: self.scheme.tabHoverBg).setFill()
                 path.fill()
+            } else if idx > 0 {
+                let prev = self.tabs[idx - 1]
+                let prevDragged = self.tabDragging && prev.localId == self.dragCandidateLocalId
+                if !prev.active && (idx - 1) != self.hoveredTabIndex && !prevDragged {
+                    nsColor(rgb: sepRgb, alpha: 0.12).setFill()
+                    NSRect(x: r.minX, y: 10.0, width: 1.0, height: 16.0).fill()
+                }
             }
 
-            // Status indicator dot or spinner
-            let dotCx = r.minX + 13.0
-            let dotCy = r.midY
-            switch item.status {
-            case .connecting, .reconnecting:
+            let fgRgb: UInt32 = item.active ? self.scheme.textPrimary : self.scheme.textMuted
+            // Small terminal glyph icon ('>_'), aligned with Windows term-viewer
+            let iconRect = NSRect(x: r.minX + 10.0, y: 12.0, width: 14.0, height: 12.0)
+            let iconPath = NSBezierPath(roundedRect: iconRect, xRadius: 2.5, yRadius: 2.5)
+            nsColor(rgb: fgRgb, alpha: 0.85).setStroke()
+            iconPath.lineWidth = 1.2
+            iconPath.stroke()
+            ctx.saveGState()
+            ctx.setStrokeColor(nsColor(rgb: fgRgb, alpha: 0.85).cgColor)
+            ctx.setLineWidth(1.2)
+            ctx.setLineCap(.butt)
+            ctx.move(to: CGPoint(x: iconRect.minX + 3.5, y: iconRect.minY + 3.5))
+            ctx.addLine(to: CGPoint(x: iconRect.minX + 6.5, y: iconRect.minY + 6.0))
+            ctx.addLine(to: CGPoint(x: iconRect.minX + 3.5, y: iconRect.minY + 8.5))
+            ctx.strokePath()
+            ctx.restoreGState()
+
+            let closeBtnLeft = cr.minX
+            var rightTextEdge = closeBtnLeft - 4.0
+            if self.hasStatusDot(item.status) {
+                let dotRgb: UInt32
+                let dotAlpha: CGFloat
+                switch item.status {
+                case .reconnecting:
+                    dotRgb = 0xF59E0B
+                    dotAlpha = 1.0
+                case .detached:
+                    dotRgb = 0x22C55E
+                    dotAlpha = 0.82
+                case .error:
+                    dotRgb = 0xEF4444
+                    dotAlpha = 1.0
+                default:
+                    dotRgb = 0x71717A
+                    dotAlpha = 1.0
+                }
                 ctx.saveGState()
-                ctx.setStrokeColor(pal.statusWarning.cgColor)
-                ctx.setLineWidth(1.6)
-                ctx.addArc(center: CGPoint(x: dotCx, y: dotCy), radius: 4.5,
-                           startAngle: self.spinnerAngle, endAngle: self.spinnerAngle + .pi * 1.35, clockwise: false)
-                ctx.strokePath()
+                ctx.setFillColor(nsColor(rgb: dotRgb, alpha: dotAlpha).cgColor)
+                ctx.fillEllipse(in: CGRect(x: closeBtnLeft - 7.0 - 3.0, y: 18.0 - 3.0, width: 6.0, height: 6.0))
                 ctx.restoreGState()
-            case .connected:
-                ctx.saveGState()
-                ctx.setFillColor(pal.statusSuccess.cgColor)
-                ctx.fillEllipse(in: CGRect(x: dotCx - 3.2, y: dotCy - 3.2, width: 6.4, height: 6.4))
-                ctx.restoreGState()
-            case .detached:
-                ctx.saveGState()
-                ctx.setFillColor(pal.statusSuccess.withAlphaComponent(0.65).cgColor)
-                ctx.fillEllipse(in: CGRect(x: dotCx - 3.2, y: dotCy - 3.2, width: 6.4, height: 6.4))
-                ctx.restoreGState()
-            case .exited:
-                ctx.saveGState()
-                ctx.setFillColor(pal.textMuted.cgColor)
-                ctx.fillEllipse(in: CGRect(x: dotCx - 3.0, y: dotCy - 3.0, width: 6.0, height: 6.0))
-                ctx.restoreGState()
-            case .error:
-                ctx.saveGState()
-                ctx.setFillColor(pal.statusDanger.cgColor)
-                ctx.fillEllipse(in: CGRect(x: dotCx - 3.2, y: dotCy - 3.2, width: 6.4, height: 6.4))
-                ctx.restoreGState()
+                rightTextEdge -= 14.0
             }
 
             if !item.editing {
@@ -660,33 +742,33 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
                 pStyle.lineBreakMode = .byTruncatingTail
                 let attrs: [NSAttributedString.Key: Any] = [
                     .font: item.active ? activeFont : textFont,
-                    .foregroundColor: nsColor(rgb: item.active ? self.scheme.textPrimary : self.scheme.textMuted),
+                    .foregroundColor: nsColor(rgb: fgRgb),
                     .paragraphStyle: pStyle,
                 ]
                 let str = item.title as NSString
                 let sz = str.size(withAttributes: attrs)
-                let textRect = NSRect(x: r.minX + 24.0, y: r.midY - sz.height * 0.5,
-                                      width: max(20.0, cr.minX - (r.minX + 28.0)), height: sz.height + 1.0)
+                let textRect = NSRect(x: r.minX + 30.0,
+                                      y: 18.0 - sz.height * 0.5,
+                                      width: max(0.0, rightTextEdge - (r.minX + 30.0)),
+                                      height: sz.height + 1.0)
                 str.draw(in: textRect, withAttributes: attrs)
             }
 
             // Close X button
             let closeHover = (!isDragged && isHover && self.hoveredTabClose)
             if closeHover {
-                let bg = NSBezierPath(roundedRect: cr, xRadius: 4, yRadius: 4)
-                pal.rowHoverBg.setFill()
+                let bg = NSBezierPath(roundedRect: cr, xRadius: 4.0, yRadius: 4.0)
+                nsColor(rgb: sepRgb, alpha: 0.16).setFill()
                 bg.fill()
             }
             ctx.saveGState()
-            ctx.setStrokeColor(nsColor(rgb: closeHover || item.active ? self.scheme.textPrimary : self.scheme.textMuted).cgColor)
-            ctx.setLineWidth(1.25)
-            ctx.setLineCap(.round)
-            let ccx = cr.midX
-            let ccy = cr.midY
-            ctx.move(to: CGPoint(x: ccx - 3.5, y: ccy - 3.5))
-            ctx.addLine(to: CGPoint(x: ccx + 3.5, y: ccy + 3.5))
-            ctx.move(to: CGPoint(x: ccx + 3.5, y: ccy - 3.5))
-            ctx.addLine(to: CGPoint(x: ccx - 3.5, y: ccy + 3.5))
+            ctx.setStrokeColor(nsColor(rgb: fgRgb, alpha: closeHover ? 1.0 : 0.72).cgColor)
+            ctx.setLineWidth(1.2)
+            ctx.setLineCap(.butt)
+            ctx.move(to: CGPoint(x: cr.minX + 6.0, y: cr.minY + 6.0))
+            ctx.addLine(to: CGPoint(x: cr.maxX - 6.0, y: cr.maxY - 6.0))
+            ctx.move(to: CGPoint(x: cr.maxX - 6.0, y: cr.minY + 6.0))
+            ctx.addLine(to: CGPoint(x: cr.minX + 6.0, y: cr.maxY - 6.0))
             ctx.strokePath()
             ctx.restoreGState()
         }
@@ -740,33 +822,35 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
             drawTri(scrollRightRect, false, canR)
         }
 
-        // New tab '+' button
+        // New tab '+' / '|' / 'v' group (aligned with Windows term-viewer)
         if hoveredNew {
             NSBezierPath(roundedRect: newBtnRect, xRadius: 6, yRadius: 6).fill(with: nsColor(rgb: scheme.tabHoverBg))
         }
         ctx.saveGState()
         ctx.setStrokeColor(nsColor(rgb: hoveredNew ? scheme.textPrimary : scheme.textMuted).cgColor)
-        ctx.setLineWidth(1.35)
-        ctx.setLineCap(.round)
-        ctx.move(to: CGPoint(x: newBtnRect.midX - 5.0, y: newBtnRect.midY))
-        ctx.addLine(to: CGPoint(x: newBtnRect.midX + 5.0, y: newBtnRect.midY))
-        ctx.move(to: CGPoint(x: newBtnRect.midX, y: newBtnRect.midY - 5.0))
-        ctx.addLine(to: CGPoint(x: newBtnRect.midX, y: newBtnRect.midY + 5.0))
+        ctx.setLineWidth(1.4)
+        ctx.setLineCap(.butt)
+        ctx.move(to: CGPoint(x: newBtnRect.minX + 9.0, y: 18.0))
+        ctx.addLine(to: CGPoint(x: newBtnRect.maxX - 9.0, y: 18.0))
+        ctx.move(to: CGPoint(x: newBtnRect.minX + 14.0, y: 13.0))
+        ctx.addLine(to: CGPoint(x: newBtnRect.minX + 14.0, y: 23.0))
         ctx.strokePath()
         ctx.restoreGState()
 
-        // Shell dropdown chevron button
+        nsColor(rgb: sepRgb, alpha: 0.14).setFill()
+        NSRect(x: newBtnRect.maxX, y: 12.0, width: 1.0, height: 12.0).fill()
+
         if hoveredMenu {
             NSBezierPath(roundedRect: menuBtnRect, xRadius: 6, yRadius: 6).fill(with: nsColor(rgb: scheme.tabHoverBg))
         }
         ctx.saveGState()
         ctx.setStrokeColor(nsColor(rgb: hoveredMenu ? scheme.textPrimary : scheme.textMuted).cgColor)
-        ctx.setLineWidth(1.3)
-        ctx.setLineCap(.round)
-        ctx.setLineJoin(.round)
-        ctx.move(to: CGPoint(x: menuBtnRect.midX - 4.0, y: menuBtnRect.midY - 1.5))
-        ctx.addLine(to: CGPoint(x: menuBtnRect.midX, y: menuBtnRect.midY + 2.5))
-        ctx.addLine(to: CGPoint(x: menuBtnRect.midX + 4.0, y: menuBtnRect.midY - 1.5))
+        ctx.setLineWidth(1.4)
+        ctx.setLineCap(.butt)
+        ctx.setLineJoin(.miter)
+        ctx.move(to: CGPoint(x: menuBtnRect.minX + 8.0, y: 16.0))
+        ctx.addLine(to: CGPoint(x: menuBtnRect.minX + 12.0, y: 20.0))
+        ctx.addLine(to: CGPoint(x: menuBtnRect.minX + 16.0, y: 16.0))
         ctx.strokePath()
         ctx.restoreGState()
     }

@@ -4810,15 +4810,19 @@ select.file-toolbar-select:focus {
 
 .local-term-drag-handle {
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--text-muted);
-  font-size: 13px;
-  line-height: 1;
-  letter-spacing: -2px;
   padding: 4px 2px;
   cursor: move;
   -webkit-user-select: none;
   user-select: none;
-  opacity: 0.6;
+  opacity: 0.65;
+}
+
+.local-term-drag-handle svg {
+  display: block;
 }
 
 .local-term-item:hover .local-term-drag-handle {

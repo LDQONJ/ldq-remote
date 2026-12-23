@@ -20,31 +20,47 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.ldq.rdp.input.PreferredScreenKeyboard
 import com.ldq.rdp.input.rememberConnectedPeripherals
 import com.ldq.rdp.input.rime.RimeSchemaCatalog
@@ -65,6 +81,7 @@ import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.theme.AccentCool
 import com.ldq.rdp.ui.theme.HairlineBorder
 import com.ldq.rdp.ui.theme.LocalLdqPalette
+import com.ldq.rdp.ui.theme.StatusDanger
 import com.ldq.rdp.ui.theme.StatusSuccess
 import com.ldq.rdp.ui.theme.StatusWarning
 import com.ldq.rdp.ui.theme.SurfaceSubtle
@@ -74,9 +91,58 @@ import com.ldq.rdp.ui.theme.TextSecondary
 import com.ldq.rdp.ui.theme.BorderStrong
 import kotlin.math.roundToInt
 
+internal fun sanitizeTerminalFontSizePt(raw: Float): Float {
+  val clamped = if (raw.isFinite()) raw.coerceIn(5.0f, 24.0f) else 10.0f
+  return (clamped * 2f).roundToInt() * 0.5f
+}
+
+internal fun fontSizePtToDp(pt: Float): Float =
+  sanitizeTerminalFontSizePt(pt) * (4f / 3f)
+
+internal fun formatTerminalFontSizePt(pt: Float): String {
+  val halves = (sanitizeTerminalFontSizePt(pt) * 2f).roundToInt()
+  val whole = halves / 2
+  return if ((halves % 2) == 0) "${whole}pt" else "${whole}.5pt"
+}
+
+internal fun sanitizeTerminalLineHeight(raw: Float): Float {
+  if (!raw.isFinite() || raw <= 0.01f) return 0f
+  val clamped = raw.coerceIn(0.90f, 2.20f)
+  return (clamped * 20f).roundToInt() / 20f
+}
+
+internal fun sanitizeTerminalCellWidth(raw: Float): Float {
+  if (!raw.isFinite() || raw <= 0.01f) return 0f
+  val clamped = raw.coerceIn(0.46f, 0.90f)
+  return (clamped * 50f).roundToInt() / 50f
+}
+
+internal fun formatTerminalCellWidth(cw: Float): String {
+  val v = sanitizeTerminalCellWidth(cw)
+  if (v <= 0f) return "自动"
+  val hundredths = (v * 100f).roundToInt()
+  val whole = hundredths / 100
+  val frac = kotlin.math.abs(hundredths % 100)
+  return "$whole.${frac.toString().padStart(2, '0')}"
+}
+
+internal fun formatTerminalLineHeight(lh: Float): String {
+  val v = sanitizeTerminalLineHeight(lh)
+  if (v <= 0f) return "自动"
+  val hundredths = (v * 100f).roundToInt()
+  val whole = hundredths / 100
+  val frac = hundredths % 100
+  return when {
+    frac == 0 -> "$whole.0"
+    frac % 10 == 0 -> "$whole.${frac / 10}"
+    else -> "$whole.${frac.toString().padStart(2, '0')}"
+  }
+}
+
 internal data class TerminalUiSettings(
   val touchInputMode: TouchInputMode = TouchInputMode.DIRECT_TOUCH,
   val naturalScroll: Boolean = true,
+  val tuiWheelLines: Int = 3,
   val threeFingerDrag: Boolean = false,
   val pointerAcceleration: Boolean = false,
   val showTouchpadMouseButtons: Boolean = false,
@@ -87,10 +153,15 @@ internal data class TerminalUiSettings(
   val cursorScalePercent: Int = 150,
   val tapOpensKeyboard: Boolean = false,
   val autoCopySelection: Boolean = false,
-  val fontSizePx: Int = 13,
+  val fontSizePt: Float = 10.0f,
+  val lineHeight: Float = 0f,
+  val cellWidth: Float = 0f,
+  val termFontLatin: String = "",
+  val termFontCjk: String = "",
   val cursorStyle: String = "bar",
   val themeOverride: String = "follow",
   val colorSchemeId: String = TerminalColorSchemes.ID_AUTO,
+  val contrastBoost: String = "balanced",
   val builtinChineseImeEnabled: Boolean = true,
   val rimeSchemaId: String = RimeSchemaCatalog.DEFAULT_SCHEMA_ID,
   val rimeAsciiPunct: Boolean = false,
@@ -99,6 +170,7 @@ internal data class TerminalUiSettings(
 internal object TerminalUiSettingsPrefs {
   private const val KEY_TOUCH_MODE = "terminal_touch_input_mode"
   private const val KEY_NATURAL_SCROLL = "terminal_natural_scroll"
+  private const val KEY_TUI_WHEEL_LINES = "terminal_tui_wheel_lines"
   private const val KEY_THREE_FINGER_DRAG = "terminal_three_finger_drag"
   private const val KEY_POINTER_ACCEL = "terminal_pointer_acceleration"
   private const val KEY_SHOW_MOUSE_BUTTONS = "terminal_show_mouse_buttons"
@@ -110,9 +182,15 @@ internal object TerminalUiSettingsPrefs {
   private const val KEY_TAP_OPENS_KEYBOARD = "terminal_tap_opens_keyboard_v2"
   private const val KEY_AUTO_COPY_SELECTION = "terminal_auto_copy_selection"
   private const val KEY_FONT_SIZE = "terminal_font_size_px"
+  private const val KEY_FONT_SIZE_PT = "terminal_font_size_pt"
+  private const val KEY_LINE_HEIGHT = "terminal_line_height"
+  private const val KEY_CELL_WIDTH = "terminal_cell_width"
+  private const val KEY_FONT_LATIN = "terminal_font_latin"
+  private const val KEY_FONT_CJK = "terminal_font_cjk"
   private const val KEY_CURSOR_STYLE = "terminal_cursor_style"
   private const val KEY_THEME_OVERRIDE = "terminal_theme_override"
   private const val KEY_COLOR_SCHEME_ID = "terminal_color_scheme_id"
+  private const val KEY_CONTRAST_BOOST = "terminal_contrast_boost"
   private const val KEY_BUILTIN_CHINESE_IME = "terminal_builtin_chinese_ime_v1"
   private const val KEY_RIME_SCHEMA_ID = "terminal_rime_schema_id_v1"
   private const val KEY_RIME_ASCII_PUNCT = "terminal_rime_ascii_punct_v1"
@@ -129,10 +207,14 @@ internal object TerminalUiSettingsPrefs {
     val colorScheme = prefs.getString(KEY_COLOR_SCHEME_ID, TerminalColorSchemes.ID_AUTO)
       ?.takeIf { TerminalColorSchemes.isValidIdOrAuto(it) }
       ?: TerminalColorSchemes.ID_AUTO
+    val contrast = prefs.getString(KEY_CONTRAST_BOOST, "balanced")?.takeIf {
+      it == "off" || it == "balanced" || it == "high"
+    } ?: "balanced"
     val rimeSchema = RimeSchemaCatalog.findOrDefault(prefs.getString(KEY_RIME_SCHEMA_ID, null)).id
     return TerminalUiSettings(
       touchInputMode = mode,
       naturalScroll = prefs.getBoolean(KEY_NATURAL_SCROLL, true),
+      tuiWheelLines = prefs.getInt(KEY_TUI_WHEEL_LINES, 3).coerceIn(1, 5),
       threeFingerDrag = prefs.getBoolean(KEY_THREE_FINGER_DRAG, false),
       pointerAcceleration = prefs.getBoolean(KEY_POINTER_ACCEL, false),
       showTouchpadMouseButtons = prefs.getBoolean(KEY_SHOW_MOUSE_BUTTONS, false),
@@ -143,10 +225,20 @@ internal object TerminalUiSettingsPrefs {
       cursorScalePercent = prefs.getInt(KEY_CURSOR_SCALE_PERCENT, 150).coerceIn(100, 300),
       tapOpensKeyboard = prefs.getBoolean(KEY_TAP_OPENS_KEYBOARD, false),
       autoCopySelection = prefs.getBoolean(KEY_AUTO_COPY_SELECTION, false),
-      fontSizePx = prefs.getInt(KEY_FONT_SIZE, 13).coerceIn(9, 24),
+      fontSizePt = if (prefs.contains(KEY_FONT_SIZE_PT)) {
+        sanitizeTerminalFontSizePt(prefs.getFloat(KEY_FONT_SIZE_PT, 10.0f))
+      } else {
+        // Migrate legacy integer dp setting to nearest 0.5pt (1dp = 0.75pt, matching Windows 96/72 ratio).
+        sanitizeTerminalFontSizePt(prefs.getInt(KEY_FONT_SIZE, 13).toFloat() * 0.75f)
+      },
+      lineHeight = sanitizeTerminalLineHeight(prefs.getFloat(KEY_LINE_HEIGHT, 0f)),
+      cellWidth = sanitizeTerminalCellWidth(prefs.getFloat(KEY_CELL_WIDTH, 0f)),
+      termFontLatin = prefs.getString(KEY_FONT_LATIN, "").orEmpty(),
+      termFontCjk = prefs.getString(KEY_FONT_CJK, "").orEmpty(),
       cursorStyle = cursor,
       themeOverride = theme,
       colorSchemeId = colorScheme,
+      contrastBoost = contrast,
       builtinChineseImeEnabled = prefs.getBoolean(KEY_BUILTIN_CHINESE_IME, true),
       rimeSchemaId = rimeSchema,
       rimeAsciiPunct = prefs.getBoolean(KEY_RIME_ASCII_PUNCT, false),
@@ -157,6 +249,7 @@ internal object TerminalUiSettingsPrefs {
     prefs.edit()
       .putString(KEY_TOUCH_MODE, s.touchInputMode.name)
       .putBoolean(KEY_NATURAL_SCROLL, s.naturalScroll)
+      .putInt(KEY_TUI_WHEEL_LINES, s.tuiWheelLines.coerceIn(1, 5))
       .putBoolean(KEY_THREE_FINGER_DRAG, s.threeFingerDrag)
       .putBoolean(KEY_POINTER_ACCEL, s.pointerAcceleration)
       .putBoolean(KEY_SHOW_MOUSE_BUTTONS, s.showTouchpadMouseButtons)
@@ -167,14 +260,56 @@ internal object TerminalUiSettingsPrefs {
       .putInt(KEY_CURSOR_SCALE_PERCENT, s.cursorScalePercent.coerceIn(100, 300))
       .putBoolean(KEY_TAP_OPENS_KEYBOARD, s.tapOpensKeyboard)
       .putBoolean(KEY_AUTO_COPY_SELECTION, s.autoCopySelection)
-      .putInt(KEY_FONT_SIZE, s.fontSizePx.coerceIn(9, 24))
+      .putFloat(KEY_FONT_SIZE_PT, sanitizeTerminalFontSizePt(s.fontSizePt))
+      .putInt(KEY_FONT_SIZE, fontSizePtToDp(s.fontSizePt).roundToInt().coerceIn(9, 24))
+      .putFloat(KEY_LINE_HEIGHT, sanitizeTerminalLineHeight(s.lineHeight))
+      .putFloat(KEY_CELL_WIDTH, sanitizeTerminalCellWidth(s.cellWidth))
+      .putString(KEY_FONT_LATIN, s.termFontLatin)
+      .putString(KEY_FONT_CJK, s.termFontCjk)
       .putString(KEY_CURSOR_STYLE, s.cursorStyle)
       .putString(KEY_THEME_OVERRIDE, s.themeOverride)
       .putString(KEY_COLOR_SCHEME_ID, s.colorSchemeId)
+      .putString(KEY_CONTRAST_BOOST, s.contrastBoost.takeIf { it == "off" || it == "balanced" || it == "high" } ?: "balanced")
       .putBoolean(KEY_BUILTIN_CHINESE_IME, s.builtinChineseImeEnabled)
       .putString(KEY_RIME_SCHEMA_ID, s.rimeSchemaId)
       .putBoolean(KEY_RIME_ASCII_PUNCT, s.rimeAsciiPunct)
       .apply()
+  }
+}
+
+@Composable
+private fun TuiWheelLinesRow(
+  value: Int,
+  onSelect: (Int) -> Unit,
+) {
+  Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Text(
+        text = "TUI 滚轮步进",
+        style = MaterialTheme.typography.bodySmall,
+        color = TextPrimary,
+      )
+      Text(
+        text = "${value.coerceIn(1, 5)} 行/次",
+        style = MaterialTheme.typography.labelMedium,
+        fontFamily = FontFamily.Monospace,
+        color = TextPrimary,
+      )
+    }
+    Text(
+      text = "部分 TUI 程序滚轮一格滚动多行，此设置可设置手指滑动多行触发一次滚轮",
+      style = MaterialTheme.typography.labelSmall,
+      color = TextMuted,
+    )
+    SegmentedControl(
+      options = listOf("1", "2", "3", "4", "5"),
+      selectedIndex = value.coerceIn(1, 5) - 1,
+      onSelect = { idx -> onSelect(idx + 1) },
+    )
   }
 }
 
@@ -244,6 +379,8 @@ internal fun terminalTouchGestureGuideGroups(
 private enum class TerminalControlPanelPage {
   HOME,
   DISPLAY,
+  FONT_LATIN,
+  FONT_CJK,
   INPUT,
   SESSION,
 }
@@ -260,6 +397,8 @@ internal fun TerminalControlPanelCard(
   isDarwinHost: Boolean = false,
   settings: TerminalUiSettings,
   activeColorScheme: TerminalColorSchemePreset,
+  fontCatalogVersion: Int = 0,
+  fontImporting: Boolean = false,
   a11yEnabled: Boolean,
   a11yBypassed: Boolean,
   multiControlEnabled: Boolean,
@@ -274,6 +413,8 @@ internal fun TerminalControlPanelCard(
   onToggleKeyboard: () -> Unit,
   onSelectPreferredScreenKeyboard: (PreferredScreenKeyboard) -> Unit,
   onUpdateSettings: (TerminalUiSettings) -> Unit,
+  onImportFont: (forLatin: Boolean) -> Unit = {},
+  onDeleteImportedFont: (fileName: String) -> Unit = {},
   onSendCtrlC: () -> Unit,
   onCopySelection: () -> Unit,
   onPasteClipboard: () -> Unit,
@@ -287,6 +428,37 @@ internal fun TerminalControlPanelCard(
   onOpenAccessibilitySettings: () -> Unit,
 ) {
   var panelPage by remember { mutableStateOf(TerminalControlPanelPage.HOME) }
+  var fontSearchQuery by remember { mutableStateOf("") }
+  var fontCatalog by remember { mutableStateOf<TerminalFontCatalog?>(null) }
+  var fontCatalogLoading by remember { mutableStateOf(false) }
+  val panelContext = LocalContext.current
+  val latinFontLabel by produceState(
+    initialValue = if (settings.termFontLatin.isBlank()) "自动 (JetBrains Mono)" else "自定义字体",
+    settings.termFontLatin,
+    fontCatalogVersion,
+  ) {
+    value = withContext(Dispatchers.IO) {
+      TerminalFontManager.displayLabelForSpec(panelContext, settings.termFontLatin, isLatin = true)
+    }
+  }
+  val cjkFontLabel by produceState(
+    initialValue = if (settings.termFontCjk.isBlank()) "自动（默认）" else "自定义字体",
+    settings.termFontCjk,
+    fontCatalogVersion,
+  ) {
+    value = withContext(Dispatchers.IO) {
+      TerminalFontManager.displayLabelForSpec(panelContext, settings.termFontCjk, isLatin = false)
+    }
+  }
+  val isFontPickerPage = panelPage == TerminalControlPanelPage.FONT_LATIN || panelPage == TerminalControlPanelPage.FONT_CJK
+  LaunchedEffect(isFontPickerPage, fontCatalogVersion) {
+    if (!isFontPickerPage) return@LaunchedEffect
+    fontCatalogLoading = true
+    fontCatalog = withContext(Dispatchers.IO) {
+      TerminalFontManager.loadCatalog(panelContext)
+    }
+    fontCatalogLoading = false
+  }
   val connectedPeripherals by rememberConnectedPeripherals()
   val hasPhysicalMouse = connectedPeripherals.mice.isNotEmpty()
   var pendingSensitivity by remember(settings.mouseSensitivity) {
@@ -353,7 +525,7 @@ internal fun TerminalControlPanelCard(
               ""
             }
             Text(
-              text = "$touchLabel$mouseHint · $tabCount 个标签 · ${activeColsRows.first}×${activeColsRows.second}",
+              text = "$touchLabel$mouseHint · $tabCount 个标签页 · ${activeColsRows.first}×${activeColsRows.second}",
               style = MaterialTheme.typography.labelSmall,
               color = TextSecondary,
               maxLines = 1,
@@ -364,14 +536,23 @@ internal fun TerminalControlPanelCard(
           val pageTitle = when (panelPage) {
             TerminalControlPanelPage.HOME -> ""
             TerminalControlPanelPage.DISPLAY -> "显示与外观"
+            TerminalControlPanelPage.FONT_LATIN -> "英文字体"
+            TerminalControlPanelPage.FONT_CJK -> "中文字体"
             TerminalControlPanelPage.INPUT -> "键鼠与触控"
-            TerminalControlPanelPage.SESSION -> "账户与后台会话"
+            TerminalControlPanelPage.SESSION -> "账户与会话"
           }
           Row(
             modifier = Modifier
               .weight(1f)
               .clip(RoundedCornerShape(8.dp))
-              .clickable { panelPage = TerminalControlPanelPage.HOME }
+              .clickable {
+                panelPage = if (isFontPickerPage) {
+                  fontSearchQuery = ""
+                  TerminalControlPanelPage.DISPLAY
+                } else {
+                  TerminalControlPanelPage.HOME
+                }
+              }
               .padding(vertical = 4.dp, horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -402,13 +583,46 @@ internal fun TerminalControlPanelCard(
       HorizontalDivider(color = HairlineBorder)
 
       Box(modifier = Modifier.weight(1f, fill = false)) {
-        Column(
-          modifier = Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp),
-          verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
+        if (isFontPickerPage) {
+          val isLatin = panelPage == TerminalControlPanelPage.FONT_LATIN
+          val selectedSpec = if (isLatin) settings.termFontLatin else settings.termFontCjk
+          val importedList = if (isLatin) {
+            fontCatalog?.importedLatinFonts.orEmpty()
+          } else {
+            fontCatalog?.importedCjkFonts.orEmpty()
+          }
+          val systemList = if (isLatin) {
+            fontCatalog?.latinFonts.orEmpty()
+          } else {
+            fontCatalog?.cjkFonts.orEmpty()
+          }
+          TerminalFontPickerPage(
+            isLatin = isLatin,
+            selectedSpec = selectedSpec,
+            searchQuery = fontSearchQuery,
+            onSearchQueryChange = { fontSearchQuery = it },
+            importedFonts = importedList,
+            systemFonts = systemList,
+            isLoading = fontCatalogLoading,
+            isImporting = fontImporting,
+            onImportClick = { onImportFont(isLatin) },
+            onSelectSpec = { spec ->
+              if (isLatin) {
+                onUpdateSettings(settings.copy(termFontLatin = spec))
+              } else {
+                onUpdateSettings(settings.copy(termFontCjk = spec))
+              }
+            },
+            onDeleteImported = onDeleteImportedFont,
+          )
+        } else {
+          Column(
+            modifier = Modifier
+              .fillMaxWidth()
+              .verticalScroll(rememberScrollState())
+              .padding(horizontal = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
           Spacer(modifier = Modifier.height(2.dp))
           when (panelPage) {
             TerminalControlPanelPage.HOME -> {
@@ -518,7 +732,7 @@ internal fun TerminalControlPanelCard(
                 Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 2.dp)) {
                   PanelNavRow(
                     title = "显示与外观",
-                    value = "${settings.fontSizePx}px · ${activeColorScheme.name}",
+                    value = "${formatTerminalFontSizePt(settings.fontSizePt)} · ${activeColorScheme.name}",
                     leadingGlyph = MinimalGlyph.NAV_DISPLAY,
                     onClick = { panelPage = TerminalControlPanelPage.DISPLAY },
                   )
@@ -531,7 +745,7 @@ internal fun TerminalControlPanelCard(
                   )
                   HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                   PanelNavRow(
-                    title = "账户与后台会话",
+                    title = "账户与会话",
                     leadingGlyph = MinimalGlyph.NAV_SECURITY,
                     onClick = { panelPage = TerminalControlPanelPage.SESSION },
                   )
@@ -558,13 +772,13 @@ internal fun TerminalControlPanelCard(
                     MinimalChip(
                       label = "A-",
                       selected = false,
-                      enabled = settings.fontSizePx > 9,
+                      enabled = settings.fontSizePt > 5.01f,
                       onClick = {
-                        onUpdateSettings(settings.copy(fontSizePx = (settings.fontSizePx - 1).coerceIn(9, 24)))
+                        onUpdateSettings(settings.copy(fontSizePt = sanitizeTerminalFontSizePt(settings.fontSizePt - 0.5f)))
                       },
                     )
                     Text(
-                      text = "${settings.fontSizePx}px",
+                      text = formatTerminalFontSizePt(settings.fontSizePt),
                       style = MaterialTheme.typography.labelMedium,
                       fontFamily = FontFamily.Monospace,
                       color = TextPrimary,
@@ -572,22 +786,166 @@ internal fun TerminalControlPanelCard(
                     MinimalChip(
                       label = "A+",
                       selected = false,
-                      enabled = settings.fontSizePx < 24,
+                      enabled = settings.fontSizePt < 23.99f,
                       onClick = {
-                        onUpdateSettings(settings.copy(fontSizePx = (settings.fontSizePx + 1).coerceIn(9, 24)))
+                        onUpdateSettings(settings.copy(fontSizePt = sanitizeTerminalFontSizePt(settings.fontSizePt + 0.5f)))
                       },
                     )
                   }
                 }
                 MinimalSlider(
-                  value = settings.fontSizePx.toFloat(),
+                  value = settings.fontSizePt,
                   onValueChange = { raw ->
-                    val next = raw.roundToInt().coerceIn(9, 24)
-                    if (next != settings.fontSizePx) {
-                      onUpdateSettings(settings.copy(fontSizePx = next))
+                    val next = sanitizeTerminalFontSizePt(raw)
+                    if (kotlin.math.abs(next - settings.fontSizePt) >= 0.001f) {
+                      onUpdateSettings(settings.copy(fontSizePt = next))
                     }
                   },
-                  valueRange = 9f..24f,
+                  valueRange = 5.0f..24.0f,
+                )
+                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "行高",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextPrimary,
+                  )
+                  Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    MinimalChip(
+                      label = "−",
+                      selected = false,
+                      enabled = settings.lineHeight <= 0f || settings.lineHeight > 0.905f,
+                      onClick = {
+                        val base = if (settings.lineHeight > 0f) settings.lineHeight else 1.30f
+                        val snapped = (base * 20f).roundToInt() / 20f
+                        onUpdateSettings(
+                          settings.copy(lineHeight = sanitizeTerminalLineHeight((snapped - 0.05f).coerceAtLeast(0.90f))),
+                        )
+                      },
+                    )
+                    Text(
+                      text = formatTerminalLineHeight(settings.lineHeight),
+                      style = MaterialTheme.typography.labelMedium,
+                      fontFamily = if (settings.lineHeight > 0f) FontFamily.Monospace else FontFamily.Default,
+                      color = TextPrimary,
+                      modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = settings.lineHeight > 0f) {
+                          onUpdateSettings(settings.copy(lineHeight = 0f))
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                    MinimalChip(
+                      label = "+",
+                      selected = false,
+                      enabled = settings.lineHeight <= 0f || settings.lineHeight < 2.195f,
+                      onClick = {
+                        val base = if (settings.lineHeight > 0f) settings.lineHeight else 1.30f
+                        val snapped = (base * 20f).roundToInt() / 20f
+                        onUpdateSettings(
+                          settings.copy(lineHeight = sanitizeTerminalLineHeight((snapped + 0.05f).coerceAtMost(2.20f))),
+                        )
+                      },
+                    )
+                  }
+                }
+                MinimalSlider(
+                  value = if (settings.lineHeight > 0f) settings.lineHeight else 1.30f,
+                  onValueChange = { raw ->
+                    val next = sanitizeTerminalLineHeight(raw)
+                    if (kotlin.math.abs(next - settings.lineHeight) >= 0.001f) {
+                      onUpdateSettings(settings.copy(lineHeight = next))
+                    }
+                  },
+                  valueRange = 0.90f..2.20f,
+                )
+                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = "单元格宽度",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextPrimary,
+                  )
+                  Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    MinimalChip(
+                      label = "−",
+                      selected = false,
+                      enabled = settings.cellWidth <= 0f || settings.cellWidth > 0.465f,
+                      onClick = {
+                        val base = if (settings.cellWidth > 0f) settings.cellWidth else 0.60f
+                        val snapped = (base * 50f).roundToInt() / 50f
+                        onUpdateSettings(
+                          settings.copy(cellWidth = sanitizeTerminalCellWidth((snapped - 0.02f).coerceAtLeast(0.46f))),
+                        )
+                      },
+                    )
+                    Text(
+                      text = formatTerminalCellWidth(settings.cellWidth),
+                      style = MaterialTheme.typography.labelMedium,
+                      fontFamily = if (settings.cellWidth > 0f) FontFamily.Monospace else FontFamily.Default,
+                      color = TextPrimary,
+                      modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = settings.cellWidth > 0f) {
+                          onUpdateSettings(settings.copy(cellWidth = 0f))
+                        }
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                    MinimalChip(
+                      label = "+",
+                      selected = false,
+                      enabled = settings.cellWidth <= 0f || settings.cellWidth < 0.895f,
+                      onClick = {
+                        val base = if (settings.cellWidth > 0f) settings.cellWidth else 0.60f
+                        val snapped = (base * 50f).roundToInt() / 50f
+                        onUpdateSettings(
+                          settings.copy(cellWidth = sanitizeTerminalCellWidth((snapped + 0.02f).coerceAtMost(0.90f))),
+                        )
+                      },
+                    )
+                  }
+                }
+                MinimalSlider(
+                  value = if (settings.cellWidth > 0f) settings.cellWidth else 0.60f,
+                  onValueChange = { raw ->
+                    val next = sanitizeTerminalCellWidth(raw)
+                    if (kotlin.math.abs(next - settings.cellWidth) >= 0.001f) {
+                      onUpdateSettings(settings.copy(cellWidth = next))
+                    }
+                  },
+                  valueRange = 0.46f..0.90f,
+                )
+                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                PanelNavRow(
+                  title = "英文字体",
+                  value = latinFontLabel,
+                  onClick = {
+                    fontSearchQuery = ""
+                    panelPage = TerminalControlPanelPage.FONT_LATIN
+                  },
+                )
+                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                PanelNavRow(
+                  title = "中文字体",
+                  value = cjkFontLabel,
+                  onClick = {
+                    fontSearchQuery = ""
+                    panelPage = TerminalControlPanelPage.FONT_CJK
+                  },
                 )
                 HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                 Text(
@@ -723,11 +1081,35 @@ internal fun TerminalControlPanelCard(
                     )
                   },
                 )
-                Text(
-                  text = "自动对比度增强，可在「原生触控」模式下双指捏合实时缩放字号",
-                  style = MaterialTheme.typography.labelSmall,
-                  color = TextMuted,
-                )
+                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                  Text(
+                    text = "对比度增强",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextPrimary,
+                  )
+                  SegmentedControl(
+                    options = listOf("关闭", "适中", "强"),
+                    selectedIndex = when (settings.contrastBoost) {
+                      "off" -> 0
+                      "high" -> 2
+                      else -> 1
+                    },
+                    onSelect = { idx ->
+                      val next = when (idx) {
+                        0 -> "off"
+                        2 -> "high"
+                        else -> "balanced"
+                      }
+                      onUpdateSettings(settings.copy(contrastBoost = next))
+                    },
+                  )
+                  Text(
+                    text = "适中 3.0:1，强 4.5:1",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextMuted,
+                  )
+                }
               }
             }
 
@@ -744,14 +1126,14 @@ internal fun TerminalControlPanelCard(
                 )
                 if (settings.touchInputMode == TouchInputMode.DIRECT_TOUCH) {
                   Text(
-                    text = "针对安卓触屏优化：单指惯性滚动、长按拖动划词、双指缩放字号、三指左右划切换标签",
+                    text = "单指滚动、长按拖动划词、双指缩放字号、三指左右划切换标签页",
                     style = MaterialTheme.typography.labelSmall,
                     color = TextMuted,
                   )
                   HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                   PanelNavRow(
                     title = "操作指南",
-                    value = "查看安卓原生触控手势",
+                    value = "查看原生触控手势",
                     onClick = onOpenGestureGuide,
                   )
                   HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
@@ -762,16 +1144,21 @@ internal fun TerminalControlPanelCard(
                     onCheckedChange = { onUpdateSettings(settings.copy(naturalScroll = it)) },
                   )
                   HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                  TuiWheelLinesRow(
+                    value = settings.tuiWheelLines,
+                    onSelect = { onUpdateSettings(settings.copy(tuiWheelLines = it)) },
+                  )
+                  HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                   MinimalSwitchRow(
                     title = "选中文本时复制",
-                    subtitle = "长按拖动选中后松手直接写入剪贴板；关闭时显示操作浮条",
+                    subtitle = "选中文本后直接写入剪贴板",
                     checked = settings.autoCopySelection,
                     onCheckedChange = { onUpdateSettings(settings.copy(autoCopySelection = it)) },
                   )
                 } else {
                   PanelNavRow(
                     title = "操作指南",
-                    value = "查看单/双/三指触控板手势",
+                    value = "查看全屏触控板手势",
                     onClick = onOpenGestureGuide,
                   )
                   HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
@@ -782,9 +1169,14 @@ internal fun TerminalControlPanelCard(
                     onCheckedChange = { onUpdateSettings(settings.copy(naturalScroll = it)) },
                   )
                   HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                  TuiWheelLinesRow(
+                    value = settings.tuiWheelLines,
+                    onSelect = { onUpdateSettings(settings.copy(tuiWheelLines = it)) },
+                  )
+                  HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                   MinimalSwitchRow(
                     title = "三指拖移",
-                    subtitle = "三指滑动直接按住左键拖拽框选文本（关闭时三指左右划切换标签）",
+                    subtitle = "三指滑动直接按住左键拖拽框选文本",
                     checked = settings.threeFingerDrag,
                     onCheckedChange = { onUpdateSettings(settings.copy(threeFingerDrag = it)) },
                   )
@@ -863,7 +1255,7 @@ internal fun TerminalControlPanelCard(
                 HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                 MinimalSwitchRow(
                   title = "自动弹出屏幕键盘",
-                  subtitle = "开启后，轻点终端或双击标签页标题时自动弹出首选键盘；关闭时仅使用悬浮键盘按钮或物理键盘",
+                  subtitle = "轻点终端或双击标签页标题时自动弹出首选键盘",
                   checked = settings.tapOpensKeyboard,
                   onCheckedChange = { onUpdateSettings(settings.copy(tapOpensKeyboard = it)) },
                 )
@@ -1045,6 +1437,8 @@ internal fun TerminalControlPanelCard(
               }
             }
 
+            TerminalControlPanelPage.FONT_LATIN,
+            TerminalControlPanelPage.FONT_CJK -> Unit
             TerminalControlPanelPage.SESSION -> {
               val hostOsName = if (isDarwinHost) "macOS" else "Windows"
               PanelSectionCard(title = "$hostOsName 登录凭证与账号") {
@@ -1086,7 +1480,400 @@ internal fun TerminalControlPanelCard(
             }
           }
           Spacer(modifier = Modifier.height(12.dp))
+          }
         }
+      }
+    }
+  }
+}
+
+@Composable
+private fun TerminalFontPickerPage(
+  isLatin: Boolean,
+  selectedSpec: String,
+  searchQuery: String,
+  onSearchQueryChange: (String) -> Unit,
+  importedFonts: List<TerminalFontEntry>,
+  systemFonts: List<TerminalFontEntry>,
+  isLoading: Boolean,
+  isImporting: Boolean,
+  onImportClick: () -> Unit,
+  onSelectSpec: (String) -> Unit,
+  onDeleteImported: (String) -> Unit,
+) {
+  val context = LocalContext.current
+  var pendingDeleteEntry by remember { mutableStateOf<TerminalFontEntry?>(null) }
+  val q = searchQuery.trim().lowercase()
+  val autoLabel = remember(context, isLatin) {
+    if (isLatin) TerminalFontManager.autoLatinLabel(context) else "自动（默认）"
+  }
+  val autoPreviewFamily = remember(context, isLatin) {
+    if (isLatin) {
+      TerminalFontManager.getBundledLatinFaces(context)?.regular?.let { FontFamily(it) } ?: FontFamily.Monospace
+    } else {
+      FontFamily.Default
+    }
+  }
+  val autoVisible = q.isEmpty() ||
+    autoLabel.lowercase().contains(q) ||
+    "auto".contains(q) ||
+    "default".contains(q) ||
+    "默认".contains(q)
+  val filteredImported = remember(importedFonts, q) {
+    if (q.isEmpty()) importedFonts else importedFonts.filter { it.searchText.contains(q) }
+  }
+  val filteredSystem = remember(systemFonts, q, selectedSpec) {
+    if (q.isEmpty()) {
+      systemFonts.filter { !it.isSecondaryRegion || it.spec == selectedSpec }
+    } else {
+      systemFonts.filter { it.searchText.contains(q) }
+    }
+  }
+  val hasAnyResult = autoVisible || filteredImported.isNotEmpty() || filteredSystem.isNotEmpty()
+  val previewText = if (isLatin) "Abc 123" else "中文 Abc"
+
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 12.dp),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    Spacer(modifier = Modifier.height(2.dp))
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Surface(
+        modifier = Modifier
+          .weight(1f)
+          .height(34.dp),
+        shape = RoundedCornerShape(9.dp),
+        color = SurfaceSubtle,
+        border = BorderStroke(1.dp, HairlineBorder),
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Box(modifier = Modifier.weight(1f)) {
+            if (searchQuery.isEmpty()) {
+              Text(
+                text = "搜索字体名称...",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            BasicTextField(
+              value = searchQuery,
+              onValueChange = onSearchQueryChange,
+              singleLine = true,
+              textStyle = TextStyle(
+                color = TextPrimary,
+                fontSize = 12.5.sp,
+              ),
+              cursorBrush = SolidColor(AccentCool),
+              modifier = Modifier.fillMaxWidth(),
+            )
+          }
+          if (searchQuery.isNotEmpty()) {
+            Text(
+              text = "×",
+              style = MaterialTheme.typography.bodyMedium,
+              color = TextSecondary,
+              modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .clickable { onSearchQueryChange("") }
+                .padding(horizontal = 4.dp),
+            )
+          }
+        }
+      }
+      OutlinedButton(
+        onClick = onImportClick,
+        enabled = !isImporting,
+        shape = RoundedCornerShape(9.dp),
+        border = BorderStroke(1.dp, HairlineBorder),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+        modifier = Modifier.height(34.dp),
+      ) {
+        Text(
+          text = if (isImporting) "导入中…" else "导入字体",
+          style = MaterialTheme.typography.labelSmall,
+          color = TextPrimary,
+          maxLines = 1,
+          softWrap = false,
+        )
+      }
+    }
+
+    Text(
+      text = "支持导入 .ttf / .otf / .ttc 字体文件",
+      style = MaterialTheme.typography.labelSmall,
+      color = TextMuted,
+    )
+
+    if (isLoading && systemFonts.isEmpty() && importedFonts.isEmpty()) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(vertical = 24.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        CircularProgressIndicator(
+          modifier = Modifier.size(16.dp),
+          strokeWidth = 2.dp,
+          color = AccentCool,
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+          text = "正在扫描系统字体…",
+          style = MaterialTheme.typography.bodySmall,
+          color = TextSecondary,
+        )
+      }
+    } else if (!hasAnyResult) {
+      Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = SurfaceSubtle,
+        border = BorderStroke(1.dp, HairlineBorder),
+      ) {
+        Text(
+          text = "未找到匹配的字体",
+          style = MaterialTheme.typography.bodySmall,
+          color = TextMuted,
+          modifier = Modifier.padding(vertical = 22.dp, horizontal = 14.dp),
+        )
+      }
+    } else {
+      LazyColumn(
+        modifier = Modifier
+          .fillMaxWidth()
+          .weight(1f, fill = false),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+        contentPadding = PaddingValues(bottom = 12.dp),
+      ) {
+        if (autoVisible) {
+          item(key = "__auto__") {
+            FontPickerRow(
+              displayName = autoLabel,
+              sublabel = if (isLatin) "经典代码字体" else "系统中文字体",
+              previewText = previewText,
+              previewFamily = autoPreviewFamily,
+              badgeText = if (isLatin) "等宽" else "",
+              selected = selectedSpec.isBlank(),
+              deletable = false,
+              onClick = { onSelectSpec("") },
+              onDelete = {},
+            )
+          }
+        }
+        if (filteredImported.isNotEmpty()) {
+          item(key = "__hdr_imported__") {
+            Text(
+              text = "已导入字体 (${filteredImported.size})",
+              style = MaterialTheme.typography.labelSmall,
+              color = TextMuted,
+              modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+            )
+          }
+          items(filteredImported, key = { "imp:${it.spec}" }) { entry ->
+            val previewFamily = remember(entry.spec) {
+              TerminalFontManager.resolveTypeface(context, entry.spec)?.let { FontFamily(it) } ?: FontFamily.Default
+            }
+            FontPickerRow(
+              displayName = entry.displayName,
+              sublabel = entry.sublabel,
+              previewText = previewText,
+              previewFamily = previewFamily,
+              badgeText = if (isLatin && entry.isMono) "等宽" else "",
+              selected = entry.spec == selectedSpec,
+              deletable = true,
+              onClick = { onSelectSpec(entry.spec) },
+              onDelete = { pendingDeleteEntry = entry },
+            )
+          }
+        }
+        if (filteredSystem.isNotEmpty()) {
+          item(key = "__hdr_system__") {
+            Text(
+              text = "系统字体 (${filteredSystem.size})",
+              style = MaterialTheme.typography.labelSmall,
+              color = TextMuted,
+              modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+            )
+          }
+          items(filteredSystem, key = { "sys:${it.spec}" }) { entry ->
+            val previewFamily = remember(entry.spec) {
+              TerminalFontManager.resolveTypeface(context, entry.spec)?.let { FontFamily(it) } ?: FontFamily.Default
+            }
+            FontPickerRow(
+              displayName = entry.displayName,
+              sublabel = entry.sublabel,
+              previewText = previewText,
+              previewFamily = previewFamily,
+              badgeText = if (isLatin && entry.isMono) "等宽" else "",
+              selected = entry.spec == selectedSpec,
+              deletable = false,
+              onClick = { onSelectSpec(entry.spec) },
+              onDelete = {},
+            )
+          }
+        }
+      }
+    }
+  }
+
+  pendingDeleteEntry?.let { entry ->
+    AlertDialog(
+      onDismissRequest = { pendingDeleteEntry = null },
+      containerColor = SurfaceSubtle,
+      title = {
+        Text(
+          text = "删除已导入字体",
+          color = TextPrimary,
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold,
+        )
+      },
+      text = {
+        Text(
+          text = "确定删除「${entry.displayName}」（${entry.fileName}）吗？删除后无法恢复；若当前正在使用则自动恢复为默认字体。",
+          color = TextSecondary,
+          style = MaterialTheme.typography.bodySmall,
+        )
+      },
+      dismissButton = {
+        TextButton(onClick = { pendingDeleteEntry = null }) {
+          Text(text = "取消", color = TextSecondary)
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            pendingDeleteEntry = null
+            onDeleteImported(entry.fileName)
+          },
+          shape = RoundedCornerShape(999.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = StatusDanger,
+            contentColor = Color.White,
+          ),
+        ) {
+          Text(text = "删除")
+        }
+      },
+    )
+  }
+}
+
+@Composable
+private fun FontPickerRow(
+  displayName: String,
+  sublabel: String,
+  previewText: String,
+  previewFamily: FontFamily,
+  badgeText: String,
+  selected: Boolean,
+  deletable: Boolean,
+  onClick: () -> Unit,
+  onDelete: () -> Unit,
+) {
+  val palette = LocalLdqPalette.current
+  val bgColor = if (selected) palette.accentWhite else SurfaceSubtle
+  val fgColor = if (selected) palette.accentOnWhite else TextPrimary
+  val subColor = if (selected) palette.accentOnWhite.copy(alpha = 0.78f) else TextMuted
+  val borderColor = if (selected) palette.accentWhite else HairlineBorder
+
+  Surface(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(10.dp))
+      .clickable(onClick = onClick),
+    shape = RoundedCornerShape(10.dp),
+    color = bgColor,
+    border = BorderStroke(1.dp, borderColor),
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(start = 10.dp, end = if (deletable) 6.dp else 10.dp, top = 8.dp, bottom = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(1.dp),
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Text(
+            text = displayName,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = fgColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+          )
+          if (badgeText.isNotEmpty()) {
+            MinimalTag(
+              text = badgeText,
+              textColor = if (selected) palette.accentOnWhite else TextSecondary,
+              tinted = selected,
+            )
+          }
+        }
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          Text(
+            text = previewText,
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = previewFamily,
+            color = subColor,
+            maxLines = 1,
+          )
+          if (sublabel.isNotBlank()) {
+            Text(
+              text = sublabel,
+              style = MaterialTheme.typography.labelSmall,
+              color = subColor,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false),
+            )
+          }
+        }
+      }
+      if (selected) {
+        Text(
+          text = "✓",
+          style = MaterialTheme.typography.bodySmall,
+          fontWeight = FontWeight.Bold,
+          color = fgColor,
+        )
+      }
+      if (deletable) {
+        Text(
+          text = "删除",
+          style = MaterialTheme.typography.labelSmall,
+          color = if (selected) palette.accentOnWhite else TextSecondary,
+          modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onDelete)
+            .padding(horizontal = 6.dp, vertical = 4.dp),
+        )
       }
     }
   }

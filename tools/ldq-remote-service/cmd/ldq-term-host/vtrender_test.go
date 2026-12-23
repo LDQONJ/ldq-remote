@@ -83,6 +83,26 @@ func TestMatchedSnapshotIncludesScrollbackAndModes(t *testing.T) {
 	if !bytes.Contains(snap, []byte("\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")) {
 		t.Fatalf("snapshot missing clean main screen reset")
 	}
+
+	// btop enables ?1002h while ?1000 and ?1003 are off; resets must precede ?1002h so
+	// mutually-exclusive decoders (libvterm) keep drag mouse tracking enabled.
+	modes.set(ansi.ModeMouseNormal, false)
+	modes.set(ansi.ModeMouseButtonEvent, true)
+	modes.set(ansi.ModeMouseAnyEvent, false)
+	modes.set(ansi.ModeMouseExtSgr, true)
+	snapBtop := renderMatchedSnapshot(emu, modes)
+	idxSet1002 := bytes.LastIndex(snapBtop, []byte(ansi.SetModeMouseButtonEvent))
+	idxReset1003 := bytes.LastIndex(snapBtop, []byte(ansi.ResetModeMouseAnyEvent))
+	idxReset1000 := bytes.LastIndex(snapBtop, []byte(ansi.ResetModeMouseNormal))
+	if idxSet1002 < 0 || idxReset1003 > idxSet1002 || idxReset1000 > idxSet1002 {
+		t.Fatalf("expected mouse resets before ?1002h, got tail %q", string(snapBtop[max(0, len(snapBtop)-64):]))
+	}
+	// Switching 1002 -> 1003 then resetting 1003 must leave no stale mouse mode active.
+	modes.set(ansi.ModeMouseAnyEvent, true)
+	modes.set(ansi.ModeMouseAnyEvent, false)
+	if modes.mouse1000 || modes.mouse1002 || modes.mouse1003 {
+		t.Fatalf("expected all mouse modes cleared after switching and disabling 1003, got %+v", modes)
+	}
 }
 
 func TestActivateSubResizePreservesAlreadyMatchedClient(t *testing.T) {

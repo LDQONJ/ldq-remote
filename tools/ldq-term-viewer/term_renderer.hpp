@@ -8,6 +8,7 @@
 #include <dwrite.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -95,6 +96,10 @@ enum class HitKind {
   FontSlider,
   LineHeightDec,
   LineHeightInc,
+  LineHeightReset,
+  CellWidthDec,
+  CellWidthInc,
+  CellWidthReset,
   NavFontLatin,
   NavFontCjk,
   FontSearchBox,
@@ -108,6 +113,9 @@ enum class HitKind {
   ThemeFollow,
   ThemeDark,
   ThemeLight,
+  ContrastOff,
+  ContrastBalanced,
+  ContrastHigh,
   SchemeChip,
   CredManage,
   ForceLogon,
@@ -167,23 +175,27 @@ struct RenderFrameState {
 
 class TermRenderer {
 public:
-  static constexpr float kTitlebarDip = 40.0f;
-  static constexpr float kPadLeftDip = 12.0f;
+  static constexpr float kTitlebarDip = 32.0f;
+  static constexpr float kPadLeftDip = 8.0f;
   static constexpr float kPadTopDip = 8.0f;
-  static constexpr float kPadRightDip = 10.0f;
+  static constexpr float kPadRightDip = 8.0f;
   static constexpr float kPadBottomDip = 8.0f;
   static constexpr float kFloatOrbSizeDip = 40.0f;
   static constexpr float kFloatMarginDip = 10.0f;
 
-  TermRenderer() = default;
+  TermRenderer();
   ~TermRenderer();
 
   bool init(HWND hwnd);
   void updateDpi(UINT dpi);
   void resize(UINT pixelW, UINT pixelH);
-  void updateFontSize(int fontSizePx);
+  void updateFontSize(float fontSizePt);
   void updateLineHeight(float lineHeight);
-  void updateFonts(int fontSizePx, const std::string& latinFamily, const std::string& cjkFamily, float lineHeight = -1.0f);
+  void updateCellWidth(float cellWidth);
+  void updateFonts(float fontSizePt, const std::string& latinFamily, const std::string& cjkFamily,
+                   float lineHeight = -1.0f, float cellWidth = -1.0f);
+  float naturalLineHeightFactor() const { return naturalLineHeightFactor_; }
+  float naturalCellWidthFactor() const { return naturalCellWidthFactor_; }
   std::wstring effectiveLatinFontName() const { return resolvedLatinFamily_; }
   float panelMaxScrollY() const { return panelMaxScrollY_; }
   float tabMaxScrollX() const { return tabMaxScrollX_; }
@@ -240,6 +252,7 @@ private:
   void drawSvgIcon(int iconIdx, float cx, float cy, float size, uint32_t color, float alpha = 1.0f);
   void drawChevron(float cx, float cy, float size, bool down, uint32_t color, float alpha = 1.0f);
 
+  void clearGlyphCache();
   void drawTitlebar(const RenderFrameState& st);
   void drawTerminalGrid(const RenderFrameState& st);
   void drawScrollbar(const RenderFrameState& st);
@@ -255,14 +268,23 @@ private:
   UINT pixelH_ = 620;
   float viewW_ = 980.0f;
   float viewH_ = 620.0f;
-  int fontSizePx_ = 14;
-  float lineHeight_ = 1.2f;
+  float fontSizePt_ = 10.5f;
+  float lineHeight_ = 0.0f; // 0 = auto (font natural advanceHeight)
+  float naturalLineHeightFactor_ = 1.32f;
+  float cellWidthFactor_ = 0.0f; // 0 = auto
+  float naturalCellWidthFactor_ = 0.60f;
   std::string latinFamilyPref_;
   std::string cjkFamilyPref_;
   std::wstring resolvedLatinFamily_ = L"Consolas";
   std::wstring resolvedCjkFamily_;
   float cellW_ = 8.0f;
   float cellH_ = 18.0f;
+  float gridOriginX_ = kPadLeftDip;
+  float gridOriginY_ = kTitlebarDip + kPadTopDip;
+  float latinAscentDip_ = 14.0f;
+  float latinDescentDip_ = 4.0f;
+  float latinLineGapDip_ = 0.0f;
+  float baselineDip_ = 13.0f;
   float panelMaxScrollY_ = 0.0f;
   float tabMaxScrollX_ = 0.0f;
   float tabViewLeft_ = 8.0f;
@@ -274,6 +296,12 @@ private:
 
   ComRef<ID2D1Factory> d2dFactory_;
   ComRef<IDWriteFactory> dwFactory_;
+  struct GlyphCache;
+  std::unique_ptr<GlyphCache> glyphCache_;
+  ComRef<IDWriteTypography> monoTypography_;
+  ComRef<IDWriteFontCollection> bundledFontCollection_;
+  void* bundledLoaderToken_ = nullptr;
+  bool bundledLoadersRegistered_ = false;
   ComRef<ID2D1HwndRenderTarget> rt_;
   ComRef<ID2D1SolidColorBrush> brush_;
   ComRef<ID2D1StrokeStyle> dashedStyle_;
@@ -287,6 +315,8 @@ private:
   ComRef<IDWriteTextFormat> termCjkFmt_;
   ComRef<IDWriteTextFormat> termCjkBoldFmt_;
   ComRef<IDWriteTextFormat> uiFmt_;
+  ComRef<IDWriteTextFormat> uiTabFmt_;
+  ComRef<IDWriteTextFormat> uiTabSemiFmt_;
   ComRef<IDWriteTextFormat> uiSmallFmt_;
   ComRef<IDWriteTextFormat> uiTitleFmt_;
   ComRef<IDWriteTextFormat> uiSemiFmt_;

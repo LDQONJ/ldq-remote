@@ -2,6 +2,7 @@
 #include "mini_json.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace ldq::termui {
@@ -482,6 +483,206 @@ uint32_t TerminalBuffer::resolveColor(const VTermColor& c, bool isFg) const {
   return isFg ? scheme_.fg : scheme_.bg;
 }
 
+namespace {
+
+inline uint32_t clampByteU32(int v) {
+  return static_cast<uint32_t>(std::clamp(v, 0, 255));
+}
+
+inline double linearizeChannel(uint32_t c) {
+  double s = static_cast<double>(c) / 255.0;
+  return s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+}
+
+inline double relativeLuminance(uint32_t rgb) {
+  uint32_t r = (rgb >> 16) & 0xFFu;
+  uint32_t g = (rgb >> 8) & 0xFFu;
+  uint32_t b = rgb & 0xFFu;
+  return 0.2126 * linearizeChannel(r) + 0.7152 * linearizeChannel(g) + 0.0722 * linearizeChannel(b);
+}
+
+inline double contrastRatio(double lum1, double lum2) {
+  double hi = std::max(lum1, lum2);
+  double lo = std::min(lum1, lum2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+inline uint32_t hslToRgb(double h, double s, double l) {
+  double c = (1.0 - std::fabs(2.0 * l - 1.0)) * s;
+  double x = c * (1.0 - std::fabs(std::fmod(h, 2.0) - 1.0));
+  double m = l - c * 0.5;
+  double r1 = 0.0, g1 = 0.0, b1 = 0.0;
+  if (h < 1.0) {
+    r1 = c; g1 = x;
+  } else if (h < 2.0) {
+    r1 = x; g1 = c;
+  } else if (h < 3.0) {
+    g1 = c; b1 = x;
+  } else if (h < 4.0) {
+    g1 = x; b1 = c;
+  } else if (h < 5.0) {
+    r1 = x; b1 = c;
+  } else {
+    r1 = c; b1 = x;
+  }
+  uint32_t r = clampByteU32(static_cast<int>(std::lround((r1 + m) * 255.0)));
+  uint32_t g = clampByteU32(static_cast<int>(std::lround((g1 + m) * 255.0)));
+  uint32_t b = clampByteU32(static_cast<int>(std::lround((b1 + m) * 255.0)));
+  return (r << 16) | (g << 8) | b;
+}
+
+} // namespace
+
+void TerminalBuffer::setContrastBoostMode(int mode) {
+  int clamped = (mode == 0 || mode == 2) ? mode : 1;
+  if (contrastBoostMode_ == clamped) return;
+  contrastBoostMode_ = clamped;
+  for (auto& entry : contrastCache_) {
+    entry.valid = false;
+  }
+  dirty_ = true;
+}
+
+uint32_t TerminalBuffer::adaptBackgroundForTheme(uint32_t bg, uint32_t termBg) const {
+  if (contrastBoostMode_ == 0) return bg & 0x00FFFFFFu;
+  uint32_t bgRgb = bg & 0x00FFFFFFu;
+  uint32_t termRgb = termBg & 0x00FFFFFFu;
+  if (bgRgb == termRgb) return bgRgb;
+  double bgLum = relativeLuminance(bgRgb);
+  double termLum = relativeLuminance(termRgb);
+  bool lightTerm = termLum > 0.35;
+  if (lightTerm) {
+    if (bgLum < 0.004 || bgLum > 0.16) return bgRgb;
+  } else {
+    if (bgLum < 0.45 || bgLum > 0.98) return bgRgb;
+  }
+
+  double r = static_cast<double>((bgRgb >> 16) & 0xFFu) / 255.0;
+  double g = static_cast<double>((bgRgb >> 8) & 0xFFu) / 255.0;
+  double b = static_cast<double>(bgRgb & 0xFFu) / 255.0;
+  double mx = std::max({r, g, b});
+  double mn = std::min({r, g, b});
+  double delta = mx - mn;
+  double l = (mx + mn) * 0.5;
+  double s = delta == 0.0 ? 0.0 : delta / (1.0 - std::fabs(2.0 * l - 1.0));
+  double h = 0.0;
+  if (delta != 0.0) {
+    if (mx == r) {
+      h = std::fmod((g - b) / delta, 6.0);
+      if (h < 0.0) h += 6.0;
+    } else if (mx == g) {
+      h = ((b - r) / delta) + 2.0;
+    } else {
+      h = ((r - g) / delta) + 4.0;
+    }
+  }
+
+  int tr = static_cast<int>((termRgb >> 16) & 0xFFu);
+  int tg = static_cast<int>((termRgb >> 8) & 0xFFu);
+  int tb = static_cast<int>(termRgb & 0xFFu);
+  if (lightTerm) {
+    if (s <= 0.22) {
+      double shade = std::clamp((bgLum - 0.004) / 0.156, 0.0, 1.0);
+      double f = 0.92 - 0.06 * shade;
+      return (clampByteU32(static_cast<int>(std::lround(tr * f))) << 16) |
+             (clampByteU32(static_cast<int>(std::lround(tg * f))) << 8) |
+             clampByteU32(static_cast<int>(std::lround(tb * f)));
+    }
+    double targetL = 0.92 - 0.06 * std::clamp((l - 0.08) / 0.32, 0.0, 1.0);
+    double targetS = std::min(s, 0.55);
+    return hslToRgb(h, targetS, targetL);
+  }
+  if (s <= 0.22) {
+    double shade = std::clamp((bgLum - 0.45) / 0.53, 0.0, 1.0);
+    double mix = 0.10 + 0.06 * (1.0 - shade);
+    return (clampByteU32(static_cast<int>(std::lround(tr + (255 - tr) * mix))) << 16) |
+           (clampByteU32(static_cast<int>(std::lround(tg + (255 - tg) * mix))) << 8) |
+           clampByteU32(static_cast<int>(std::lround(tb + (255 - tb) * mix)));
+  }
+  double targetL = 0.15 + 0.08 * std::clamp((0.95 - l) / 0.25, 0.0, 1.0);
+  double targetS = std::min(s, 0.50);
+  return hslToRgb(h, targetS, targetL);
+}
+
+uint32_t TerminalBuffer::ensureMinContrast(uint32_t fg, uint32_t bg) const {
+  if (contrastBoostMode_ == 0) return fg & 0x00FFFFFFu;
+  const double minRatio = (contrastBoostMode_ == 2) ? 4.5 : 3.0;
+  uint32_t fgRgb = fg & 0x00FFFFFFu;
+  uint32_t bgRgb = bg & 0x00FFFFFFu;
+  size_t slot = static_cast<size_t>(((fgRgb * 31u) ^ (bgRgb * 17u)) & (kContrastCacheSize - 1));
+  auto& entry = contrastCache_[slot];
+  if (entry.valid && entry.fg == fgRgb && entry.bg == bgRgb) {
+    return entry.out;
+  }
+
+  double bgLum = relativeLuminance(bgRgb);
+  double fgLum = relativeLuminance(fgRgb);
+  uint32_t result = fgRgb;
+  if (contrastRatio(fgLum, bgLum) < minRatio) {
+    double r = static_cast<double>((fgRgb >> 16) & 0xFFu) / 255.0;
+    double g = static_cast<double>((fgRgb >> 8) & 0xFFu) / 255.0;
+    double b = static_cast<double>(fgRgb & 0xFFu) / 255.0;
+    double mx = std::max({r, g, b});
+    double mn = std::min({r, g, b});
+    double delta = mx - mn;
+    double l = (mx + mn) * 0.5;
+    double s = delta == 0.0 ? 0.0 : delta / (1.0 - std::fabs(2.0 * l - 1.0));
+    double h = 0.0;
+    if (delta != 0.0) {
+      if (mx == r) {
+        h = std::fmod((g - b) / delta, 6.0);
+        if (h < 0.0) h += 6.0;
+      } else if (mx == g) {
+        h = ((b - r) / delta) + 2.0;
+      } else {
+        h = ((r - g) / delta) + 4.0;
+      }
+    }
+
+    bool lightBg = bgLum > 0.35;
+    if (s < 0.18) {
+      double reflected = 1.0 - l;
+      if ((lightBg && reflected < l) || (!lightBg && reflected > l)) {
+        l = reflected;
+      }
+    }
+
+    uint32_t candidate = hslToRgb(h, s, l);
+    if (contrastRatio(relativeLuminance(candidate), bgLum) < minRatio) {
+      uint32_t extremeRgb = lightBg ? 0x000000u : 0xFFFFFFu;
+      if (contrastRatio(relativeLuminance(extremeRgb), bgLum) < minRatio) {
+        double blackCr = contrastRatio(0.0, bgLum);
+        double whiteCr = contrastRatio(1.0, bgLum);
+        candidate = (whiteCr > blackCr) ? 0xFFFFFFu : 0x000000u;
+      } else {
+        double lo = lightBg ? 0.0 : l;
+        double hi = lightBg ? l : 1.0;
+        uint32_t best = extremeRgb;
+        for (int i = 0; i < 10; ++i) {
+          double mid = (lo + hi) * 0.5;
+          uint32_t rgb = hslToRgb(h, s, mid);
+          if (contrastRatio(relativeLuminance(rgb), bgLum) >= minRatio) {
+            best = rgb;
+            if (lightBg) lo = mid;
+            else hi = mid;
+          } else {
+            if (lightBg) hi = mid;
+            else lo = mid;
+          }
+        }
+        candidate = best;
+      }
+    }
+    result = candidate;
+  }
+
+  entry.fg = fgRgb;
+  entry.bg = bgRgb;
+  entry.out = result;
+  entry.valid = true;
+  return result;
+}
+
 bool TerminalBuffer::getViewportCell(int viewRow, int col, RenderCell& out) const {
   if (viewRow < 0 || viewRow >= rows_ || col < 0 || col >= cols_) return false;
   int absLine = viewportRowToAbsLine(viewRow);
@@ -512,6 +713,15 @@ bool TerminalBuffer::getViewportCell(int viewRow, int col, RenderCell& out) cons
     // Windows Terminal monochrome high-contrast selection (ignore original text colors)
     bg = scheme_.isLight ? 0x000000u : 0xFFFFFFu;
     fg = scheme_.isLight ? 0xFFFFFFu : 0x000000u;
+  } else {
+    // Soften neutral cross-polarity background pills (e.g. dark inline code on a light theme),
+    // then adapt foreground contrast against the effective cell background.
+    if (!rev) {
+      bg = adaptBackgroundForTheme(bg, scheme_.bg);
+    }
+    if (out.width > 0 && !out.conceal && out.charCount > 0 && out.chars[0] != 0 && out.chars[0] != ' ') {
+      fg = ensureMinContrast(fg, bg);
+    }
   }
   out.fg = fg;
   out.bg = bg;

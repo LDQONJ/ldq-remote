@@ -133,7 +133,7 @@ func newSessionDaemon(id, goos string, proc daemonPTYProc, titleFlag, ownerFP, o
 	// Callbacks run synchronously inside d.emu.Write while d.mu is already held.
 	emu.SetCallbacks(cvt.Callbacks{
 		Title: func(raw string) {
-			clean := termhostproto.SanitizeTitle(raw)
+			clean := termhostproto.NormalizeAutoTitle(termhostproto.SanitizeTitle(raw))
 			if clean == "" {
 				return
 			}
@@ -580,11 +580,44 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 		})
 		return
 
+	case "snapshot":
+		d.mu.Lock()
+		snap := renderMatchedSnapshot(d.emu, d.modes)
+		endSeq := d.ring.EndSeq()
+		meta := d.metaLocked()
+		d.mu.Unlock()
+
+		if err := termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+			OK:            true,
+			ProtoVersion:  termhostproto.ProtoVersion,
+			RenderMode:    "vt",
+			DaemonVersion: daemonVersion,
+			Info:          &meta,
+			ReplayBaseSeq: endSeq,
+			CurrentSeq:    endSeq,
+		}); err != nil {
+			return
+		}
+		for off := 0; off < len(snap); off += vtSnapshotChunkBytes {
+			end := off + vtSnapshotChunkBytes
+			if end > len(snap) {
+				end = len(snap)
+			}
+			chunk := snap[off:end]
+			frame := make([]byte, 8+len(chunk))
+			binary.BigEndian.PutUint64(frame[:8], endSeq)
+			copy(frame[8:], chunk)
+			if err := termhostproto.WriteFrame(pipe, termhostproto.MsgData, frame); err != nil {
+				return
+			}
+		}
+		return
+
 	case "attach":
 		vtMode := strings.EqualFold(strings.TrimSpace(req.RenderMode), "vt")
 		chCap := 256
 		if vtMode {
-			chCap = 512
+			chCap = 2048
 		}
 
 		d.mu.Lock()

@@ -28,10 +28,22 @@ func (m *trackedDECModes) set(mode ansi.Mode, enabled bool) {
 	case ansi.ModeCursorKeys:
 		m.cursorKeys = enabled
 	case ansi.ModeMouseNormal:
+		if enabled {
+			m.mouse1002 = false
+			m.mouse1003 = false
+		}
 		m.mouse1000 = enabled
 	case ansi.ModeMouseButtonEvent:
+		if enabled {
+			m.mouse1000 = false
+			m.mouse1003 = false
+		}
 		m.mouse1002 = enabled
 	case ansi.ModeMouseAnyEvent:
+		if enabled {
+			m.mouse1000 = false
+			m.mouse1002 = false
+		}
 		m.mouse1003 = enabled
 	case ansi.ModeMouseExtSgr:
 		m.mouse1006 = enabled
@@ -50,9 +62,25 @@ func (m trackedDECModes) writeTo(buf *bytes.Buffer) {
 	}
 	writeToggle(m.cursorKeys, ansi.SetModeCursorKeys, ansi.ResetModeCursorKeys)
 	writeToggle(m.bracketedPaste, ansi.SetModeBracketedPaste, ansi.ResetModeBracketedPaste)
-	writeToggle(m.mouse1000, ansi.SetModeMouseNormal, ansi.ResetModeMouseNormal)
-	writeToggle(m.mouse1002, ansi.SetModeMouseButtonEvent, ansi.ResetModeMouseButtonEvent)
-	writeToggle(m.mouse1003, ansi.SetModeMouseAnyEvent, ansi.ResetModeMouseAnyEvent)
+	// Reset inactive mouse tracking modes before enabling the active one so emulators
+	// that treat ?1000/?1002/?1003 as mutually exclusive (e.g. libvterm) don't wipe it.
+	if !m.mouse1000 {
+		buf.WriteString(ansi.ResetModeMouseNormal)
+	}
+	if !m.mouse1002 {
+		buf.WriteString(ansi.ResetModeMouseButtonEvent)
+	}
+	if !m.mouse1003 {
+		buf.WriteString(ansi.ResetModeMouseAnyEvent)
+	}
+	switch {
+	case m.mouse1003:
+		buf.WriteString(ansi.SetModeMouseAnyEvent)
+	case m.mouse1002:
+		buf.WriteString(ansi.SetModeMouseButtonEvent)
+	case m.mouse1000:
+		buf.WriteString(ansi.SetModeMouseNormal)
+	}
 	writeToggle(m.mouse1006, ansi.SetModeMouseExtSgr, ansi.ResetModeMouseExtSgr)
 }
 

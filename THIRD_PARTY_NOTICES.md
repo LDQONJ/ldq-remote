@@ -23,6 +23,7 @@
 | **golang.org/x/{crypto,sys,net,text}** | — | BSD-3-Clause | Go 标准扩展密码学与系统调用库 |
 | **charm.land/cvt** (`ultraviolet`, `x/ansi`, `colorprofile`, `go-runewidth`, `uniseg`) | `v1.0.1` | Apache-2.0 / MIT | Windows 常驻终端守护进程 (`ldq-term-host.exe`) 虚拟终端屏幕缓冲与多端适配渲染内核 |
 | **libvterm** (`tools/ldq-term-viewer/third_party/libvterm`, `tools/ldq-remote-streamer-macos/Sources/CLdqTermCore/vterm`) | `0.3.3` | MIT | Windows / macOS 原生终端窗口 (`ldq-term-viewer`) VT 解析与终端状态机（Copyright © 2008 Paul Evans） |
+| **JetBrains Mono** (`tools/ldq-term-viewer/fonts`, `tools/ldq-remote-streamer-macos/Sources/ldq-term-viewer/Resources/fonts`, `app/src/main/assets/fonts`) | `Core 4` (Regular/Bold/Italic/BoldItalic) | SIL OFL-1.1 | 三端远程终端内置默认等宽英文字体（含 `OFL.txt`，Copyright 2020 The JetBrains Mono Project Authors） |
 | **AndroidX / Jetpack Compose / Kotlin / ZXing** (`com.google.zxing:core`) | `3.5.3` | Apache-2.0 | Android 界面框架与二维码解析 |
 | **Termux Terminal Libraries** (`terminal-emulator`, `terminal-view`) | `0.118.0` (裁剪/定制版) | Apache-2.0 | Android 端原生 Canvas 终端仿真引擎与渲染视图 |
 | **librime** (`librime_jni.so`) | `1.18.0` | BSD-3-Clause | Android 端内置 Rime 拼音输入引擎（无 Lua 插件） |

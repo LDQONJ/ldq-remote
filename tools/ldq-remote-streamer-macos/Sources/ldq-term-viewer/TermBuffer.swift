@@ -81,6 +81,17 @@ final class TermBuffer {
         ldq_term_buffer_apply_scheme(handle, &raw)
     }
 
+    func setContrastBoost(_ mode: String) {
+        guard let handle else { return }
+        let code: Int32
+        switch mode {
+        case "off": code = 0
+        case "high": code = 2
+        default: code = 1
+        }
+        ldq_term_buffer_set_contrast_boost(handle, code)
+    }
+
     func write(_ data: Data) {
         guard let handle, !data.isEmpty else { return }
         data.withUnsafeBytes { raw in

@@ -18,10 +18,12 @@ namespace ldq::termui {
 struct TermPrefs {
   std::string themeOverride = "follow"; // "follow" | "dark" | "light"
   std::string colorSchemeId = "auto";
+  std::string contrastBoost = "balanced"; // "off" | "balanced" | "high"
   std::string cursorStyle = "bar";      // "bar" | "block" | "underline"
-  int fontSize = 14;                    // 10..26
-  float lineHeight = 1.2f;              // 0.90..2.20 (multiple of font size, matching Windows Terminal)
-  std::string termFontLatin = "";       // "" = auto (Cascadia Mono / Consolas)
+  float fontSizePt = 10.5f;             // 5.0..24.0pt (step 0.5pt, matching Windows Terminal pt units)
+  float lineHeight = 0.0f;              // 0.0 = auto (font ascent+descent+lineGap), else 0.90..2.20 (step 0.05, multiple of font size)
+  float cellWidth = 0.0f;               // 0.0 = auto (font advance), else 0.46..0.90 (step 0.02, multiple of font size)
+  std::string termFontLatin = "";       // "" = auto (JetBrains Mono / Cascadia Mono / Consolas)
   std::string termFontCjk = "";         // "" = auto (system fallback)
   bool autoCopySelection = false;
   bool floatOnLeft = false;
@@ -30,6 +32,55 @@ struct TermPrefs {
   int winHeightDip = 620;
   bool winMaximized = false;
 };
+
+inline float clampSnapFontSizePt(double pt) {
+  if (!std::isfinite(pt)) return 10.5f;
+  double clamped = std::clamp(pt, 5.0, 24.0);
+  return static_cast<float>(std::round(clamped * 2.0) * 0.5);
+}
+
+inline std::wstring formatFontSizePtWide(float pt) {
+  int halves = static_cast<int>(std::lround(clampSnapFontSizePt(pt) * 2.0f));
+  int whole = halves / 2;
+  if ((halves % 2) == 0) return std::to_wstring(whole) + L"pt";
+  return std::to_wstring(whole) + L".5pt";
+}
+
+inline float clampSnapLineHeight(double lh) {
+  if (!std::isfinite(lh) || lh <= 0.01) return 0.0f;
+  double clamped = std::clamp(lh, 0.90, 2.20);
+  return static_cast<float>(std::round(clamped * 20.0) / 20.0);
+}
+
+inline std::wstring formatLineHeightWide(float lh) {
+  float v = clampSnapLineHeight(lh);
+  if (v <= 0.0f) return L"自动";
+  int hundredths = static_cast<int>(std::lround(v * 100.0f));
+  int whole = hundredths / 100;
+  int frac = std::abs(hundredths % 100);
+  if (frac == 0) return std::to_wstring(whole) + L".0";
+  if (frac % 10 == 0) return std::to_wstring(whole) + L"." + std::to_wstring(frac / 10);
+  std::wstring fs = std::to_wstring(frac);
+  if (fs.size() < 2) fs = L"0" + fs;
+  return std::to_wstring(whole) + L"." + fs;
+}
+
+inline float clampSnapCellWidth(double cw) {
+  if (!std::isfinite(cw) || cw <= 0.01) return 0.0f;
+  double clamped = std::clamp(cw, 0.46, 0.90);
+  return static_cast<float>(std::round(clamped * 50.0) / 50.0);
+}
+
+inline std::wstring formatCellWidthWide(float cw) {
+  float v = clampSnapCellWidth(cw);
+  if (v <= 0.0f) return L"自动";
+  int hundredths = static_cast<int>(std::lround(v * 100.0f));
+  int whole = hundredths / 100;
+  int frac = std::abs(hundredths % 100);
+  std::wstring fs = std::to_wstring(frac);
+  if (fs.size() < 2) fs = L"0" + fs;
+  return std::to_wstring(whole) + L"." + fs;
+}
 
 inline std::wstring getPrefsPath() {
   PWSTR appData = nullptr;
@@ -59,11 +110,19 @@ inline TermPrefs loadPrefs() {
   if (ov == "follow" || ov == "dark" || ov == "light") p.themeOverride = ov;
   auto sc = v.getString("colorSchemeId", p.colorSchemeId);
   if (sc == "auto" || findColorScheme(sc)) p.colorSchemeId = sc;
+  auto cb = v.getString("contrastBoost", p.contrastBoost);
+  if (cb == "off" || cb == "balanced" || cb == "high") p.contrastBoost = cb;
   auto cs = v.getString("cursorStyle", p.cursorStyle);
   if (cs == "bar" || cs == "block" || cs == "underline") p.cursorStyle = cs;
-  p.fontSize = std::clamp(static_cast<int>(v.getInt("fontSize", p.fontSize)), 10, 26);
-  double lh = v.getNumber("lineHeight", p.lineHeight);
-  if (std::isfinite(lh)) p.lineHeight = std::round(std::clamp(static_cast<float>(lh), 0.90f, 2.20f) * 20.0f) / 20.0f;
+  if (v.get("fontSizePt") != nullptr) {
+    p.fontSizePt = clampSnapFontSizePt(v.getNumber("fontSizePt", p.fontSizePt));
+  } else if (v.get("fontSize") != nullptr) {
+    // Migrate legacy integer DIP (px) setting to nearest 0.5pt (1px = 0.75pt).
+    double px = v.getNumber("fontSize", 14.0);
+    p.fontSizePt = clampSnapFontSizePt(px * 0.75);
+  }
+  p.lineHeight = clampSnapLineHeight(v.getNumber("lineHeight", p.lineHeight));
+  p.cellWidth = clampSnapCellWidth(v.getNumber("cellWidth", p.cellWidth));
   p.termFontLatin = v.getString("termFontLatin", p.termFontLatin);
   p.termFontCjk = v.getString("termFontCjk", p.termFontCjk);
   p.autoCopySelection = v.getBool("autoCopySelection", p.autoCopySelection);
@@ -80,9 +139,12 @@ inline void savePrefs(const TermPrefs& p) {
   auto obj = ldq::json::Value::object();
   obj.objVal["themeOverride"] = ldq::json::Value::string(p.themeOverride);
   obj.objVal["colorSchemeId"] = ldq::json::Value::string(p.colorSchemeId);
+  obj.objVal["contrastBoost"] = ldq::json::Value::string(p.contrastBoost);
   obj.objVal["cursorStyle"] = ldq::json::Value::string(p.cursorStyle);
-  obj.objVal["fontSize"] = ldq::json::Value::number(p.fontSize);
+  obj.objVal["fontSizePt"] = ldq::json::Value::number(p.fontSizePt);
+  obj.objVal["fontSize"] = ldq::json::Value::number(static_cast<int>(std::lround(p.fontSizePt * (96.0f / 72.0f))));
   obj.objVal["lineHeight"] = ldq::json::Value::number(p.lineHeight);
+  obj.objVal["cellWidth"] = ldq::json::Value::number(p.cellWidth);
   obj.objVal["termFontLatin"] = ldq::json::Value::string(p.termFontLatin);
   obj.objVal["termFontCjk"] = ldq::json::Value::string(p.termFontCjk);
   obj.objVal["autoCopySelection"] = ldq::json::Value::boolean(p.autoCopySelection);

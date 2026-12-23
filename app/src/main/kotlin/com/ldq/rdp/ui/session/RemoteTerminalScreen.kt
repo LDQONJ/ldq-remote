@@ -7,9 +7,12 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
-import android.net.Uri
-import android.provider.Settings
+import android.graphics.Bitmap
+import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Typeface
+import android.net.Uri
+import android.os.SystemClock
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -21,17 +24,21 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -42,6 +49,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -51,6 +59,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationSource
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.mandatorySystemGestures
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -80,6 +90,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -92,20 +103,25 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Rect as ComposeRect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -162,9 +178,12 @@ import com.ldq.rdp.rdp.RemoteSessionCoordinator
 import com.ldq.rdp.tunnel.RemoteTerminalSessionInfo
 import com.ldq.rdp.tunnel.RemoteTerminalShellOption
 import com.ldq.rdp.tunnel.TunnelClientManager
+import com.ldq.rdp.tunnel.TunnelStatusSnapshot
 import com.ldq.rdp.ui.TerminalActivityInputBridge
 import com.ldq.rdp.ui.components.AccessibilityPermissionGuideDialog
 import com.ldq.rdp.ui.components.MinimalChip
+import com.ldq.rdp.ui.components.MinimalGlyph
+import com.ldq.rdp.ui.components.MinimalVectorIcon
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.home.resolveStandaloneTunnelRouteLabel
 import com.ldq.rdp.ui.theme.AppThemeMode
@@ -196,6 +215,7 @@ private const val KEY_TERMINAL_CUSTOM_SHORTCUTS = "custom_ime_shortcuts_v1"
 private const val KEY_TERMINAL_PREFERRED_KEYBOARD = "preferred_screen_keyboard"
 private const val KEY_TERMINAL_PC_KB_EXPANDED = "pc_keyboard_portrait_expanded"
 private const val KEY_TERMINAL_PC_KB_SIDE_NUMPAD = "pc_keyboard_tablet_side_numpad"
+private const val KEY_TERMINAL_PC_KB_HEIGHT_PREFIX = "pc_keyboard_height_px_v1_"
 private const val KEY_TERMINAL_CUSTOM_TITLES_PREFIX = "terminal_custom_titles_v1_"
 private const val MAX_STORED_CUSTOM_TITLES = 64
 
@@ -308,6 +328,21 @@ private fun shouldForwardHardwareTerminalKey(event: KeyEvent): Boolean {
   return event.isCtrlPressed || event.isAltPressed || event.keyCode in HARDWARE_TERMINAL_SPECIAL_KEYS
 }
 
+private fun formatTerminalRouteBadge(snapshot: TunnelStatusSnapshot?): String {
+  val base = resolveStandaloneTunnelRouteLabel(snapshot)
+  if (base.isBlank()) return ""
+  val rttMs = when {
+    snapshot != null && snapshot.rttMs > 0.0 -> snapshot.rttMs
+    snapshot != null -> snapshot.candidateStats.firstOrNull {
+      it.kind == snapshot.activeRoute &&
+        (snapshot.activeAddr.isBlank() || it.addr == snapshot.activeAddr) &&
+        it.rttMs > 0.0
+    }?.rttMs ?: 0.0
+    else -> 0.0
+  }
+  return if (rttMs > 0.5) "$base · ${rttMs.roundToInt()}ms" else base
+}
+
 @Composable
 internal fun StandaloneRemoteTerminalRoute(
   profile: ConnectionProfile,
@@ -369,7 +404,7 @@ internal fun StandaloneRemoteTerminalRoute(
         hasConnectedOnce = true
         tunnelRetryAttempt = 0
         connectError = null
-        routeBadge = resolveStandaloneTunnelRouteLabel(snap)
+        routeBadge = formatTerminalRouteBadge(snap)
         return@LaunchedEffect
       }
     }
@@ -401,7 +436,7 @@ internal fun StandaloneRemoteTerminalRoute(
         latestOnOverlayIps(started.overlayIps)
       }
       val snap = withContext(Dispatchers.IO) { tunnelManager.getStatus(started.handle) }
-      routeBadge = resolveStandaloneTunnelRouteLabel(snap).ifBlank {
+      routeBadge = formatTerminalRouteBadge(snap).ifBlank {
         when {
           started.activeRoute.startsWith("lan", ignoreCase = true) -> "LAN 直连"
           started.activeRoute.startsWith("overlay", ignoreCase = true) -> "vLAN 直连"
@@ -462,7 +497,7 @@ internal fun StandaloneRemoteTerminalRoute(
         tunnelHandle = 0L
         break
       }
-      val nextLabel = resolveStandaloneTunnelRouteLabel(snap)
+      val nextLabel = formatTerminalRouteBadge(snap)
       if (nextLabel.isNotBlank()) routeBadge = nextLabel
     }
   }
@@ -485,7 +520,7 @@ internal fun StandaloneRemoteTerminalRoute(
   )
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 internal fun RemoteTerminalScreen(
@@ -511,6 +546,35 @@ internal fun RemoteTerminalScreen(
   fun updateSettings(next: TerminalUiSettings) {
     settings = next
     TerminalUiSettingsPrefs.save(uiPrefs, next)
+  }
+  var fontCatalogVersion by remember { mutableIntStateOf(0) }
+  var fontImporting by remember { mutableStateOf(false) }
+  var pendingFontImportIsLatin by remember { mutableStateOf(true) }
+  val fontImportScope = rememberCoroutineScope()
+  val fontPickerLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    if (uri == null) return@rememberLauncherForActivityResult
+    val forLatin = pendingFontImportIsLatin
+    fontImporting = true
+    fontImportScope.launch {
+      val result = withContext(Dispatchers.IO) {
+        TerminalFontManager.importFontFromUri(context, uri, forLatin)
+      }
+      fontImporting = false
+      if (result.success) {
+        fontCatalogVersion += 1
+        val next = if (forLatin) {
+          settings.copy(termFontLatin = result.selectedSpec)
+        } else {
+          settings.copy(termFontCjk = result.selectedSpec)
+        }
+        updateSettings(next)
+        Toast.makeText(context, "已导入并切换字体：${result.displayName}", Toast.LENGTH_SHORT).show()
+      } else {
+        Toast.makeText(context, result.errorMessage.ifBlank { "导入字体失败" }, Toast.LENGTH_SHORT).show()
+      }
+    }
   }
 
   val appThemeMode by AppThemePreferences.themeFlow(context).collectAsStateWithLifecycle()
@@ -544,6 +608,17 @@ internal fun RemoteTerminalScreen(
       ?: (context as? Activity)?.window
   }
   val latestAppIsLight by rememberUpdatedState(appIsLight)
+  // Match RemoteSessionActivity (adjustNothing) so MainActivity's adjustResize never injects
+  // pre-animation full-height IME spikes or fights Compose's WindowInsetsAnimation pipeline.
+  DisposableEffect(hostWindow) {
+    val w = hostWindow ?: return@DisposableEffect onDispose {}
+    val prevMode = w.attributes?.softInputMode ?: WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+    val stateBits = prevMode and WindowManager.LayoutParams.SOFT_INPUT_MASK_STATE
+    w.setSoftInputMode(stateBits or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+    onDispose {
+      w.setSoftInputMode(prevMode)
+    }
+  }
   LaunchedEffect(hostWindow, hostView, isLightTheme) {
     TerminalActivityInputBridge.systemBarsLightOverride = isLightTheme
     val win = hostWindow ?: return@LaunchedEffect
@@ -581,6 +656,50 @@ internal fun RemoteTerminalScreen(
     } else {
       if (elevated) "管理员:$label" else label
     }
+  fun normalizeAutoTitle(raw: String): String {
+    val s = raw.trim()
+    if (s.isEmpty()) return ""
+    var prefix = ""
+    var rest = s
+    when {
+      rest.startsWith("管理员:") -> {
+        prefix = "管理员:"
+        rest = rest.removePrefix("管理员:").trimStart(' ', '\t')
+      }
+      rest.startsWith("管理员：") -> {
+        prefix = "管理员:"
+        rest = rest.removePrefix("管理员：").trimStart(' ', '\t')
+      }
+      rest.startsWith("Administrator:") -> {
+        prefix = "Administrator:"
+        rest = rest.removePrefix("Administrator:").trimStart(' ', '\t')
+      }
+    }
+    val dashIdx = rest.indexOf(" - ")
+    var exePart = if (dashIdx >= 0) rest.substring(0, dashIdx).trim() else rest
+    val suffix = if (dashIdx >= 0) rest.substring(dashIdx) else ""
+    if (exePart.length >= 2 && exePart.startsWith('"') && exePart.endsWith('"')) {
+      exePart = exePart.substring(1, exePart.length - 1).trim()
+    }
+    val isDrivePath = exePart.length >= 7 &&
+      ((exePart[0] in 'A'..'Z') || (exePart[0] in 'a'..'z')) &&
+      exePart[1] == ':' && (exePart[2] == '\\' || exePart[2] == '/')
+    val isUncPath = exePart.length >= 7 && exePart.startsWith("\\\\")
+    if ((!isDrivePath && !isUncPath) || !exePart.endsWith(".exe", ignoreCase = true)) {
+      return s
+    }
+    val sepIdx = maxOf(exePart.lastIndexOf('\\'), exePart.lastIndexOf('/'))
+    if (sepIdx < 0 || sepIdx + 1 >= exePart.length) return s
+    val base = exePart.substring(sepIdx + 1)
+    if (base.length <= 4) return s
+    val shortName = when (base.lowercase()) {
+      "pwsh.exe", "pwsh-preview.exe" -> "PowerShell"
+      "powershell.exe" -> "Windows PowerShell"
+      "cmd.exe" -> "命令提示符"
+      else -> base.dropLast(4)
+    }
+    return prefix + shortName + suffix
+  }
   var initSyncDone by remember { mutableStateOf(false) }
   var fatalError by remember { mutableStateOf<String?>(null) }
   var termViewReady by remember { mutableStateOf(false) }
@@ -655,7 +774,7 @@ internal fun RemoteTerminalScreen(
   // Selection action pill, context bar & pinch-zoom feedback
   var selectionText by remember { mutableStateOf("") }
   var showQuickActionPill by remember { mutableStateOf(false) }
-  var pinchFontBadgePx by remember { mutableIntStateOf(0) }
+  var pinchFontBadgePt by remember { mutableFloatStateOf(0f) }
   var pinchHideNonce by remember { mutableIntStateOf(0) }
   val connectedPeripherals by rememberConnectedPeripherals()
   val hasPhysicalMouse = connectedPeripherals.mice.isNotEmpty()
@@ -672,9 +791,9 @@ internal fun RemoteTerminalScreen(
   var cursorSuppressedByFinger by remember(hasPhysicalMouse) { mutableStateOf(!hasPhysicalMouse) }
 
   LaunchedEffect(pinchHideNonce) {
-    if (pinchFontBadgePx > 0) {
+    if (pinchFontBadgePt > 0f) {
       delay(1100L)
-      pinchFontBadgePx = 0
+      pinchFontBadgePt = 0f
     }
   }
 
@@ -694,14 +813,18 @@ internal fun RemoteTerminalScreen(
 
   val pollJobs = remember { mutableMapOf<String, Job>() }
   val activeStreamHandle = remember { mutableMapOf<String, Long>() }
+  val writeQueues = remember { mutableMapOf<String, Channel<Pair<Long, ByteArray>>>() }
+  val writeJobs = remember { mutableMapOf<String, Job>() }
   val recentlyKilledSessionIds = remember { mutableSetOf<String>() }
   val paneDims = remember { mutableMapOf<String, Pair<Int, Int>>() }
+  val lastClaimSizeMs = remember { LongArray(1) }
   val sessionMap = remember { mutableMapOf<String, TerminalSession>() }
   val latestProfile by rememberUpdatedState(profile)
   val latestTunnelHandle by rememberUpdatedState(tunnelHandle)
   val latestSettings by rememberUpdatedState(settings)
   val latestActiveTabId by rememberUpdatedState(activeTabId)
-  var pinchStartFontSizeDp by remember { mutableIntStateOf(0) }
+  var pinchStartFontSizePt by remember { mutableFloatStateOf(0f) }
+  var pinchLastShownFontSizePt by remember { mutableFloatStateOf(0f) }
   val pointerController = remember { PointerCaptureController(desktopWidth = 1080, desktopHeight = 1920) }
   val scancodeTranslator = remember { TerminalScancodeTranslator() }
 
@@ -729,12 +852,52 @@ internal fun RemoteTerminalScreen(
     }
   }
 
+  fun enqueueTerminalWrite(localId: String, termHandle: Long, bytes: ByteArray) {
+    if (termHandle <= 0L || bytes.isEmpty()) return
+    val existing = writeQueues[localId]
+    val queue = if (existing != null && writeJobs[localId]?.isActive == true) {
+      existing
+    } else {
+      existing?.close()
+      writeJobs.remove(localId)?.cancel()
+      Channel<Pair<Long, ByteArray>>(Channel.UNLIMITED).also { ch ->
+        writeQueues[localId] = ch
+        writeJobs[localId] = scope.launch(Dispatchers.IO) {
+          for ((th, payload) in ch) {
+            tunnelManager.terminalWriteBytes(th, payload)
+          }
+        }
+      }
+    }
+    queue.trySend(termHandle to bytes)
+  }
+
+  fun closeTerminalWriteQueue(localId: String) {
+    writeQueues.remove(localId)?.close()
+    writeJobs.remove(localId)?.cancel()
+  }
+
+  fun clearAllTerminalWriteQueues() {
+    writeQueues.values.forEach { it.close() }
+    writeQueues.clear()
+    writeJobs.values.forEach { it.cancel() }
+    writeJobs.clear()
+  }
+
+  val preOpenDirtyRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+  val preOpenGuardReadyAtMsRef = remember { java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE) }
+
   fun sendBytesToActive(bytes: ByteArray) {
     val active = tabs.firstOrNull { it.localId == activeTabId } ?: return
     if (active.termHandle <= 0L || bytes.isEmpty()) return
-    scope.launch(Dispatchers.IO) {
-      tunnelManager.terminalWriteBytes(active.termHandle, bytes)
+    val isFocusReport = bytes.size == 3 &&
+      bytes[0] == 0x1b.toByte() &&
+      bytes[1] == '['.toByte() &&
+      (bytes[2] == 'I'.toByte() || bytes[2] == 'O'.toByte())
+    if (!isFocusReport) {
+      preOpenDirtyRef.set(true)
     }
+    enqueueTerminalWrite(active.localId, active.termHandle, bytes)
   }
 
   fun sendUtf8ToActive(text: String) {
@@ -937,8 +1100,22 @@ internal fun RemoteTerminalScreen(
     tv.setAllowSystemIme(show)
     val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
     if (show) {
+      if (touchOverlayRef?.hasPointerCapture() == true) {
+        touchOverlayRef?.releasePointerCapture()
+      }
       tv.requestFocus()
-      tv.post { imm?.showSoftInput(tv, InputMethodManager.SHOW_IMPLICIT) }
+      tv.post {
+        if (!tv.isAttachedToWindow || activeKeyboardMode != ActiveScreenKeyboardMode.SYSTEM_IME) {
+          return@post
+        }
+        tv.requestFocus()
+        val imeAlreadyShown = androidx.core.view.ViewCompat.getRootWindowInsets(tv)
+          ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true
+        if (!imeAlreadyShown) {
+          imm?.restartInput(tv)
+        }
+        imm?.showSoftInput(tv, InputMethodManager.SHOW_IMPLICIT)
+      }
     } else {
       imm?.hideSoftInputFromWindow(tv.windowToken, 0)
       if (settings.usePointerCapture) {
@@ -977,8 +1154,10 @@ internal fun RemoteTerminalScreen(
     }
   }
 
-  // Track real soft-keyboard IME height (ignore <80dp OS hardware-keyboard floating indicator pills)
+  // Track real soft-keyboard IME height & OS animation phase (ignore <80dp hardware-keyboard floating pills)
   val imeBottomPx = WindowInsets.ime.getBottom(density)
+  val imeTargetBottomPx = WindowInsets.imeAnimationTarget.getBottom(density).toFloat()
+  val imeSourceBottomPx = WindowInsets.imeAnimationSource.getBottom(density).toFloat()
   val navBarRawBottomPx = WindowInsets.navigationBars.getBottom(density)
   val gestureRawBottomPx = WindowInsets.mandatorySystemGestures.getBottom(density)
   // On gesture-bar devices (e.g. Samsung OneUI) navigationBars.bottom is 0 while mandatorySystemGestures covers the handle.
@@ -993,32 +1172,50 @@ internal fun RemoteTerminalScreen(
   val statusTopPx = WindowInsets.statusBars.getTop(density)
   val tabBarHeightPx = with(density) { 44.dp.roundToPx() }
   val realSoftImeThresholdPx = with(density) { 80.dp.roundToPx() }
-  var imeMaxBottomPx by remember { mutableFloatStateOf(0f) }
+  var lastOpenImeHeightPx by remember { mutableFloatStateOf(0f) }
   var prevImeBottomPx by remember { mutableFloatStateOf(0f) }
   val imeBottomFloatPx = imeBottomPx.toFloat()
   val isImeVisible = (imeBottomPx - navBottomPx) > realSoftImeThresholdPx
-  if (isImeVisible && imeBottomFloatPx > imeMaxBottomPx) imeMaxBottomPx = imeBottomFloatPx
-  val imeSourceBottomPx = remember(imeBottomPx) { if (prevImeBottomPx > imeBottomFloatPx) imeMaxBottomPx else 0f }
-  LaunchedEffect(imeBottomFloatPx) { prevImeBottomPx = imeBottomFloatPx }
   val imePhase = ImeViewportPanCalculator.resolveImeInsetsPhase(
     imeBottomPx = imeBottomFloatPx,
-    imeTargetBottomPx = if (isImeVisible) imeMaxBottomPx else 0f,
+    imeTargetBottomPx = imeTargetBottomPx,
     imeSourceBottomPx = imeSourceBottomPx,
-    rememberedOpenImeHeightPx = imeMaxBottomPx,
+    rememberedOpenImeHeightPx = lastOpenImeHeightPx,
     prevImeBottomPx = prevImeBottomPx,
   )
-  val imeEngaged = isImeVisible || imePhase.isOpening
+  val imeRealOpening = imePhase.isOpening && (imePhase.fullImeHeightPx - navBottomPx) > realSoftImeThresholdPx
+  val imeRealClosing = imePhase.isClosing && (imePhase.fullImeHeightPx - navBottomPx) > realSoftImeThresholdPx
+  val effectiveImeEngaged = isImeVisible || imeRealOpening
+  LaunchedEffect(imeBottomFloatPx, imeTargetBottomPx, imeSourceBottomPx, imePhase.isOpening, imePhase.isClosing, imePhase.fullImeHeightPx, isImeVisible) {
+    prevImeBottomPx = imeBottomFloatPx
+    if (imePhase.isOpening && imePhase.fullImeHeightPx > 0f) {
+      lastOpenImeHeightPx = imePhase.fullImeHeightPx
+    } else if (!imePhase.isOpening && !imePhase.isClosing && imeBottomFloatPx <= 0f) {
+      lastOpenImeHeightPx = 0f
+    } else if (imeTargetBottomPx <= 0f && imeSourceBottomPx <= 0f && isImeVisible && imeBottomFloatPx < lastOpenImeHeightPx - 1f) {
+      // Handle targetless IME height shrink (e.g. closing suggestion/emoji row) so it does not stay stuck in isClosing.
+      delay(120L)
+      lastOpenImeHeightPx = imeBottomFloatPx
+    }
+  }
 
-  // Keep activeKeyboardMode aligned if user hides system IME via OS Back gesture
+  // Keep activeKeyboardMode aligned if user hides system IME via OS Back gesture.
   val latestImeBottomPx by rememberUpdatedState(imeBottomPx)
+  val latestImeRealOpening by rememberUpdatedState(imeRealOpening)
   var wasSystemImeVisiblyOpen by remember { mutableStateOf(false) }
-  LaunchedEffect(isImeVisible, activeKeyboardMode) {
+  LaunchedEffect(activeKeyboardMode) {
+    if (activeKeyboardMode != ActiveScreenKeyboardMode.SYSTEM_IME || (latestImeBottomPx - navBottomPx) <= realSoftImeThresholdPx) {
+      wasSystemImeVisiblyOpen = false
+    }
+  }
+  LaunchedEffect(isImeVisible, imeRealOpening, activeKeyboardMode) {
     if (isImeVisible) {
       wasSystemImeVisiblyOpen = true
-    } else if (wasSystemImeVisiblyOpen && activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME) {
+    } else if (wasSystemImeVisiblyOpen && !imeRealOpening && activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME) {
       wasSystemImeVisiblyOpen = false
-      delay(120L)
-      if ((latestImeBottomPx - navBottomPx) <= realSoftImeThresholdPx &&
+      delay(280L)
+      if (!latestImeRealOpening &&
+        (latestImeBottomPx - navBottomPx) <= realSoftImeThresholdPx &&
         activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME
       ) {
         setKeyboardMode(ActiveScreenKeyboardMode.NONE)
@@ -1028,42 +1225,304 @@ internal fun RemoteTerminalScreen(
 
   var rememberedAccessoryHeightPx by remember { mutableIntStateOf(0) }
   val defaultAccessoryHeightPx = with(density) { 40.dp.roundToPx() }
-  val showAccessoryBar =
-    (activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME || ((imeEngaged || imePhase.isClosing) && activeKeyboardMode != ActiveScreenKeyboardMode.PC_KEYBOARD)) &&
-      !toolbarExpanded
-  val accessoryRevealFraction = when {
-    isImeVisible || imePhase.isOpening || imePhase.isClosing -> imePhase.progress.coerceIn(0f, 1f)
-    activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME -> 1f
-    else -> 0f
+  val curAccessoryBarHeightPx = rememberedAccessoryHeightPx.takeIf { it > 0 } ?: defaultAccessoryHeightPx
+  var standaloneAccessoryFallbackVisible by remember { mutableStateOf(false) }
+  LaunchedEffect(activeKeyboardMode, isImeVisible, imeRealOpening, imeRealClosing) {
+    if (activeKeyboardMode != ActiveScreenKeyboardMode.SYSTEM_IME || isImeVisible || imeRealOpening || imeRealClosing) {
+      standaloneAccessoryFallbackVisible = false
+    } else {
+      delay(320L)
+      if (activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME && !isImeVisible && !imeRealOpening && !imeRealClosing) {
+        standaloneAccessoryFallbackVisible = true
+      }
+    }
   }
+  val showAccessoryBar =
+    (activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME || ((effectiveImeEngaged || imeRealClosing) && activeKeyboardMode != ActiveScreenKeyboardMode.PC_KEYBOARD)) &&
+      !toolbarExpanded
+  val accessoryRevealFraction = resolveFloatingAccessoryBarRevealFraction(
+    imeVisible = isImeVisible,
+    imeProgress = imePhase.progress,
+    isImeOpening = imeRealOpening,
+    isImeClosing = imeRealClosing,
+    standaloneAccessoryFallbackVisible = standaloneAccessoryFallbackVisible,
+  )
 
   val pcKeyboardEngaged = activeKeyboardMode == ActiveScreenKeyboardMode.PC_KEYBOARD && !toolbarExpanded
-  var rememberedPcKeyboardHeightPx by remember { mutableIntStateOf(0) }
+  val curConfig = LocalConfiguration.current
+  val pcKeyboardHeightKey = remember(
+    curConfig.screenWidthDp,
+    curConfig.screenHeightDp,
+    pcKeyboardPortraitExpanded,
+    pcKeyboardTabletSideNumpad,
+  ) {
+    "${KEY_TERMINAL_PC_KB_HEIGHT_PREFIX}${curConfig.screenWidthDp}x${curConfig.screenHeightDp}_" +
+      "${if (pcKeyboardPortraitExpanded) 1 else 0}_${if (pcKeyboardTabletSideNumpad) 1 else 0}"
+  }
+  var rememberedPcKeyboardHeightPx by remember(pcKeyboardHeightKey) {
+    mutableIntStateOf(uiPrefs.getInt(pcKeyboardHeightKey, 0))
+  }
   val defaultPcKeyboardHeightPx = with(density) { 276.dp.roundToPx() }
   val currentPcKeyboardHeightPx = (rememberedPcKeyboardHeightPx.takeIf { it > 0 } ?: defaultPcKeyboardHeightPx).toFloat()
+  val latestRememberedPcKbHeightPx by rememberUpdatedState(rememberedPcKeyboardHeightPx)
+  val latestCurrentPcKeyboardHeightPx by rememberUpdatedState(currentPcKeyboardHeightPx)
   val pcKeyboardRevealAnim = remember { Animatable(0f) }
-  LaunchedEffect(pcKeyboardEngaged) {
+  val pcKeyboardVisibleByAnim by remember { derivedStateOf { pcKeyboardRevealAnim.value > 0.001f } }
+  val showPcKeyboard = (pcKeyboardEngaged || pcKeyboardVisibleByAnim) && !toolbarExpanded
+  val isAnyKeyboardOpen =
+    activeKeyboardMode != ActiveScreenKeyboardMode.NONE || isImeVisible
+
+  val targetPcOverlapPx = if (pcKeyboardEngaged) {
+    (currentPcKeyboardHeightPx - navBottomPx).roundToInt().coerceAtLeast(0)
+  } else {
+    0
+  }
+  val targetImeOverlapPx = if (effectiveImeEngaged || standaloneAccessoryFallbackVisible) {
+    (imeBottomPx + curAccessoryBarHeightPx - navBottomPx).coerceAtLeast(0)
+  } else {
+    0
+  }
+  val targetKeyboardOverlapPx = maxOf(targetPcOverlapPx, targetImeOverlapPx)
+
+  // Keep animation frame reads strictly inside graphicsLayer lambdas (or tiny leaf composables)
+  // so 120Hz keyboard glides never recompose RemoteTerminalScreen. Bottom-aligned grid rows in
+  // TerminalView keep the pre-resize snapshot and resized terminal aligned to the exact same baseline.
+  var settledKeyboardOverlapPx by remember { mutableIntStateOf(0) }
+  var resizeHoldBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+  var preOpenFullBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
+  var resizeHoldOffsetY by remember { mutableFloatStateOf(0f) }
+  var pcKeyboardClosingHold by remember { mutableStateOf(false) }
+  var systemImeCurtainClosing by remember { mutableStateOf(false) }
+  val lastTerminalTextChangeAtMsRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+  var resizeHoldJob by remember { mutableStateOf<Job?>(null) }
+  val resizeHoldScope = rememberCoroutineScope()
+  LaunchedEffect(
+    activeTabId,
+    activeColorScheme,
+    settings.fontSizePt,
+    settings.lineHeight,
+    settings.cellWidth,
+    settings.themeOverride,
+    curConfig.screenWidthDp,
+    curConfig.screenHeightDp,
+  ) {
+    preOpenFullBitmap = null
+    preOpenDirtyRef.set(true)
+    preOpenGuardReadyAtMsRef.set(Long.MAX_VALUE)
+  }
+
+  fun captureTermSnapshot(tv: TerminalView?): ImageBitmap? {
+    if (tv == null || tv.width <= 0 || tv.height <= 0) return null
+    return runCatching {
+      val bmp = Bitmap.createBitmap(tv.width, tv.height, Bitmap.Config.ARGB_8888)
+      val c = AndroidCanvas(bmp)
+      tv.draw(c)
+      bmp.asImageBitmap()
+    }.getOrNull()
+  }
+
+  suspend fun awaitRemoteResizeRepaint(startMs: Long, isAlt: Boolean, quietMs: Long, maxWaitMs: Long) {
+    val activeOnline = (tabs.firstOrNull { it.localId == latestActiveTabId }?.termHandle ?: 0L) > 0L
+    if (!activeOnline) return
+    val minWaitMs = if (isAlt) 45L else 30L
+    while (SystemClock.uptimeMillis() - startMs < maxWaitMs) {
+      delay(16L)
+      val lastChange = lastTerminalTextChangeAtMsRef.get()
+      val now = SystemClock.uptimeMillis()
+      if (lastChange > startMs && now - lastChange >= quietMs && now - startMs >= minWaitMs) {
+        break
+      }
+    }
+  }
+
+  fun commitOpenResizeShield(nextOverlapPx: Int, holdOffsetY: Float) {
+    if (settledKeyboardOverlapPx == nextOverlapPx) return
+    val tv = termViewRef
+    val snap = captureTermSnapshot(tv)
+    val capturedPreOpen = settledKeyboardOverlapPx == 0 && nextOverlapPx > 0 && snap != null
+    if (capturedPreOpen) {
+      // Reuse the full-height pre-open snapshot as the curtain backing when the OS IME later closes
+      // ONLY if neither user input nor remote output mutated the screen while the keyboard was open.
+      preOpenFullBitmap = snap
+      preOpenDirtyRef.set(false)
+      preOpenGuardReadyAtMsRef.set(Long.MAX_VALUE)
+    }
+    val startMs = SystemClock.uptimeMillis()
+    val isAlt = tv?.mEmulator?.isAlternateBufferActive == true
+    resizeHoldJob?.cancel()
+    if (snap != null) {
+      resizeHoldOffsetY = holdOffsetY
+      resizeHoldBitmap = snap
+      resizeHoldJob = resizeHoldScope.launch {
+        awaitRemoteResizeRepaint(
+          startMs = startMs,
+          isAlt = isAlt,
+          quietMs = 35L,
+          maxWaitMs = if (isAlt) 260L else 95L,
+        )
+        resizeHoldBitmap = null
+        if (capturedPreOpen) {
+          // Allow trailing packets from the open resize itself to finish, then treat any newer output as dirty.
+          preOpenGuardReadyAtMsRef.set(SystemClock.uptimeMillis() + 80L)
+        }
+      }
+    }
+    settledKeyboardOverlapPx = nextOverlapPx
+  }
+
+  // Built-in PC keyboard open/close choreography:
+  // - Open: smooth zero-recomposition GPU rise -> snapshot shield -> single short-height resize.
+  // - Close: curtain reveal — keep keyboard & top snapshot still while resizing/repainting full height
+  //   behind them, then drop the snapshot and slide the keyboard down to unveil the finished screen.
+  LaunchedEffect(pcKeyboardEngaged, toolbarExpanded) {
+    resizeHoldJob?.cancel()
     if (pcKeyboardEngaged) {
-      pcKeyboardRevealAnim.animateTo(
-        targetValue = 1f,
-        animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
-      )
+      pcKeyboardClosingHold = false
+      resizeHoldBitmap = null
+      if (pcKeyboardRevealAnim.value < 1f) {
+        // Wait for VirtualPcKeyboard's initial composition & measurement before starting the clock
+        // so first-open layout cost never eats into the 180ms slide or jumps from 276dp -> real height.
+        withFrameNanos { }
+        if (latestRememberedPcKbHeightPx <= 0) {
+          withFrameNanos { }
+        }
+        pcKeyboardRevealAnim.animateTo(
+          targetValue = 1f,
+          animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+        )
+      }
+      val desired = (latestCurrentPcKeyboardHeightPx - navBottomPx).roundToInt().coerceAtLeast(0)
+      if (settledKeyboardOverlapPx != desired) {
+        val holdOffset = (settledKeyboardOverlapPx - desired).toFloat()
+        commitOpenResizeShield(nextOverlapPx = desired, holdOffsetY = holdOffset)
+      }
     } else if (pcKeyboardRevealAnim.value > 0f) {
+      val switchingToIme = effectiveImeEngaged
+      val activeOnline = (tabs.firstOrNull { it.localId == latestActiveTabId }?.termHandle ?: 0L) > 0L
+      if (!toolbarExpanded && !switchingToIme && settledKeyboardOverlapPx > 0 && activeOnline) {
+        val tv = termViewRef
+        val snap = captureTermSnapshot(tv)
+        val isAlt = tv?.mEmulator?.isAlternateBufferActive == true
+        val startMs = SystemClock.uptimeMillis()
+        pcKeyboardClosingHold = true
+        if (snap != null) {
+          resizeHoldOffsetY = 0f
+          resizeHoldBitmap = snap
+        }
+        settledKeyboardOverlapPx = 0
+        awaitRemoteResizeRepaint(
+          startMs = startMs,
+          isAlt = isAlt,
+          quietMs = 35L,
+          maxWaitMs = if (isAlt) 220L else 90L,
+        )
+        resizeHoldBitmap = null
+        pcKeyboardClosingHold = false
+        withFrameNanos { }
+      } else {
+        pcKeyboardClosingHold = false
+        resizeHoldBitmap = null
+        if (!switchingToIme && toolbarExpanded) {
+          settledKeyboardOverlapPx = 0
+        }
+      }
       pcKeyboardRevealAnim.animateTo(
         targetValue = 0f,
         animationSpec = tween(durationMillis = 160, easing = FastOutSlowInEasing),
       )
+      if (!switchingToIme && settledKeyboardOverlapPx != 0) {
+        settledKeyboardOverlapPx = 0
+      }
+      if (!switchingToIme) {
+        preOpenFullBitmap = null
+      }
+    } else {
+      pcKeyboardClosingHold = false
     }
   }
-  val showPcKeyboard = (pcKeyboardEngaged || pcKeyboardRevealAnim.value > 0.001f) && !toolbarExpanded
-  val isAnyKeyboardOpen =
-    activeKeyboardMode != ActiveScreenKeyboardMode.NONE || isImeVisible
 
-  val effectiveKeyboardBottomPx = maxOf(
-    if (isImeVisible || imePhase.isOpening) imeBottomPx + (rememberedAccessoryHeightPx.takeIf { it > 0 } ?: defaultAccessoryHeightPx) else 0,
-    if (showPcKeyboard) (currentPcKeyboardHeightPx * pcKeyboardRevealAnim.value.coerceIn(0f, 1f)).roundToInt() else 0,
-  )
-  val overlapOverViewportPx = (effectiveKeyboardBottomPx - navBottomPx).coerceAtLeast(0)
+  // Handle system IME transitions & in-place keyboard height changes (e.g. toggling portrait expand / numpad)
+  // without colliding with the built-in PC keyboard coroutine.
+  val imeCloseCommitDeltaPx = with(density) { 12.dp.roundToPx() }
+  LaunchedEffect(
+    pcKeyboardEngaged,
+    isImeVisible,
+    imeRealOpening,
+    imeRealClosing,
+    imePhase.isAnimating,
+    imeSourceBottomPx,
+    imeBottomFloatPx,
+    lastOpenImeHeightPx,
+    standaloneAccessoryFallbackVisible,
+    targetKeyboardOverlapPx,
+  ) {
+    if (pcKeyboardClosingHold || systemImeCurtainClosing || pcKeyboardRevealAnim.isRunning) {
+      return@LaunchedEffect
+    }
+    if (pcKeyboardEngaged && pcKeyboardRevealAnim.value < 1f) {
+      // Opening coroutine is waiting on initial frame layout before animateTo(1f); do NOT resize early.
+      return@LaunchedEffect
+    }
+    if (pcKeyboardEngaged && !isImeVisible) {
+      if (targetPcOverlapPx > 0 && settledKeyboardOverlapPx != targetPcOverlapPx) {
+        val holdOffset = (settledKeyboardOverlapPx - targetPcOverlapPx).toFloat()
+        commitOpenResizeShield(nextOverlapPx = targetPcOverlapPx, holdOffsetY = holdOffset)
+      }
+      return@LaunchedEffect
+    }
+    if (!pcKeyboardEngaged && pcKeyboardRevealAnim.value > 0f && !isImeVisible) {
+      return@LaunchedEffect
+    }
+    val shouldCurtainCloseIme =
+      !pcKeyboardEngaged &&
+        settledKeyboardOverlapPx > 0 &&
+        ((imeRealClosing && (imeSourceBottomPx > 0f || !isImeVisible || imeBottomFloatPx < lastOpenImeHeightPx - imeCloseCommitDeltaPx)) ||
+          (!isImeVisible && !imeRealOpening && !standaloneAccessoryFallbackVisible))
+    if (shouldCurtainCloseIme) {
+      val tv = termViewRef
+      val startMs = SystemClock.uptimeMillis()
+      val isAlt = tv?.mEmulator?.isAlternateBufferActive == true
+      resizeHoldJob?.cancel()
+      val fullSnap = preOpenFullBitmap
+      val canUsePreOpen = !preOpenDirtyRef.get() && isAlt && fullSnap != null && tv != null && fullSnap.width == tv.width
+      preOpenFullBitmap = null
+      preOpenDirtyRef.set(false)
+      preOpenGuardReadyAtMsRef.set(Long.MAX_VALUE)
+      if (canUsePreOpen && fullSnap != null) {
+        // Only reuse the saved full-height frame when nothing changed while the OS IME was open;
+        // otherwise repaint live so we never flash stale conversation/TUI content.
+        resizeHoldOffsetY = 0f
+        resizeHoldBitmap = fullSnap
+        resizeHoldJob = resizeHoldScope.launch {
+          awaitRemoteResizeRepaint(
+            startMs = startMs,
+            isAlt = true,
+            quietMs = 35L,
+            maxWaitMs = 220L,
+          )
+          resizeHoldBitmap = null
+        }
+      } else {
+        resizeHoldBitmap = null
+      }
+      settledKeyboardOverlapPx = 0
+      return@LaunchedEffect
+    }
+    if (imeRealOpening && imePhase.isAnimating) {
+      // Wait for the OS IME rise animation to settle before resizing TerminalView once.
+      return@LaunchedEffect
+    }
+    if (imeRealClosing) {
+      return@LaunchedEffect
+    }
+    if ((isImeVisible && !imePhase.isAnimating) || standaloneAccessoryFallbackVisible) {
+      delay(40L)
+      if (settledKeyboardOverlapPx != targetKeyboardOverlapPx) {
+        val holdOffset = (settledKeyboardOverlapPx - targetKeyboardOverlapPx).toFloat()
+        commitOpenResizeShield(nextOverlapPx = targetKeyboardOverlapPx, holdOffsetY = holdOffset)
+      }
+    }
+  }
 
   LaunchedEffect(toolbarExpanded, showShortcutEditor, showGestureGuide, showCredDialog, pcKeyboardEngaged) {
     if (!pcKeyboardEngaged || toolbarExpanded || showShortcutEditor || showGestureGuide || showCredDialog) {
@@ -1120,6 +1579,7 @@ internal fun RemoteTerminalScreen(
     pollJobs.values.forEach { it.cancel() }
     pollJobs.clear()
     activeStreamHandle.clear()
+    clearAllTerminalWriteQueues()
     sessionMap.values.forEach { it.finishIfRunning() }
     sessionMap.clear()
     val handles = tabs.map { it.termHandle }.filter { it > 0L }
@@ -1131,9 +1591,55 @@ internal fun RemoteTerminalScreen(
     onClose()
   }
 
-  val latestHasPhysicalMouse by rememberUpdatedState(hasPhysicalMouse)
   val latestActiveKeyboardMode by rememberUpdatedState(activeKeyboardMode)
   val latestIsAnyKeyboardOpen by rememberUpdatedState(isAnyKeyboardOpen)
+
+  // App-initiated system IME dismiss (accessory bar 收起, floating button, Back button):
+  // mirror the built-in PC keyboard curtain reveal — keep the OS IME visible while resizing
+  // and repainting full height behind a snapshot, then hide the IME onto the finished screen.
+  fun dismissSystemImeWithCurtain() {
+    if (systemImeCurtainClosing) return
+    val tv = termViewRef
+    val activeOnline = (tabs.firstOrNull { it.localId == latestActiveTabId }?.termHandle ?: 0L) > 0L
+    if (!pcKeyboardEngaged && settledKeyboardOverlapPx > 0 && activeOnline && isImeVisible && tv != null) {
+      val snap = captureTermSnapshot(tv)
+      val isAlt = tv.mEmulator?.isAlternateBufferActive == true
+      val startMs = SystemClock.uptimeMillis()
+      resizeHoldJob?.cancel()
+      systemImeCurtainClosing = true
+      preOpenFullBitmap = null
+      preOpenDirtyRef.set(false)
+      preOpenGuardReadyAtMsRef.set(Long.MAX_VALUE)
+      if (snap != null) {
+        resizeHoldOffsetY = 0f
+        resizeHoldBitmap = snap
+      }
+      settledKeyboardOverlapPx = 0
+      resizeHoldJob = resizeHoldScope.launch {
+        try {
+          awaitRemoteResizeRepaint(
+            startMs = startMs,
+            isAlt = isAlt,
+            quietMs = if (isAlt) 45L else 35L,
+            maxWaitMs = if (isAlt) 280L else 95L,
+          )
+          // Let TerminalView draw its freshly repainted full-height frame at translationY=-liveOverlap
+          // behind the snapshot BEFORE dropping the snapshot and hiding the IME together.
+          withFrameNanos { }
+        } finally {
+          resizeHoldBitmap = null
+          systemImeCurtainClosing = false
+          if (latestActiveKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME) {
+            setKeyboardMode(ActiveScreenKeyboardMode.NONE)
+          }
+        }
+      }
+    } else {
+      setKeyboardMode(ActiveScreenKeyboardMode.NONE)
+    }
+  }
+
+  val latestHasPhysicalMouse by rememberUpdatedState(hasPhysicalMouse)
   val latestModalSuspendsCapture by rememberUpdatedState(
     menuExpanded || showShortcutEditor || showGestureGuide || showCredDialog || showAccessibilityGuide,
   )
@@ -1179,7 +1685,13 @@ internal fun RemoteTerminalScreen(
         }
       }
       toolbarExpanded -> toolbarExpanded = false
-      isAnyKeyboardOpen -> setKeyboardMode(ActiveScreenKeyboardMode.NONE)
+      isAnyKeyboardOpen -> {
+        if (activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME) {
+          dismissSystemImeWithCurtain()
+        } else {
+          setKeyboardMode(ActiveScreenKeyboardMode.NONE)
+        }
+      }
       selectionText.isNotEmpty() || showQuickActionPill -> {
         selectionText = ""
         showQuickActionPill = false
@@ -1195,6 +1707,7 @@ internal fun RemoteTerminalScreen(
       touchOverlayRef = null
       pollJobs.values.forEach { it.cancel() }
       pollJobs.clear()
+      clearAllTerminalWriteQueues()
       sessionMap.values.forEach { it.finishIfRunning() }
       sessionMap.clear()
       val handles = tabs.map { it.termHandle }.filter { it > 0L }
@@ -1252,7 +1765,8 @@ internal fun RemoteTerminalScreen(
                 if (trimmed.isEmpty() || !updated.customTitle) {
                   customTitleCache.remove(sid)
                   saveTerminalCustomTitle(uiPrefs, latestProfile.id, sid, null)
-                  cur.copy(autoTitle = updated.title, customTitle = null, title = updated.title)
+                  val normalized = normalizeAutoTitle(updated.title)
+                  cur.copy(autoTitle = normalized, customTitle = null, title = normalized)
                 } else {
                   customTitleCache[sid] = updated.title
                   saveTerminalCustomTitle(uiPrefs, latestProfile.id, sid, updated.title)
@@ -1280,14 +1794,20 @@ internal fun RemoteTerminalScreen(
       val client = object : TerminalSessionClient {
         override fun onTextChanged(changedSession: TerminalSession) {
           if (latestActiveTabId == localId) {
+            val nowMs = SystemClock.uptimeMillis()
+            lastTerminalTextChangeAtMsRef.set(nowMs)
+            if (nowMs >= preOpenGuardReadyAtMsRef.get()) {
+              preOpenDirtyRef.set(true)
+            }
             scancodeTranslator.applicationCursorKeys = changedSession.emulator?.isCursorKeysApplicationMode == true
             termViewRef?.onScreenUpdated()
           }
         }
 
         override fun onTitleChanged(changedSession: TerminalSession) {
-          val nextTitle = changedSession.title?.trim().orEmpty()
-          if (nextTitle.isNotEmpty()) {
+          val rawTitle = changedSession.title?.trim().orEmpty()
+          if (rawTitle.isNotEmpty()) {
+            val nextTitle = normalizeAutoTitle(rawTitle)
             updateTab(localId) { cur ->
               if (cur.customTitle.isNullOrBlank() && cur.termHandle == 0L) {
                 cur.copy(autoTitle = nextTitle, title = nextTitle)
@@ -1347,9 +1867,7 @@ internal fun RemoteTerminalScreen(
             extraHeld = accessoryKeyController.currentHeldModifiers(),
           )
           val th = tab.termHandle
-          scope.launch(Dispatchers.IO) {
-            tunnelManager.terminalWriteBytes(th, finalBytes)
-          }
+          enqueueTerminalWrite(localId, th, finalBytes)
         }
 
         override fun resizeRemote(columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) {
@@ -1382,6 +1900,28 @@ internal fun RemoteTerminalScreen(
     scancodeTranslator.applicationCursorKeys = session.emulator?.isCursorKeysApplicationMode == true
   }
 
+  fun claimActiveTabSize(force: Boolean = false) {
+    val activeId = latestActiveTabId ?: return
+    val active = tabs.firstOrNull { it.localId == activeId } ?: return
+    if (active.status != "connected" || active.termHandle <= 0L) return
+    val now = android.os.SystemClock.elapsedRealtime()
+    if (!force && (now - lastClaimSizeMs[0]) < 400L) return
+    lastClaimSizeMs[0] = now
+    val tv = termViewRef
+    val measured = if (tv != null && tv.width > 0 && tv.height > 0) {
+      val dims = tv.measureColsRowsForSize(tv.width, tv.height)
+      if (dims.size == 2) dims[0].coerceIn(20, 500) to dims[1].coerceIn(5, 200) else null
+    } else {
+      null
+    }
+    val size = measured ?: paneDims[activeId] ?: return
+    paneDims[activeId] = size
+    val th = active.termHandle
+    scope.launch(Dispatchers.IO) {
+      tunnelManager.terminalResize(th, size.first, size.second)
+    }
+  }
+
   fun activateTab(localId: String) {
     if (editingTabId != null && editingTabId != localId) {
       finishEditTabTitle(commit = true)
@@ -1392,6 +1932,7 @@ internal fun RemoteTerminalScreen(
     showQuickActionPill = false
     termViewRef?.clearSelection()
     attachSessionToView(localId)
+    claimActiveTabSize(force = true)
   }
 
   fun beginEditTabTitle(tab: AndroidTerminalTab) {
@@ -1431,6 +1972,7 @@ internal fun RemoteTerminalScreen(
   fun removeTabLocal(localId: String, exitIfEmpty: Boolean = true) {
     pollJobs.remove(localId)?.cancel()
     activeStreamHandle.remove(localId)
+    closeTerminalWriteQueue(localId)
     sessionMap.remove(localId)?.finishIfRunning()
     paneDims.remove(localId)
     val idx = tabs.indexOfFirst { it.localId == localId }
@@ -1620,7 +2162,8 @@ internal fun RemoteTerminalScreen(
             if (cur.sessionId.isBlank() && !cur.customTitle.isNullOrBlank()) cur.customTitle else null
           }
           updateTab(localId) { cur ->
-            val serverTitle = info?.title?.takeIf { it.isNotBlank() }
+            val rawServerTitle = info?.title?.takeIf { it.isNotBlank() }
+            val serverTitle = if (info?.customTitle == true) rawServerTitle else rawServerTitle?.let { normalizeAutoTitle(it) }
             val nextAuto = if (info?.customTitle == true) cur.autoTitle else (serverTitle ?: cur.autoTitle)
             val effectiveCustom = when {
               pendingLocalRename != null -> pendingLocalRename
@@ -1684,7 +2227,8 @@ internal fun RemoteTerminalScreen(
                       }
                       cur.copy(customTitle = ev.title, title = ev.title)
                     } else {
-                      cur.copy(autoTitle = ev.title, title = ev.title)
+                      val normalized = normalizeAutoTitle(ev.title)
+                      cur.copy(autoTitle = normalized, title = normalized)
                     }
                   }
                 }
@@ -1792,7 +2336,8 @@ internal fun RemoteTerminalScreen(
           } else {
             customTitleCache.remove(info.sessionId)
             saveTerminalCustomTitle(uiPrefs, latestProfile.id, info.sessionId, null)
-            cur.copy(autoTitle = info.title, customTitle = null, title = info.title)
+            val normalized = normalizeAutoTitle(info.title)
+            cur.copy(autoTitle = normalized, customTitle = null, title = normalized)
           }
         }
       }
@@ -1858,6 +2403,7 @@ internal fun RemoteTerminalScreen(
     val tab = tabs.firstOrNull { it.localId == localId } ?: return
     pollJobs.remove(localId)?.cancel()
     activeStreamHandle.remove(localId)
+    closeTerminalWriteQueue(localId)
     val th = tab.termHandle
     val sid = tab.sessionId
     if (sid.isNotBlank()) {
@@ -1885,7 +2431,8 @@ internal fun RemoteTerminalScreen(
     if (existing != null) {
       if (editingTabId == existing.localId || info.title.isBlank()) return
       val nextCustom = if (info.customTitle) info.title else null
-      if (existing.title == info.title && existing.customTitle == nextCustom) return
+      val displayTitle = nextCustom ?: normalizeAutoTitle(info.title)
+      if (existing.title == displayTitle && existing.customTitle == nextCustom) return
       updateTab(existing.localId) { cur ->
         if (nextCustom != null) {
           customTitleCache[info.sessionId] = nextCustom
@@ -1894,15 +2441,15 @@ internal fun RemoteTerminalScreen(
         } else {
           customTitleCache.remove(info.sessionId)
           saveTerminalCustomTitle(uiPrefs, latestProfile.id, info.sessionId, null)
-          cur.copy(autoTitle = info.title, customTitle = null, title = info.title)
+          cur.copy(autoTitle = displayTitle, customTitle = null, title = displayTitle)
         }
       }
       return
     }
     val localId = "at-" + UUID.randomUUID().toString().take(8)
-    val defaultAutoTitle = info.title.ifBlank {
-      formatDefaultTitle(info.shellLabel.ifBlank { defaultShellLabel() }, info.elevated)
-    }
+    val defaultAutoTitle = info.title.takeIf { it.isNotBlank() }?.let {
+      if (info.customTitle) it else normalizeAutoTitle(it)
+    } ?: formatDefaultTitle(info.shellLabel.ifBlank { defaultShellLabel() }, info.elevated)
     val initialCustom = if (info.customTitle && info.title.isNotBlank()) info.title else null
     if (initialCustom != null) {
       customTitleCache[info.sessionId] = initialCustom
@@ -2001,9 +2548,40 @@ internal fun RemoteTerminalScreen(
       )
     }
   }
-  LaunchedEffect(termViewReady, settings.fontSizePx) {
-    if (termViewReady && pinchStartFontSizeDp == 0) {
-      termViewRef?.setFontSizeDp(settings.fontSizePx.toFloat())
+  LaunchedEffect(termViewReady, settings.fontSizePt) {
+    if (termViewReady && pinchStartFontSizePt <= 0f) {
+      termViewRef?.setFontSizeDp(fontSizePtToDp(settings.fontSizePt))
+    }
+  }
+  LaunchedEffect(termViewReady, settings.contrastBoost) {
+    if (termViewReady) {
+      termViewRef?.setContrastBoost(settings.contrastBoost)
+    }
+  }
+  LaunchedEffect(termViewReady, settings.lineHeight) {
+    if (termViewReady) {
+      termViewRef?.setLineHeight(settings.lineHeight)
+    }
+  }
+  LaunchedEffect(termViewReady, settings.cellWidth) {
+    if (termViewReady) {
+      termViewRef?.setCellWidth(settings.cellWidth)
+    }
+  }
+  LaunchedEffect(termViewReady, settings.termFontLatin, settings.termFontCjk, fontCatalogVersion) {
+    if (termViewReady) {
+      val (latinFaces, cjkTf) = withContext(Dispatchers.IO) {
+        val l = TerminalFontManager.resolveLatinFaces(context, settings.termFontLatin)
+        val c = TerminalFontManager.resolveTypeface(context, settings.termFontCjk)
+        l to c
+      }
+      termViewRef?.setTypefaces(
+        latinFaces.regular,
+        latinFaces.bold,
+        latinFaces.italic,
+        latinFaces.boldItalic,
+        cjkTf,
+      )
     }
   }
   LaunchedEffect(termViewReady, settings.cursorStyle) {
@@ -2015,6 +2593,7 @@ internal fun RemoteTerminalScreen(
     termViewReady,
     settings.touchInputMode,
     settings.naturalScroll,
+    settings.tuiWheelLines,
     settings.autoCopySelection,
   ) {
     if (termViewReady) {
@@ -2022,13 +2601,14 @@ internal fun RemoteTerminalScreen(
       termViewRef?.apply {
         setNativeTouchEnabled(nativeEnabled)
         setNaturalScroll(settings.naturalScroll)
+        setTuiWheelLines(settings.tuiWheelLines)
         setAutoCopySelection(settings.autoCopySelection)
       }
     }
   }
-  LaunchedEffect(termViewReady, overlapOverViewportPx) {
+  LaunchedEffect(termViewReady) {
     if (termViewReady) {
-      termViewRef?.setBottomOverlapPx(overlapOverViewportPx)
+      termViewRef?.setBottomOverlapPx(0)
     }
   }
   LaunchedEffect(termViewReady, activeKeyboardMode) {
@@ -2364,7 +2944,8 @@ internal fun RemoteTerminalScreen(
         }
 
         val tabScroll = rememberScrollState()
-        val tabOverflow = tabScroll.maxValue > 0
+        val isCompactTabBar = curConfig.screenWidthDp < 600
+        val tabOverflow = !isCompactTabBar && tabScroll.maxValue > 0
         val tabScrollStepPx = with(LocalDensity.current) { 220.dp.toPx() }
         LaunchedEffect(tabs.size, activeTabId) {
           val activeIdx = tabs.indexOfFirst { it.localId == activeTabId }
@@ -2454,7 +3035,20 @@ internal fun RemoteTerminalScreen(
                 }
                 .onSizeChanged { tabWidthsPx[tab.localId] = it.width }
                 .fillMaxHeight()
-                .widthIn(min = if (isEditing) 148.dp else 106.dp, max = if (isEditing) 236.dp else 188.dp)
+                .widthIn(
+                  min = when {
+                    isEditing && isCompactTabBar -> 136.dp
+                    isEditing -> 148.dp
+                    isCompactTabBar -> 72.dp
+                    else -> 106.dp
+                  },
+                  max = when {
+                    isEditing && isCompactTabBar -> 188.dp
+                    isEditing -> 236.dp
+                    isCompactTabBar -> 132.dp
+                    else -> 188.dp
+                  },
+                )
                 .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
                 .background(if (isActive || isDragged) paneBg else Color.Transparent)
                 .pointerInput(tab.localId, isEditing) {
@@ -2521,16 +3115,21 @@ internal fun RemoteTerminalScreen(
                   onClick = { activateTab(tab.localId) },
                   onDoubleClick = { beginEditTabTitle(tab) },
                 )
-                .padding(start = 10.dp, end = 6.dp),
+                .padding(
+                  start = 10.dp,
+                  end = if (isCompactTabBar && !isActive) 10.dp else 6.dp,
+                ),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              Icon(
-                painter = painterResource(R.drawable.ic_nav_terminal),
-                contentDescription = null,
-                tint = if (isActive) textPrimaryCol else textMutedCol,
-                modifier = Modifier.size(14.dp),
-              )
+              if (!isCompactTabBar) {
+                Icon(
+                  painter = painterResource(R.drawable.ic_nav_terminal),
+                  contentDescription = null,
+                  tint = if (isActive) textPrimaryCol else textMutedCol,
+                  modifier = Modifier.size(14.dp),
+                )
+              }
               if (isEditing) {
                 val accentColor = Color(activeColorScheme.accentArgb)
                 val editorBg = if (isLightTheme) Color(0xFFFFFFFF) else Color(0xFF1F1F1F)
@@ -2750,19 +3349,21 @@ internal fun RemoteTerminalScreen(
                     ),
                 )
               }
-              Box(
-                modifier = Modifier
-                  .size(22.dp)
-                  .clip(RoundedCornerShape(4.dp))
-                  .clickable { closeAndKillTab(tab.localId) },
-                contentAlignment = Alignment.Center,
-              ) {
-                Text(
-                  text = "×",
-                  color = if (isActive) textPrimaryCol.copy(alpha = 0.8f) else textMutedCol,
-                  fontSize = 15.sp,
-                  lineHeight = 15.sp,
-                )
+              if (!isCompactTabBar || isActive) {
+                Box(
+                  modifier = Modifier
+                    .size(22.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable { closeAndKillTab(tab.localId) },
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Text(
+                    text = "×",
+                    color = if (isActive) textPrimaryCol.copy(alpha = 0.8f) else textMutedCol,
+                    fontSize = 15.sp,
+                    lineHeight = 15.sp,
+                  )
+                }
               }
             }
             }
@@ -2825,7 +3426,11 @@ internal fun RemoteTerminalScreen(
                   .clickable { menuExpanded = true },
                 contentAlignment = Alignment.Center,
               ) {
-                Text(text = "▾", color = textMutedCol, fontSize = 12.sp)
+                MinimalVectorIcon(
+                  glyph = MinimalGlyph.CHEVRON_DOWN,
+                  tint = textMutedCol,
+                  modifier = Modifier.size(14.dp),
+                )
               }
               // Keep Windows Terminal tab profile creation menu inside ▾; move all settings to Control Panel
               DropdownMenu(
@@ -2921,7 +3526,7 @@ internal fun RemoteTerminalScreen(
           }
         }
 
-        if (settings.builtinChineseImeEnabled && (rimeUiState.ready || rimeUiState.loading)) {
+        if (!isCompactTabBar && settings.builtinChineseImeEnabled && (rimeUiState.ready || rimeUiState.loading)) {
           val zhActive = rimeUiState.chineseMode
           Surface(
             modifier = Modifier
@@ -2948,19 +3553,42 @@ internal fun RemoteTerminalScreen(
           }
         }
 
-        if (routeBadge.isNotBlank()) {
+        if (!isCompactTabBar) {
+          val pillDev = hostDisplayName.ifBlank { "远程设备" }
+          val pillConnected = tunnelHandle > 0L && routeBadge != "重连中"
+          val pillText = when {
+            routeBadge.isNotBlank() && routeBadge != pillDev -> "$pillDev  $routeBadge"
+            tunnelConnecting -> "$pillDev  连接中"
+            tunnelHandle <= 0L -> "$pillDev  已断开"
+            else -> pillDev
+          }
+          val pillBg = if (isLightTheme) Color.Black.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.08f)
+          val pillDotColor = if (pillConnected) Color(0xFF22C55E) else Color(0xFFF59E0B)
           Surface(
-            modifier = Modifier.padding(start = 4.dp, bottom = 6.dp),
+            modifier = Modifier
+              .padding(start = 4.dp, bottom = 6.dp)
+              .widthIn(max = 240.dp),
             shape = RoundedCornerShape(999.dp),
-            color = tabHoverBg,
+            color = pillBg,
           ) {
-            Text(
-              text = routeBadge,
-              color = textMutedCol,
-              fontSize = 10.sp,
-              maxLines = 1,
-              modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-            )
+            Row(
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+              Box(
+                modifier = Modifier
+                  .size(7.dp)
+                  .background(pillDotColor, CircleShape),
+              )
+              Text(
+                text = pillText,
+                color = textMutedCol,
+                fontSize = 10.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
           }
         }
         }
@@ -2972,15 +3600,36 @@ internal fun RemoteTerminalScreen(
           .weight(1f)
           .fillMaxWidth()
           .clipToBounds()
-          .background(paneBg)
-          .onGloballyPositioned { coords ->
-            if (coords.isAttached) {
-              viewportWindowBounds = coords.boundsInWindow()
-            }
-          },
+          .background(paneBg),
       ) {
         AndroidView(
-          modifier = Modifier.fillMaxSize(),
+          modifier = Modifier
+            .fillMaxSize()
+            .padding(bottom = with(density) { settledKeyboardOverlapPx.toDp() })
+            .graphicsLayer {
+              if (pcKeyboardClosingHold) {
+                translationY = 0f
+                return@graphicsLayer
+              }
+              val livePcBottomPx = if (showPcKeyboard) {
+                currentPcKeyboardHeightPx * pcKeyboardRevealAnim.value.coerceIn(0f, 1f)
+              } else {
+                0f
+              }
+              val liveImeBottomPx = if (showAccessoryBar || effectiveImeEngaged || imeRealClosing) {
+                imeBottomPx.toFloat() + curAccessoryBarHeightPx.toFloat() * accessoryRevealFraction
+              } else {
+                0f
+              }
+              val liveOverlap = (maxOf(livePcBottomPx, liveImeBottomPx) - navBottomPx).coerceAtLeast(0f)
+              // Never shift a shrunk TerminalView downward away from the top tab bar during IME close.
+              translationY = (settledKeyboardOverlapPx - liveOverlap).coerceAtMost(0f)
+            }
+            .onGloballyPositioned { coords ->
+              if (coords.isAttached) {
+                viewportWindowBounds = coords.boundsInWindow()
+              }
+            },
           factory = { ctx ->
             TerminalView(ctx, null).apply {
               layoutParams = ViewGroup.LayoutParams(
@@ -2993,14 +3642,18 @@ internal fun RemoteTerminalScreen(
               setTerminalViewClient(
                 object : TerminalViewClient {
                   override fun onScale(scale: Float): Float {
-                    if (pinchStartFontSizeDp <= 0) {
-                      pinchStartFontSizeDp = latestSettings.fontSizePx
+                    if (pinchStartFontSizePt <= 0f) {
+                      pinchStartFontSizePt = latestSettings.fontSizePt
+                      pinchLastShownFontSizePt = latestSettings.fontSizePt
                     }
-                    val targetDp = (pinchStartFontSizeDp * scale).roundToInt().coerceIn(9, 24)
-                    setFontSizeDp(targetDp.toFloat())
-                    post {
-                      pinchFontBadgePx = targetDp
-                      pinchHideNonce++
+                    val targetPt = sanitizeTerminalFontSizePt(pinchStartFontSizePt * scale)
+                    if (kotlin.math.abs(targetPt - pinchLastShownFontSizePt) >= 0.001f) {
+                      setFontSizeDp(fontSizePtToDp(targetPt))
+                      pinchLastShownFontSizePt = targetPt
+                      post {
+                        pinchFontBadgePt = targetPt
+                        pinchHideNonce++
+                      }
                     }
                     return scale.coerceIn(0.4f, 2.8f)
                   }
@@ -3055,10 +3708,14 @@ internal fun RemoteTerminalScreen(
               setAllowSystemIme(activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME)
               setNativeTouchEnabled(settings.touchInputMode == TouchInputMode.DIRECT_TOUCH)
               setNaturalScroll(settings.naturalScroll)
+              setTuiWheelLines(settings.tuiWheelLines)
               setAutoCopySelection(settings.autoCopySelection)
               setTypeface(Typeface.MONOSPACE)
-              setFontSizeDp(settings.fontSizePx.toFloat())
-              setContentPaddingDp(8f, 4f, 8f, 6f)
+              setFontSizeDp(fontSizePtToDp(settings.fontSizePt))
+              setLineHeight(settings.lineHeight)
+              setCellWidth(settings.cellWidth)
+              setContrastBoost(settings.contrastBoost)
+              setContentPaddingDp(8f, 8f, 8f, 8f)
               applyColorScheme(
                 activeColorScheme.ansi16Argb,
                 activeColorScheme.foregroundArgb,
@@ -3099,9 +3756,20 @@ internal fun RemoteTerminalScreen(
 
                   override fun onPointerClickNonTracked() {
                     post {
-                      if (editingTabId != null) finishEditTabTitle(commit = true)
+                      if (editingTabId != null) {
+                        finishEditTabTitle(commit = true)
+                        return@post
+                      }
                       selectionText = ""
                       showQuickActionPill = false
+                      claimActiveTabSize(force = false)
+                      if (latestSettings.tapOpensKeyboard && !toolbarExpanded) {
+                        val target = resolveTargetScreenKeyboardMode(
+                          isAndroidHost = false,
+                          preferred = preferredScreenKeyboard,
+                        )
+                        setKeyboardMode(target)
+                      }
                     }
                   }
 
@@ -3112,6 +3780,7 @@ internal fun RemoteTerminalScreen(
                         return@post
                       }
                       showQuickActionPill = false
+                      claimActiveTabSize(force = false)
                       if (!wasMouseTracked && latestSettings.tapOpensKeyboard && !toolbarExpanded) {
                         val target = resolveTargetScreenKeyboardMode(
                           isAndroidHost = false,
@@ -3120,6 +3789,10 @@ internal fun RemoteTerminalScreen(
                         setKeyboardMode(target)
                       }
                     }
+                  }
+
+                  override fun onUserScroll() {
+                    post { claimActiveTabSize(force = false) }
                   }
 
                   override fun onTwoFingerTap() {
@@ -3132,13 +3805,17 @@ internal fun RemoteTerminalScreen(
 
                   override fun onPinchScale(scaleFactor: Float, isFinal: Boolean) {
                     if (!isFinal) return
-                    val base = if (pinchStartFontSizeDp > 0) pinchStartFontSizeDp else latestSettings.fontSizePx
-                    val finalDp = (base * scaleFactor).roundToInt().coerceIn(9, 24)
-                    pinchStartFontSizeDp = 0
-                    post {
-                      pinchFontBadgePx = finalDp
-                      pinchHideNonce++
-                      updateSettings(latestSettings.copy(fontSizePx = finalDp))
+                    val base = pinchStartFontSizePt
+                    val changedFromStart = base > 0f && kotlin.math.abs(pinchLastShownFontSizePt - base) >= 0.001f
+                    val finalPt = if (base > 0f) sanitizeTerminalFontSizePt(base * scaleFactor) else latestSettings.fontSizePt
+                    pinchStartFontSizePt = 0f
+                    pinchLastShownFontSizePt = 0f
+                    if (base > 0f && (changedFromStart || kotlin.math.abs(finalPt - base) >= 0.001f)) {
+                      post {
+                        pinchFontBadgePt = finalPt
+                        pinchHideNonce++
+                        updateSettings(latestSettings.copy(fontSizePt = finalPt))
+                      }
                     }
                   }
 
@@ -3203,6 +3880,23 @@ internal fun RemoteTerminalScreen(
             tv.setImePreedit(preeditDisplay, rimeUiState.cursorPos)
           },
         )
+        val holdBmp = resizeHoldBitmap
+        if (holdBmp != null) {
+          Image(
+            bitmap = holdBmp,
+            contentDescription = null,
+            contentScale = ContentScale.FillBounds,
+            modifier = Modifier
+              .align(Alignment.TopStart)
+              .size(
+                width = with(density) { holdBmp.width.toDp() },
+                height = with(density) { holdBmp.height.toDp() },
+              )
+              .graphicsLayer {
+                translationY = resizeHoldOffsetY
+              },
+          )
+        }
 
         if (editingTabId != null) {
           Box(
@@ -3273,7 +3967,7 @@ internal fun RemoteTerminalScreen(
         }
 
         // Pinch-to-zoom font badge
-        if (pinchFontBadgePx > 0) {
+        if (pinchFontBadgePt > 0f) {
           Surface(
             modifier = Modifier
               .align(Alignment.Center)
@@ -3283,7 +3977,7 @@ internal fun RemoteTerminalScreen(
             border = BorderStroke(1.dp, Color(0x44FFFFFF)),
           ) {
             Text(
-              text = "字号 ${pinchFontBadgePx}px",
+              text = "字号 ${formatTerminalFontSizePt(pinchFontBadgePt)}",
               color = Color.White,
               fontSize = 13.sp,
               fontWeight = FontWeight.Medium,
@@ -3441,26 +4135,23 @@ internal fun RemoteTerminalScreen(
       )
     }
 
-    // 3. Draggable Right-Side Control & Keyboard Floating Buttons
+    // 3. Draggable Right-Side Control & Keyboard Floating Buttons (isolated recomposition scope)
     if (!toolbarExpanded) {
       val reservedAccessoryBarHeightPx = if (showAccessoryBar) {
         rememberedAccessoryHeightPx.takeIf { it > 0 } ?: defaultAccessoryHeightPx
       } else {
         0
       }
-      val reservedPcKeyboardBottomPx = if (showPcKeyboard) {
-        (currentPcKeyboardHeightPx * pcKeyboardRevealAnim.value.coerceIn(0f, 1f)).roundToInt()
-      } else {
-        0
-      }
-      DraggableSessionFloatingButtons(
+      TerminalFloatingButtonsSlot(
         isConnected = isAnyTabConnected || tunnelHandle > 0L,
         keyboardActive = isAnyKeyboardOpen,
-        viewOnly = false,
         accessoryBarHeightPx = reservedAccessoryBarHeightPx,
         accessoryRevealFraction = accessoryRevealFraction,
-        pcKeyboardBottomPx = reservedPcKeyboardBottomPx,
+        showPcKeyboard = showPcKeyboard,
+        currentPcKeyboardHeightPx = currentPcKeyboardHeightPx,
+        pcKeyboardRevealAnim = pcKeyboardRevealAnim,
         overlayRegistry = overlayRegistry,
+        topSafeMarginPx = statusTopPx + tabBarHeightPx,
         onOpenPanel = { xf, yf ->
           panelAnchorXFraction = xf
           panelAnchorYFraction = yf
@@ -3468,13 +4159,15 @@ internal fun RemoteTerminalScreen(
         },
         onToggleKeyboard = {
           if (isAnyKeyboardOpen) {
-            setKeyboardMode(ActiveScreenKeyboardMode.NONE)
+            if (activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME) {
+              dismissSystemImeWithCurtain()
+            } else {
+              setKeyboardMode(ActiveScreenKeyboardMode.NONE)
+            }
           } else {
             setKeyboardMode(resolveTargetScreenKeyboardMode(false, preferredScreenKeyboard))
           }
         },
-        prefsKeyPrefix = "terminal_floating",
-        topSafeMarginPx = statusTopPx + tabBarHeightPx,
       )
     }
 
@@ -3506,6 +4199,8 @@ internal fun RemoteTerminalScreen(
           isDarwinHost = isDarwinHost,
           settings = settings,
           activeColorScheme = activeColorScheme,
+          fontCatalogVersion = fontCatalogVersion,
+          fontImporting = fontImporting,
           a11yEnabled = a11yEnabled,
           a11yBypassed = a11yBypassed,
           multiControlEnabled = multiControlEnabled,
@@ -3525,7 +4220,11 @@ internal fun RemoteTerminalScreen(
           onDetachAndExit = { detachAllAndExit() },
           onToggleKeyboard = {
             if (isAnyKeyboardOpen) {
-              setKeyboardMode(ActiveScreenKeyboardMode.NONE)
+              if (activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME) {
+                dismissSystemImeWithCurtain()
+              } else {
+                setKeyboardMode(ActiveScreenKeyboardMode.NONE)
+              }
             } else {
               setKeyboardMode(resolveTargetScreenKeyboardMode(false, preferredScreenKeyboard))
             }
@@ -3538,6 +4237,32 @@ internal fun RemoteTerminalScreen(
             }
           },
           onUpdateSettings = ::updateSettings,
+          onImportFont = { forLatin ->
+            pendingFontImportIsLatin = forLatin
+            runCatching { fontPickerLauncher.launch(arrayOf("*/*")) }
+              .onFailure {
+                Toast.makeText(context, "无法打开系统文件选择器", Toast.LENGTH_SHORT).show()
+              }
+          },
+          onDeleteImportedFont = { fileName ->
+            fontImportScope.launch {
+              withContext(Dispatchers.IO) {
+                TerminalFontManager.deleteImportedFont(context, fileName)
+              }
+              val resetLatin = TerminalFontManager.specMatchesImportedFile(settings.termFontLatin, fileName)
+              val resetCjk = TerminalFontManager.specMatchesImportedFile(settings.termFontCjk, fileName)
+              if (resetLatin || resetCjk) {
+                updateSettings(
+                  settings.copy(
+                    termFontLatin = if (resetLatin) "" else settings.termFontLatin,
+                    termFontCjk = if (resetCjk) "" else settings.termFontCjk,
+                  ),
+                )
+              }
+              fontCatalogVersion += 1
+              Toast.makeText(context, "已删除导入字体", Toast.LENGTH_SHORT).show()
+            }
+          },
           onSendCtrlC = { sendBytesToActive(byteArrayOf(0x03)) },
           onCopySelection = { copySelectionFromTerminal() },
           onPasteClipboard = { pasteClipboardToActive() },
@@ -3604,7 +4329,7 @@ internal fun RemoteTerminalScreen(
           setKeyboardMode(ActiveScreenKeyboardMode.PC_KEYBOARD)
         },
         onSyncClipboard = { pasteClipboardToActive() },
-        onDismissKeyboard = { setKeyboardMode(ActiveScreenKeyboardMode.NONE) },
+        onDismissKeyboard = { dismissSystemImeWithCurtain() },
       )
     } else {
       LaunchedEffect(accessoryKeyController) {
@@ -3623,7 +4348,10 @@ internal fun RemoteTerminalScreen(
             translationY = currentPcKeyboardHeightPx * (1f - pcKeyboardRevealAnim.value)
           }
           .onSizeChanged { sz ->
-            if (sz.height > 0) rememberedPcKeyboardHeightPx = sz.height
+            if (sz.height > 0 && sz.height != rememberedPcKeyboardHeightPx) {
+              rememberedPcKeyboardHeightPx = sz.height
+              uiPrefs.edit().putInt(pcKeyboardHeightKey, sz.height).apply()
+            }
           }
           .then(
             if (pcKeyboardEngaged) {
@@ -3759,7 +4487,7 @@ internal fun RemoteTerminalScreen(
         cursorBottomPx = candBottomPx,
         viewportWidthPx = rootWindowBounds.width.roundToInt(),
         viewportHeightPx = rootWindowBounds.height.roundToInt(),
-        bottomOverlapPx = navBottomPx + overlapOverViewportPx,
+        bottomOverlapPx = navBottomPx + settledKeyboardOverlapPx,
         backgroundArgb = activeColorScheme.backgroundArgb,
         foregroundArgb = activeColorScheme.foregroundArgb,
         accentArgb = activeColorScheme.accentArgb,
@@ -3822,10 +4550,10 @@ internal fun RemoteTerminalScreen(
           onShortcutAction = { shortcut ->
             when (shortcut) {
               VirtualTouchpadController.RemoteShortcut.ZOOM_STEP_IN -> {
-                updateSettings(settings.copy(fontSizePx = (settings.fontSizePx + 1).coerceIn(9, 24)))
+                updateSettings(settings.copy(fontSizePt = sanitizeTerminalFontSizePt(settings.fontSizePt + 0.5f)))
               }
               VirtualTouchpadController.RemoteShortcut.ZOOM_STEP_OUT -> {
-                updateSettings(settings.copy(fontSizePx = (settings.fontSizePx - 1).coerceIn(9, 24)))
+                updateSettings(settings.copy(fontSizePt = sanitizeTerminalFontSizePt(settings.fontSizePt - 0.5f)))
               }
               VirtualTouchpadController.RemoteShortcut.ALT_TAB_NEXT -> switchRelativeTab(+1)
               VirtualTouchpadController.RemoteShortcut.ALT_TAB_PREV -> switchRelativeTab(-1)
@@ -4071,4 +4799,38 @@ internal fun RemoteTerminalScreen(
       },
     )
   }
+}
+
+@Composable
+private fun TerminalFloatingButtonsSlot(
+  isConnected: Boolean,
+  keyboardActive: Boolean,
+  accessoryBarHeightPx: Int,
+  accessoryRevealFraction: Float,
+  showPcKeyboard: Boolean,
+  currentPcKeyboardHeightPx: Float,
+  pcKeyboardRevealAnim: Animatable<Float, *>,
+  overlayRegistry: OverlayBoundsRegistry,
+  topSafeMarginPx: Int,
+  onOpenPanel: (Float, Float) -> Unit,
+  onToggleKeyboard: () -> Unit,
+) {
+  val reservedPcKeyboardBottomPx = if (showPcKeyboard) {
+    (currentPcKeyboardHeightPx * pcKeyboardRevealAnim.value.coerceIn(0f, 1f)).roundToInt()
+  } else {
+    0
+  }
+  DraggableSessionFloatingButtons(
+    isConnected = isConnected,
+    keyboardActive = keyboardActive,
+    viewOnly = false,
+    accessoryBarHeightPx = accessoryBarHeightPx,
+    accessoryRevealFraction = accessoryRevealFraction,
+    pcKeyboardBottomPx = reservedPcKeyboardBottomPx,
+    overlayRegistry = overlayRegistry,
+    onOpenPanel = onOpenPanel,
+    onToggleKeyboard = onToggleKeyboard,
+    prefsKeyPrefix = "terminal_floating",
+    topSafeMarginPx = topSafeMarginPx,
+  )
 }

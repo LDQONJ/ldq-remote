@@ -66,14 +66,18 @@ jobs:
         run: |
           set -euo pipefail
           cd tools/ldq-remote-streamer-macos
+          SWIFT_BUILD_ARGS=()
+          if swift build --help 2>/dev/null | grep -q -- '--build-system'; then
+            SWIFT_BUILD_ARGS+=(--build-system native)
+          fi
           swift test
-          swift build -c release --arch arm64
-          ARM64_BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path)"
+          swift build ${SWIFT_BUILD_ARGS[@]+"${SWIFT_BUILD_ARGS[@]}"} -c release --arch arm64
+          ARM64_BIN_DIR="$(swift build ${SWIFT_BUILD_ARGS[@]+"${SWIFT_BUILD_ARGS[@]}"} -c release --arch arm64 --show-bin-path)"
           cp "$ARM64_BIN_DIR/ldq-remote-streamer" "$RUNNER_TEMP/ldq-remote-streamer-darwin-arm64"
           cp "$ARM64_BIN_DIR/ldq-remote-viewer" "$RUNNER_TEMP/ldq-remote-viewer-darwin-arm64"
           cp "$ARM64_BIN_DIR/ldq-term-viewer" "$RUNNER_TEMP/ldq-term-viewer-darwin-arm64"
-          swift build -c release --arch x86_64
-          AMD64_BIN_DIR="$(swift build -c release --arch x86_64 --show-bin-path)"
+          swift build ${SWIFT_BUILD_ARGS[@]+"${SWIFT_BUILD_ARGS[@]}"} -c release --arch x86_64
+          AMD64_BIN_DIR="$(swift build ${SWIFT_BUILD_ARGS[@]+"${SWIFT_BUILD_ARGS[@]}"} -c release --arch x86_64 --show-bin-path)"
           cp "$AMD64_BIN_DIR/ldq-remote-streamer" "$RUNNER_TEMP/ldq-remote-streamer-darwin-amd64"
           cp "$AMD64_BIN_DIR/ldq-remote-viewer" "$RUNNER_TEMP/ldq-remote-viewer-darwin-amd64"
           cp "$AMD64_BIN_DIR/ldq-term-viewer" "$RUNNER_TEMP/ldq-term-viewer-darwin-amd64"

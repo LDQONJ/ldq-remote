@@ -30,6 +30,8 @@ func main() {
 		err = runRename(os.Args[2:])
 	case "kill":
 		err = runKill(os.Args[2:])
+	case "serve-ui":
+		err = runServeUI(os.Args[2:])
 	default:
 		printUsage()
 		os.Exit(2)
@@ -41,5 +43,5 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, "用法: ldq-term-host <daemon|attach|new|list|rename|kill|version> [参数]")
+	fmt.Fprintln(os.Stderr, "用法: ldq-term-host <daemon|attach|new|list|rename|kill|serve-ui|version> [参数]")
 }

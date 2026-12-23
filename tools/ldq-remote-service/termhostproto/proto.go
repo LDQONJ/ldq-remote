@@ -139,6 +139,66 @@ func SanitizeTitle(raw string) string {
 	return strings.TrimSpace(b.String())
 }
 
+// NormalizeAutoTitle shortens full Windows executable paths emitted by ConPTY/shells
+// (for example "管理员:C:\Program Files\PowerShell\7\pwsh.exe" -> "管理员:PowerShell")
+// while leaving custom or non-executable titles intact.
+func NormalizeAutoTitle(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	prefix := ""
+	rest := s
+	switch {
+	case strings.HasPrefix(rest, "管理员:"):
+		prefix = "管理员:"
+		rest = strings.TrimLeft(strings.TrimPrefix(rest, "管理员:"), " \t")
+	case strings.HasPrefix(rest, "管理员："):
+		prefix = "管理员:"
+		rest = strings.TrimLeft(strings.TrimPrefix(rest, "管理员："), " \t")
+	case strings.HasPrefix(rest, "Administrator:"):
+		prefix = "Administrator:"
+		rest = strings.TrimLeft(strings.TrimPrefix(rest, "Administrator:"), " \t")
+	}
+
+	exePart := rest
+	suffix := ""
+	if idx := strings.Index(rest, " - "); idx >= 0 {
+		exePart = strings.TrimSpace(rest[:idx])
+		suffix = rest[idx:]
+	}
+	if len(exePart) >= 2 && exePart[0] == '"' && exePart[len(exePart)-1] == '"' {
+		exePart = strings.TrimSpace(exePart[1 : len(exePart)-1])
+	}
+
+	isDrivePath := len(exePart) >= 7 &&
+		((exePart[0] >= 'A' && exePart[0] <= 'Z') || (exePart[0] >= 'a' && exePart[0] <= 'z')) &&
+		exePart[1] == ':' && (exePart[2] == '\\' || exePart[2] == '/')
+	isUNCPath := len(exePart) >= 7 && strings.HasPrefix(exePart, `\\`)
+	if (!isDrivePath && !isUNCPath) || !strings.HasSuffix(strings.ToLower(exePart), ".exe") {
+		return s
+	}
+
+	sepIdx := strings.LastIndexAny(exePart, `\/`)
+	if sepIdx < 0 || sepIdx+1 >= len(exePart) {
+		return s
+	}
+	base := exePart[sepIdx+1:]
+	if len(base) <= 4 {
+		return s
+	}
+	short := base[:len(base)-4]
+	switch strings.ToLower(base) {
+	case "pwsh.exe", "pwsh-preview.exe":
+		short = "PowerShell"
+	case "powershell.exe":
+		short = "Windows PowerShell"
+	case "cmd.exe":
+		short = "命令提示符"
+	}
+	return prefix + short + suffix
+}
+
 func WriteAll(w io.Writer, p []byte) error {
 	for len(p) > 0 {
 		n, err := w.Write(p)

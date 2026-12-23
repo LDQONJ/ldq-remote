@@ -2901,6 +2901,16 @@ function formatTerminalElapsed(createdAtMs) {
   return `${hr} 小时 ${min % 60} 分`;
 }
 
+async function openLocalTerminalWindow(focusSessionId = "") {
+  const api = appApi();
+  if (!api || !api.OpenLocalTerminalWindow) return;
+  try {
+    await api.OpenLocalTerminalWindow(String(focusSessionId || "").trim());
+  } catch (err) {
+    showToast(`打开本机终端失败：${err?.message || err}`, true);
+  }
+}
+
 async function openLocalTerminalSession(sessionId, title) {
   const api = appApi();
   if (!api || !api.OpenLocalTerminalSession || !sessionId) return;
@@ -2908,6 +2918,16 @@ async function openLocalTerminalSession(sessionId, title) {
     await api.OpenLocalTerminalSession(sessionId, String(title || "").trim());
   } catch (err) {
     showToast(`打开本机终端失败：${err?.message || err}`, true);
+  }
+}
+
+async function openLocalTerminalSessionInHost(sessionId, title) {
+  const api = appApi();
+  if (!api || !api.OpenLocalTerminalSessionInHost || !sessionId) return;
+  try {
+    await api.OpenLocalTerminalSessionInHost(sessionId, String(title || "").trim());
+  } catch (err) {
+    showToast(`打开外部终端失败：${err?.message || err}`, true);
   }
 }
 
@@ -2981,7 +3001,7 @@ function renderLocalTerminalsCard(snap) {
       const handle = document.createElement("span");
       handle.className = "local-term-drag-handle";
       handle.title = "按住上下拖动调整顺序，同步至控制端";
-      handle.textContent = "⋮⋮";
+      handle.innerHTML = `<svg viewBox="0 0 1024 1024" width="14" height="14" aria-hidden="true"><path d="M153.6 237.056a32.256 32.256 0 0 1 0-64h716.8a32.256 32.256 0 0 1 0 64z m0 307.2a32.256 32.256 0 0 1 0-64h716.8a32.256 32.256 0 0 1 0 64z m0 307.2a32.256 32.256 0 0 1 0-64h716.8a32.256 32.256 0 0 1 0 64z" fill="currentColor"></path></svg>`;
       row.appendChild(handle);
 
       row.addEventListener("pointerdown", (ev) => {
@@ -3149,12 +3169,20 @@ function renderLocalTerminalsCard(snap) {
     const openBtn = document.createElement("button");
     openBtn.type = "button";
     openBtn.className = "btn btn-xs btn-outline";
-    openBtn.title = isDarwinLocal
-      ? "在本机 Terminal.app 中接管"
-      : "在本机 Windows Terminal 中接管";
+    openBtn.title = "在 LDQ 本机终端窗口中打开（若已打开则聚焦并切换标签页）";
     openBtn.textContent = "在本机打开";
     openBtn.onclick = () => void openLocalTerminalSession(ts.sessionId, displayTitle);
     actions.appendChild(openBtn);
+
+    const hostOpenBtn = document.createElement("button");
+    hostOpenBtn.type = "button";
+    hostOpenBtn.className = "btn btn-xs btn-outline";
+    hostOpenBtn.title = isDarwinLocal
+      ? "备选：在 macOS Terminal.app 中接管"
+      : "备选：在 Windows Terminal 中接管";
+    hostOpenBtn.textContent = isDarwinLocal ? "终端App" : "WT 打开";
+    hostOpenBtn.onclick = () => void openLocalTerminalSessionInHost(ts.sessionId, displayTitle);
+    actions.appendChild(hostOpenBtn);
 
     const killBtn = document.createElement("button");
     killBtn.type = "button";
@@ -5435,6 +5463,10 @@ function wireRemoteClientEvents() {
     } finally {
       btn.disabled = false;
     }
+  });
+
+  document.getElementById("localTerminalHeaderBtn")?.addEventListener("click", () => {
+    void openLocalTerminalWindow("");
   });
 
   document.getElementById("refreshRemoteStatusBtn")?.addEventListener("click", () => {

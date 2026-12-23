@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 private struct TermShellOption {
@@ -22,9 +23,10 @@ private final class TermTabState {
     var editing: Bool = false
     var buffer: TermBuffer
 
-    init(localId: UInt32, cols: Int, rows: Int, scheme: TermColorScheme) {
+    init(localId: UInt32, cols: Int, rows: Int, scheme: TermColorScheme, contrastBoost: String) {
         self.localId = localId
         self.buffer = TermBuffer(cols: cols, rows: rows, scheme: scheme)
+        self.buffer.setContrastBoost(contrastBoost)
     }
 }
 
@@ -159,8 +161,15 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private static let attachBackoffSec: [TimeInterval] = [0.5, 1.0, 2.0, 4.0, 5.0]
 
-    private let socketPath: String
+    private var socketPath: String
     private let profileId: String
+    private var localMode: Bool
+    private let localElevated: Bool = (geteuid() == 0)
+    private var pendingFocusSessionId: String
+    private var localControlListenFd: Int32 = -1
+    private var localControlSocketPath: String = ""
+    private var localBridgeProcess: Process?
+    private var localBridgeSocketPath: String = ""
     private var appTheme: String
     private var prefs: TermPrefs
     private var scheme: TermColorScheme
@@ -181,13 +190,64 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var hostOs: String = ""
 
     private var isDarwinHost: Bool { hostOs == "darwin" }
-    private var defaultElevated: Bool { !isDarwinHost }
+    private var defaultElevated: Bool { localMode ? localElevated : !isDarwinHost }
     private var defaultShellLabel: String {
         shells.first?.label ?? (isDarwinHost ? "Zsh" : "PowerShell")
     }
     private func formatDefaultTitle(label: String, elevated: Bool) -> String {
         if isDarwinHost { return elevated ? "root:\(label)" : label }
         return elevated ? "管理员:\(label)" : label
+    }
+
+    private static func normalizeAutoTitle(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        var prefix = ""
+        var rest = s
+        if rest.hasPrefix("管理员:") {
+            prefix = "管理员:"
+            rest = String(rest.dropFirst("管理员:".count)).trimmingCharacters(in: .whitespaces)
+        } else if rest.hasPrefix("管理员：") {
+            prefix = "管理员:"
+            rest = String(rest.dropFirst("管理员：".count)).trimmingCharacters(in: .whitespaces)
+        } else if rest.hasPrefix("Administrator:") {
+            prefix = "Administrator:"
+            rest = String(rest.dropFirst("Administrator:".count)).trimmingCharacters(in: .whitespaces)
+        }
+        var exePart = rest
+        var suffix = ""
+        if let dashRange = rest.range(of: " - ") {
+            exePart = rest[..<dashRange.lowerBound].trimmingCharacters(in: .whitespaces)
+            suffix = String(rest[dashRange.lowerBound...])
+        }
+        if exePart.count >= 2 && exePart.hasPrefix("\"") && exePart.hasSuffix("\"") {
+            exePart = String(exePart.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+        }
+        let chars = Array(exePart)
+        let isDrivePath = chars.count >= 7
+            && ((chars[0] >= "A" && chars[0] <= "Z") || (chars[0] >= "a" && chars[0] <= "z"))
+            && chars[1] == ":" && (chars[2] == "\\" || chars[2] == "/")
+        let isUNCPath = exePart.count >= 7 && exePart.hasPrefix("\\\\")
+        guard (isDrivePath || isUNCPath), exePart.lowercased().hasSuffix(".exe") else {
+            return s
+        }
+        guard let sepIdx = exePart.lastIndex(where: { $0 == "\\" || $0 == "/" }) else {
+            return s
+        }
+        let base = String(exePart[exePart.index(after: sepIdx)...])
+        guard base.count > 4 else { return s }
+        let shortName: String
+        switch base.lowercased() {
+        case "pwsh.exe", "pwsh-preview.exe":
+            shortName = "PowerShell"
+        case "powershell.exe":
+            shortName = "Windows PowerShell"
+        case "cmd.exe":
+            shortName = "命令提示符"
+        default:
+            shortName = String(base.dropLast(4))
+        }
+        return prefix + shortName + suffix
     }
 
     private var deviceName: String = "远程终端"
@@ -205,6 +265,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var spinnerAngle: CGFloat = 0.0
     private var lastSyncedCols = 0
     private var lastSyncedRows = 0
+    private var lastClaimAt: TimeInterval = 0
     private var resizeWorkItem: DispatchWorkItem?
     private var toastWorkItem: DispatchWorkItem?
 
@@ -213,9 +274,168 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var bgSyncTimer: Timer?
     private var reconnectTimer: Timer?
 
-    init(socketPath: String, profileId: String, initialTheme: String) {
+    private static var localControlPath: String {
+        "/tmp/ldq-tv-local-\(getuid()).sock"
+    }
+
+    private static func makeUnixAddr(path: String) -> sockaddr_un? {
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            bytes.withUnsafeBytes { src in
+                if let dstBase = raw.baseAddress, let srcBase = src.baseAddress {
+                    dstBase.copyMemory(from: srcBase, byteCount: bytes.count)
+                }
+            }
+            raw[bytes.count] = 0
+        }
+        return addr
+    }
+
+    static func forwardFocusToExistingLocal(sessionId: String) -> Bool {
+        let path = localControlPath
+        guard var addr = makeUnixAddr(path: path) else { return false }
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        if fd < 0 { return false }
+        defer { Darwin.close(fd) }
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if rc != 0 { return false }
+        let payload = Array((sessionId + "\n").utf8)
+        payload.withUnsafeBytes { raw in
+            if let base = raw.baseAddress, raw.count > 0 {
+                _ = Darwin.write(fd, base, raw.count)
+            }
+        }
+        return true
+    }
+
+    private static func findLocalTermHostExe() -> String? {
+        let exeURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+        let candidates = [
+            exeURL.deletingLastPathComponent().appendingPathComponent("ldq-term-host").path,
+            "/Library/Application Support/ldq-remote/bin/ldq-term-host",
+            "/Applications/LDQ远程.app/Contents/Helpers/ldq-term-host",
+        ]
+        let fm = FileManager.default
+        for p in candidates where fm.isExecutableFile(atPath: p) {
+            return p
+        }
+        return nil
+    }
+
+    private func startLocalControlServer() {
+        let path = Self.localControlPath
+        guard var addr = Self.makeUnixAddr(path: path) else { return }
+        _ = unlink(path)
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        if fd < 0 { return }
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if bindRC != 0 {
+            Darwin.close(fd)
+            return
+        }
+        _ = chmod(path, 0o600)
+        if Darwin.listen(fd, 8) != 0 {
+            Darwin.close(fd)
+            _ = unlink(path)
+            return
+        }
+        localControlListenFd = fd
+        localControlSocketPath = path
+        let thread = Thread { [weak self] in
+            while true {
+                let cfd = Darwin.accept(fd, nil, nil)
+                if cfd < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                var buf = [UInt8](repeating: 0, count: 256)
+                let n = Darwin.read(cfd, &buf, buf.count)
+                Darwin.close(cfd)
+                let text = n > 0
+                    ? (String(bytes: buf[0..<n], encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    : ""
+                DispatchQueue.main.async { [weak self] in
+                    self?.focusOrQueueSession(text)
+                }
+            }
+        }
+        thread.name = "ldq-tv-local-ctl"
+        thread.start()
+    }
+
+    private func spawnLocalHostBridgeIfNeeded() -> Bool {
+        if !socketPath.isEmpty { return true }
+        guard let hostExe = Self.findLocalTermHostExe() else {
+            showToast("未找到本机终端宿主程序 ldq-term-host")
+            return false
+        }
+        let randHex = String(format: "%08x", UInt32.random(in: 0...UInt32.max))
+        let bridgeSock = "/tmp/ldq-tu-l-\(getpid())-\(randHex).sock"
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: hostExe)
+        var procArgs = ["serve-ui", "--socket", bridgeSock, "--theme", appTheme]
+        if !pendingFocusSessionId.isEmpty {
+            procArgs += ["--focus-session", pendingFocusSessionId]
+        }
+        proc.arguments = procArgs
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            showToast("启动本机终端宿主失败：\(error.localizedDescription)")
+            return false
+        }
+        localBridgeProcess = proc
+        localBridgeSocketPath = bridgeSock
+        socketPath = bridgeSock
+        return true
+    }
+
+    private func applyPendingFocusSession() {
+        guard !pendingFocusSessionId.isEmpty else { return }
+        if let target = tabs.first(where: { $0.sessionId == pendingFocusSessionId }) {
+            pendingFocusSessionId = ""
+            selectTab(localId: target.localId)
+        }
+    }
+
+    private func focusOrQueueSession(_ sid: String) {
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        guard !sid.isEmpty else { return }
+        if let target = tabs.first(where: { $0.sessionId == sid }) {
+            pendingFocusSessionId = ""
+            selectTab(localId: target.localId)
+            return
+        }
+        pendingFocusSessionId = sid
+        if initSyncDone && !pipeDisconnected {
+            requestSyncSessions(passive: true)
+        }
+    }
+
+    init(socketPath: String,
+         profileId: String,
+         initialTheme: String,
+         localMode: Bool = false,
+         focusSessionId: String = "") {
         self.socketPath = socketPath
-        self.profileId = profileId
+        self.localMode = localMode || socketPath.isEmpty
+        self.profileId = profileId.isEmpty && self.localMode ? "__local__" : profileId
+        self.pendingFocusSessionId = focusSessionId
         self.appTheme = (initialTheme == "light") ? "light" : "dark"
         self.prefs = TermPrefs.load()
         self.scheme = TermColorScheme.resolve(
@@ -224,12 +444,18 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             appTheme: self.appTheme
         )
         super.init()
+        if self.localMode {
+            self.hostOs = "darwin"
+            self.deviceName = "本机"
+            self.routeBadge = "本机"
+        }
     }
 
     // MARK: - App Lifecycle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         _ = notification
+        TermCanvasView.registerBundledFontsIfNeeded()
         NSApp.setActivationPolicy(.regular)
         loadAppIcon()
         buildMainMenu()
@@ -242,7 +468,14 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             self?.handleSocketEOF(reason: reason, err: err)
         }
 
-        if !socket.connect(socketPath: socketPath, timeoutMs: 10000) {
+        if localMode {
+            startLocalControlServer()
+        }
+        if localMode && socketPath.isEmpty {
+            _ = spawnLocalHostBridgeIfNeeded()
+        }
+
+        if socketPath.isEmpty || !socket.connect(socketPath: socketPath, timeoutMs: 10000) {
             TermLog.write("[pipe] connect failed reason=\(socket.lastFailReason) err=\(socket.lastErrno)")
             handleSocketEOF(reason: socket.lastFailReason, err: socket.lastErrno)
         } else {
@@ -289,7 +522,20 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         animTimer?.invalidate()
         bgSyncTimer?.invalidate()
         reconnectTimer?.invalidate()
+        if localControlListenFd >= 0 {
+            Darwin.close(localControlListenFd)
+            localControlListenFd = -1
+        }
+        if !localControlSocketPath.isEmpty {
+            _ = unlink(localControlSocketPath)
+            localControlSocketPath = ""
+        }
         socket.disconnect()
+        if !localBridgeSocketPath.isEmpty {
+            _ = unlink(localBridgeSocketPath)
+            localBridgeSocketPath = ""
+        }
+        localBridgeProcess = nil
     }
 
     private func loadAppIcon() {
@@ -328,17 +574,8 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.titlebarSeparatorStyle = .none
-        let toolbar = NSToolbar(identifier: "ldq.term.titlebar")
-        toolbar.displayMode = .iconOnly
-        toolbar.allowsUserCustomization = false
-        toolbar.autosavesConfiguration = false
-        if #unavailable(macOS 15.0) {
-            toolbar.showsBaselineSeparator = false
-        }
-        // Attach an empty unifiedCompact toolbar so AppKit expands the titlebar to ~40pt
-        // and vertically centers the native traffic-light buttons inside TermTabBarView.
-        win.toolbar = toolbar
-        win.toolbarStyle = .unifiedCompact
+        // Omit the empty unifiedCompact toolbar so AppKit keeps the native 32pt titlebar
+        // and centers traffic-light buttons at y=16pt inside TermTabBarView.
         win.isMovableByWindowBackground = false
         win.minSize = NSSize(width: 560, height: 360)
         win.delegate = self
@@ -473,13 +710,15 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         scheme = nextScheme
         if let win = window {
             applyWindowAppearance(win)
-            let titlePrefix = activeTab()?.title ?? "LDQ远程终端"
+            let defaultTitle = localMode ? "LDQ 本机终端" : "LDQ 远程终端"
+            let titlePrefix = activeTab()?.title ?? defaultTitle
             win.title = deviceName.isEmpty ? titlePrefix : "\(titlePrefix) - \(deviceName)"
         }
-        if schemeChanged {
-            for t in tabs {
+        for t in tabs {
+            if schemeChanged {
                 t.buffer.applyScheme(scheme)
             }
+            t.buffer.setContrastBoost(prefs.contrastBoost)
         }
         canvas.configure(
             buffer: activeTab()?.buffer,
@@ -498,7 +737,14 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             TermTabDisplayItem(localId: t.localId, title: t.title, status: t.status,
                                active: t.localId == activeLocalId, editing: t.editing)
         }
-        tabBar.update(tabs: items, scheme: scheme, spinnerAngle: spinnerAngle)
+        tabBar.update(
+            tabs: items,
+            scheme: scheme,
+            spinnerAngle: spinnerAngle,
+            deviceName: deviceName,
+            routeBadge: routeBadge,
+            tunnelConnected: tunnelConnected
+        )
     }
 
     private func refreshHud() {
@@ -564,8 +810,12 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
                 continue
             }
             if frame.msgType == TermUIMsg.focus {
-                window?.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
+                var sid = ""
+                if !frame.payload.isEmpty,
+                   let json = (try? JSONSerialization.jsonObject(with: frame.payload, options: [])) as? [String: Any] {
+                    sid = (json["sessionId"] as? String) ?? ""
+                }
+                focusOrQueueSession(sid)
                 continue
             }
             if frame.msgType == TermUIMsg.close {
@@ -613,7 +863,11 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func handleInit(_ v: [String: Any]) {
-        deviceName = (v["deviceName"] as? String) ?? "远程设备"
+        if (v["localMode"] as? Bool) == true { localMode = true }
+        if let fsid = v["focusSessionId"] as? String, !fsid.isEmpty {
+            pendingFocusSessionId = fsid
+        }
+        deviceName = (v["deviceName"] as? String) ?? (localMode ? "本机" : "远程设备")
         if let os = v["hostOs"] as? String, !os.isEmpty { hostOs = os.lowercased() }
         if let th = v["theme"] as? String, !th.isEmpty { appTheme = th }
         tunnelConnected = (v["connected"] as? Bool) ?? false
@@ -635,6 +889,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             appTheme = th
             refreshUI()
         } else {
+            refreshTabBar()
             refreshHud()
             refreshBanner()
         }
@@ -680,16 +935,22 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             if state != "running" { continue }
             if let existing = tabs.first(where: { $0.sessionId == sid }) {
                 if let remoteTitle = s["title"] as? String, !remoteTitle.isEmpty, !existing.editing {
-                    existing.title = remoteTitle
-                    existing.customTitle = (s["customTitle"] as? Bool) ?? existing.customTitle
+                    let isCustom = (s["customTitle"] as? Bool) ?? existing.customTitle
+                    existing.customTitle = isCustom
+                    existing.title = isCustom ? remoteTitle : Self.normalizeAutoTitle(remoteTitle)
                 }
                 continue
             }
             let tab = createTabState(sessionId: sid, shell: (s["shell"] as? String) ?? "")
             tab.shellLabel = (s["shellLabel"] as? String) ?? defaultShellLabel
             tab.elevated = (s["elevated"] as? Bool) ?? defaultElevated
-            tab.title = (s["title"] as? String) ?? formatDefaultTitle(label: tab.shellLabel, elevated: tab.elevated)
-            tab.customTitle = (s["customTitle"] as? Bool) ?? false
+            let isCustom = (s["customTitle"] as? Bool) ?? false
+            tab.customTitle = isCustom
+            if let remoteTitle = s["title"] as? String, !remoteTitle.isEmpty {
+                tab.title = isCustom ? remoteTitle : Self.normalizeAutoTitle(remoteTitle)
+            } else {
+                tab.title = formatDefaultTitle(label: tab.shellLabel, elevated: tab.elevated)
+            }
             tab.status = .detached
             tabs.append(tab)
             added += 1
@@ -714,13 +975,23 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         if !initSyncDone {
             initSyncDone = true
-            if let first = tabs.first {
-                selectTab(localId: first.localId)
+            if !tabs.isEmpty {
+                if !pendingFocusSessionId.isEmpty,
+                   let target = tabs.first(where: { $0.sessionId == pendingFocusSessionId }) {
+                    pendingFocusSessionId = ""
+                    selectTab(localId: target.localId)
+                } else if let first = tabs.first {
+                    selectTab(localId: first.localId)
+                }
             } else {
+                pendingFocusSessionId = ""
                 openNewTab(shell: "", elevated: defaultElevated)
             }
-        } else if !passive {
-            showToast(added > 0 ? "已同步 \(added) 个后台终端会话（绿点标签点击接管）" : "当前没有其他后台运行中的终端会话")
+        } else {
+            applyPendingFocusSession()
+            if !passive {
+                showToast(added > 0 ? "已同步 \(added) 个后台终端会话（绿点标签点击接管）" : "当前没有其他后台运行中的终端会话")
+            }
         }
         refreshUI()
     }
@@ -729,7 +1000,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let lid = nextLocalId
         nextLocalId += 1
         let (cols, rows) = canvas.desiredGridSize()
-        let tab = TermTabState(localId: lid, cols: cols, rows: rows, scheme: scheme)
+        let tab = TermTabState(localId: lid, cols: cols, rows: rows, scheme: scheme, contrastBoost: prefs.contrastBoost)
         tab.sessionId = sessionId
         tab.shell = shell
         tab.buffer.onOutput = { [weak self] data in
@@ -739,7 +1010,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         tab.buffer.onTitle = { [weak self] title in
             guard let self, let cur = self.tabs.first(where: { $0.localId == lid }) else { return }
             if !cur.customTitle && !title.isEmpty {
-                cur.title = title
+                cur.title = Self.normalizeAutoTitle(title)
                 self.refreshTabBar()
             }
         }
@@ -789,12 +1060,26 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         refreshBanner()
     }
 
+    private func claimActiveTabSize(force: Bool = false) {
+        guard let tab = activeTab(), tab.status == .connected else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        if !force && (now - lastClaimAt) < 0.4 { return }
+        lastClaimAt = now
+        let (cols, rows) = canvas.desiredGridSize()
+        tab.buffer.resize(cols: cols, rows: rows)
+        lastSyncedCols = cols
+        lastSyncedRows = rows
+        socket.sendTabResize(localId: tab.localId, cols: UInt16(cols), rows: UInt16(rows))
+    }
+
     private func selectTab(localId: UInt32) {
         guard let tab = tabs.first(where: { $0.localId == localId }) else { return }
         let changed = (activeLocalId != localId)
         activeLocalId = localId
         if tab.status == .detached && !tab.sessionId.isEmpty {
             attachTab(tab)
+        } else if changed && tab.status == .connected {
+            claimActiveTabSize(force: true)
         }
         if changed {
             refreshUI()
@@ -819,10 +1104,11 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             tab.shell = (sess["shell"] as? String) ?? tab.shell
             tab.shellLabel = (sess["shellLabel"] as? String) ?? tab.shellLabel
             tab.elevated = (sess["elevated"] as? Bool) ?? tab.elevated
+            let isCustom = (sess["customTitle"] as? Bool) ?? tab.customTitle
+            tab.customTitle = isCustom
             if let t = sess["title"] as? String, !t.isEmpty, !tab.editing {
-                tab.title = t
+                tab.title = isCustom ? t : Self.normalizeAutoTitle(t)
             }
-            tab.customTitle = (sess["customTitle"] as? Bool) ?? tab.customTitle
         }
         tunnelConnected = (v["connected"] as? Bool) ?? true
         routeBadge = formatRouteBadge(label: (v["routeLabel"] as? String) ?? "",
@@ -855,11 +1141,10 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let lid = (v["localId"] as? NSNumber)?.uint32Value ?? 0
         let sid = (v["sessionId"] as? String) ?? ""
         guard let tab = tabs.first(where: { ($0.localId == lid && lid != 0) || (!sid.isEmpty && $0.sessionId == sid) }) else { return }
+        let isCustom = (v["customTitle"] as? Bool) ?? tab.customTitle
+        tab.customTitle = isCustom
         if let title = v["title"] as? String, !title.isEmpty, !tab.editing {
-            tab.title = title
-        }
-        if let custom = v["customTitle"] as? Bool {
-            tab.customTitle = custom
+            tab.title = isCustom ? title : Self.normalizeAutoTitle(title)
         }
         refreshTabBar()
         refreshUI()
@@ -1044,7 +1329,17 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
                     TermShellOption(id: "powershell", label: "Windows PowerShell"),
                     TermShellOption(id: "cmd", label: "命令提示符 (CMD)")]
         }
-        if isDarwinHost {
+        if localMode {
+            let rolePrefix = localElevated ? "root" : "本机"
+            for sh in list {
+                let item = NSMenuItem(title: "\(rolePrefix): \(sh.label)",
+                                      action: localElevated ? #selector(menuNewAdminShell(_:)) : #selector(menuNewNormalShell(_:)),
+                                      keyEquivalent: "")
+                item.representedObject = sh.id
+                item.target = self
+                menu.addItem(item)
+            }
+        } else if isDarwinHost {
             for sh in list {
                 let item = NSMenuItem(title: "普通用户: \(sh.label)", action: #selector(menuNewNormalShell(_:)), keyEquivalent: "")
                 item.representedObject = sh.id
@@ -1163,13 +1458,13 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func canvasDidChangeFontSize(delta: Int) {
-        prefs.fontSize = min(26, max(10, prefs.fontSize + delta))
+        prefs.fontSizePt = clampSnapFontSizePt(prefs.fontSizePt + Double(delta) * 0.5)
         prefs.save()
         refreshUI()
     }
 
     func canvasDidResetFontSize() {
-        prefs.fontSize = 14
+        prefs.fontSizePt = 14.0
         prefs.save()
         refreshUI()
     }
@@ -1180,6 +1475,11 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func canvasDidClickCanvas() {
         tabBar.dismissRenameField(commit: true)
+        claimActiveTabSize(force: false)
+    }
+
+    func canvasDidScrollWheel() {
+        claimActiveTabSize(force: false)
     }
 
     // MARK: - HUD Delegate

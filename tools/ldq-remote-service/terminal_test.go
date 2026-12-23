@@ -3,6 +3,7 @@ package tunnel
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -180,7 +181,7 @@ func TestTermHostDaemonSurvivesHubRestartAndSyncsTitle(t *testing.T) {
 
 	// Write marker command via hub1 and wait until marker appears in hub1's output.
 	marker := "LDQ_DAEMON_SURVIVE_778899"
-	sub1, _, _, _, _, _, _ := sess1.attachSubscriber(0)
+	sub1, _, _, _, _, _, _, _ := sess1.attachSubscriber(0)
 	if err := sess1.WriteInput([]byte("echo " + marker + "\r\n")); err != nil {
 		t.Fatalf("write marker failed: %v", err)
 	}
@@ -217,9 +218,10 @@ markerSeen1:
 	}
 
 	// Verify replay includes marker written before hub1.Close().
-	sub2, _, replay, _, _, _, _ := sess2.attachSubscriber(0)
+	sub2, _, snapPrefix, replay, _, _, _, _ := sess2.attachSubscriber(0)
 	defer sess2.detachSubscriber(sub2)
 	var replayed bytes.Buffer
+	replayed.Write(snapPrefix)
 	replayed.Write(replay)
 	waitReplay := time.Now().Add(5 * time.Second)
 	for !strings.Contains(replayed.String(), marker) && time.Now().Before(waitReplay) {
@@ -497,6 +499,146 @@ func TestTerminalHubNaturalExitEmitsExitCode(t *testing.T) {
 	<-done
 	if !sawExit || gotCode != 0 {
 		t.Fatalf("expected exit code 0, sawExit=%v gotCode=%d", sawExit, gotCode)
+	}
+}
+
+type fakeSnapBackend struct {
+	snap []byte
+}
+
+func (f *fakeSnapBackend) Read([]byte) (int, error)       { return 0, io.EOF }
+func (f *fakeSnapBackend) Write(p []byte) (int, error)    { return len(p), nil }
+func (f *fakeSnapBackend) Resize(uint16, uint16) error    { return nil }
+func (f *fakeSnapBackend) Kill() error                    { return nil }
+func (f *fakeSnapBackend) Wait() int                      { return 0 }
+func (f *fakeSnapBackend) Close() error                   { return nil }
+func (f *fakeSnapBackend) PID() uint32                    { return 1234 }
+func (f *fakeSnapBackend) ShellID() string                { return "pwsh" }
+func (f *fakeSnapBackend) ShellLabel() string             { return "PowerShell" }
+func (f *fakeSnapBackend) ResolvedElevated() bool         { return false }
+func (f *fakeSnapBackend) ResolvedUsername() string       { return "user" }
+func (f *fakeSnapBackend) Snapshot() ([]byte, bool)       { return f.snap, len(f.snap) > 0 }
+
+func TestAttachSubscriberPrefersSnapshotAndRestoresAltScreenOnEviction(t *testing.T) {
+	// Case 1: authoritative snapshot wins on sinceSeq == 0.
+	auth := []byte("\x1b[?1049h\x1b[2J\x1b[HACTIVE_TUI")
+	s1 := &TerminalSession{
+		id:      "snap-1",
+		state:   "running",
+		backend: &fakeSnapBackend{snap: auth},
+		ring:    newTermRingBuffer(64),
+		subs:    make(map[uint64]*termSubscriber),
+	}
+	s1.ring.Write([]byte("\x1b[?1049hstale-redraw-noise"))
+	s1.modes.Feed([]byte("\x1b[?1049h"))
+
+	sub1, _, snap1, replay1, base1, end1, _, _ := s1.attachSubscriber(0)
+	defer s1.detachSubscriber(sub1)
+	if !bytes.Equal(snap1, auth) {
+		t.Fatalf("expected authoritative snapshot %q, got %q", auth, snap1)
+	}
+	if len(replay1) != 0 || base1 != end1 {
+		t.Fatalf("expected empty delta replay when ring unchanged, got len=%d base=%d end=%d", len(replay1), base1, end1)
+	}
+
+	// Case 2: fallback without snapshot when ring buffer overflow evicted \x1b[?1049h.
+	s2 := &TerminalSession{
+		id:      "snap-2",
+		state:   "running",
+		backend: &fakeSnapBackend{snap: nil},
+		ring:    newTermRingBuffer(16),
+		subs:    make(map[uint64]*termSubscriber),
+	}
+	enter := []byte("\x1b[?1049h\x1b[?1002h\x1b[?1006h")
+	tail := []byte("0123456789abcdefTAIL")
+	s2.ring.Write(enter)
+	s2.modes.Feed(enter)
+	s2.ring.Write(tail)
+	s2.modes.Feed(tail)
+
+	sub2, _, snap2, replay2, base2, _, _, _ := s2.attachSubscriber(0)
+	defer s2.detachSubscriber(sub2)
+	if base2 == 0 {
+		t.Fatalf("expected evicted ring baseSeq > 0")
+	}
+	if !bytes.Contains(snap2, []byte("\x1b[?1049h\x1b[2J\x1b[H")) || !bytes.Contains(snap2, []byte("\x1b[?1002h")) {
+		t.Fatalf("expected alt-screen & mouse restore prefix, got %q", snap2)
+	}
+	if bytes.Contains(replay2, []byte("\x1b[?1049h")) {
+		t.Fatalf("test setup should have evicted original 1049h from replay tail")
+	}
+}
+
+type fakeExitReportedBackend struct {
+	sawExit bool
+	code    int
+}
+
+func (f *fakeExitReportedBackend) Read([]byte) (int, error) { return 0, io.EOF }
+func (f *fakeExitReportedBackend) Write(p []byte) (int, error) { return len(p), nil }
+func (f *fakeExitReportedBackend) Resize(uint16, uint16) error { return nil }
+func (f *fakeExitReportedBackend) Kill() error                 { return nil }
+func (f *fakeExitReportedBackend) Wait() int                   { return f.code }
+func (f *fakeExitReportedBackend) Close() error                { return nil }
+func (f *fakeExitReportedBackend) PID() uint32                 { return 4321 }
+func (f *fakeExitReportedBackend) ShellID() string             { return "pwsh" }
+func (f *fakeExitReportedBackend) ShellLabel() string          { return "PowerShell" }
+func (f *fakeExitReportedBackend) ResolvedElevated() bool      { return false }
+func (f *fakeExitReportedBackend) ResolvedUsername() string    { return "user" }
+func (f *fakeExitReportedBackend) SawExit() bool               { return f.sawExit }
+
+func TestExternalBackendUnexpectedEOFDoesNotEmitExit(t *testing.T) {
+	// Case 1: EOF without MsgExit must NOT fabricate exitCode=0; close sub channel cleanly and drop hub entry.
+	hub := &TerminalHub{sessions: make(map[string]*TerminalSession)}
+	s1 := &TerminalSession{
+		hub:     hub,
+		id:      "ext-eof",
+		state:   "running",
+		backend: &fakeExitReportedBackend{sawExit: false, code: 0},
+		ring:    newTermRingBuffer(64),
+		subs:    make(map[uint64]*termSubscriber),
+		doneCh:  make(chan struct{}),
+	}
+	sub1 := &termSubscriber{id: 1, ch: make(chan termOutMsg, 4)}
+	s1.subs[sub1.id] = sub1
+	hub.sessions[s1.id] = s1
+
+	s1.readLoop()
+	for msg := range sub1.ch {
+		if msg.msgType == termMsgExit {
+			t.Fatalf("unexpected termMsgExit on daemon EOF without MsgExit: code=%d", msg.exitCode)
+		}
+	}
+	if s1.state != "running" {
+		t.Fatalf("expected session state to remain running (not exited), got %q", s1.state)
+	}
+	if _, exists := hub.sessions[s1.id]; exists {
+		t.Fatalf("expected broken external wrapper to be removed from hub.sessions")
+	}
+
+	// Case 2: EOF after real MsgExit must still emit termMsgExit with the real exit code.
+	s2 := &TerminalSession{
+		id:      "ext-exit",
+		state:   "running",
+		backend: &fakeExitReportedBackend{sawExit: true, code: 7},
+		ring:    newTermRingBuffer(64),
+		subs:    make(map[uint64]*termSubscriber),
+		doneCh:  make(chan struct{}),
+	}
+	sub2 := &termSubscriber{id: 1, ch: make(chan termOutMsg, 4)}
+	s2.subs[sub2.id] = sub2
+
+	s2.readLoop()
+	gotExit := false
+	gotCode := -1
+	for msg := range sub2.ch {
+		if msg.msgType == termMsgExit {
+			gotExit = true
+			gotCode = msg.exitCode
+		}
+	}
+	if !gotExit || gotCode != 7 {
+		t.Fatalf("expected real exit code 7, gotExit=%v gotCode=%d", gotExit, gotCode)
 	}
 }
 

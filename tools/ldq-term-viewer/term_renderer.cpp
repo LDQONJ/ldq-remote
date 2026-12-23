@@ -2,11 +2,18 @@
 #include "../ldq-remote-viewer/svg_icons_data.hpp"
 
 #include <dwrite_1.h>
+#include <dwrite_2.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <unordered_map>
+#include <vector>
 
 namespace ldq::termui {
 
@@ -28,17 +35,6 @@ std::wstring trimLowerWide(const std::wstring& src) {
   std::wstring out = src.substr(a, b - a);
   if (!out.empty()) CharLowerBuffW(out.data(), static_cast<DWORD>(out.size()));
   return out;
-}
-
-std::wstring formatLineHeightWide(float lh) {
-  int hundredths = static_cast<int>(std::lround(lh * 100.0f));
-  int whole = hundredths / 100;
-  int frac = std::abs(hundredths % 100);
-  if (frac == 0) return std::to_wstring(whole) + L".0";
-  if (frac % 10 == 0) return std::to_wstring(whole) + L"." + std::to_wstring(frac / 10);
-  std::wstring fs = std::to_wstring(frac);
-  if (fs.size() < 2) fs = L"0" + fs;
-  return std::to_wstring(whole) + L"." + fs;
 }
 
 bool parseSvgNumber(const char*& p, float& out) {
@@ -293,7 +289,368 @@ static void codepointToUtf16(uint32_t cp, std::wstring& out) {
   }
 }
 
+constexpr UINT kBundledFontResIds[4] = {101, 102, 103, 104};
+
+struct EmbeddedFontBlob {
+  const uint8_t* data = nullptr;
+  UINT64 size = 0;
+};
+
+class EmbeddedFontFileStream final : public IDWriteFontFileStream {
+ public:
+  EmbeddedFontFileStream(const uint8_t* data, UINT64 size) : data_(data), size_(size) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWriteFontFileStream)) {
+      *ppv = static_cast<IDWriteFontFileStream*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (r == 0) delete this;
+    return r;
+  }
+
+  HRESULT STDMETHODCALLTYPE ReadFileFragment(void const** fragmentStart, UINT64 fileOffset,
+                                             UINT64 fragmentSize, void** fragmentContext) override {
+    if (!fragmentStart || !fragmentContext) return E_POINTER;
+    if (!data_ || fileOffset > size_ || fragmentSize > size_ - fileOffset) {
+      *fragmentStart = nullptr;
+      *fragmentContext = nullptr;
+      return E_FAIL;
+    }
+    *fragmentStart = data_ + fileOffset;
+    *fragmentContext = nullptr;
+    return S_OK;
+  }
+
+  void STDMETHODCALLTYPE ReleaseFileFragment(void*) override {}
+
+  HRESULT STDMETHODCALLTYPE GetFileSize(UINT64* fileSize) override {
+    if (!fileSize) return E_POINTER;
+    *fileSize = size_;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE GetLastWriteTime(UINT64* lastWriteTime) override {
+    if (!lastWriteTime) return E_POINTER;
+    *lastWriteTime = 0;
+    return S_OK;
+  }
+
+ private:
+  const uint8_t* data_;
+  UINT64 size_;
+  std::atomic<ULONG> ref_{1};
+};
+
+class EmbeddedFontCollectionLoader;
+
+class EmbeddedFontFileEnumerator final : public IDWriteFontFileEnumerator {
+ public:
+  EmbeddedFontFileEnumerator(IDWriteFactory* factory, IDWriteFontFileLoader* loader, UINT32 count)
+      : factory_(factory), loader_(loader), count_(count) {
+    if (factory_) factory_->AddRef();
+    if (loader_) loader_->AddRef();
+  }
+
+  ~EmbeddedFontFileEnumerator() {
+    if (current_) current_->Release();
+    if (loader_) loader_->Release();
+    if (factory_) factory_->Release();
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWriteFontFileEnumerator)) {
+      *ppv = static_cast<IDWriteFontFileEnumerator*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (r == 0) delete this;
+    return r;
+  }
+
+  HRESULT STDMETHODCALLTYPE MoveNext(BOOL* hasCurrentFile) override {
+    if (!hasCurrentFile) return E_POINTER;
+    if (current_) {
+      current_->Release();
+      current_ = nullptr;
+    }
+    if (nextIndex_ >= count_) {
+      *hasCurrentFile = FALSE;
+      return S_OK;
+    }
+    UINT32 key = nextIndex_++;
+    HRESULT hr = factory_->CreateCustomFontFileReference(&key, sizeof(key), loader_, &current_);
+    if (FAILED(hr)) {
+      *hasCurrentFile = FALSE;
+      return hr;
+    }
+    *hasCurrentFile = TRUE;
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE GetCurrentFontFile(IDWriteFontFile** fontFile) override {
+    if (!fontFile) return E_POINTER;
+    if (!current_) {
+      *fontFile = nullptr;
+      return E_FAIL;
+    }
+    current_->AddRef();
+    *fontFile = current_;
+    return S_OK;
+  }
+
+ private:
+  IDWriteFactory* factory_;
+  IDWriteFontFileLoader* loader_;
+  IDWriteFontFile* current_ = nullptr;
+  UINT32 count_;
+  UINT32 nextIndex_ = 0;
+  std::atomic<ULONG> ref_{1};
+};
+
+class EmbeddedFontCollectionLoader final : public IDWriteFontCollectionLoader,
+                                           public IDWriteFontFileLoader {
+ public:
+  explicit EmbeddedFontCollectionLoader(std::vector<EmbeddedFontBlob> blobs) : blobs_(std::move(blobs)) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWriteFontCollectionLoader)) {
+      *ppv = static_cast<IDWriteFontCollectionLoader*>(this);
+      AddRef();
+      return S_OK;
+    }
+    if (riid == __uuidof(IDWriteFontFileLoader)) {
+      *ppv = static_cast<IDWriteFontFileLoader*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (r == 0) delete this;
+    return r;
+  }
+
+  HRESULT STDMETHODCALLTYPE CreateEnumeratorFromKey(
+      IDWriteFactory* factory, void const*, UINT32,
+      IDWriteFontFileEnumerator** fontFileEnumerator) override {
+    if (!fontFileEnumerator) return E_POINTER;
+    *fontFileEnumerator = new (std::nothrow) EmbeddedFontFileEnumerator(
+        factory, static_cast<IDWriteFontFileLoader*>(this), static_cast<UINT32>(blobs_.size()));
+    return *fontFileEnumerator ? S_OK : E_OUTOFMEMORY;
+  }
+
+  HRESULT STDMETHODCALLTYPE CreateStreamFromKey(
+      void const* fontFileReferenceKey, UINT32 fontFileReferenceKeySize,
+      IDWriteFontFileStream** fontFileStream) override {
+    if (!fontFileStream) return E_POINTER;
+    *fontFileStream = nullptr;
+    if (!fontFileReferenceKey || fontFileReferenceKeySize != sizeof(UINT32)) return E_INVALIDARG;
+    UINT32 idx = 0;
+    std::memcpy(&idx, fontFileReferenceKey, sizeof(idx));
+    if (idx >= blobs_.size()) return E_INVALIDARG;
+    *fontFileStream = new (std::nothrow) EmbeddedFontFileStream(blobs_[idx].data, blobs_[idx].size);
+    return *fontFileStream ? S_OK : E_OUTOFMEMORY;
+  }
+
+ private:
+  std::vector<EmbeddedFontBlob> blobs_;
+  std::atomic<ULONG> ref_{1};
+};
+
+std::vector<EmbeddedFontBlob> loadBundledFontResources() {
+  std::vector<EmbeddedFontBlob> blobs;
+  HMODULE hMod = GetModuleHandleW(nullptr);
+  for (UINT id : kBundledFontResIds) {
+    HRSRC hrsrc = FindResourceW(hMod, MAKEINTRESOURCEW(id), RT_RCDATA);
+    if (!hrsrc) continue;
+    DWORD sz = SizeofResource(hMod, hrsrc);
+    HGLOBAL hg = LoadResource(hMod, hrsrc);
+    if (!hg || sz < 16) continue;
+    const void* ptr = LockResource(hg);
+    if (!ptr) continue;
+    blobs.push_back({static_cast<const uint8_t*>(ptr), static_cast<UINT64>(sz)});
+  }
+  return blobs;
+}
+
+struct TermRenderer::GlyphCache {
+  static constexpr size_t kMaxEntries = 4096;
+
+  struct Key {
+    uint32_t chars[VTERM_MAX_CHARS_PER_CELL]{};
+    uint8_t charCount = 0;
+    uint8_t width = 1;
+    uint8_t flags = 0; // bit0=bold, bit1=italic, bit2=useCjkFmt
+
+    bool operator==(const Key& o) const {
+      if (charCount != o.charCount || width != o.width || flags != o.flags) return false;
+      for (uint8_t i = 0; i < charCount; ++i) {
+        if (chars[i] != o.chars[i]) return false;
+      }
+      return true;
+    }
+  };
+
+  struct KeyHash {
+    size_t operator()(const Key& k) const noexcept {
+      size_t h = static_cast<size_t>(k.charCount) * 1315423911u;
+      h ^= static_cast<size_t>(k.width) * 2654435761u + (h << 6) + (h >> 2);
+      h ^= static_cast<size_t>(k.flags) * 2246822519u + (h << 6) + (h >> 2);
+      for (uint8_t i = 0; i < k.charCount; ++i) {
+        h ^= static_cast<size_t>(k.chars[i]) * 0x9e3779b9u + (h << 6) + (h >> 2);
+      }
+      return h;
+    }
+  };
+
+  struct Entry {
+    ComRef<IDWriteTextLayout> layout;
+    ComRef<IDWriteFontFace> fontFace;
+    float fontEmSize = 0.0f;
+    float originX = 0.0f;
+    float baselineY = 0.0f;
+    float advanceOffset = 0.0f;
+    float ascenderOffset = 0.0f;
+    uint16_t glyphIndex = 0;
+    uint8_t bidiLevel = 0;
+    BOOL isSideways = FALSE;
+    bool canBatch = false;
+  };
+
+  class RunExtractor final : public IDWriteTextRenderer {
+  public:
+    RunExtractor(IDWriteFactory2* f2, float pixelsPerDip, Entry& entry)
+        : f2_(f2), pixelsPerDip_(pixelsPerDip), entry_(entry) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+      if (!ppv) return E_POINTER;
+      if (riid == __uuidof(IUnknown) || riid == __uuidof(IDWritePixelSnapping) ||
+          riid == __uuidof(IDWriteTextRenderer)) {
+        *ppv = static_cast<IDWriteTextRenderer*>(this);
+        AddRef();
+        return S_OK;
+      }
+      *ppv = nullptr;
+      return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++ref_; }
+    ULONG STDMETHODCALLTYPE Release() override { return --ref_; }
+
+    HRESULT STDMETHODCALLTYPE IsPixelSnappingDisabled(void*, BOOL* isDisabled) override {
+      if (isDisabled) *isDisabled = FALSE;
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetCurrentTransform(void*, DWRITE_MATRIX* transform) override {
+      if (transform) *transform = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPixelsPerDip(void*, FLOAT* pixelsPerDip) override {
+      if (pixelsPerDip) *pixelsPerDip = pixelsPerDip_;
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT bx, FLOAT by,
+                                           DWRITE_MEASURING_MODE measuringMode,
+                                           DWRITE_GLYPH_RUN const* run,
+                                           DWRITE_GLYPH_RUN_DESCRIPTION const* desc,
+                                           IUnknown*) override {
+      calls_++;
+      if (calls_ != 1 || !run || run->glyphCount != 1 || !run->fontFace) {
+        entry_.canBatch = false;
+        entry_.fontFace.reset();
+        return S_OK;
+      }
+      if (f2_) {
+        IDWriteColorGlyphRunEnumerator* colorEnum = nullptr;
+        HRESULT chr = f2_->TranslateColorGlyphRun(bx, by, run, desc, measuringMode, nullptr, 0, &colorEnum);
+        if (colorEnum) colorEnum->Release();
+        if (chr != DWRITE_E_NOCOLOR) {
+          entry_.canBatch = false;
+          entry_.fontFace.reset();
+          return S_OK;
+        }
+      }
+      run->fontFace->AddRef();
+      *entry_.fontFace.put() = run->fontFace;
+      entry_.fontEmSize = run->fontEmSize;
+      entry_.originX = bx;
+      entry_.baselineY = by;
+      entry_.glyphIndex = run->glyphIndices[0];
+      entry_.advanceOffset = run->glyphOffsets ? run->glyphOffsets[0].advanceOffset : 0.0f;
+      entry_.ascenderOffset = run->glyphOffsets ? run->glyphOffsets[0].ascenderOffset : 0.0f;
+      entry_.bidiLevel = static_cast<uint8_t>(run->bidiLevel);
+      entry_.isSideways = run->isSideways;
+      entry_.canBatch = true;
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawUnderline(void*, FLOAT, FLOAT, DWRITE_UNDERLINE const*, IUnknown*) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawStrikethrough(void*, FLOAT, FLOAT, DWRITE_STRIKETHROUGH const*, IUnknown*) override {
+      return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE DrawInlineObject(void*, FLOAT, FLOAT, IDWriteInlineObject*, BOOL, BOOL, IUnknown*) override {
+      calls_ += 2;
+      entry_.canBatch = false;
+      entry_.fontFace.reset();
+      return S_OK;
+    }
+
+  private:
+    ULONG ref_ = 1;
+    IDWriteFactory2* f2_ = nullptr;
+    float pixelsPerDip_ = 1.0f;
+    Entry& entry_;
+    int calls_ = 0;
+  };
+
+  ComRef<IDWriteFactory2> dwFactory2;
+  std::unordered_map<Key, std::unique_ptr<Entry>, KeyHash> entries;
+
+  void clear() { entries.clear(); }
+};
+
+TermRenderer::TermRenderer() = default;
+
 TermRenderer::~TermRenderer() {
+  clearGlyphCache();
+  glyphCache_.reset();
+  termFmt_.reset();
+  termBoldFmt_.reset();
+  termCjkFmt_.reset();
+  termCjkBoldFmt_.reset();
+  uiMonoFmt_.reset();
+  bundledFontCollection_.reset();
+  if (bundledLoadersRegistered_ && dwFactory_ && bundledLoaderToken_) {
+    auto* loader = static_cast<EmbeddedFontCollectionLoader*>(bundledLoaderToken_);
+    dwFactory_->UnregisterFontCollectionLoader(loader);
+    dwFactory_->UnregisterFontFileLoader(loader);
+    loader->Release();
+    bundledLoaderToken_ = nullptr;
+    bundledLoadersRegistered_ = false;
+  }
   discardTarget();
 }
 
@@ -306,6 +663,14 @@ bool TermRenderer::init(HWND hwnd) {
                                  reinterpret_cast<IUnknown**>(dwFactory_.put())))) {
     return false;
   }
+  glyphCache_ = std::make_unique<GlyphCache>();
+  dwFactory_->QueryInterface(__uuidof(IDWriteFactory2),
+                             reinterpret_cast<void**>(glyphCache_->dwFactory2.put()));
+  if (SUCCEEDED(dwFactory_->CreateTypography(monoTypography_.put())) && monoTypography_) {
+    // Match Windows Terminal default: disable contextual alternates and ligatures in monospace grid.
+    monoTypography_->AddFontFeature({DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES, 0});
+    monoTypography_->AddFontFeature({DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, 0});
+  }
   float dashes[] = {2.0f, 2.0f};
   D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
       D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT,
@@ -315,8 +680,36 @@ bool TermRenderer::init(HWND hwnd) {
       D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
       D2D1_LINE_JOIN_ROUND);
   d2dFactory_->CreateStrokeStyle(&rsp, nullptr, 0, roundStyle_.put());
+  if (auto blobs = loadBundledFontResources(); blobs.size() == 4) {
+    auto* loader = new (std::nothrow) EmbeddedFontCollectionLoader(std::move(blobs));
+    if (loader) {
+      HRESULT hr1 = dwFactory_->RegisterFontFileLoader(loader);
+      HRESULT hr2 = dwFactory_->RegisterFontCollectionLoader(loader);
+      if (SUCCEEDED(hr1) && SUCCEEDED(hr2)) {
+        UINT32 key = 1;
+        if (SUCCEEDED(dwFactory_->CreateCustomFontCollection(loader, &key, sizeof(key),
+                                                             bundledFontCollection_.put())) &&
+            bundledFontCollection_) {
+          bundledLoaderToken_ = loader;
+          bundledLoadersRegistered_ = true;
+        } else {
+          dwFactory_->UnregisterFontCollectionLoader(loader);
+          dwFactory_->UnregisterFontFileLoader(loader);
+          loader->Release();
+        }
+      } else {
+        if (SUCCEEDED(hr1)) dwFactory_->UnregisterFontFileLoader(loader);
+        if (SUCCEEDED(hr2)) dwFactory_->UnregisterFontCollectionLoader(loader);
+        loader->Release();
+      }
+    }
+  }
   rebuildTextFormats();
   return ensureTarget();
+}
+
+void TermRenderer::clearGlyphCache() {
+  if (glyphCache_) glyphCache_->clear();
 }
 
 void TermRenderer::updateDpi(UINT dpi) {
@@ -326,6 +719,8 @@ void TermRenderer::updateDpi(UINT dpi) {
   }
   viewW_ = static_cast<float>(pixelW_) * 96.0f / static_cast<float>(dpi_);
   viewH_ = static_cast<float>(pixelH_) * 96.0f / static_cast<float>(dpi_);
+  clearGlyphCache();
+  measureCellMetrics();
 }
 
 void TermRenderer::resize(UINT pixelW, UINT pixelH) {
@@ -344,28 +739,35 @@ void TermRenderer::resize(UINT pixelW, UINT pixelH) {
   }
 }
 
-void TermRenderer::updateFontSize(int fontSizePx) {
-  updateFonts(fontSizePx, latinFamilyPref_, cjkFamilyPref_, lineHeight_);
+void TermRenderer::updateFontSize(float fontSizePt) {
+  updateFonts(fontSizePt, latinFamilyPref_, cjkFamilyPref_, lineHeight_, cellWidthFactor_);
 }
 
 void TermRenderer::updateLineHeight(float lineHeight) {
-  float snapped = std::round(std::clamp(lineHeight, 0.90f, 2.20f) * 20.0f) / 20.0f;
+  float snapped = clampSnapLineHeight(lineHeight);
   if (std::fabs(snapped - lineHeight_) < 0.001f) return;
   lineHeight_ = snapped;
   measureCellMetrics();
 }
 
-void TermRenderer::updateFonts(int fontSizePx, const std::string& latinFamily, const std::string& cjkFamily,
-                               float lineHeight) {
-  int next = std::clamp(fontSizePx, 10, 26);
-  float nextLh = lineHeight > 0.0f
-                     ? (std::round(std::clamp(lineHeight, 0.90f, 2.20f) * 20.0f) / 20.0f)
-                     : lineHeight_;
-  bool fontChanged = (next != fontSizePx_ || latinFamily != latinFamilyPref_ || cjkFamily != cjkFamilyPref_ || !termFmt_);
-  bool lhChanged = (std::fabs(nextLh - lineHeight_) >= 0.001f);
-  if (!fontChanged && !lhChanged) return;
-  fontSizePx_ = next;
+void TermRenderer::updateCellWidth(float cellWidth) {
+  float snapped = clampSnapCellWidth(cellWidth);
+  if (std::fabs(snapped - cellWidthFactor_) < 0.001f) return;
+  cellWidthFactor_ = snapped;
+  measureCellMetrics();
+}
+
+void TermRenderer::updateFonts(float fontSizePt, const std::string& latinFamily, const std::string& cjkFamily,
+                               float lineHeight, float cellWidth) {
+  float next = clampSnapFontSizePt(fontSizePt);
+  float nextLh = lineHeight >= 0.0f ? clampSnapLineHeight(lineHeight) : lineHeight_;
+  float nextCw = cellWidth >= 0.0f ? clampSnapCellWidth(cellWidth) : cellWidthFactor_;
+  bool fontChanged = (std::fabs(next - fontSizePt_) >= 0.001f || latinFamily != latinFamilyPref_ || cjkFamily != cjkFamilyPref_ || !termFmt_);
+  bool metricsChanged = (std::fabs(nextLh - lineHeight_) >= 0.001f || std::fabs(nextCw - cellWidthFactor_) >= 0.001f);
+  if (!fontChanged && !metricsChanged) return;
+  fontSizePt_ = next;
   lineHeight_ = nextLh;
+  cellWidthFactor_ = nextCw;
   latinFamilyPref_ = latinFamily;
   cjkFamilyPref_ = cjkFamily;
   if (fontChanged) {
@@ -399,27 +801,39 @@ void TermRenderer::discardTarget() {
 
 void TermRenderer::rebuildTextFormats() {
   if (!dwFactory_) return;
-  const float fs = static_cast<float>(fontSizePx_);
+  // Convert typographic points (pt) to DIPs (96/72 = 4/3), matching Windows Terminal.
+  const float fs = fontSizePt_ * (96.0f / 72.0f);
   auto makeFmt = [&](ComRef<IDWriteTextFormat>& out, const wchar_t* family, float size,
-                     DWRITE_FONT_WEIGHT weight) {
+                     DWRITE_FONT_WEIGHT weight, IDWriteFontCollection* coll = nullptr) {
     out.reset();
-    dwFactory_->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+    dwFactory_->CreateTextFormat(family, coll, weight, DWRITE_FONT_STYLE_NORMAL,
                                  DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", out.put());
   };
 
-  // Resolve Latin font (user preference -> Cascadia Mono -> Consolas)
+  // Resolve Latin font (user preference -> bundled JetBrains Mono -> Cascadia Mono -> Consolas)
   ComRef<IDWriteFontCollection> sysFonts;
   dwFactory_->GetSystemFontCollection(sysFonts.put());
-  auto fontExists = [&](const std::wstring& name) -> bool {
-    if (!sysFonts || name.empty()) return false;
+  auto fontExistsIn = [](IDWriteFontCollection* coll, const std::wstring& name) -> bool {
+    if (!coll || name.empty()) return false;
     UINT32 idx = 0;
     BOOL exists = FALSE;
-    return SUCCEEDED(sysFonts->FindFamilyName(name.c_str(), &idx, &exists)) && exists;
+    return SUCCEEDED(coll->FindFamilyName(name.c_str(), &idx, &exists)) && exists;
+  };
+  auto fontExists = [&](const std::wstring& name) -> bool {
+    return fontExistsIn(sysFonts.get(), name);
   };
 
+  IDWriteFontCollection* latinColl = nullptr;
   std::wstring latinName = utf8ToWide(latinFamilyPref_);
   if (latinName.empty() || !fontExists(latinName)) {
-    latinName = fontExists(L"Cascadia Mono") ? L"Cascadia Mono" : L"Consolas";
+    if (fontExistsIn(bundledFontCollection_.get(), L"JetBrains Mono")) {
+      latinName = L"JetBrains Mono";
+      latinColl = bundledFontCollection_.get();
+    } else if (fontExists(L"Cascadia Mono")) {
+      latinName = L"Cascadia Mono";
+    } else {
+      latinName = L"Consolas";
+    }
   }
   resolvedLatinFamily_ = latinName;
 
@@ -429,10 +843,37 @@ void TermRenderer::rebuildTextFormats() {
   }
   resolvedCjkFamily_ = cjkName;
 
-  makeFmt(termFmt_, resolvedLatinFamily_.c_str(), fs, DWRITE_FONT_WEIGHT_NORMAL);
-  makeFmt(termBoldFmt_, resolvedLatinFamily_.c_str(), fs, DWRITE_FONT_WEIGHT_BOLD);
+  makeFmt(termFmt_, resolvedLatinFamily_.c_str(), fs, DWRITE_FONT_WEIGHT_NORMAL, latinColl);
+  makeFmt(termBoldFmt_, resolvedLatinFamily_.c_str(), fs, DWRITE_FONT_WEIGHT_BOLD, latinColl);
   if (termFmt_) termFmt_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
   if (termBoldFmt_) termBoldFmt_->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+
+  // Query primary Latin font vertical metrics so Latin and CJK glyphs share one unified baseline.
+  latinAscentDip_ = fs * 1.02f;
+  latinDescentDip_ = fs * 0.30f;
+  latinLineGapDip_ = 0.0f;
+  IDWriteFontCollection* metricsColl = latinColl ? latinColl : sysFonts.get();
+  if (metricsColl) {
+    UINT32 famIdx = 0;
+    BOOL famExists = FALSE;
+    if (SUCCEEDED(metricsColl->FindFamilyName(resolvedLatinFamily_.c_str(), &famIdx, &famExists)) && famExists) {
+      ComRef<IDWriteFontFamily> fam;
+      if (SUCCEEDED(metricsColl->GetFontFamily(famIdx, fam.put())) && fam) {
+        ComRef<IDWriteFont> font;
+        if (SUCCEEDED(fam->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                                DWRITE_FONT_STYLE_NORMAL, font.put())) && font) {
+          DWRITE_FONT_METRICS fm{};
+          font->GetMetrics(&fm);
+          if (fm.designUnitsPerEm > 0) {
+            float em = fs / static_cast<float>(fm.designUnitsPerEm);
+            latinAscentDip_ = static_cast<float>(fm.ascent) * em;
+            latinDescentDip_ = static_cast<float>(fm.descent) * em;
+            latinLineGapDip_ = std::max(0.0f, static_cast<float>(fm.lineGap) * em);
+          }
+        }
+      }
+    }
+  }
 
   if (!resolvedCjkFamily_.empty()) {
     makeFmt(termCjkFmt_, resolvedCjkFamily_.c_str(), fs, DWRITE_FONT_WEIGHT_NORMAL);
@@ -449,11 +890,13 @@ void TermRenderer::rebuildTextFormats() {
     uiFamily = L"Microsoft YaHei UI";
   }
   makeFmt(uiFmt_, uiFamily, 12.5f, DWRITE_FONT_WEIGHT_NORMAL);
+  makeFmt(uiTabFmt_, uiFamily, 12.0f, DWRITE_FONT_WEIGHT_NORMAL);
+  makeFmt(uiTabSemiFmt_, uiFamily, 12.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
   makeFmt(uiSmallFmt_, uiFamily, 11.5f, DWRITE_FONT_WEIGHT_NORMAL);
   makeFmt(uiTinyFmt_, uiFamily, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM);
   makeFmt(uiSemiFmt_, uiFamily, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
   makeFmt(uiTitleFmt_, uiFamily, 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
-  makeFmt(uiMonoFmt_, resolvedLatinFamily_.c_str(), 12.0f, DWRITE_FONT_WEIGHT_MEDIUM);
+  makeFmt(uiMonoFmt_, resolvedLatinFamily_.c_str(), 12.0f, DWRITE_FONT_WEIGHT_MEDIUM, latinColl);
   if (fontExists(L"Segoe Fluent Icons")) {
     makeFmt(uiCaptionIconFmt_, L"Segoe Fluent Icons", 10.0f, DWRITE_FONT_WEIGHT_NORMAL);
   } else if (fontExists(L"Segoe MDL2 Assets")) {
@@ -461,6 +904,7 @@ void TermRenderer::rebuildTextFormats() {
   } else {
     uiCaptionIconFmt_.reset();
   }
+  clearGlyphCache();
   measureCellMetrics();
 }
 
@@ -538,23 +982,52 @@ void TermRenderer::ensureFontLists() {
 
 void TermRenderer::measureCellMetrics() {
   if (!dwFactory_ || !termFmt_) return;
+  const float scale = dpiScale();
+  auto snapDip = [scale](float dip) -> float {
+    return std::round(dip * scale) / scale;
+  };
+  const float fs = fontSizePt_ * (96.0f / 72.0f);
+
+  gridOriginX_ = snapDip(kPadLeftDip);
+  gridOriginY_ = snapDip(kTitlebarDip + kPadTopDip);
+
+  float naturalCw = fs * 0.60f;
   ComRef<IDWriteTextLayout> layout;
   if (SUCCEEDED(dwFactory_->CreateTextLayout(L"MMMMMMMMMM", 10, termFmt_.get(), 2000.0f, 200.0f,
                                              layout.put()))) {
     DWRITE_TEXT_METRICS tm{};
     if (SUCCEEDED(layout->GetMetrics(&tm))) {
       float cw = tm.widthIncludingTrailingWhitespace / 10.0f;
-      if (cw > 2.0f) cellW_ = cw;
+      if (cw > 2.0f) naturalCw = cw;
     }
   }
-  // Match Windows Terminal: lineHeight is a multiple of font size (default 1.2).
-  float ch = std::round(static_cast<float>(fontSizePx_) * lineHeight_);
+  if (fs > 1.0f) {
+    naturalCellWidthFactor_ = std::clamp(naturalCw / fs, 0.46f, 0.90f);
+  }
+  float rawCw = (cellWidthFactor_ > 0.0f) ? (fs * cellWidthFactor_) : naturalCw;
+  cellW_ = std::max(2.0f, snapDip(rawCw));
+  // Match Windows Terminal (AtlasEngine): unset (0) uses font advanceHeight (ascent+descent+lineGap);
+  // explicit multiplier multiplies fontSizeInPx (pt -> DIP), then rounds to physical pixels.
+  float naturalH = latinAscentDip_ + latinDescentDip_ + latinLineGapDip_;
+  if (fs > 1.0f) {
+    naturalLineHeightFactor_ = std::clamp(naturalH / fs, 0.90f, 2.20f);
+  }
+  float rawCh = (lineHeight_ > 0.0f) ? (fs * lineHeight_) : naturalH;
+  float ch = snapDip(rawCh);
   if (ch > 6.0f) cellH_ = ch;
+
+  // Match Windows Terminal baseline: ascent + (lineGap + adjustedHeight - advanceHeight) / 2.
+  baselineDip_ = snapDip(latinAscentDip_ + (latinLineGapDip_ + cellH_ - naturalH) * 0.5f);
+  if (termFmt_) termFmt_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, cellH_, baselineDip_);
+  if (termBoldFmt_) termBoldFmt_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, cellH_, baselineDip_);
+  if (termCjkFmt_) termCjkFmt_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, cellH_, baselineDip_);
+  if (termCjkBoldFmt_) termCjkBoldFmt_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, cellH_, baselineDip_);
+  clearGlyphCache();
 }
 
 void TermRenderer::calcGridSize(int& outCols, int& outRows) const {
-  float availW = std::max(40.0f, viewW_ - kPadLeftDip - kPadRightDip);
-  float availH = std::max(24.0f, viewH_ - kTitlebarDip - kPadTopDip - kPadBottomDip);
+  float availW = std::max(40.0f, viewW_ - gridOriginX_ - kPadRightDip);
+  float availH = std::max(24.0f, viewH_ - gridOriginY_ - kPadBottomDip);
   outCols = std::clamp(static_cast<int>(std::floor(availW / cellW_)), 20, 500);
   outRows = std::clamp(static_cast<int>(std::floor(availH / cellH_)), 5, 200);
 }
@@ -563,8 +1036,8 @@ bool TermRenderer::pointToCell(float dipX, float dipY, int& outRow, int& outCol)
   if (dipY < kTitlebarDip) return false;
   int cols = 80, rows = 24;
   calcGridSize(cols, rows);
-  outCol = std::clamp(static_cast<int>(std::floor((dipX - kPadLeftDip) / cellW_)), 0, cols - 1);
-  outRow = std::clamp(static_cast<int>(std::floor((dipY - kTitlebarDip - kPadTopDip) / cellH_)), 0, rows - 1);
+  outCol = std::clamp(static_cast<int>(std::floor((dipX - gridOriginX_) / cellW_)), 0, cols - 1);
+  outRow = std::clamp(static_cast<int>(std::floor((dipY - gridOriginY_) / cellH_)), 0, rows - 1);
   return true;
 }
 
@@ -572,14 +1045,14 @@ bool TermRenderer::pointToFracCell(float dipX, float dipY, int& outRow, float& o
   if (!clampY && dipY < kTitlebarDip) return false;
   int cols = 80, rows = 24;
   calcGridSize(cols, rows);
-  outFracCol = std::clamp((dipX - kPadLeftDip) / cellW_, 0.0f, static_cast<float>(cols));
-  outRow = std::clamp(static_cast<int>(std::floor((dipY - kTitlebarDip - kPadTopDip) / cellH_)), 0, rows - 1);
+  outFracCol = std::clamp((dipX - gridOriginX_) / cellW_, 0.0f, static_cast<float>(cols));
+  outRow = std::clamp(static_cast<int>(std::floor((dipY - gridOriginY_) / cellH_)), 0, rows - 1);
   return true;
 }
 
 D2D1_POINT_2F TermRenderer::cellToDip(int row, int col) const {
-  return D2D1::Point2F(kPadLeftDip + static_cast<float>(col) * cellW_,
-                       kTitlebarDip + kPadTopDip + static_cast<float>(row) * cellH_);
+  return D2D1::Point2F(gridOriginX_ + static_cast<float>(col) * cellW_,
+                       gridOriginY_ + static_cast<float>(row) * cellH_);
 }
 
 D2D1_RECT_F TermRenderer::tabTitleRect(uint32_t localId) const {
@@ -852,7 +1325,7 @@ void TermRenderer::drawTitlebar(const RenderFrameState& st) {
 
   // Route status pill left of caption buttons (exact DWrite measurement so short windows don't prematurely clip)
   std::wstring pillText = st.deviceName.empty() ? L"远程设备" : st.deviceName;
-  if (!st.routeBadge.empty()) {
+  if (!st.routeBadge.empty() && st.routeBadge != st.deviceName) {
     pillText += L"  " + st.routeBadge;
   } else if (!st.tunnelConnected) {
     pillText += L"  已断开";
@@ -869,17 +1342,17 @@ void TermRenderer::drawTitlebar(const RenderFrameState& st) {
       }
     }
   }
-  float pillW = std::min(260.0f, std::max(88.0f, std::ceil(measuredPillTextW) + 32.0f));
+  float pillW = std::min(260.0f, std::max(48.0f, std::ceil(measuredPillTextW) + 31.0f));
   float pillRight = minX - 8.0f;
-  float minPillLeft = std::max(180.0f, pillRight - std::min(pillW, std::max(88.0f, pillRight - 180.0f)));
+  float minPillLeft = std::max(180.0f, pillRight - std::min(pillW, std::max(48.0f, pillRight - 180.0f)));
   float pillLeft = std::max(minPillLeft, pillRight - pillW);
   if (pillRight > pillLeft + 48.0f) {
-    D2D1_RECT_F rPill = D2D1::RectF(pillLeft, 8, pillRight, 32);
+    D2D1_RECT_F rPill = D2D1::RectF(pillLeft, 4.0f, pillRight, 28.0f);
     fillRoundRect(rPill, 12.0f, sc.isLight ? 0x000000u : 0xFFFFFFu, 0.08f);
     uint32_t dotCol = st.tunnelConnected ? 0x22C55Eu : 0xF59E0Bu;
     brush_->SetColor(rgb(dotCol));
-    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pillLeft + 12, 20), 3.5f, 3.5f), brush_.get());
-    drawText(pillText, D2D1::RectF(pillLeft + 21, 8, pillRight - 8, 32), uiSmallFmt_.get(), sc.textMuted);
+    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pillLeft + 12.0f, 16.0f), 3.5f, 3.5f), brush_.get());
+    drawText(pillText, D2D1::RectF(pillLeft + 21.0f, 4.0f, pillRight - 8.0f, 28.0f), uiSmallFmt_.get(), sc.textMuted);
   }
 
   // Tabs + optional Windows-Terminal-style overflow arrows (< / >) + NewTab (+ / v)
@@ -938,27 +1411,27 @@ void TermRenderer::drawTitlebar(const RenderFrameState& st) {
   auto drawOneTab = [&](size_t i, float baseLeft, float drawOffsetX, bool isDragged) {
     const auto& tab = st.tabs[i];
     float tx = baseLeft + drawOffsetX;
-    D2D1_RECT_F rTab = D2D1::RectF(tx, 6.0f, tx + tabW, kTitlebarDip);
+    D2D1_RECT_F rTab = D2D1::RectF(tx, 4.0f, tx + tabW, kTitlebarDip);
     bool hovered = (static_cast<int>(i) == st.hoveredTabIdx) || isDragged;
     if (isDragged) {
-      fillRoundRect(D2D1::RectF(rTab.left, rTab.top, rTab.right, rTab.bottom + 8.0f), 8.0f, tab.active ? sc.bg : sc.tabHoverBg);
-      drawRoundRect(D2D1::RectF(rTab.left, rTab.top, rTab.right, rTab.bottom + 4.0f), 8.0f, sc.textMuted, 1.0f, 0.45f);
+      fillRoundRect(D2D1::RectF(rTab.left, rTab.top, rTab.right, rTab.bottom + 8.0f), 7.0f, tab.active ? sc.bg : sc.tabHoverBg);
+      drawRoundRect(D2D1::RectF(rTab.left, rTab.top, rTab.right, rTab.bottom + 4.0f), 7.0f, sc.textMuted, 1.0f, 0.45f);
     } else if (tab.active) {
       // Rounded top corners seamlessly connected to terminal viewport
-      fillRoundRect(D2D1::RectF(rTab.left, rTab.top, rTab.right, rTab.bottom + 8.0f), 8.0f, sc.bg);
+      fillRoundRect(D2D1::RectF(rTab.left, rTab.top, rTab.right, rTab.bottom + 8.0f), 7.0f, sc.bg);
     } else if (hovered) {
-      fillRoundRect(D2D1::RectF(rTab.left, rTab.top, rTab.right, rTab.bottom + 8.0f), 8.0f, sc.tabHoverBg);
+      fillRoundRect(D2D1::RectF(rTab.left, rTab.top, rTab.right, rTab.bottom + 8.0f), 7.0f, sc.tabHoverBg);
     } else if (i > 0 && !st.tabs[i - 1].active && static_cast<int>(i - 1) != st.hoveredTabIdx && st.tabs[i - 1].localId != st.dragTabId) {
-      fillRect(D2D1::RectF(tx, 14.0f, tx + 1.0f, 31.0f), sepCol, 0.12f);
+      fillRect(D2D1::RectF(tx, 10.0f, tx + 1.0f, 26.0f), sepCol, 0.12f);
     }
 
     // Small terminal glyph icon
     uint32_t fg = tab.active ? sc.textPrimary : sc.textMuted;
-    D2D1_RECT_F rIcon = D2D1::RectF(tx + 10.0f, 16.0f, tx + 24.0f, 29.0f);
+    D2D1_RECT_F rIcon = D2D1::RectF(tx + 10.0f, 12.0f, tx + 24.0f, 24.0f);
     drawRoundRect(rIcon, 2.5f, fg, 1.2f, 0.85f);
     brush_->SetColor(rgb(fg, 0.85f));
-    rt_->DrawLine(D2D1::Point2F(rIcon.left + 3.5f, rIcon.top + 4.0f), D2D1::Point2F(rIcon.left + 6.5f, rIcon.top + 6.5f), brush_.get(), 1.2f);
-    rt_->DrawLine(D2D1::Point2F(rIcon.left + 6.5f, rIcon.top + 6.5f), D2D1::Point2F(rIcon.left + 3.5f, rIcon.top + 9.0f), brush_.get(), 1.2f);
+    rt_->DrawLine(D2D1::Point2F(rIcon.left + 3.5f, rIcon.top + 3.5f), D2D1::Point2F(rIcon.left + 6.5f, rIcon.top + 6.0f), brush_.get(), 1.2f);
+    rt_->DrawLine(D2D1::Point2F(rIcon.left + 6.5f, rIcon.top + 6.0f), D2D1::Point2F(rIcon.left + 3.5f, rIcon.top + 8.5f), brush_.get(), 1.2f);
 
     float closeBtnLeft = rTab.right - 26.0f;
     float rightTextEdge = closeBtnLeft - 4.0f;
@@ -966,21 +1439,21 @@ void TermRenderer::drawTitlebar(const RenderFrameState& st) {
       uint32_t dCol = tab.status == TabStatus::Reconnecting ? 0xF59E0Bu
                     : tab.status == TabStatus::Detached ? 0x22C55Eu : 0x71717Au;
       brush_->SetColor(rgb(dCol, tab.status == TabStatus::Detached ? 0.82f : 1.0f));
-      rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(closeBtnLeft - 7.0f, 23.0f), 3.0f, 3.0f), brush_.get());
+      rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(closeBtnLeft - 7.0f, 18.0f), 3.0f, 3.0f), brush_.get());
       rightTextEdge -= 14.0f;
     }
 
-    D2D1_RECT_F rTitle = D2D1::RectF(tx + 30.0f, 10.0f, rightTextEdge, 36.0f);
-    D2D1_RECT_F rEdit = D2D1::RectF(rTitle.left, 12.0f, std::max(rTitle.left + 40.0f, rTitle.right), 34.0f);
+    D2D1_RECT_F rTitle = D2D1::RectF(tx + 30.0f, 6.0f, rightTextEdge, 30.0f);
+    D2D1_RECT_F rEdit = D2D1::RectF(rTitle.left, 7.0f, std::max(rTitle.left + 40.0f, rTitle.right), 29.0f);
     tabTitleRects_.push_back({tab.localId, rEdit});
     if (tab.editing) {
       fillRoundRect(rEdit, 5.0f, sc.stripBg);
       drawRoundRect(rEdit, 5.0f, sc.textMuted, 1.0f, 0.75f);
     } else {
-      drawText(tab.title, rTitle, tab.active ? uiSemiFmt_.get() : uiFmt_.get(), fg);
+      drawText(tab.title, rTitle, tab.active ? uiTabSemiFmt_.get() : uiTabFmt_.get(), fg);
     }
 
-    D2D1_RECT_F rTabClose = D2D1::RectF(closeBtnLeft, 13.0f, closeBtnLeft + 20.0f, 33.0f);
+    D2D1_RECT_F rTabClose = D2D1::RectF(closeBtnLeft, 8.0f, closeBtnLeft + 20.0f, 28.0f);
     if (!isDragged && hovered && st.hoveredTabClose) {
       fillRoundRect(rTabClose, 4.0f, sepCol, 0.16f);
     }
@@ -993,11 +1466,11 @@ void TermRenderer::drawTitlebar(const RenderFrameState& st) {
       float clRight = std::min(baseLeft + tabW, viewRight);
       if (clRight > clLeft) {
         // Push TabItem before TabClose so reverse hitTest checks the close button first.
-        hits_.push_back({D2D1::RectF(clLeft, 6.0f, clRight, kTitlebarDip), HitKind::TabItem, tab.localId, {}});
+        hits_.push_back({D2D1::RectF(clLeft, 4.0f, clRight, kTitlebarDip), HitKind::TabItem, tab.localId, {}});
         float cLeft = std::max(baseLeft + tabW - 26.0f, viewLeft);
         float cRight = std::min(baseLeft + tabW - 6.0f, viewRight);
         if (cRight > cLeft + 2.0f) {
-          hits_.push_back({D2D1::RectF(cLeft, 13.0f, cRight, 33.0f), HitKind::TabClose, tab.localId, {}});
+          hits_.push_back({D2D1::RectF(cLeft, 8.0f, cRight, 28.0f), HitKind::TabClose, tab.localId, {}});
         }
       }
     }
@@ -1024,29 +1497,29 @@ void TermRenderer::drawTitlebar(const RenderFrameState& st) {
   if (overflow) {
     bool canL = scrollX > 0.5f;
     bool canR = scrollX < tabMaxScrollX_ - 0.5f;
-    D2D1_RECT_F rArrowL = D2D1::RectF(stripStart, 9.0f, stripStart + kArrowW, 37.0f);
-    D2D1_RECT_F rArrowR = D2D1::RectF(stripEnd - kArrowW, 9.0f, stripEnd, 37.0f);
+    D2D1_RECT_F rArrowL = D2D1::RectF(stripStart, 6.0f, stripStart + kArrowW, 30.0f);
+    D2D1_RECT_F rArrowR = D2D1::RectF(stripEnd - kArrowW, 6.0f, stripEnd, 30.0f);
     if (canL && st.hoveredKind == HitKind::TabScrollLeft) fillRoundRect(rArrowL, 6.0f, sc.tabHoverBg);
     if (canR && st.hoveredKind == HitKind::TabScrollRight) fillRoundRect(rArrowR, 6.0f, sc.tabHoverBg);
-    drawTriangleArrow((rArrowL.left + rArrowL.right) * 0.5f, 23.0f, true, canL ? 0.86f : 0.28f);
-    drawTriangleArrow((rArrowR.left + rArrowR.right) * 0.5f, 23.0f, false, canR ? 0.86f : 0.28f);
+    drawTriangleArrow((rArrowL.left + rArrowL.right) * 0.5f, 18.0f, true, canL ? 0.86f : 0.28f);
+    drawTriangleArrow((rArrowR.left + rArrowR.right) * 0.5f, 18.0f, false, canR ? 0.86f : 0.28f);
     hits_.push_back({rArrowL, HitKind::TabScrollLeft, 0, {}});
     hits_.push_back({rArrowR, HitKind::TabScrollRight, 0, {}});
   }
 
   // + / v group (fixed right of ▶ arrow when overflowing)
   float groupX = overflow ? (stripEnd + 6.0f) : (viewLeft + static_cast<float>(n) * tabW + 6.0f);
-  D2D1_RECT_F rPlus = D2D1::RectF(groupX, 9.0f, groupX + 28.0f, 37.0f);
-  D2D1_RECT_F rDrop = D2D1::RectF(groupX + 29.0f, 9.0f, groupX + 53.0f, 37.0f);
+  D2D1_RECT_F rPlus = D2D1::RectF(groupX, 6.0f, groupX + 28.0f, 30.0f);
+  D2D1_RECT_F rDrop = D2D1::RectF(groupX + 29.0f, 6.0f, groupX + 53.0f, 30.0f);
   if (st.hoveredKind == HitKind::NewTabBtn) fillRoundRect(rPlus, 6.0f, sc.tabHoverBg);
   if (st.hoveredKind == HitKind::MenuDropBtn) fillRoundRect(rDrop, 6.0f, sc.tabHoverBg);
   brush_->SetColor(rgb(st.hoveredKind == HitKind::NewTabBtn ? sc.textPrimary : sc.textMuted));
-  rt_->DrawLine(D2D1::Point2F(rPlus.left + 9, 23), D2D1::Point2F(rPlus.right - 9, 23), brush_.get(), 1.4f);
-  rt_->DrawLine(D2D1::Point2F(rPlus.left + 14, 18), D2D1::Point2F(rPlus.left + 14, 28), brush_.get(), 1.4f);
-  fillRect(D2D1::RectF(groupX + 28.0f, 16.0f, groupX + 29.0f, 30.0f), sepCol, 0.14f);
+  rt_->DrawLine(D2D1::Point2F(rPlus.left + 9, 18), D2D1::Point2F(rPlus.right - 9, 18), brush_.get(), 1.4f);
+  rt_->DrawLine(D2D1::Point2F(rPlus.left + 14, 13), D2D1::Point2F(rPlus.left + 14, 23), brush_.get(), 1.4f);
+  fillRect(D2D1::RectF(groupX + 28.0f, 12.0f, groupX + 29.0f, 24.0f), sepCol, 0.14f);
   brush_->SetColor(rgb(st.hoveredKind == HitKind::MenuDropBtn ? sc.textPrimary : sc.textMuted));
-  rt_->DrawLine(D2D1::Point2F(rDrop.left + 8, 21), D2D1::Point2F(rDrop.left + 12, 25), brush_.get(), 1.4f);
-  rt_->DrawLine(D2D1::Point2F(rDrop.left + 12, 25), D2D1::Point2F(rDrop.left + 16, 21), brush_.get(), 1.4f);
+  rt_->DrawLine(D2D1::Point2F(rDrop.left + 8, 16), D2D1::Point2F(rDrop.left + 12, 20), brush_.get(), 1.4f);
+  rt_->DrawLine(D2D1::Point2F(rDrop.left + 12, 20), D2D1::Point2F(rDrop.left + 16, 16), brush_.get(), 1.4f);
   hits_.push_back({rPlus, HitKind::NewTabBtn, 0, {}});
   hits_.push_back({rDrop, HitKind::MenuDropBtn, 0, {}});
 }
@@ -1059,14 +1532,73 @@ void TermRenderer::drawTerminalGrid(const RenderFrameState& st) {
   const int rows = buf->rows();
   const int cols = buf->cols();
   std::vector<RenderCell> rowCells(static_cast<size_t>(cols));
+  std::vector<UINT16> gIdx;
+  std::vector<FLOAT> gAdv;
+  std::vector<DWRITE_GLYPH_OFFSET> gOff;
+  gIdx.reserve(static_cast<size_t>(cols));
+  gAdv.reserve(static_cast<size_t>(cols));
+  gOff.reserve(static_cast<size_t>(cols));
+  struct RowDeco { float x, y, w, h; uint32_t fg; };
+  std::vector<RowDeco> rowDecos;
+  const float scale = dpiScale();
+
+  auto getOrCreateGlyph = [&](const RenderCell& cell, bool useCjkFmt, float w) -> GlyphCache::Entry* {
+    if (!glyphCache_) return nullptr;
+    GlyphCache::Key key{};
+    key.charCount = cell.charCount;
+    key.width = std::max<uint8_t>(1, cell.width);
+    key.flags = (cell.bold ? 1u : 0u) | (cell.italic ? 2u : 0u) | (useCjkFmt ? 4u : 0u);
+    for (uint8_t i = 0; i < cell.charCount; ++i) key.chars[i] = cell.chars[i];
+
+    auto it = glyphCache_->entries.find(key);
+    if (it != glyphCache_->entries.end()) return it->second.get();
+
+    if (glyphCache_->entries.size() >= GlyphCache::kMaxEntries) {
+      glyphCache_->clear();
+    }
+    std::wstring g;
+    for (uint8_t i = 0; i < cell.charCount; ++i) codepointToUtf16(cell.chars[i], g);
+    IDWriteTextFormat* fmt = useCjkFmt
+                                 ? ((cell.bold && termCjkBoldFmt_) ? termCjkBoldFmt_.get() : termCjkFmt_.get())
+                                 : ((cell.bold && termBoldFmt_) ? termBoldFmt_.get() : termFmt_.get());
+    float layoutW = cell.width == 2 ? w : (w + 1.0f);
+    auto entry = std::make_unique<GlyphCache::Entry>();
+    if (FAILED(dwFactory_->CreateTextLayout(g.c_str(), static_cast<UINT32>(g.size()), fmt,
+                                            layoutW, cellH_, entry->layout.put())) ||
+        !entry->layout) {
+      return nullptr;
+    }
+    // Use NEAR with the format's unified UNIFORM line spacing/baseline so Latin and CJK align on one line.
+    entry->layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    entry->layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    if (monoTypography_) {
+      entry->layout->SetTypography(monoTypography_.get(), {0, static_cast<UINT32>(g.size())});
+    }
+    if (cell.width == 2) {
+      entry->layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+    if (cell.italic) {
+      entry->layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, {0, static_cast<UINT32>(g.size())});
+    }
+    // Extract single monochrome glyph run once so repeated frames can batch via DrawGlyphRun.
+    // Multi-run/color-emoji glyphs stay on the cached IDWriteTextLayout fallback path.
+    GlyphCache::RunExtractor extractor(glyphCache_->dwFactory2.get(), scale, *entry);
+    entry->layout->Draw(nullptr, &extractor, 0.0f, 0.0f);
+    if (entry->canBatch) {
+      entry->layout.reset();
+    }
+    auto* raw = entry.get();
+    glyphCache_->entries.emplace(key, std::move(entry));
+    return raw;
+  };
 
   for (int r = 0; r < rows; ++r) {
-    float y = kTitlebarDip + kPadTopDip + static_cast<float>(r) * cellH_;
+    float y = gridOriginY_ + static_cast<float>(r) * cellH_;
     for (int c = 0; c < cols; ++c) {
       buf->getViewportCell(r, c, rowCells[static_cast<size_t>(c)]);
     }
 
-    // 1. Batched background runs
+    // 1. Batched background runs (grid origin and cell dimensions are pixel-snapped).
     int c = 0;
     while (c < cols) {
       uint32_t bg = rowCells[static_cast<size_t>(c)].bg;
@@ -1076,59 +1608,103 @@ void TermRenderer::drawTerminalGrid(const RenderFrameState& st) {
       }
       int start = c++;
       while (c < cols && rowCells[static_cast<size_t>(c)].bg == bg) c++;
-      float x0 = kPadLeftDip + static_cast<float>(start) * cellW_;
-      float x1 = kPadLeftDip + static_cast<float>(c) * cellW_;
-      fillRect(D2D1::RectF(x0, y, x1 + 0.5f, y + cellH_ + 0.5f), bg);
+      float x0 = gridOriginX_ + static_cast<float>(start) * cellW_;
+      float x1 = gridOriginX_ + static_cast<float>(c) * cellW_;
+      fillRect(D2D1::RectF(x0, y, x1, y + cellH_), bg);
     }
 
-    // 2. Glyphs & decorations
+    // 2. Cached & row-batched glyphs (fallback to cached IDWriteTextLayout for multi-run/color emoji)
+    rowDecos.clear();
+    IDWriteFontFace* curFace = nullptr;
+    float curEmSize = 0.0f;
+    float curBaselineY = 0.0f;
+    float batchOriginX = 0.0f;
+    float prevGlyphOriginX = 0.0f;
+    uint32_t curFg = 0;
+    uint8_t curBidi = 0;
+    BOOL curSideways = FALSE;
+
+    auto flushGlyphRun = [&]() {
+      if (!curFace || gIdx.empty()) return;
+      DWRITE_GLYPH_RUN run{};
+      run.fontFace = curFace;
+      run.fontEmSize = curEmSize;
+      run.glyphCount = static_cast<UINT32>(gIdx.size());
+      run.glyphIndices = gIdx.data();
+      run.glyphAdvances = gAdv.data();
+      run.glyphOffsets = gOff.data();
+      run.isSideways = curSideways;
+      run.bidiLevel = curBidi;
+      brush_->SetColor(rgb(curFg));
+      rt_->DrawGlyphRun(D2D1::Point2F(batchOriginX, y + curBaselineY), &run, brush_.get(),
+                        DWRITE_MEASURING_MODE_NATURAL);
+      gIdx.clear();
+      gAdv.clear();
+      gOff.clear();
+      curFace = nullptr;
+    };
+
     for (c = 0; c < cols; ++c) {
       const auto& cell = rowCells[static_cast<size_t>(c)];
       if (cell.width == 0 || cell.conceal || cell.charCount == 0 || cell.chars[0] == 0 || cell.chars[0] == ' ' ||
           cell.chars[0] == TerminalBuffer::kWideTailSentinel) {
         continue;
       }
-      float x = kPadLeftDip + static_cast<float>(c) * cellW_;
+      float x = gridOriginX_ + static_cast<float>(c) * cellW_;
       float w = cellW_ * static_cast<float>(std::max<uint8_t>(1, cell.width));
 
-      if (cell.charCount == 1 && drawBoxOrBlockGlyph(cell.chars[0], x, y, w, cellH_, cell.fg)) {
-        continue;
+      if (cell.charCount == 1 && cell.chars[0] >= 0x2500u && cell.chars[0] <= 0x259Fu) {
+        flushGlyphRun();
+        if (drawBoxOrBlockGlyph(cell.chars[0], x, y, w, cellH_, cell.fg)) {
+          continue;
+        }
       }
 
-      std::wstring g;
-      for (uint8_t i = 0; i < cell.charCount; ++i) {
-        codepointToUtf16(cell.chars[i], g);
-      }
       bool useCjkFmt = !resolvedCjkFamily_.empty() && termCjkFmt_ &&
                        (cell.width == 2 || isCjkOrWideCodepoint(cell.chars[0]));
-      IDWriteTextFormat* fmt = useCjkFmt
-                                   ? ((cell.bold && termCjkBoldFmt_) ? termCjkBoldFmt_.get() : termCjkFmt_.get())
-                                   : ((cell.bold && termBoldFmt_) ? termBoldFmt_.get() : termFmt_.get());
-      ComRef<IDWriteTextLayout> layout;
-      float layoutW = cell.width == 2 ? w : (w + 1.0f);
-      if (SUCCEEDED(dwFactory_->CreateTextLayout(g.c_str(), static_cast<UINT32>(g.size()), fmt,
-                                                 layoutW, cellH_, layout.put()))) {
-        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        if (cell.width == 2) {
-          layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+      GlyphCache::Entry* entry = getOrCreateGlyph(cell, useCjkFmt, w);
+      if (entry) {
+        if (entry->canBatch) {
+          if (curFace && (curFace != entry->fontFace.get() || curFg != cell.fg ||
+                          curEmSize != entry->fontEmSize || curBaselineY != entry->baselineY ||
+                          curBidi != entry->bidiLevel || curSideways != entry->isSideways)) {
+            flushGlyphRun();
+          }
+          float glyphOriginX = x + entry->originX;
+          if (!curFace) {
+            curFace = entry->fontFace.get();
+            curFg = cell.fg;
+            curEmSize = entry->fontEmSize;
+            curBaselineY = entry->baselineY;
+            curBidi = entry->bidiLevel;
+            curSideways = entry->isSideways;
+            batchOriginX = glyphOriginX;
+          } else {
+            gAdv.back() = glyphOriginX - prevGlyphOriginX;
+          }
+          prevGlyphOriginX = glyphOriginX;
+          gIdx.push_back(entry->glyphIndex);
+          gAdv.push_back(w);
+          gOff.push_back({entry->advanceOffset, entry->ascenderOffset});
+        } else {
+          flushGlyphRun();
+          // Do not hard-clip individual glyphs to [x, x+w] x [y, y+cellH_]: italic slant and tall
+          // ascenders naturally overhang a single cell.
+          brush_->SetColor(rgb(cell.fg));
+          rt_->DrawTextLayout(D2D1::Point2F(x, y), entry->layout.get(), brush_.get(),
+                              D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
-        if (cell.italic) {
-          layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, {0, static_cast<UINT32>(g.size())});
-        }
-        // Do not hard-clip individual glyphs to [x, x+w] x [y, y+cellH_]: italic slant and tall
-        // ascenders naturally overhang a single cell (backgrounds are already drawn in pass 1, and
-        // the outer terminal viewport clip still bounds the grid).
-        brush_->SetColor(rgb(cell.fg));
-        rt_->DrawTextLayout(D2D1::Point2F(x, y), layout.get(), brush_.get(),
-                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
       }
       if (cell.underline) {
-        fillRect(D2D1::RectF(x, y + cellH_ - 2.0f, x + w, y + cellH_ - 1.0f), cell.fg);
+        rowDecos.push_back({x, y + cellH_ - 2.0f, w, 1.0f, cell.fg});
       }
       if (cell.strike) {
-        fillRect(D2D1::RectF(x, y + cellH_ * 0.5f, x + w, y + cellH_ * 0.5f + 1.0f), cell.fg);
+        rowDecos.push_back({x, y + cellH_ * 0.5f, w, 1.0f, cell.fg});
       }
+    }
+    flushGlyphRun();
+    for (const auto& d : rowDecos) {
+      fillRect(D2D1::RectF(d.x, d.y, d.x + d.w, d.y + d.h), d.fg);
     }
   }
 
@@ -1140,8 +1716,8 @@ void TermRenderer::drawTerminalGrid(const RenderFrameState& st) {
       if (drawSolid || !st.imeCompStr.empty()) {
         RenderCell under{};
         buf->getViewportCell(cp.row, cp.col, under);
-        float x = kPadLeftDip + static_cast<float>(cp.col) * cellW_;
-        float y = kTitlebarDip + kPadTopDip + static_cast<float>(cp.row) * cellH_;
+        float x = gridOriginX_ + static_cast<float>(cp.col) * cellW_;
+        float y = gridOriginY_ + static_cast<float>(cp.row) * cellH_;
         float w = cellW_ * static_cast<float>(std::max<uint8_t>(1, under.width));
         const std::string& cs = st.prefs.cursorStyle;
         if (cs == "block") {
@@ -1158,7 +1734,7 @@ void TermRenderer::drawTerminalGrid(const RenderFrameState& st) {
                        useCjkCur ? termCjkFmt_.get() : termFmt_.get(),
                        st.scheme.cursorAccent, 1.0f,
                        under.width == 2 ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING,
-                       DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+                       DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
               rt_->PopAxisAlignedClip();
             }
           } else {
@@ -1176,13 +1752,13 @@ void TermRenderer::drawTerminalGrid(const RenderFrameState& st) {
   // 4. Inline IMM32 IME composition preview (dashed underline right at cursor cell)
   if (!st.imeCompStr.empty()) {
     VTermPos cp = buf->cursorPos();
-    float cx = kPadLeftDip + static_cast<float>(std::clamp(cp.col, 0, cols - 1)) * cellW_;
-    float cy = kTitlebarDip + kPadTopDip + static_cast<float>(std::clamp(cp.row, 0, rows - 1)) * cellH_;
+    float cx = gridOriginX_ + static_cast<float>(std::clamp(cp.col, 0, cols - 1)) * cellW_;
+    float cy = gridOriginY_ + static_cast<float>(std::clamp(cp.row, 0, rows - 1)) * cellH_;
     ComRef<IDWriteTextLayout> layout;
     if (SUCCEEDED(dwFactory_->CreateTextLayout(st.imeCompStr.c_str(), static_cast<UINT32>(st.imeCompStr.size()),
                                                termFmt_.get(), std::max(80.0f, viewW_ - cx - 8.0f), cellH_,
                                                layout.put()))) {
-      layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
       if (!resolvedCjkFamily_.empty()) {
         size_t i = 0;
         while (i < st.imeCompStr.size()) {
@@ -1483,7 +2059,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     hits_.push_back({rBack, HitKind::PanelBack, 0, {}});
 
     const wchar_t* title = st.panelPage == PanelPage::Display ? L"显示与外观"
-                         : st.panelPage == PanelPage::Session ? L"账户与后台会话"
+                         : st.panelPage == PanelPage::Session ? L"账户与会话"
                          : st.panelPage == PanelPage::FontLatin ? L"选择英文字体"
                          : L"选择中文字体";
     drawText(title, D2D1::RectF(rBack.right + 4.0f, hy + 2.0f, rCollapse.left - 4.0f, hy + 30.0f),
@@ -1564,7 +2140,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
   if (st.panelPage == PanelPage::Display || isFontPage) {
     float contentH = 0.0f;
     if (st.panelPage == PanelPage::Display) {
-      contentH = 557.0f; // 12 + 277 + 12 + 244 + 12
+      contentH = 678.0f; // 12 + 312 + 12 + 330 + 12
     } else if (filteredFonts.empty()) {
       contentH = 68.0f;
     } else {
@@ -1644,21 +2220,21 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
       }
       pushClippedHit(rRow, hk);
     };
-    std::wstring dispVal = std::to_wstring(st.prefs.fontSize) + L"px · " + utf8ToWide(st.scheme.name);
+    std::wstring dispVal = formatFontSizePtWide(st.prefs.fontSizePt) + L" · " + utf8ToWide(st.scheme.name);
     drawNavRow(cy + 2.0f, 44.0f, kSvgNavDisplay, L"显示与外观", dispVal, HitKind::NavDisplay);
     fillRect(D2D1::RectF(ix0 + 12.0f, cy + 46.0f, ix1 - 12.0f, cy + 47.0f), th.hairlineBorder);
-    drawNavRow(cy + 47.0f, 43.0f, kSvgNavSecurity, L"账户与后台会话", st.credLabel, HitKind::NavSession);
+    drawNavRow(cy + 47.0f, 43.0f, kSvgNavSecurity, L"账户与会话", st.credLabel, HitKind::NavSession);
   } else if (st.panelPage == PanelPage::Display) {
-    // Card 1: Font size, Line height, Latin/CJK font pickers, Cursor & Auto-copy (height = 277px)
-    D2D1_RECT_F rC1 = D2D1::RectF(ix0, cy, ix1, cy + 277.0f);
+    // Card 1: Font size, Line height, Cell width, Latin/CJK font pickers, Cursor & Auto-copy (height = 312px)
+    D2D1_RECT_F rC1 = D2D1::RectF(ix0, cy, ix1, cy + 312.0f);
     fillRoundRect(rC1, 12.0f, th.surfaceSubtle);
     drawRoundRect(rC1, 12.0f, th.hairlineBorder, 1.0f);
     drawText(L"字体与光标", D2D1::RectF(ix0 + 12, cy + 8, ix1 - 12, cy + 26), uiSmallFmt_.get(), th.textSecondary);
 
     drawText(L"终端字号", D2D1::RectF(ix0 + 12, cy + 28, ix0 + 96, cy + 54), uiFmt_.get(), th.textPrimary);
-    D2D1_RECT_F rDec = D2D1::RectF(ix1 - 120, cy + 29, ix1 - 84, cy + 53);
-    D2D1_RECT_F rVal = D2D1::RectF(ix1 - 82, cy + 29, ix1 - 48, cy + 53);
-    D2D1_RECT_F rInc = D2D1::RectF(ix1 - 46, cy + 29, ix1 - 12, cy + 53);
+    D2D1_RECT_F rDec = D2D1::RectF(ix1 - 124, cy + 29, ix1 - 94, cy + 53);
+    D2D1_RECT_F rVal = D2D1::RectF(ix1 - 92, cy + 29, ix1 - 44, cy + 53);
+    D2D1_RECT_F rInc = D2D1::RectF(ix1 - 42, cy + 29, ix1 - 12, cy + 53);
     bool decHov = (st.hoveredKind == HitKind::FontDec);
     bool incHov = (st.hoveredKind == HitKind::FontInc);
     fillRoundRect(rDec, 8.0f, decHov ? th.chipHoverBg : th.surfaceElevated);
@@ -1666,7 +2242,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     fillRoundRect(rInc, 8.0f, incHov ? th.chipHoverBg : th.surfaceElevated);
     drawRoundRect(rInc, 8.0f, incHov ? th.textSecondary : th.hairlineBorder, 1.0f);
     drawText(L"A-", rDec, uiTinyFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
-    drawText(std::to_wstring(st.prefs.fontSize) + L"px", rVal, uiMonoFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+    drawText(formatFontSizePtWide(st.prefs.fontSizePt), rVal, uiMonoFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
     drawText(L"A+", rInc, uiTinyFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
     pushClippedHit(rDec, HitKind::FontDec);
     pushClippedHit(rInc, HitKind::FontInc);
@@ -1675,7 +2251,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     float thumbR = 7.0f;
     float trackL = fontSliderRect_.left + thumbR;
     float trackR = fontSliderRect_.right - thumbR;
-    float sFrac = std::clamp(static_cast<float>(st.prefs.fontSize - 10) / 16.0f, 0.0f, 1.0f);
+    float sFrac = std::clamp((st.prefs.fontSizePt - 5.0f) / 19.0f, 0.0f, 1.0f);
     float trackY = cy + 65.0f;
     float thumbX = trackL + (trackR - trackL) * sFrac;
     fillRoundRect(D2D1::RectF(trackL, trackY - 2.0f, trackR, trackY + 2.0f), 2.0f, th.appBg);
@@ -1687,23 +2263,57 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(thumbX, trackY), thumbR, thumbR), brush_.get());
     pushClippedHit(fontSliderRect_, HitKind::FontSlider);
 
-    // Line height stepper row (matching Windows Terminal multiple of font size)
+    // Line height stepper row (0 = auto, step 0.05, click center value to reset to auto)
     fillRect(D2D1::RectF(ix0 + 12.0f, cy + 77.0f, ix1 - 12.0f, cy + 78.0f), th.hairlineBorder);
     drawText(L"行高", D2D1::RectF(ix0 + 12.0f, cy + 79.0f, ix0 + 96.0f, cy + 113.0f), uiFmt_.get(), th.textPrimary);
-    D2D1_RECT_F rLhDec = D2D1::RectF(ix1 - 120, cy + 84, ix1 - 84, cy + 108);
-    D2D1_RECT_F rLhVal = D2D1::RectF(ix1 - 82, cy + 84, ix1 - 48, cy + 108);
-    D2D1_RECT_F rLhInc = D2D1::RectF(ix1 - 46, cy + 84, ix1 - 12, cy + 108);
+    D2D1_RECT_F rLhDec = D2D1::RectF(ix1 - 124, cy + 84, ix1 - 94, cy + 108);
+    D2D1_RECT_F rLhVal = D2D1::RectF(ix1 - 92, cy + 84, ix1 - 44, cy + 108);
+    D2D1_RECT_F rLhInc = D2D1::RectF(ix1 - 42, cy + 84, ix1 - 12, cy + 108);
     bool lhDecHov = (st.hoveredKind == HitKind::LineHeightDec);
+    bool lhValHov = (st.hoveredKind == HitKind::LineHeightReset);
     bool lhIncHov = (st.hoveredKind == HitKind::LineHeightInc);
     fillRoundRect(rLhDec, 8.0f, lhDecHov ? th.chipHoverBg : th.surfaceElevated);
     drawRoundRect(rLhDec, 8.0f, lhDecHov ? th.textSecondary : th.hairlineBorder, 1.0f);
+    if (lhValHov && st.prefs.lineHeight > 0.0f) {
+      fillRoundRect(rLhVal, 6.0f, th.rowHoverBg, th.rowHoverAlpha);
+    }
     fillRoundRect(rLhInc, 8.0f, lhIncHov ? th.chipHoverBg : th.surfaceElevated);
     drawRoundRect(rLhInc, 8.0f, lhIncHov ? th.textSecondary : th.hairlineBorder, 1.0f);
     drawText(L"−", rLhDec, uiFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
-    drawText(formatLineHeightWide(st.prefs.lineHeight), rLhVal, uiMonoFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+    drawText(formatLineHeightWide(st.prefs.lineHeight), rLhVal,
+             st.prefs.lineHeight > 0.0f ? uiMonoFmt_.get() : uiSmallFmt_.get(),
+             lhValHov && st.prefs.lineHeight > 0.0f ? th.accentPrimary : th.textPrimary,
+             1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
     drawText(L"+", rLhInc, uiFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
     pushClippedHit(rLhDec, HitKind::LineHeightDec);
+    pushClippedHit(rLhVal, HitKind::LineHeightReset);
     pushClippedHit(rLhInc, HitKind::LineHeightInc);
+
+    // Cell width stepper row (0 = auto, step 0.02, click center value to reset to auto)
+    fillRect(D2D1::RectF(ix0 + 12.0f, cy + 112.0f, ix1 - 12.0f, cy + 113.0f), th.hairlineBorder);
+    drawText(L"单元格宽度", D2D1::RectF(ix0 + 12.0f, cy + 114.0f, ix0 + 112.0f, cy + 148.0f), uiFmt_.get(), th.textPrimary);
+    D2D1_RECT_F rCwDec = D2D1::RectF(ix1 - 124, cy + 119, ix1 - 94, cy + 143);
+    D2D1_RECT_F rCwVal = D2D1::RectF(ix1 - 92, cy + 119, ix1 - 44, cy + 143);
+    D2D1_RECT_F rCwInc = D2D1::RectF(ix1 - 42, cy + 119, ix1 - 12, cy + 143);
+    bool cwDecHov = (st.hoveredKind == HitKind::CellWidthDec);
+    bool cwValHov = (st.hoveredKind == HitKind::CellWidthReset);
+    bool cwIncHov = (st.hoveredKind == HitKind::CellWidthInc);
+    fillRoundRect(rCwDec, 8.0f, cwDecHov ? th.chipHoverBg : th.surfaceElevated);
+    drawRoundRect(rCwDec, 8.0f, cwDecHov ? th.textSecondary : th.hairlineBorder, 1.0f);
+    if (cwValHov && st.prefs.cellWidth > 0.0f) {
+      fillRoundRect(rCwVal, 6.0f, th.rowHoverBg, th.rowHoverAlpha);
+    }
+    fillRoundRect(rCwInc, 8.0f, cwIncHov ? th.chipHoverBg : th.surfaceElevated);
+    drawRoundRect(rCwInc, 8.0f, cwIncHov ? th.textSecondary : th.hairlineBorder, 1.0f);
+    drawText(L"−", rCwDec, uiFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+    drawText(formatCellWidthWide(st.prefs.cellWidth), rCwVal,
+             st.prefs.cellWidth > 0.0f ? uiMonoFmt_.get() : uiSmallFmt_.get(),
+             cwValHov && st.prefs.cellWidth > 0.0f ? th.accentPrimary : th.textPrimary,
+             1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+    drawText(L"+", rCwInc, uiFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+    pushClippedHit(rCwDec, HitKind::CellWidthDec);
+    pushClippedHit(rCwVal, HitKind::CellWidthReset);
+    pushClippedHit(rCwInc, HitKind::CellWidthInc);
 
     // Latin & CJK font picker nav rows
     auto drawFontRow = [&](float ry, const wchar_t* label, const std::wstring& val, HitKind hk) {
@@ -1716,18 +2326,18 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
                hover ? th.textPrimary : th.textSecondary, 1.0f, DWRITE_TEXT_ALIGNMENT_TRAILING);
       pushClippedHit(rRow, hk);
     };
-    fillRect(D2D1::RectF(ix0 + 12.0f, cy + 112.0f, ix1 - 12.0f, cy + 113.0f), th.hairlineBorder);
+    fillRect(D2D1::RectF(ix0 + 12.0f, cy + 147.0f, ix1 - 12.0f, cy + 148.0f), th.hairlineBorder);
     std::wstring latinLbl = st.prefs.termFontLatin.empty()
                                 ? (L"自动 (" + resolvedLatinFamily_ + L")")
                                 : utf8ToWide(st.prefs.termFontLatin);
-    drawFontRow(cy + 114.0f, L"英文字体", latinLbl, HitKind::NavFontLatin);
-    fillRect(D2D1::RectF(ix0 + 12.0f, cy + 148.0f, ix1 - 12.0f, cy + 149.0f), th.hairlineBorder);
-    std::wstring cjkLbl = st.prefs.termFontCjk.empty() ? L"自动（默认）" : utf8ToWide(st.prefs.termFontCjk);
-    drawFontRow(cy + 149.0f, L"中文字体", cjkLbl, HitKind::NavFontCjk);
+    drawFontRow(cy + 149.0f, L"英文字体", latinLbl, HitKind::NavFontLatin);
     fillRect(D2D1::RectF(ix0 + 12.0f, cy + 183.0f, ix1 - 12.0f, cy + 184.0f), th.hairlineBorder);
+    std::wstring cjkLbl = st.prefs.termFontCjk.empty() ? L"自动（默认）" : utf8ToWide(st.prefs.termFontCjk);
+    drawFontRow(cy + 184.0f, L"中文字体", cjkLbl, HitKind::NavFontCjk);
+    fillRect(D2D1::RectF(ix0 + 12.0f, cy + 218.0f, ix1 - 12.0f, cy + 219.0f), th.hairlineBorder);
 
-    drawText(L"光标样式", D2D1::RectF(ix0 + 12, cy + 188, ix1 - 12, cy + 206), uiSmallFmt_.get(), th.textSecondary);
-    D2D1_RECT_F rCS = D2D1::RectF(ix0 + 12, cy + 208, ix1 - 12, cy + 238);
+    drawText(L"光标样式", D2D1::RectF(ix0 + 12, cy + 223, ix1 - 12, cy + 241), uiSmallFmt_.get(), th.textSecondary);
+    D2D1_RECT_F rCS = D2D1::RectF(ix0 + 12, cy + 243, ix1 - 12, cy + 273);
     fillRoundRect(rCS, 9.0f, th.appBg);
     drawRoundRect(rCS, 9.0f, th.hairlineBorder, 1.0f);
     const char* csIds[3] = {"bar", "block", "underline"};
@@ -1745,9 +2355,9 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
       pushClippedHit(rb, csHits[i]);
     }
 
-    D2D1_RECT_F rAuto = D2D1::RectF(ix0 + 4.0f, cy + 243.0f, ix1 - 4.0f, cy + 273.0f);
+    D2D1_RECT_F rAuto = D2D1::RectF(ix0 + 4.0f, cy + 278.0f, ix1 - 4.0f, cy + 308.0f);
     if (st.hoveredKind == HitKind::AutoCopySwitch) fillRoundRect(rAuto, 8.0f, th.rowHoverBg, th.rowHoverAlpha);
-    drawText(L"划词后自动复制", D2D1::RectF(ix0 + 12.0f, rAuto.top, ix1 - 60.0f, rAuto.bottom), uiFmt_.get(), th.textPrimary);
+    drawText(L"选中文本时复制", D2D1::RectF(ix0 + 12.0f, rAuto.top, ix1 - 60.0f, rAuto.bottom), uiFmt_.get(), th.textPrimary);
     float swW = 40.0f, swH = 22.0f;
     D2D1_RECT_F rSw = D2D1::RectF(ix1 - 12.0f - swW, (rAuto.top + rAuto.bottom - swH) * 0.5f,
                                   ix1 - 12.0f, (rAuto.top + rAuto.bottom + swH) * 0.5f);
@@ -1757,10 +2367,10 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     brush_->SetColor(rgb(st.prefs.autoCopySelection ? th.accentOnPrimary : th.textSecondary));
     rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swX, rSw.top + swH * 0.5f), 7.0f, 7.0f), brush_.get());
     pushClippedHit(rAuto, HitKind::AutoCopySwitch);
-    cy += 289.0f;
+    cy += 324.0f;
 
-    // Card 2: Theme override & 12 presets (height = 244px)
-    D2D1_RECT_F rC2 = D2D1::RectF(ix0, cy, ix1, cy + 244.0f);
+    // Card 2: Theme override, 12 presets & contrast boost (height = 330px)
+    D2D1_RECT_F rC2 = D2D1::RectF(ix0, cy, ix1, cy + 330.0f);
     fillRoundRect(rC2, 12.0f, th.surfaceSubtle);
     drawRoundRect(rC2, 12.0f, th.hairlineBorder, 1.0f);
     drawText(L"终端外观与配色", D2D1::RectF(ix0 + 12, cy + 8, ix1 - 12, cy + 26), uiSmallFmt_.get(), th.textSecondary);
@@ -1807,6 +2417,28 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
                uiTinyFmt_.get(), sel ? th.accentOnPrimary : th.textSecondary);
       pushClippedHit(rc, HitKind::SchemeChip, sc.id);
     }
+
+    float cby = cy + 240.0f;
+    fillRect(D2D1::RectF(ix0 + 12.0f, cby, ix1 - 12.0f, cby + 1.0f), th.hairlineBorder);
+    drawText(L"对比度增强", D2D1::RectF(ix0 + 12.0f, cby + 8.0f, ix1 - 12.0f, cby + 26.0f), uiSmallFmt_.get(), th.textSecondary);
+    D2D1_RECT_F rCB = D2D1::RectF(ix0 + 12.0f, cby + 30.0f, ix1 - 12.0f, cby + 60.0f);
+    fillRoundRect(rCB, 9.0f, th.appBg);
+    drawRoundRect(rCB, 9.0f, th.hairlineBorder, 1.0f);
+    const char* cbIds[3] = {"off", "balanced", "high"};
+    const wchar_t* cbLab[3] = {L"关闭", L"适中", L"强"};
+    HitKind cbHits[3] = {HitKind::ContrastOff, HitKind::ContrastBalanced, HitKind::ContrastHigh};
+    for (int i = 0; i < 3; ++i) {
+      bool act = (st.prefs.contrastBoost == cbIds[i]);
+      bool hov = (st.hoveredKind == cbHits[i]);
+      D2D1_RECT_F rb = D2D1::RectF(rCB.left + 2 + i * (sw + 2), rCB.top + 2, rCB.left + 2 + i * (sw + 2) + sw, rCB.bottom - 2);
+      if (act) fillRoundRect(rb, 7.0f, th.accentPrimary);
+      else if (hov) fillRoundRect(rb, 7.0f, th.segHoverBg, th.segHoverAlpha);
+      drawText(cbLab[i], rb, act ? uiSemiFmt_.get() : uiSmallFmt_.get(),
+               act ? th.accentOnPrimary : (hov ? th.textPrimary : th.textSecondary), 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+      pushClippedHit(rb, cbHits[i]);
+    }
+    drawText(L"适中 3.0:1，强 4.5:1",
+             D2D1::RectF(ix0 + 12.0f, cby + 65.0f, ix1 - 12.0f, cby + 84.0f), uiTinyFmt_.get(), th.textMuted);
   } else if (st.panelPage == PanelPage::Session) {
     D2D1_RECT_F rS1 = D2D1::RectF(ix0, cy, ix1, cy + 102.0f);
     fillRoundRect(rS1, 12.0f, th.surfaceSubtle);

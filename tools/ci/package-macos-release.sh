@@ -114,8 +114,14 @@ else
   echo "[pkg] Building ldq-remote-streamer, ldq-remote-viewer & ldq-term-viewer (darwin/${SWIFT_ARCH})..."
   (
     cd "${REPO_ROOT}/tools/ldq-remote-streamer-macos"
-    swift build -c release --arch "$SWIFT_ARCH"
-    BIN_DIR="$(swift build -c release --arch "$SWIFT_ARCH" --show-bin-path)"
+    # Swift 6.4's default swiftbuild engine stamps LC_BUILD_VERSION sdk = minos (13.0),
+    # causing macOS 26/27 to apply legacy 28pt/12pt titlebar metrics; native preserves host SDK.
+    SWIFT_BUILD_ARGS=()
+    if swift build --help 2>/dev/null | grep -q -- '--build-system'; then
+      SWIFT_BUILD_ARGS+=(--build-system native)
+    fi
+    swift build ${SWIFT_BUILD_ARGS[@]+"${SWIFT_BUILD_ARGS[@]}"} -c release --arch "$SWIFT_ARCH"
+    BIN_DIR="$(swift build ${SWIFT_BUILD_ARGS[@]+"${SWIFT_BUILD_ARGS[@]}"} -c release --arch "$SWIFT_ARCH" --show-bin-path)"
     cp "${BIN_DIR}/ldq-remote-streamer" "${HELPERS_DIR}/ldq-remote-streamer"
     cp "${BIN_DIR}/ldq-remote-viewer" "${HELPERS_DIR}/ldq-remote-viewer"
     cp "${BIN_DIR}/ldq-term-viewer" "${HELPERS_DIR}/ldq-term-viewer"
@@ -142,6 +148,10 @@ cp "${REPO_ROOT}/tools/ldq-remote/assets/appicon.icns" "${RES_DIR}/appicon.icns"
 cp "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Support/viewericon.icns" "${RES_DIR}/viewericon.icns"
 if [[ -f "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Support/termviewericon.icns" ]]; then
   cp "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Support/termviewericon.icns" "${RES_DIR}/termviewericon.icns"
+fi
+if [[ -d "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Sources/ldq-term-viewer/Resources/fonts" ]]; then
+  mkdir -p "${RES_DIR}/fonts"
+  cp "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Sources/ldq-term-viewer/Resources/fonts/"* "${RES_DIR}/fonts/"
 fi
 
 cat > "${RES_DIR}/zh_CN.lproj/InfoPlist.strings" << 'EOF'

@@ -857,6 +857,7 @@ object RemoteSessionCoordinator {
     val sessionId: String
     fun finishHost()
     fun requestSnapshotForDemote(onCaptured: (Bitmap?) -> Unit)
+    fun releasePointerCaptureForDemote() {}
   }
 
   private class SessionSlot(val session: ActiveSession) {
@@ -1529,10 +1530,17 @@ object RemoteSessionCoordinator {
     if (!Settings.canDrawOverlays(appCtx)) {
       return false
     }
+    val hostToRelease: FullscreenActivityHost?
+    val entered: Boolean
     synchronized(lock) {
       val slot = sessions[sessionId] ?: return false
-      return enterFloatingWindowLocked(appCtx, slot, initialSnapshot, focusIfNewlyShown = true)
+      hostToRelease = fullscreenHost?.takeIf { it.sessionId == sessionId }
+      entered = enterFloatingWindowLocked(appCtx, slot, initialSnapshot, focusIfNewlyShown = true)
     }
+    if (entered) {
+      hostToRelease?.releasePointerCaptureForDemote()
+    }
+    return entered
   }
 
   fun demoteFullscreenSessionToFloating(
@@ -1734,6 +1742,7 @@ object RemoteSessionCoordinator {
       !otherSlot.session.isExtendMode &&
       !otherSlot.session.isFloatingFlow.value
     ) {
+      currentHost.releasePointerCaptureForDemote()
       val capturedTargetId = otherSlot.session.sessionId
       currentHost.requestSnapshotForDemote { snapA ->
         mainHandler.post {
@@ -1742,6 +1751,9 @@ object RemoteSessionCoordinator {
         }
       }
       return
+    }
+    if (currentHost != null && otherId != null) {
+      currentHost.releasePointerCaptureForDemote()
     }
     finishLaunchFullscreenFromFloating(appCtx, sessionId, emptyMap())
   }

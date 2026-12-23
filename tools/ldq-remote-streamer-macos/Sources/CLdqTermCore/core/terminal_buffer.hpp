@@ -135,6 +135,14 @@ private:
   void getRawCell(int absLine, int col, VTermScreenCell& out) const;
   static bool isWideTail(const VTermScreenCell& c) { return c.width == 0 || c.chars[0] == kWideTailSentinel; }
   uint32_t resolveColor(const VTermColor& c, bool isFg) const;
+
+public:
+  void setContrastBoostMode(int mode); // 0=off, 1=balanced (3.0), 2=high (4.5)
+  int contrastBoostMode() const { return contrastBoostMode_; }
+
+private:
+  uint32_t adaptBackgroundForTheme(uint32_t bg, uint32_t termBg) const;
+  uint32_t ensureMinContrast(uint32_t fg, uint32_t bg) const;
   void syncTitleFromBuffer(const char* data, size_t len, bool initial, bool finalFrag);
   bool isLineContinuation(int absLine) const;
   static int classifyCodePoint(uint32_t cp);
@@ -173,6 +181,15 @@ private:
   TermPos selActive_{};
 
   bool dirty_ = true;
+  int contrastBoostMode_ = 1; // 0=off, 1=balanced (3.0), 2=high (4.5)
+  struct ContrastCacheEntry {
+    uint32_t fg = 0;
+    uint32_t bg = 0;
+    uint32_t out = 0;
+    bool valid = false;
+  };
+  static constexpr size_t kContrastCacheSize = 128;
+  mutable ContrastCacheEntry contrastCache_[kContrastCacheSize]{};
   OutputFn onOutput_;
   TitleFn onTitle_;
 };

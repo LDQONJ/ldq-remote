@@ -1756,14 +1756,6 @@ fun HomeScreen(
                           AndroidHostCoordinator.setClientIdleAccessAllowed(context, client.fingerprint, allowed)
                         },
                       )
-                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.55f))
-                      MinimalSwitchRow(
-                        title = "允许未远控本机时使用终端",
-                        checked = client.idleTerminalAllowed,
-                        onCheckedChange = { allowed ->
-                          AndroidHostCoordinator.setClientIdleTerminalAllowed(context, client.fingerprint, allowed)
-                        },
-                      )
                     }
                   }
                 }
@@ -1862,11 +1854,8 @@ fun HomeScreen(
           AndroidHostCoordinator.setClientIdleAccessAllowed(context, cli.fingerprint, allowed)
         }
       },
-      onToggleAllowIdleTerminalMe = matchedClient?.let { cli ->
-        { allowed ->
-          AndroidHostCoordinator.setClientIdleTerminalAllowed(context, cli.fingerprint, allowed)
-        }
-      },
+      // Android does not currently support controlled-side terminal hosting.
+      onToggleAllowIdleTerminalMe = null,
       onDismiss = {
         editingDetailSection = null
         kickFeedbackMessage = null

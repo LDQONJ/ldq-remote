@@ -39,6 +39,8 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.Scroller;
 
+import java.util.Objects;
+
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 
@@ -101,6 +103,7 @@ public final class TerminalView extends View {
         default void onRequestPaste() {}
         default void onPointerClickNonTracked() {}
         default void onNativeTap(boolean wasMouseTracked) {}
+        default void onUserScroll() {}
         default void onTwoFingerTap() {}
         default void onThreeFingerSwipe(boolean isNextTab) {}
         default void onPinchScale(float scaleFactor, boolean isFinal) {}
@@ -115,6 +118,10 @@ public final class TerminalView extends View {
     private volatile boolean mAllowSystemIme = false;
     private boolean mUseSystemActionMode = false;
     private boolean mNaturalScroll = true;
+    private int mTuiWheelLines = 3;
+    private int mContrastBoostMode = TerminalRenderer.CONTRAST_BOOST_BALANCED;
+    private boolean mLastScrollMouseTracking = false;
+    private boolean mLastPointerWheelMouseTracking = false;
     private boolean mAutoCopySelection = false;
     private boolean mNativeTouchEnabled = true;
     private int mBackgroundColor = 0xFF0C0C0C;
@@ -122,6 +129,7 @@ public final class TerminalView extends View {
     private String mImePreeditText = "";
     private int mImePreeditCursorBytePos = 0;
     private final Paint mPreeditTextPaint = new Paint();
+    private final Paint mPreeditCjkPaint = new Paint();
     private final Paint mPreeditBgPaint = new Paint();
     private final Paint mPreeditCaretPaint = new Paint();
     private final Paint mPreeditUnderlinePaint = new Paint();
@@ -132,10 +140,18 @@ public final class TerminalView extends View {
     private int mBottomOverlapPx = 0;
     private int mViewportPanY = 0;
     private int mManualPanOffsetY = 0;
+    private final Runnable mDeferredPanDownRunnable = new Runnable() {
+        @Override
+        public void run() {
+            applyAutoEnsureCursorVisible(false);
+        }
+    };
     private int mContentPaddingLeft = 0;
+    private int mBaseContentPaddingTop = 0;
     private int mContentPaddingTop = 0;
     private int mContentPaddingRight = 0;
     private int mContentPaddingBottom = 0;
+    private boolean mBottomAlignGrid = true;
     private int mLastCursorAnchorLeft = Integer.MIN_VALUE;
     private int mLastCursorAnchorTop = Integer.MIN_VALUE;
     private int mLastCursorAnchorBottom = Integer.MIN_VALUE;
@@ -226,14 +242,24 @@ public final class TerminalView extends View {
     }
 
     // Multi-finger touch tracking (2-finger tap -> context pill, 3-finger swipe -> tab switch)
+    private static final int MULTI_LOCK_NONE = 0;
+    private static final int MULTI_LOCK_SCROLL = 1;
+    private static final int MULTI_LOCK_PINCH = 2;
     private final float mTouchSlopPx;
     private final float mThreeFingerSwipeThresholdPx;
     private boolean mTwoFingerPending = false;
     private long mTwoFingerDownTimeMs = 0L;
     private float mTwoFingerDownX0, mTwoFingerDownY0, mTwoFingerDownX1, mTwoFingerDownY1;
+    private float mTwoFingerDownSpan = 0f;
     private boolean mThreeFingerPending = false;
     private boolean mThreeFingerTriggered = false;
     private float mThreeFingerStartAvgX = 0f;
+    private boolean mMultiTouchSawThreeOrMore = false;
+    private boolean mMultiTouchConsumed = false;
+    private boolean mMultiTouchSuppressRemaining = false;
+    private boolean mScaleActive = false;
+    private int mMultiTouchLock = MULTI_LOCK_NONE;
+    private int mLastTouchPointerCount = 0;
 
     /**
      * The current AutoFill type returned for {@link View#getAutofillType()} by {@link #getAutofillType()}.
@@ -305,18 +331,29 @@ public final class TerminalView extends View {
             @Override
             public boolean onUp(MotionEvent event) {
                 mScrollRemainder = 0.0f;
-                if (mEmulator != null && mEmulator.isMouseTrackingActive() && !event.isFromSource(InputDevice.SOURCE_MOUSE) && !isSelectingText() && !scrolledWithFinger) {
+                boolean wasScrolled = scrolledWithFinger;
+                scrolledWithFinger = false;
+                boolean suppressClick = mMultiTouchConsumed
+                    || mMultiTouchSuppressRemaining
+                    || mMultiTouchSawThreeOrMore
+                    || mMultiTouchLock != MULTI_LOCK_NONE
+                    || mScaleActive
+                    || mGestureRecognizer.isInProgress();
+                if (mEmulator != null && mEmulator.isMouseTrackingActive()
+                    && !event.isFromSource(InputDevice.SOURCE_MOUSE)
+                    && !isSelectingText()
+                    && !wasScrolled
+                    && !suppressClick) {
                     sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, true);
                     sendMouseEventCode(event, TerminalEmulator.MOUSE_LEFT_BUTTON, false);
                     return true;
                 }
-                scrolledWithFinger = false;
                 return false;
             }
 
             @Override
             public boolean onSingleTapUp(MotionEvent event) {
-                if (mEmulator == null) return true;
+                if (mEmulator == null || mMultiTouchConsumed || mMultiTouchSuppressRemaining) return true;
 
                 if (isSelectingText()) {
                     stopTextSelectionMode(true);
@@ -334,22 +371,47 @@ public final class TerminalView extends View {
             @Override
             public boolean onScroll(MotionEvent e, float distanceX, float distanceY) {
                 if (mEmulator == null || mTwoFingerPending || mThreeFingerPending) return true;
+                if (mMultiTouchLock == MULTI_LOCK_PINCH || mScaleActive || mGestureRecognizer.isInProgress()) {
+                    return true;
+                }
+                if (mLastTouchPointerCount == 2 && mMultiTouchLock == MULTI_LOCK_NONE) {
+                    return true;
+                }
+                if (mLdqCallbacks != null) mLdqCallbacks.onUserScroll();
                 if (mEmulator.isMouseTrackingActive() && e.isFromSource(InputDevice.SOURCE_MOUSE)) {
                     sendMouseEventCode(e, TerminalEmulator.MOUSE_LEFT_BUTTON_MOVED, true);
                 } else {
                     scrolledWithFinger = true;
+                    boolean mouseTracking = mEmulator.isMouseTrackingActive();
+                    if (mouseTracking != mLastScrollMouseTracking) {
+                        mScrollRemainder = 0.0f;
+                        mLastScrollMouseTracking = mouseTracking;
+                    }
+                    float stepPx = mRenderer.mFontLineSpacing * (mouseTracking && !e.isFromSource(InputDevice.SOURCE_MOUSE)
+                        ? Math.max(1, mTuiWheelLines)
+                        : 1f);
                     float effectiveDy = mNaturalScroll ? distanceY : -distanceY;
                     effectiveDy += mScrollRemainder;
-                    int deltaRows = (int) (effectiveDy / mRenderer.mFontLineSpacing);
-                    mScrollRemainder = effectiveDy - deltaRows * mRenderer.mFontLineSpacing;
-                    if (deltaRows != 0) doScroll(e, deltaRows);
+                    int deltaRows = (int) (effectiveDy / stepPx);
+                    mScrollRemainder = effectiveDy - deltaRows * stepPx;
+                    if (!e.isFromSource(InputDevice.SOURCE_MOUSE) && (deltaRows != 0 || Math.abs(effectiveDy) >= mRenderer.mFontLineSpacing)) {
+                        mMultiTouchLock = MULTI_LOCK_SCROLL;
+                    }
+                    if (deltaRows != 0) {
+                        doScroll(e, deltaRows);
+                    }
                 }
                 return true;
             }
 
             @Override
             public boolean onScale(float focusX, float focusY, float scale) {
-                if (mEmulator == null || isSelectingText()) return true;
+                if (mEmulator == null || isSelectingText() || mMultiTouchSawThreeOrMore ||
+                    mThreeFingerPending || mThreeFingerTriggered || mMultiTouchLock == MULTI_LOCK_SCROLL) {
+                    return true;
+                }
+                mMultiTouchLock = MULTI_LOCK_PINCH;
+                mScaleActive = true;
                 mTwoFingerPending = false;
                 mScaleFactor *= scale;
                 if (mClient != null) mScaleFactor = mClient.onScale(mScaleFactor);
@@ -359,20 +421,27 @@ public final class TerminalView extends View {
 
             @Override
             public void onScaleEnd() {
-                if (mLdqCallbacks != null) mLdqCallbacks.onPinchScale(mScaleFactor, true);
+                boolean wasActive = mScaleActive;
+                float finalScale = mScaleFactor;
+                mScaleActive = false;
                 mScaleFactor = 1.f;
+                if (wasActive && mLdqCallbacks != null) {
+                    mLdqCallbacks.onPinchScale(finalScale, true);
+                }
             }
 
             @Override
             public boolean onFling(final MotionEvent e2, float velocityX, float velocityY) {
-                if (mEmulator == null || mTwoFingerPending || mThreeFingerPending) return true;
+                if (mEmulator == null || mTwoFingerPending || mThreeFingerPending || mMultiTouchLock == MULTI_LOCK_PINCH) return true;
                 if (!mScroller.isFinished()) return true;
 
                 float effectiveVy = mNaturalScroll ? velocityY : -velocityY;
                 final boolean mouseTrackingAtStartOfFling = mEmulator.isMouseTrackingActive();
                 float SCALE = 0.25f;
                 if (mouseTrackingAtStartOfFling) {
-                    mScroller.fling(0, 0, 0, -(int) (effectiveVy * SCALE), 0, 0, -mEmulator.mRows / 2, mEmulator.mRows / 2);
+                    int wheelLines = Math.max(1, mTuiWheelLines);
+                    int maxTicks = Math.max(1, Math.round(mEmulator.mRows / (2f * wheelLines)));
+                    mScroller.fling(0, 0, 0, -(int) (effectiveVy * SCALE / wheelLines), 0, 0, -maxTicks, maxTicks);
                 } else {
                     mScroller.fling(0, mTopRow, 0, -(int) (effectiveVy * SCALE), 0, 0, -mEmulator.getScreen().getActiveTranscriptRows(), 0);
                 }
@@ -414,7 +483,7 @@ public final class TerminalView extends View {
 
             @Override
             public void onLongPress(MotionEvent event) {
-                if (mGestureRecognizer.isInProgress() || mTwoFingerPending || mThreeFingerPending) return;
+                if (mGestureRecognizer.isInProgress() || mTwoFingerPending || mThreeFingerPending || mMultiTouchConsumed || mMultiTouchSuppressRemaining) return;
                 if (mClient != null && mClient.onLongPress(event)) return;
                 if (!isSelectingText()) {
                     performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
@@ -672,15 +741,48 @@ public final class TerminalView extends View {
      * @param textSize the new font size, in density-independent pixels.
      */
     public void setTextSize(int textSize) {
-        mRenderer = new TerminalRenderer(textSize, mRenderer == null ? Typeface.MONOSPACE : mRenderer.mTypeface);
+        float lh = mRenderer != null ? mRenderer.mLineHeight : TerminalRenderer.DEFAULT_LINE_HEIGHT;
+        float cw = mRenderer != null ? mRenderer.mCellWidthFactor : TerminalRenderer.DEFAULT_CELL_WIDTH;
+        Typeface cjkTf = mRenderer != null ? mRenderer.mCjkTypeface : null;
+        Typeface boldTf = mRenderer != null ? mRenderer.mBoldTypeface : null;
+        Typeface italicTf = mRenderer != null ? mRenderer.mItalicTypeface : null;
+        Typeface boldItalicTf = mRenderer != null ? mRenderer.mBoldItalicTypeface : null;
+        mRenderer = new TerminalRenderer(textSize, mRenderer == null ? Typeface.MONOSPACE : mRenderer.mTypeface,
+            boldTf, italicTf, boldItalicTf, cjkTf, lh, cw);
+        mRenderer.setContrastBoostMode(mContrastBoostMode);
         updateSize();
     }
 
     public void setTypeface(Typeface newTypeface) {
+        Typeface cjkTf = mRenderer != null ? mRenderer.mCjkTypeface : null;
+        setTypefaces(newTypeface, cjkTf);
+    }
+
+    public void setTypefaces(Typeface latinTypeface, Typeface cjkTypeface) {
+        setTypefaces(latinTypeface, null, null, null, cjkTypeface);
+    }
+
+    public void setTypefaces(Typeface latinTypeface, Typeface latinBoldTypeface,
+                             Typeface latinItalicTypeface, Typeface latinBoldItalicTypeface,
+                             Typeface cjkTypeface) {
+        Typeface resolvedLatin = latinTypeface != null ? latinTypeface : Typeface.MONOSPACE;
+        if (mRenderer != null &&
+            Objects.equals(mRenderer.mTypeface, resolvedLatin) &&
+            Objects.equals(mRenderer.mBoldTypeface, latinBoldTypeface) &&
+            Objects.equals(mRenderer.mItalicTypeface, latinItalicTypeface) &&
+            Objects.equals(mRenderer.mBoldItalicTypeface, latinBoldItalicTypeface) &&
+            Objects.equals(mRenderer.mCjkTypeface, cjkTypeface)) {
+            return;
+        }
         int curSize = mRenderer != null ? mRenderer.mTextSize : Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 13f, getResources().getDisplayMetrics()));
-        mRenderer = new TerminalRenderer(curSize, newTypeface);
+        float lh = mRenderer != null ? mRenderer.mLineHeight : TerminalRenderer.DEFAULT_LINE_HEIGHT;
+        float cw = mRenderer != null ? mRenderer.mCellWidthFactor : TerminalRenderer.DEFAULT_CELL_WIDTH;
+        mRenderer = new TerminalRenderer(curSize, resolvedLatin, latinBoldTypeface, latinItalicTypeface,
+            latinBoldItalicTypeface, cjkTypeface, lh, cw);
+        mRenderer.setContrastBoostMode(mContrastBoostMode);
         updateSize();
         invalidate();
+        renderTextSelection();
     }
 
     @Override
@@ -760,8 +862,13 @@ public final class TerminalView extends View {
     @Override
     public boolean onGenericMotionEvent(MotionEvent event) {
         if (mEmulator != null && event.isFromSource(InputDevice.SOURCE_MOUSE) && event.getAction() == MotionEvent.ACTION_SCROLL) {
-            boolean up = event.getAxisValue(MotionEvent.AXIS_VSCROLL) > 0.0f;
-            doScroll(event, up ? -3 : 3);
+            float vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL);
+            if (vScroll != 0.0f) {
+                if (mLdqCallbacks != null) mLdqCallbacks.onUserScroll();
+                boolean up = vScroll > 0.0f;
+                int step = mEmulator.isMouseTrackingActive() ? 1 : 3;
+                doScroll(event, up ? -step : step);
+            }
             return true;
         }
         return false;
@@ -778,7 +885,10 @@ public final class TerminalView extends View {
             return true;
         }
 
-        if (!event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+        final boolean isMouseEvent = event.isFromSource(InputDevice.SOURCE_MOUSE);
+        final boolean shouldResetMultiTouchAfterGesture = !isMouseEvent
+            && (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL);
+        if (!isMouseEvent) {
             if (mScrollbarDragging && !mScrollbarDragByMouse) {
                 if (action == MotionEvent.ACTION_MOVE) {
                     int idx = event.findPointerIndex(mScrollbarDragPointerId);
@@ -799,25 +909,35 @@ public final class TerminalView extends View {
                 return true;
             }
             int pointerCount = event.getPointerCount();
+            mLastTouchPointerCount = pointerCount;
+            if (mMultiTouchSuppressRemaining) {
+                if (shouldResetMultiTouchAfterGesture) {
+                    resetMultiTouchState();
+                }
+                return true;
+            }
             if (action == MotionEvent.ACTION_DOWN) {
-                mTwoFingerPending = false;
-                mThreeFingerPending = false;
-                mThreeFingerTriggered = false;
+                resetMultiTouchState();
+                mLastTouchPointerCount = pointerCount;
             } else if (action == MotionEvent.ACTION_POINTER_DOWN) {
-                if (pointerCount == 2) {
-                    mTwoFingerPending = true;
+                mMultiTouchConsumed = true;
+                if (pointerCount == 2 && !mMultiTouchSawThreeOrMore) {
+                    mTwoFingerPending = (mMultiTouchLock == MULTI_LOCK_NONE);
                     mThreeFingerPending = false;
                     mTwoFingerDownTimeMs = event.getEventTime();
                     mTwoFingerDownX0 = event.getX(0);
                     mTwoFingerDownY0 = event.getY(0);
                     mTwoFingerDownX1 = event.getX(1);
                     mTwoFingerDownY1 = event.getY(1);
+                    mTwoFingerDownSpan = (float) Math.hypot(mTwoFingerDownX1 - mTwoFingerDownX0, mTwoFingerDownY1 - mTwoFingerDownY0);
                 } else if (pointerCount == 3) {
+                    mMultiTouchSawThreeOrMore = true;
                     mTwoFingerPending = false;
                     mThreeFingerPending = true;
                     mThreeFingerTriggered = false;
                     mThreeFingerStartAvgX = (event.getX(0) + event.getX(1) + event.getX(2)) / 3f;
                 } else if (pointerCount > 3) {
+                    mMultiTouchSawThreeOrMore = true;
                     mTwoFingerPending = false;
                     mThreeFingerPending = false;
                 }
@@ -827,11 +947,28 @@ public final class TerminalView extends View {
                     float dx = avgX - mThreeFingerStartAvgX;
                     if (Math.abs(dx) >= mThreeFingerSwipeThresholdPx) {
                         mThreeFingerTriggered = true;
+                        mMultiTouchConsumed = true;
+                        mMultiTouchSuppressRemaining = true;
+                        cancelGestureRecognizer(event);
                         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                         if (mLdqCallbacks != null) {
                             mLdqCallbacks.onThreeFingerSwipe(dx < 0f);
                         }
                         return true;
+                    }
+                }
+                if (pointerCount == 2 && !mMultiTouchSawThreeOrMore && mMultiTouchLock == MULTI_LOCK_NONE) {
+                    float dx0 = event.getX(0) - mTwoFingerDownX0;
+                    float dy0 = event.getY(0) - mTwoFingerDownY0;
+                    float dx1 = event.getX(1) - mTwoFingerDownX1;
+                    float dy1 = event.getY(1) - mTwoFingerDownY1;
+                    float curSpan = (float) Math.hypot(event.getX(1) - event.getX(0), event.getY(1) - event.getY(0));
+                    float spanDelta = Math.abs(curSpan - mTwoFingerDownSpan);
+                    float avgMove = (float) Math.hypot((dx0 + dx1) * 0.5f, (dy0 + dy1) * 0.5f);
+                    boolean sameDir = (dx0 * dx1 + dy0 * dy1) > 0f;
+                    if (avgMove >= mTouchSlopPx * 1.4f && (sameDir || avgMove > spanDelta * 1.1f)) {
+                        mMultiTouchLock = MULTI_LOCK_SCROLL;
+                        mTwoFingerPending = false;
                     }
                 }
                 if (mTwoFingerPending && pointerCount >= 2) {
@@ -846,6 +983,9 @@ public final class TerminalView extends View {
                     long elapsed = event.getEventTime() - mTwoFingerDownTimeMs;
                     if (elapsed <= 340L && !mGestureRecognizer.isInProgress()) {
                         mTwoFingerPending = false;
+                        mMultiTouchConsumed = true;
+                        mMultiTouchSuppressRemaining = true;
+                        cancelGestureRecognizer(event);
                         performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                         if (mLdqCallbacks != null) {
                             mLdqCallbacks.onTwoFingerTap();
@@ -854,18 +994,13 @@ public final class TerminalView extends View {
                     }
                     mTwoFingerPending = false;
                 }
-                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                    mTwoFingerPending = false;
-                    mThreeFingerPending = false;
-                    mThreeFingerTriggered = false;
-                }
             }
             if (mThreeFingerTriggered) {
                 return true;
             }
         }
 
-        if (event.isFromSource(InputDevice.SOURCE_MOUSE)) {
+        if (isMouseEvent) {
             int btnCode = -1;
             if ((event.getButtonState() & MotionEvent.BUTTON_PRIMARY) != 0) btnCode = 0;
             else if ((event.getButtonState() & MotionEvent.BUTTON_TERTIARY) != 0) btnCode = 1;
@@ -892,12 +1027,44 @@ public final class TerminalView extends View {
             }
         } else if (isSelectingText()) {
             updateFloatingToolbarVisibility(event);
-            mGestureRecognizer.onTouchEvent(event);
+            mGestureRecognizer.onTouchEvent(event, false);
+            if (shouldResetMultiTouchAfterGesture) {
+                resetMultiTouchState();
+            }
             return true;
         }
 
-        mGestureRecognizer.onTouchEvent(event);
+        boolean allowScale = event.getPointerCount() == 2
+            && !mMultiTouchSawThreeOrMore
+            && !mThreeFingerPending
+            && !mThreeFingerTriggered
+            && mMultiTouchLock != MULTI_LOCK_SCROLL;
+        mGestureRecognizer.onTouchEvent(event, allowScale);
+        if (shouldResetMultiTouchAfterGesture) {
+            resetMultiTouchState();
+        }
         return true;
+    }
+
+    private void resetMultiTouchState() {
+        mTwoFingerPending = false;
+        mThreeFingerPending = false;
+        mThreeFingerTriggered = false;
+        mMultiTouchSawThreeOrMore = false;
+        mMultiTouchConsumed = false;
+        mMultiTouchSuppressRemaining = false;
+        mScaleActive = false;
+        mScaleFactor = 1.f;
+        mMultiTouchLock = MULTI_LOCK_NONE;
+        mTwoFingerDownSpan = 0f;
+        mLastTouchPointerCount = 0;
+    }
+
+    private void cancelGestureRecognizer(MotionEvent event) {
+        MotionEvent cancel = MotionEvent.obtain(event);
+        cancel.setAction(MotionEvent.ACTION_CANCEL);
+        mGestureRecognizer.onTouchEvent(cancel, false);
+        cancel.recycle();
     }
 
     @Override
@@ -1252,13 +1419,22 @@ public final class TerminalView extends View {
         if (mRenderer == null) {
             int defaultPx = Math.max(12, Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, 13f, getResources().getDisplayMetrics())));
             mRenderer = new TerminalRenderer(defaultPx, Typeface.MONOSPACE);
+            mRenderer.setContrastBoostMode(mContrastBoostMode);
         }
 
         // Set to 80 and 24 if you want to enable vttest.
         int availWidth = Math.max(1, viewWidth - mContentPaddingLeft - mContentPaddingRight);
+        int baseAvailHeight = Math.max(1, viewHeight - mBaseContentPaddingTop - mContentPaddingBottom);
+        int lineH = Math.max(1, mRenderer.mFontLineSpacing);
+        int topExtra = mBottomAlignGrid
+            ? Math.max(0, (baseAvailHeight - mRenderer.mFontLineSpacingAndAscent) % lineH)
+            : 0;
+        int targetTop = mBaseContentPaddingTop + topExtra;
+        boolean padTopChanged = (targetTop != mContentPaddingTop);
+        mContentPaddingTop = targetTop;
         int availHeight = Math.max(1, viewHeight - mContentPaddingTop - mContentPaddingBottom);
         int newColumns = Math.max(4, (int) (availWidth / mRenderer.mFontWidth));
-        int newRows = Math.max(4, (availHeight - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
+        int newRows = Math.max(4, (availHeight - mRenderer.mFontLineSpacingAndAscent) / lineH);
 
         if (mEmulator == null || (newColumns != mEmulator.mColumns || newRows != mEmulator.mRows)) {
             mTermSession.updateSize(newColumns, newRows, (int) mRenderer.getFontWidth(), mRenderer.getFontLineSpacing());
@@ -1288,6 +1464,10 @@ public final class TerminalView extends View {
                 mLdqCallbacks.onTerminalSizeChanged(newColumns, newRows);
             }
             invalidate();
+        } else if (padTopChanged) {
+            autoEnsureCursorVisible();
+            invalidate();
+            renderTextSelection();
         }
     }
 
@@ -1390,6 +1570,7 @@ public final class TerminalView extends View {
         int startCol = Math.max(0, Math.min(mEmulator.mColumns, mEmulator.getCursorCol()));
         float lineSpacing = mRenderer.mFontLineSpacing;
         float lineSpacingAndAscent = mRenderer.mFontLineSpacingAndAscent;
+        float baselineOffset = mRenderer.getFontBaselineOffsetFromBottom();
         float caretWidth = Math.max(2f, TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP, 1.5f, getResources().getDisplayMetrics()
         ));
@@ -1404,6 +1585,13 @@ public final class TerminalView extends View {
         mPreeditTextPaint.setAntiAlias(true);
         mPreeditTextPaint.setTextSize(mRenderer.mTextSize);
         mPreeditTextPaint.setColor(fgColor);
+        Typeface preeditCjkTf = mRenderer.getCjkTypeface();
+        if (preeditCjkTf != null) {
+            mPreeditCjkPaint.setTypeface(preeditCjkTf);
+            mPreeditCjkPaint.setAntiAlias(true);
+            mPreeditCjkPaint.setTextSize(mRenderer.mTextSize);
+            mPreeditCjkPaint.setColor(fgColor);
+        }
         mPreeditBgPaint.setColor(bgColor);
         mPreeditCaretPaint.setColor(fgColor);
         if (underlineStrokePx != mLastPreeditUnderlineStrokePx) {
@@ -1428,26 +1616,30 @@ public final class TerminalView extends View {
         int segStart = 0;
         float segStartX = curX;
         float segWidth = 0f;
+        boolean segUseCjk = false;
         int i = 0;
         boolean caretDrawn = false;
 
         while (i < len) {
             int cp = Character.codePointAt(text, i);
             int charCount = Character.charCount(cp);
-            float adv = mPreeditTextPaint.measureText(text, i, i + charCount);
+            boolean useCjk = preeditCjkTf != null && TerminalRenderer.isCjkCodePoint(cp);
+            Paint cpPaint = useCjk ? mPreeditCjkPaint : mPreeditTextPaint;
+            float adv = cpPaint.measureText(text, i, i + charCount);
 
             if (curX + adv > maxLineX && curX > 0.5f) {
                 if (segStart < i) {
+                    Paint segPaint = segUseCjk ? mPreeditCjkPaint : mPreeditTextPaint;
                     float bgRight = Math.min(viewWidth, segStartX + segWidth);
                     canvas.drawRect(segStartX, curLineBottomY - lineSpacing, bgRight, curLineBottomY, mPreeditBgPaint);
-                    canvas.drawText(text, segStart, i, segStartX, curLineBottomY - lineSpacingAndAscent, mPreeditTextPaint);
+                    canvas.drawText(text, segStart, i, segStartX, curLineBottomY - baselineOffset, segPaint);
                     float underlineY = curLineBottomY - underlineYOffset;
                     mPreeditUnderlinePath.reset();
                     mPreeditUnderlinePath.moveTo(segStartX, underlineY);
                     mPreeditUnderlinePath.lineTo(Math.min(viewWidth, segStartX + segWidth), underlineY);
                     canvas.drawPath(mPreeditUnderlinePath, mPreeditUnderlinePaint);
                     if (!caretDrawn && caretCharIndex >= segStart && caretCharIndex < i) {
-                        float caretX = segStartX + mPreeditTextPaint.measureText(text, segStart, caretCharIndex);
+                        float caretX = segStartX + segPaint.measureText(text, segStart, caretCharIndex);
                         canvas.drawRect(caretX, curLineBottomY - lineSpacing + caretInset, caretX + caretWidth, curLineBottomY - caretInset, mPreeditCaretPaint);
                         caretDrawn = true;
                     }
@@ -1462,6 +1654,28 @@ public final class TerminalView extends View {
                 segStart = i;
                 segStartX = 0f;
                 segWidth = 0f;
+                segUseCjk = useCjk;
+            } else if (segStart < i && useCjk != segUseCjk) {
+                Paint segPaint = segUseCjk ? mPreeditCjkPaint : mPreeditTextPaint;
+                float bgRight = Math.min(viewWidth, segStartX + segWidth);
+                canvas.drawRect(segStartX, curLineBottomY - lineSpacing, bgRight, curLineBottomY, mPreeditBgPaint);
+                canvas.drawText(text, segStart, i, segStartX, curLineBottomY - baselineOffset, segPaint);
+                float underlineY = curLineBottomY - underlineYOffset;
+                mPreeditUnderlinePath.reset();
+                mPreeditUnderlinePath.moveTo(segStartX, underlineY);
+                mPreeditUnderlinePath.lineTo(Math.min(viewWidth, segStartX + segWidth), underlineY);
+                canvas.drawPath(mPreeditUnderlinePath, mPreeditUnderlinePaint);
+                if (!caretDrawn && caretCharIndex >= segStart && caretCharIndex < i) {
+                    float caretX = segStartX + segPaint.measureText(text, segStart, caretCharIndex);
+                    canvas.drawRect(caretX, curLineBottomY - lineSpacing + caretInset, caretX + caretWidth, curLineBottomY - caretInset, mPreeditCaretPaint);
+                    caretDrawn = true;
+                }
+                segStart = i;
+                segStartX = curX;
+                segWidth = 0f;
+                segUseCjk = useCjk;
+            } else if (segStart == i) {
+                segUseCjk = useCjk;
             }
 
             if (!started && segStart == i) {
@@ -1475,11 +1689,12 @@ public final class TerminalView extends View {
         }
 
         // Flush final segment and caret (at end or inside final segment).
+        Paint finalPaint = segUseCjk ? mPreeditCjkPaint : mPreeditTextPaint;
         boolean caretAtEndOnFinalSeg = !caretDrawn && caretCharIndex >= segStart;
         float bgRight = Math.min(viewWidth, segStartX + segWidth + (caretAtEndOnFinalSeg ? caretWidth + 1f : 0f));
         canvas.drawRect(segStartX, curLineBottomY - lineSpacing, bgRight, curLineBottomY, mPreeditBgPaint);
         if (segStart < len) {
-            canvas.drawText(text, segStart, len, segStartX, curLineBottomY - lineSpacingAndAscent, mPreeditTextPaint);
+            canvas.drawText(text, segStart, len, segStartX, curLineBottomY - baselineOffset, finalPaint);
             float underlineY = curLineBottomY - underlineYOffset;
             mPreeditUnderlinePath.reset();
             mPreeditUnderlinePath.moveTo(segStartX, underlineY);
@@ -1487,7 +1702,7 @@ public final class TerminalView extends View {
             canvas.drawPath(mPreeditUnderlinePath, mPreeditUnderlinePaint);
         }
         if (caretAtEndOnFinalSeg) {
-            float caretX = segStartX + (caretCharIndex <= segStart ? 0f : mPreeditTextPaint.measureText(text, segStart, Math.min(len, caretCharIndex)));
+            float caretX = segStartX + (caretCharIndex <= segStart ? 0f : finalPaint.measureText(text, segStart, Math.min(len, caretCharIndex)));
             caretX = Math.min(caretX, Math.max(0f, viewWidth - caretWidth));
             canvas.drawRect(caretX, curLineBottomY - lineSpacing + caretInset, caretX + caretWidth, curLineBottomY - caretInset, mPreeditCaretPaint);
         }
@@ -1988,6 +2203,19 @@ public final class TerminalView extends View {
         mNaturalScroll = naturalScroll;
     }
 
+    public void setTuiWheelLines(int lines) {
+        mTuiWheelLines = Math.max(1, Math.min(5, lines));
+    }
+
+    public void setContrastBoost(String mode) {
+        int next = TerminalRenderer.parseContrastBoostMode(mode);
+        mContrastBoostMode = next;
+        if (mRenderer != null) {
+            mRenderer.setContrastBoostMode(next);
+        }
+        invalidate();
+    }
+
     public void setAutoCopySelection(boolean autoCopy) {
         mAutoCopySelection = autoCopy;
     }
@@ -2002,10 +2230,66 @@ public final class TerminalView extends View {
         )));
         if (mRenderer == null || mRenderer.mTextSize != px) {
             Typeface tf = mRenderer != null ? mRenderer.mTypeface : Typeface.MONOSPACE;
-            mRenderer = new TerminalRenderer(px, tf);
+            Typeface boldTf = mRenderer != null ? mRenderer.mBoldTypeface : null;
+            Typeface italicTf = mRenderer != null ? mRenderer.mItalicTypeface : null;
+            Typeface boldItalicTf = mRenderer != null ? mRenderer.mBoldItalicTypeface : null;
+            Typeface cjkTf = mRenderer != null ? mRenderer.mCjkTypeface : null;
+            float lh = mRenderer != null ? mRenderer.mLineHeight : TerminalRenderer.DEFAULT_LINE_HEIGHT;
+            float cw = mRenderer != null ? mRenderer.mCellWidthFactor : TerminalRenderer.DEFAULT_CELL_WIDTH;
+            mRenderer = new TerminalRenderer(px, tf, boldTf, italicTf, boldItalicTf, cjkTf, lh, cw);
+            mRenderer.setContrastBoostMode(mContrastBoostMode);
             updateSize();
             invalidate();
+            renderTextSelection();
         }
+    }
+
+    public void setLineHeight(float lineHeight) {
+        float snapped = TerminalRenderer.sanitizeLineHeight(lineHeight);
+        if (mRenderer == null || Math.abs(mRenderer.mLineHeight - snapped) >= 0.001f) {
+            int curSize = mRenderer != null
+                ? mRenderer.mTextSize
+                : Math.max(12, Math.round(TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP, 13f, getResources().getDisplayMetrics()
+                )));
+            Typeface tf = mRenderer != null ? mRenderer.mTypeface : Typeface.MONOSPACE;
+            Typeface boldTf = mRenderer != null ? mRenderer.mBoldTypeface : null;
+            Typeface italicTf = mRenderer != null ? mRenderer.mItalicTypeface : null;
+            Typeface boldItalicTf = mRenderer != null ? mRenderer.mBoldItalicTypeface : null;
+            Typeface cjkTf = mRenderer != null ? mRenderer.mCjkTypeface : null;
+            float cw = mRenderer != null ? mRenderer.mCellWidthFactor : TerminalRenderer.DEFAULT_CELL_WIDTH;
+            mRenderer = new TerminalRenderer(curSize, tf, boldTf, italicTf, boldItalicTf, cjkTf, snapped, cw);
+            mRenderer.setContrastBoostMode(mContrastBoostMode);
+            updateSize();
+            invalidate();
+            renderTextSelection();
+        }
+    }
+
+    public void setCellWidth(float cellWidth) {
+        float snapped = TerminalRenderer.sanitizeCellWidth(cellWidth);
+        if (mRenderer == null || Math.abs(mRenderer.mCellWidthFactor - snapped) >= 0.001f) {
+            int curSize = mRenderer != null
+                ? mRenderer.mTextSize
+                : Math.max(12, Math.round(TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP, 13f, getResources().getDisplayMetrics()
+                )));
+            Typeface tf = mRenderer != null ? mRenderer.mTypeface : Typeface.MONOSPACE;
+            Typeface boldTf = mRenderer != null ? mRenderer.mBoldTypeface : null;
+            Typeface italicTf = mRenderer != null ? mRenderer.mItalicTypeface : null;
+            Typeface boldItalicTf = mRenderer != null ? mRenderer.mBoldItalicTypeface : null;
+            Typeface cjkTf = mRenderer != null ? mRenderer.mCjkTypeface : null;
+            float lh = mRenderer != null ? mRenderer.mLineHeight : TerminalRenderer.DEFAULT_LINE_HEIGHT;
+            mRenderer = new TerminalRenderer(curSize, tf, boldTf, italicTf, boldItalicTf, cjkTf, lh, snapped);
+            mRenderer.setContrastBoostMode(mContrastBoostMode);
+            updateSize();
+            invalidate();
+            renderTextSelection();
+        }
+    }
+
+    public float getNaturalCellWidthFactor() {
+        return mRenderer != null ? mRenderer.mNaturalCellWidthFactor : 0.60f;
     }
 
     public void setContentPaddingDp(float leftDp, float topDp, float rightDp, float bottomDp) {
@@ -2014,10 +2298,11 @@ public final class TerminalView extends View {
         int t = Math.max(0, Math.round(topDp * density));
         int r = Math.max(0, Math.round(rightDp * density));
         int b = Math.max(0, Math.round(bottomDp * density));
-        if (l == mContentPaddingLeft && t == mContentPaddingTop && r == mContentPaddingRight && b == mContentPaddingBottom) {
+        if (l == mContentPaddingLeft && t == mBaseContentPaddingTop && r == mContentPaddingRight && b == mContentPaddingBottom) {
             return;
         }
         mContentPaddingLeft = l;
+        mBaseContentPaddingTop = t;
         mContentPaddingTop = t;
         mContentPaddingRight = r;
         mContentPaddingBottom = b;
@@ -2031,7 +2316,7 @@ public final class TerminalView extends View {
             return new int[]{44, 26};
         }
         int availWidth = Math.max(1, widthPx - mContentPaddingLeft - mContentPaddingRight);
-        int availHeight = Math.max(1, heightPx - mContentPaddingTop - mContentPaddingBottom);
+        int availHeight = Math.max(1, heightPx - mBaseContentPaddingTop - mContentPaddingBottom);
         int cols = Math.max(20, (int) (availWidth / mRenderer.mFontWidth));
         int rows = Math.max(5, (availHeight - mRenderer.mFontLineSpacingAndAscent) / mRenderer.mFontLineSpacing);
         return new int[]{cols, rows};
@@ -2074,11 +2359,19 @@ public final class TerminalView extends View {
     public void setBottomOverlapPx(int overlapPx) {
         int clamped = Math.max(0, overlapPx);
         if (mBottomOverlapPx == clamped) return;
+        boolean shrinking = clamped < mBottomOverlapPx;
         mBottomOverlapPx = clamped;
         if (clamped == 0) {
+            removeCallbacks(mDeferredPanDownRunnable);
             mManualPanOffsetY = 0;
             mViewportPanY = 0;
         } else {
+            if (shrinking && mViewportPanY > clamped) {
+                mViewportPanY = clamped;
+            }
+            if (shrinking && mManualPanOffsetY > clamped) {
+                mManualPanOffsetY = clamped;
+            }
             autoEnsureCursorVisible();
         }
         notifyPanStateChanged();
@@ -2088,6 +2381,7 @@ public final class TerminalView extends View {
 
     public void panStepPx(int deltaPx) {
         if (mBottomOverlapPx <= 0) return;
+        removeCallbacks(mDeferredPanDownRunnable);
         int next = Math.max(0, Math.min(mBottomOverlapPx, mViewportPanY + deltaPx));
         mManualPanOffsetY = next;
         mViewportPanY = next;
@@ -2097,20 +2391,63 @@ public final class TerminalView extends View {
     }
 
     private void autoEnsureCursorVisible() {
+        applyAutoEnsureCursorVisible(true);
+    }
+
+    private void applyAutoEnsureCursorVisible(boolean allowDeferDown) {
         if (mBottomOverlapPx <= 0 || mEmulator == null || mRenderer == null || getHeight() <= 0) {
+            removeCallbacks(mDeferredPanDownRunnable);
             if (mBottomOverlapPx <= 0 && mViewportPanY != 0) {
                 mViewportPanY = 0;
                 notifyPanStateChanged();
             }
             return;
         }
-        int visibleBottom = Math.max(mRenderer.mFontLineSpacing, getHeight() - mBottomOverlapPx);
-        int cursorBottomContentY = mContentPaddingTop + mRenderer.getFontLineSpacingAndAscent() + (mEmulator.getCursorRow() - mTopRow + 1) * mRenderer.mFontLineSpacing;
-        int minPanNeeded = Math.max(0, cursorBottomContentY - visibleBottom);
-        int targetPan = Math.min(mBottomOverlapPx, Math.max(minPanNeeded, mManualPanOffsetY));
-        if (targetPan != mViewportPanY) {
+        int lineH = Math.max(1, mRenderer.mFontLineSpacing);
+        int visibleBottom = Math.max(lineH, getHeight() - mBottomOverlapPx);
+        int baseTop = mContentPaddingTop + mRenderer.getFontLineSpacingAndAscent();
+        int cursorTopContentY = baseTop + (mEmulator.getCursorRow() - mTopRow) * lineH;
+        int cursorBottomContentY = cursorTopContentY + lineH;
+
+        // Reserve up to 4 rows below the cursor so CLI suggestions/dropdowns stay visible above the keyboard,
+        // while keeping the cursor itself inside the top edge on short screens.
+        int bottomMarginPx = Math.min(4 * lineH, Math.round(visibleBottom * 0.40f));
+        int topMarginPx = lineH;
+        int maxPanForCursor = Math.max(0, cursorTopContentY - (mContentPaddingTop + topMarginPx));
+        int minPanNeeded = Math.max(0, cursorBottomContentY + bottomMarginPx - visibleBottom);
+        if (minPanNeeded > maxPanForCursor) {
+            minPanNeeded = maxPanForCursor;
+        }
+        int maxPanAllowed = Math.min(mBottomOverlapPx, maxPanForCursor);
+
+        // Keep viewport steady while cursor stays inside the comfortable [topMargin, bottomMargin] band
+        // so TUI list navigation and transient redraws do not bounce the screen up and down.
+        int targetPan = mViewportPanY;
+        if (targetPan < minPanNeeded) {
+            targetPan = Math.min(mBottomOverlapPx, minPanNeeded);
+        } else if (targetPan > maxPanAllowed) {
+            targetPan = maxPanAllowed;
+        }
+        if (mManualPanOffsetY > targetPan) {
+            targetPan = Math.min(mManualPanOffsetY, maxPanAllowed);
+        }
+
+        if (targetPan > mViewportPanY) {
+            removeCallbacks(mDeferredPanDownRunnable);
             mViewportPanY = targetPan;
             notifyPanStateChanged();
+        } else if (targetPan < mViewportPanY) {
+            if (allowDeferDown) {
+                removeCallbacks(mDeferredPanDownRunnable);
+                postDelayed(mDeferredPanDownRunnable, 120L);
+            } else {
+                mViewportPanY = targetPan;
+                notifyPanStateChanged();
+                invalidate();
+                renderTextSelection();
+            }
+        } else {
+            removeCallbacks(mDeferredPanDownRunnable);
         }
     }
 
@@ -2413,16 +2750,29 @@ public final class TerminalView extends View {
 
     public void pointerWheel(float xPx, float yPx, float deltaLines) {
         if (mEmulator == null || mRenderer == null || deltaLines == 0f) return;
+        if (mLdqCallbacks != null) mLdqCallbacks.onUserScroll();
         mMouseClickCount = 0;
         mLastMouseClickDragged = false;
-        float combined = mPointerWheelRemainder + deltaLines;
+        boolean mouseTracking = mEmulator.isMouseTrackingActive();
+        if (mouseTracking != mLastPointerWheelMouseTracking) {
+            mPointerWheelRemainder = 0f;
+            mLastPointerWheelMouseTracking = mouseTracking;
+        }
+        float scaledDelta = mouseTracking ? (deltaLines / Math.max(1, mTuiWheelLines)) : deltaLines;
+        if (mPointerWheelRemainder != 0f && (mPointerWheelRemainder > 0f) != (scaledDelta > 0f)) {
+            mPointerWheelRemainder = 0f;
+        }
+        float combined = mPointerWheelRemainder + scaledDelta;
         int steps = (int) combined;
         mPointerWheelRemainder = combined - steps;
         if (steps == 0) {
+            if (mouseTracking) {
+                return;
+            }
             steps = deltaLines > 0f ? 1 : -1;
             mPointerWheelRemainder = 0f;
         }
-        if (mEmulator.isMouseTrackingActive()) {
+        if (mouseTracking) {
             int col1 = Math.max(1, Math.min(mEmulator.mColumns, getCursorX(xPx) + 1));
             int row1 = Math.max(1, Math.min(mEmulator.mRows, getCursorY(yPx) - mTopRow + 1));
             int btn = steps < 0 ? TerminalEmulator.MOUSE_WHEELUP_BUTTON : TerminalEmulator.MOUSE_WHEELDOWN_BUTTON;
@@ -2460,6 +2810,7 @@ public final class TerminalView extends View {
 
     @Override
     protected void onDetachedFromWindow() {
+        removeCallbacks(mDeferredPanDownRunnable);
         super.onDetachedFromWindow();
 
         if (mTextSelectionCursorController != null) {

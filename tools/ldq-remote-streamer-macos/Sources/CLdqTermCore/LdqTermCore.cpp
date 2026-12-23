@@ -145,6 +145,11 @@ void ldq_term_buffer_apply_scheme(LdqTermBuffer* buf, const LdqTermColorScheme* 
     buf->impl->applyColorScheme(fromCScheme(*scheme));
 }
 
+void ldq_term_buffer_set_contrast_boost(LdqTermBuffer* buf, int32_t mode) {
+    if (!buf || !buf->impl) return;
+    buf->impl->setContrastBoostMode(static_cast<int>(mode));
+}
+
 void ldq_term_buffer_write(LdqTermBuffer* buf, const void* data, size_t len) {
     if (!buf || !buf->impl || !data || len == 0) return;
     buf->impl->writeBytes(data, len);

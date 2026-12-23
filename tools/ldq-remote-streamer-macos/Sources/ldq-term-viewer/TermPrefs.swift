@@ -67,10 +67,12 @@ struct TermColorScheme {
 struct TermPrefs: Codable {
     var themeOverride: String = "follow" // "follow" | "dark" | "light"
     var colorSchemeId: String = "auto"
+    var contrastBoost: String = "balanced" // "off" | "balanced" | "high"
     var cursorStyle: String = "bar"      // "bar" | "block" | "underline"
-    var fontSize: Int = 14               // 10..26
-    var lineHeight: Double = 1.2         // 0.90..2.20
-    var termFontLatin: String = ""       // "" = auto (SF Mono / Menlo / Monaco)
+    var fontSizePt: Double = 14.0        // 5.0..24.0pt (step 0.5pt)
+    var lineHeight: Double = 0.0         // 0.0 = auto (font ascent+descent+leading), else 0.90..2.20 (step 0.05)
+    var cellWidth: Double = 0.0          // 0.0 = auto, else 0.46..0.90 (step 0.02)
+    var termFontLatin: String = ""       // "" = auto (JetBrains Mono / SF Mono / Menlo / Monaco)
     var termFontCjk: String = ""         // "" = auto (system fallback)
     var autoCopySelection: Bool = false
     var floatOnLeft: Bool = false
@@ -78,6 +80,58 @@ struct TermPrefs: Codable {
     var winWidthDip: Int = 980
     var winHeightDip: Int = 620
     var winMaximized: Bool = false
+
+    private enum CodingKeys: String, CodingKey {
+        case themeOverride, colorSchemeId, contrastBoost, cursorStyle
+        case fontSizePt, fontSize, lineHeight, cellWidth, termFontLatin, termFontCjk
+        case autoCopySelection, floatOnLeft, floatYFraction
+        case winWidthDip, winHeightDip, winMaximized
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        themeOverride = try c.decodeIfPresent(String.self, forKey: .themeOverride) ?? themeOverride
+        colorSchemeId = try c.decodeIfPresent(String.self, forKey: .colorSchemeId) ?? colorSchemeId
+        contrastBoost = try c.decodeIfPresent(String.self, forKey: .contrastBoost) ?? contrastBoost
+        cursorStyle = try c.decodeIfPresent(String.self, forKey: .cursorStyle) ?? cursorStyle
+        if let pt = try c.decodeIfPresent(Double.self, forKey: .fontSizePt) {
+            fontSizePt = pt
+        } else if let legacy = try c.decodeIfPresent(Int.self, forKey: .fontSize) {
+            fontSizePt = Double(legacy)
+        }
+        lineHeight = try c.decodeIfPresent(Double.self, forKey: .lineHeight) ?? lineHeight
+        cellWidth = try c.decodeIfPresent(Double.self, forKey: .cellWidth) ?? cellWidth
+        termFontLatin = try c.decodeIfPresent(String.self, forKey: .termFontLatin) ?? termFontLatin
+        termFontCjk = try c.decodeIfPresent(String.self, forKey: .termFontCjk) ?? termFontCjk
+        autoCopySelection = try c.decodeIfPresent(Bool.self, forKey: .autoCopySelection) ?? autoCopySelection
+        floatOnLeft = try c.decodeIfPresent(Bool.self, forKey: .floatOnLeft) ?? floatOnLeft
+        floatYFraction = try c.decodeIfPresent(Double.self, forKey: .floatYFraction) ?? floatYFraction
+        winWidthDip = try c.decodeIfPresent(Int.self, forKey: .winWidthDip) ?? winWidthDip
+        winHeightDip = try c.decodeIfPresent(Int.self, forKey: .winHeightDip) ?? winHeightDip
+        winMaximized = try c.decodeIfPresent(Bool.self, forKey: .winMaximized) ?? winMaximized
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(themeOverride, forKey: .themeOverride)
+        try c.encode(colorSchemeId, forKey: .colorSchemeId)
+        try c.encode(contrastBoost, forKey: .contrastBoost)
+        try c.encode(cursorStyle, forKey: .cursorStyle)
+        try c.encode(fontSizePt, forKey: .fontSizePt)
+        try c.encode(Int(fontSizePt.rounded()), forKey: .fontSize)
+        try c.encode(lineHeight, forKey: .lineHeight)
+        try c.encode(cellWidth, forKey: .cellWidth)
+        try c.encode(termFontLatin, forKey: .termFontLatin)
+        try c.encode(termFontCjk, forKey: .termFontCjk)
+        try c.encode(autoCopySelection, forKey: .autoCopySelection)
+        try c.encode(floatOnLeft, forKey: .floatOnLeft)
+        try c.encode(floatYFraction, forKey: .floatYFraction)
+        try c.encode(winWidthDip, forKey: .winWidthDip)
+        try c.encode(winHeightDip, forKey: .winHeightDip)
+        try c.encode(winMaximized, forKey: .winMaximized)
+    }
 
     mutating func sanitize() {
         if !["follow", "dark", "light"].contains(themeOverride) {
@@ -88,16 +142,15 @@ struct TermPrefs: Codable {
             let found = colorSchemeId.withCString { ldq_term_scheme_find($0, &probe) }
             if !found { colorSchemeId = "auto" }
         }
+        if !["off", "balanced", "high"].contains(contrastBoost) {
+            contrastBoost = "balanced"
+        }
         if !["bar", "block", "underline"].contains(cursorStyle) {
             cursorStyle = "bar"
         }
-        fontSize = min(26, max(10, fontSize))
-        if lineHeight.isFinite {
-            let clamped = min(2.20, max(0.90, lineHeight))
-            lineHeight = (clamped * 20.0).rounded() / 20.0
-        } else {
-            lineHeight = 1.2
-        }
+        fontSizePt = clampSnapFontSizePt(fontSizePt)
+        lineHeight = clampSnapLineHeight(lineHeight)
+        cellWidth = clampSnapCellWidth(cellWidth)
         if floatYFraction.isFinite {
             floatYFraction = min(1.0, max(0.0, floatYFraction))
         } else {
@@ -136,8 +189,41 @@ struct TermPrefs: Codable {
     }
 }
 
+func clampSnapFontSizePt(_ pt: Double) -> Double {
+    guard pt.isFinite else { return 14.0 }
+    let clamped = min(24.0, max(5.0, pt))
+    return (clamped * 2.0).rounded() * 0.5
+}
+
+func formatFontSizePt(_ pt: Double) -> String {
+    let halves = Int((clampSnapFontSizePt(pt) * 2.0).rounded())
+    let whole = halves / 2
+    if (halves % 2) == 0 { return "\(whole)pt" }
+    return "\(whole).5pt"
+}
+
+func clampSnapCellWidth(_ cw: Double) -> Double {
+    guard cw.isFinite, cw > 0.01 else { return 0.0 }
+    let clamped = min(0.90, max(0.46, cw))
+    return (clamped * 50.0).rounded() / 50.0
+}
+
+func formatCellWidth(_ cw: Double) -> String {
+    let v = clampSnapCellWidth(cw)
+    if v <= 0.0 { return "自动" }
+    return String(format: "%.2f", v)
+}
+
+func clampSnapLineHeight(_ lh: Double) -> Double {
+    guard lh.isFinite, lh > 0.01 else { return 0.0 }
+    let clamped = min(2.20, max(0.90, lh))
+    return (clamped * 20.0).rounded() / 20.0
+}
+
 func formatLineHeight(_ lh: Double) -> String {
-    let hundredths = Int((lh * 100.0).rounded())
+    let v = clampSnapLineHeight(lh)
+    if v <= 0.0 { return "自动" }
+    let hundredths = Int((v * 100.0).rounded())
     let whole = hundredths / 100
     let frac = abs(hundredths % 100)
     if frac == 0 { return "\(whole).0" }

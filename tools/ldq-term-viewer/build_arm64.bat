@@ -29,6 +29,6 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -s -DUNICODE -D_UNICODE -DWIN
   build/obj/ldq-term-viewer/vterm_arm64/vterm.o ^
   build/obj/ldq-term-viewer/ldq_term_viewer_arm64.res ^
   -o build\stage\windows-arm64\ldq-term-viewer.exe ^
-  -luser32 -lgdi32 -ld2d1 -ldwrite -ldwmapi -limm32 -lole32 -lshell32 || exit /b 1
+  -luser32 -lgdi32 -ld2d1 -ldwrite -ldwmapi -limm32 -lole32 -lshell32 -ladvapi32 || exit /b 1
 echo Built build\stage\windows-arm64\ldq-term-viewer.exe
 exit /b 0

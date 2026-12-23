@@ -7,12 +7,14 @@ type VTModeTracker struct {
 	state int
 	buf   []byte
 
-	mouse1000    bool
-	mouse1002    bool
-	mouse1003    bool
-	mouse1006    bool
-	altScreen    bool
-	cursorHidden bool
+	mouse1000      bool
+	mouse1002      bool
+	mouse1003      bool
+	mouse1006      bool
+	cursorKeys     bool
+	bracketedPaste bool
+	altScreen      bool
+	cursorHidden   bool
 }
 
 const (
@@ -38,6 +40,40 @@ func (t *VTModeTracker) CursorHidden() bool {
 	return t.cursorHidden
 }
 
+// RestorePrefix builds a minimal DEC private mode prefix suitable for prepending
+// to a truncated replay tail whose original enter-alt-screen/mode sequences were evicted.
+func (t *VTModeTracker) RestorePrefix() []byte {
+	if !t.altScreen && !t.cursorKeys && !t.bracketedPaste && !t.MouseTrackingActive() && !t.mouse1006 && !t.cursorHidden {
+		return nil
+	}
+	out := make([]byte, 0, 64)
+	if t.altScreen {
+		out = append(out, "\x1b[?1049h\x1b[2J\x1b[H"...)
+	}
+	if t.cursorKeys {
+		out = append(out, "\x1b[?1h"...)
+	}
+	if t.bracketedPaste {
+		out = append(out, "\x1b[?2004h"...)
+	}
+	if t.mouse1000 {
+		out = append(out, "\x1b[?1000h"...)
+	}
+	if t.mouse1002 {
+		out = append(out, "\x1b[?1002h"...)
+	}
+	if t.mouse1003 {
+		out = append(out, "\x1b[?1003h"...)
+	}
+	if t.mouse1006 {
+		out = append(out, "\x1b[?1006h"...)
+	}
+	if t.cursorHidden {
+		out = append(out, "\x1b[?25l"...)
+	}
+	return out
+}
+
 func (t *VTModeTracker) Reset() {
 	t.state = vtStateGround
 	t.buf = t.buf[:0]
@@ -45,6 +81,8 @@ func (t *VTModeTracker) Reset() {
 	t.mouse1002 = false
 	t.mouse1003 = false
 	t.mouse1006 = false
+	t.cursorKeys = false
+	t.bracketedPaste = false
 	t.altScreen = false
 	t.cursorHidden = false
 }
@@ -115,6 +153,10 @@ func (t *VTModeTracker) applyPrivateMode(enable bool) {
 			return
 		}
 		switch val {
+		case 1:
+			t.cursorKeys = enable
+		case 2004:
+			t.bracketedPaste = enable
 		case 1000:
 			t.mouse1000 = enable
 		case 1002:

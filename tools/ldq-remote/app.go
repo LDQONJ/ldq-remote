@@ -1223,7 +1223,59 @@ func escapeAppleScriptString(s string) string {
 	return s
 }
 
+func (a *App) OpenLocalTerminalWindow(focusSessionID string) error {
+	sid := strings.TrimSpace(focusSessionID)
+	if stdruntime.GOOS != "windows" && stdruntime.GOOS != "darwin" {
+		return fmt.Errorf("当前平台暂不支持原生本机终端窗口")
+	}
+	// On macOS, a non-root ldq-term-viewer cannot dial root-owned session sockets; fall back to Terminal.app with sudo.
+	if stdruntime.GOOS == "darwin" && sid != "" && os.Geteuid() != 0 {
+		if snap, sErr := a.collectSnapshot(false); sErr == nil {
+			for _, ts := range snap.ActiveTerminalSessions {
+				if ts.SessionID == sid && ts.Elevated {
+					return a.OpenLocalTerminalSessionInHost(sid, ts.Title)
+				}
+			}
+		}
+	}
+	viewerExe := FindTermViewerBinaryPath()
+	if viewerExe == "" {
+		if sid != "" {
+			return a.OpenLocalTerminalSessionInHost(sid, "")
+		}
+		if stdruntime.GOOS == "darwin" {
+			return fmt.Errorf("未找到原生终端程序 ldq-term-viewer，请重新安装或更新客户端")
+		}
+		return fmt.Errorf("未找到原生终端程序 ldq-term-viewer.exe，请重新安装或更新客户端")
+	}
+	theme := "dark"
+	if a.ResolveEffectiveIsLightTheme(a.GetUITheme()) {
+		theme = "light"
+	}
+	args := []string{"--local", "--theme", theme}
+	if sid != "" {
+		args = append(args, "--focus-session", sid)
+	}
+	cmd := exec.Command(viewerExe, args...)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动本机终端窗口失败: %w", err)
+	}
+	_ = cmd.Process.Release()
+	return nil
+}
+
 func (a *App) OpenLocalTerminalSession(sessionID, title string) error {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return fmt.Errorf("终端会话 ID 不能为空")
+	}
+	if FindTermViewerBinaryPath() != "" {
+		return a.OpenLocalTerminalWindow(sid)
+	}
+	return a.OpenLocalTerminalSessionInHost(sid, title)
+}
+
+func (a *App) OpenLocalTerminalSessionInHost(sessionID, title string) error {
 	sid := strings.TrimSpace(sessionID)
 	if sid == "" {
 		return fmt.Errorf("终端会话 ID 不能为空")

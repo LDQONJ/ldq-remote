@@ -49,6 +49,114 @@ static COLORREF rgbToColorRef(uint32_t c) {
 static constexpr UINT kMenuShellAdminBase  = 1000;
 static constexpr UINT kMenuShellNormalBase = 1100;
 static constexpr UINT kMenuForceLogon      = 1200;
+static constexpr ULONG_PTR kLocalFocusCopyDataTag = 0x4C445146u; // 'LDQF'
+static constexpr wchar_t kLocalInstanceMutexName[] = L"Local\\LdqTermViewerLocalSingle";
+static constexpr wchar_t kLocalWindowPropName[] = L"LdqLocalTermViewer";
+
+static bool isCurrentProcessElevated() {
+  HANDLE tok = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+  TOKEN_ELEVATION elev{};
+  DWORD sz = 0;
+  bool ok = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) != FALSE;
+  CloseHandle(tok);
+  return ok && elev.TokenIsElevated != 0;
+}
+
+static std::wstring quoteWinArg(const std::wstring& s) {
+  if (s.empty()) return L"\"\"";
+  if (s.find_first_of(L" \t\"") == std::wstring::npos) return s;
+  std::wstring out = L"\"";
+  size_t bs = 0;
+  for (wchar_t ch : s) {
+    if (ch == L'\\') {
+      bs++;
+    } else if (ch == L'"') {
+      out.append(bs * 2 + 1, L'\\');
+      out.push_back(L'"');
+      bs = 0;
+    } else {
+      out.append(bs, L'\\');
+      bs = 0;
+      out.push_back(ch);
+    }
+  }
+  out.append(bs * 2, L'\\');
+  out.push_back(L'"');
+  return out;
+}
+
+static std::wstring findLocalTermHostExe() {
+  wchar_t selfBuf[MAX_PATH] = {};
+  DWORD len = GetModuleFileNameW(nullptr, selfBuf, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    std::wstring selfPath(selfBuf, len);
+    size_t sep = selfPath.find_last_of(L"\\/");
+    if (sep != std::wstring::npos) {
+      std::wstring dir = selfPath.substr(0, sep);
+      std::wstring cand = dir + L"\\ldq-term-host.exe";
+      DWORD attr = GetFileAttributesW(cand.c_str());
+      if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return cand;
+    }
+  }
+  wchar_t appData[MAX_PATH] = {};
+  if (GetEnvironmentVariableW(L"LOCALAPPDATA", appData, MAX_PATH) > 0) {
+    std::wstring cand = std::wstring(appData) + L"\\ldq-remote\\bin\\ldq-term-host.exe";
+    DWORD attr = GetFileAttributesW(cand.c_str());
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) return cand;
+  }
+  return {};
+}
+
+static HWND findExistingLocalTermWindow() {
+  HWND found = nullptr;
+  EnumWindows([](HWND hw, LPARAM lp) -> BOOL {
+    if (!IsWindow(hw)) return TRUE;
+    wchar_t cls[64] = {};
+    if (GetClassNameW(hw, cls, 64) == 0) return TRUE;
+    if (std::wcscmp(cls, L"LdqNativeTermWindow") != 0) return TRUE;
+    if (GetPropW(hw, kLocalWindowPropName) != nullptr) {
+      *reinterpret_cast<HWND*>(lp) = hw;
+      return FALSE;
+    }
+    return TRUE;
+  }, reinterpret_cast<LPARAM>(&found));
+  return found;
+}
+
+static bool forwardFocusToExistingLocal(const std::string& focusSessionId) {
+  HANDLE mutex = CreateMutexW(nullptr, FALSE, kLocalInstanceMutexName);
+  bool exists = (mutex != nullptr && GetLastError() == ERROR_ALREADY_EXISTS);
+  HWND existing = findExistingLocalTermWindow();
+  if (!existing && exists) {
+    for (int i = 0; i < 20 && !existing; ++i) {
+      Sleep(50);
+      existing = findExistingLocalTermWindow();
+    }
+  }
+  if (mutex) CloseHandle(mutex);
+  if (!existing) return false;
+  COPYDATASTRUCT cds{};
+  cds.dwData = kLocalFocusCopyDataTag;
+  cds.cbData = static_cast<DWORD>(focusSessionId.size());
+  cds.lpData = focusSessionId.empty() ? nullptr : const_cast<char*>(focusSessionId.data());
+  DWORD_PTR res = 0;
+  SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                      SMTO_ABORTIFHUNG | SMTO_NORMAL, 1500, &res);
+  SetForegroundWindow(existing);
+  return true;
+}
+
+static std::wstring makeLocalPipeName() {
+  LARGE_INTEGER qpc{};
+  QueryPerformanceCounter(&qpc);
+  wchar_t buf[128] = {};
+  std::swprintf(buf, 128, L"\\\\.\\pipe\\ldq-term-local-ui-%lu-%llu-%llx",
+                static_cast<unsigned long>(GetCurrentProcessId()),
+                static_cast<unsigned long long>(GetTickCount64()),
+                static_cast<unsigned long long>(qpc.QuadPart));
+  return buf;
+}
 
 static std::string wideToUtf8(const std::wstring& w) {
   if (w.empty()) return {};
@@ -66,6 +174,31 @@ static std::wstring utf8ToWideStr(const std::string& s) {
   std::wstring out(static_cast<size_t>(need), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), need);
   return out;
+}
+
+static bool spawnLocalTermHostBridge(const std::wstring& hostExe,
+                                     const std::wstring& pipeName,
+                                     const std::string& theme,
+                                     const std::string& focusSessionId) {
+  std::wstring cmd = quoteWinArg(hostExe) + L" serve-ui --pipe " + quoteWinArg(pipeName)
+                     + L" --theme " + (theme == "light" ? L"light" : L"dark");
+  if (!focusSessionId.empty()) {
+    cmd += L" --focus-session " + quoteWinArg(utf8ToWideStr(focusSessionId));
+  }
+  std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+  cmdBuf.push_back(L'\0');
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  BOOL ok = CreateProcessW(hostExe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE,
+                           CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+  if (!ok) return false;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
 }
 
 static std::string getClipboardUtf8(HWND hwnd) {
@@ -103,17 +236,6 @@ static bool setClipboardUtf8(HWND hwnd, const std::string& utf8) {
   }
   CloseClipboard();
   return true;
-}
-
-static std::wstring formatLineHeight(float lh) {
-  int hundredths = static_cast<int>(std::lround(lh * 100.0f));
-  int whole = hundredths / 100;
-  int frac = std::abs(hundredths % 100);
-  if (frac == 0) return std::to_wstring(whole) + L".0";
-  if (frac % 10 == 0) return std::to_wstring(whole) + L"." + std::to_wstring(frac / 10);
-  std::wstring fs = std::to_wstring(frac);
-  if (fs.size() < 2) fs = L"0" + fs;
-  return std::to_wstring(whole) + L"." + fs;
 }
 
 static std::wstring getTermLogPath() {
@@ -183,13 +305,32 @@ struct PendingCredAction {
 
 class TermApp {
 public:
-  bool run(HINSTANCE hInst, const std::wstring& pipeName, const std::string& profileId, const std::string& initTheme) {
+  bool run(HINSTANCE hInst,
+           const std::wstring& pipeName,
+           const std::string& profileId,
+           const std::string& initTheme,
+           bool localMode,
+           const std::string& focusSessionId) {
     hInst_ = hInst;
     pipeName_ = pipeName;
-    profileId_ = profileId;
+    localMode_ = localMode || pipeName_.empty();
+    profileId_ = profileId.empty() && localMode_ ? "__local__" : profileId;
+    pendingFocusSessionId_ = focusSessionId;
     appTheme_ = (initTheme == "light") ? "light" : "dark";
+    localElevated_ = isCurrentProcessElevated();
     prefs_ = loadPrefs();
     scheme_ = resolveColorScheme(prefs_.colorSchemeId, prefs_.themeOverride, appTheme_);
+
+    if (localMode_) {
+      deviceName_ = L"本机";
+      routeBadge_ = L"本机";
+      emptyTitle_ = L"正在启动本机托管终端...";
+      emptyDesc_ = L"正在连接本机终端宿主服务...";
+      if (forwardFocusToExistingLocal(focusSessionId)) {
+        return true;
+      }
+      localMutex_ = CreateMutexW(nullptr, FALSE, kLocalInstanceMutexName);
+    }
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -224,11 +365,18 @@ public:
                            static_cast<int>(std::lround(360 * initScale)), workH);
 
     hwnd_ = CreateWindowExW(
-        0, wc.lpszClassName, L"LDQ 远程终端",
+        0, wc.lpszClassName, localMode_ ? L"LDQ 本机终端" : L"LDQ 远程终端",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
         nullptr, nullptr, hInst_, this);
-    if (!hwnd_) return false;
+    if (!hwnd_) {
+      if (localMutex_) { CloseHandle(localMutex_); localMutex_ = nullptr; }
+      return false;
+    }
+    if (localMode_) {
+      SetPropW(hwnd_, kLocalWindowPropName, reinterpret_cast<HANDLE>(1));
+      ChangeWindowMessageFilterEx(hwnd_, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+    }
 
     applyDwmTheme();
     MARGINS margins{0, 0, 0, 1};
@@ -257,7 +405,8 @@ public:
 
     renderer_.init(hwnd_);
     renderer_.updateDpi(dpi ? dpi : 96);
-    renderer_.updateFonts(prefs_.fontSize, prefs_.termFontLatin, prefs_.termFontCjk, prefs_.lineHeight);
+    renderer_.updateFonts(prefs_.fontSizePt, prefs_.termFontLatin, prefs_.termFontCjk,
+                          prefs_.lineHeight, prefs_.cellWidth);
     RECT rc{};
     GetClientRect(hwnd_, &rc);
     renderer_.resize(static_cast<UINT>(rc.right - rc.left), static_cast<UINT>(rc.bottom - rc.top));
@@ -271,10 +420,34 @@ public:
     UpdateWindow(hwnd_);
     windowReady_ = true;
 
+    if (localMode_ && pipeName_.empty()) {
+      std::wstring hostExe = findLocalTermHostExe();
+      if (hostExe.empty()) {
+        emptyTitle_ = L"未找到本机终端宿主程序";
+        emptyDesc_ = L"请确认 ldq-term-host.exe 与本程序位于同一目录。";
+        emptyShowRetry_ = false;
+        showEmptyCard_ = true;
+        repaint();
+      } else {
+        std::wstring localPipe = makeLocalPipeName();
+        if (!spawnLocalTermHostBridge(hostExe, localPipe, appTheme_, pendingFocusSessionId_)) {
+          emptyTitle_ = L"启动本机终端宿主失败";
+          emptyDesc_ = L"无法运行 ldq-term-host.exe serve-ui，请检查文件权限或杀毒软件拦截。";
+          emptyShowRetry_ = false;
+          showEmptyCard_ = true;
+          repaint();
+        } else {
+          pipeName_ = localPipe;
+        }
+      }
+    }
+
     if (!pipeName_.empty()) {
       if (!pipe_.connect(pipeName_, hwnd_, 10000)) {
-        emptyTitle_ = L"无法连接到主进程终端通道";
-        emptyDesc_ = L"请从 LDQ 远程主界面重新打开终端窗口。";
+        emptyTitle_ = localMode_ ? L"无法连接本机终端宿主" : L"无法连接到主进程终端通道";
+        emptyDesc_ = localMode_
+                         ? L"本机终端宿主进程未及时就绪，请重新打开本窗口。"
+                         : L"请从 LDQ 远程主界面重新打开终端窗口。";
         emptyShowRetry_ = false;
         showEmptyCard_ = true;
         repaint();
@@ -297,6 +470,10 @@ public:
     destroyFontSearchEdit();
     closeCredDialog();
     pipe_.close();
+    if (localMutex_) {
+      CloseHandle(localMutex_);
+      localMutex_ = nullptr;
+    }
     return true;
   }
 
@@ -484,10 +661,17 @@ private:
     return getTab(activeTabId_);
   }
 
+  static int contrastBoostModeFromString(const std::string& s) {
+    if (s == "off") return 0;
+    if (s == "high") return 2;
+    return 1;
+  }
+
   std::unique_ptr<TerminalBuffer> makeBufferForTab(uint32_t localId) {
     int cols = 80, rows = 24;
     renderer_.calcGridSize(cols, rows);
     auto buf = std::make_unique<TerminalBuffer>(cols, rows, scheme_);
+    buf->setContrastBoostMode(contrastBoostModeFromString(prefs_.contrastBoost));
     buf->setOutputCallback([this, localId](const char* s, size_t len) {
       auto* t = getTab(localId);
       if (t && t->status == TabStatus::Connected) {
@@ -497,21 +681,56 @@ private:
     buf->setTitleCallback([this, localId](const std::string& next) {
       auto* t = getTab(localId);
       if (!t || t->hasCustomTitle || next.empty()) return;
-      t->autoTitle = next;
-      t->title = next;
+      std::string resolved = normalizeAutoTitle(next);
+      t->autoTitle = resolved;
+      t->title = resolved;
       if (t->localId == activeTabId_) updateWindowTitle();
       repaint();
     });
     return buf;
   }
 
+  bool defaultNewTabElevated() const {
+    if (localMode_) return localElevated_;
+    return !isDarwinHost();
+  }
+
+  void applyPendingFocusSession() {
+    if (pendingFocusSessionId_.empty()) return;
+    for (const auto& t : tabs_) {
+      if (t->sessionId == pendingFocusSessionId_) {
+        pendingFocusSessionId_.clear();
+        activateTab(t->localId);
+        return;
+      }
+    }
+  }
+
+  void focusOrQueueSession(const std::string& sid) {
+    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
+    ShowWindow(hwnd_, SW_SHOW);
+    SetForegroundWindow(hwnd_);
+    if (sid.empty()) return;
+    for (const auto& t : tabs_) {
+      if (t->sessionId == sid) {
+        pendingFocusSessionId_.clear();
+        activateTab(t->localId);
+        return;
+      }
+    }
+    pendingFocusSessionId_ = sid;
+    if (initSyncDone_ && !pipeDisconnected_) {
+      requestSyncSessions(true);
+    }
+  }
+
   void updateWindowTitle() {
     auto* act = getActiveTab();
-    std::wstring wt = L"LDQ 远程终端";
+    std::wstring wt = localMode_ ? L"LDQ 本机终端" : L"LDQ 远程终端";
     if (act) {
       wt = utf8ToWideStr(act->title) + L" - " + deviceName_;
     } else if (!deviceName_.empty()) {
-      wt = L"LDQ 远程终端 - " + deviceName_;
+      wt = (localMode_ ? L"LDQ 本机终端 - " : L"LDQ 远程终端 - ") + deviceName_;
     }
     SetWindowTextW(hwnd_, wt.c_str());
   }
@@ -554,9 +773,10 @@ private:
     t->shell = shell;
     t->elevated = elevated;
     std::string fallback = formatDefaultTitle(defaultShellLabel(), elevated);
-    t->title = title.empty() ? fallback : title;
-    t->autoTitle = t->title;
-    t->hasCustomTitle = hasCustom && !title.empty();
+    bool isCustom = hasCustom && !title.empty();
+    t->title = title.empty() ? fallback : (isCustom ? title : normalizeAutoTitle(title));
+    t->autoTitle = isCustom ? fallback : t->title;
+    t->hasCustomTitle = isCustom;
     if (t->hasCustomTitle) t->customTitle = t->title;
     t->status = initStatus;
     t->pendingAction = action;
@@ -618,6 +838,23 @@ private:
     }
   }
 
+  void claimActiveTabSize(bool force = false) {
+    auto* t = getActiveTab();
+    if (!t || t->status != TabStatus::Connected || !t->buf || IsIconic(hwnd_)) return;
+    if (renderer_.viewWidthDip() < 60.0f || renderer_.viewHeightDip() < 60.0f) return;
+    uint64_t now = nowMs();
+    if (!force && (now - lastClaimMs_) < 400) return;
+    lastClaimMs_ = now;
+    int cols = 80, rows = 24;
+    renderer_.calcGridSize(cols, rows);
+    if (t->buf->cols() != cols || t->buf->rows() != rows) {
+      t->buf->resize(cols, rows);
+    }
+    t->lastSentCols = cols;
+    t->lastSentRows = rows;
+    pipe_.sendTabResize(t->localId, static_cast<uint16_t>(cols), static_cast<uint16_t>(rows));
+  }
+
   void activateTab(uint32_t localId) {
     auto* t = getTab(localId);
     if (!t) return;
@@ -629,16 +866,7 @@ private:
       t->lastError.clear();
       sendOpenTab(t);
     } else if (t->status == TabStatus::Connected && t->buf && !IsIconic(hwnd_)) {
-      int cols = 80, rows = 24;
-      renderer_.calcGridSize(cols, rows);
-      if (t->buf->cols() != cols || t->buf->rows() != rows) {
-        t->buf->resize(cols, rows);
-      }
-      if (t->lastSentCols != cols || t->lastSentRows != rows) {
-        t->lastSentCols = cols;
-        t->lastSentRows = rows;
-        pipe_.sendTabResize(t->localId, static_cast<uint16_t>(cols), static_cast<uint16_t>(rows));
-      }
+      claimActiveTabSize(true);
     }
     ensureActiveTabVisible();
     updateWindowTitle();
@@ -780,12 +1008,84 @@ private:
     return elevated ? ("管理员:" + label) : label;
   }
 
+  static std::string normalizeAutoTitle(const std::string& raw) {
+    auto trimWs = [](const std::string& str, bool rightOnly = false) {
+      size_t start = rightOnly ? 0 : str.find_first_not_of(" \t\r\n");
+      if (start == std::string::npos) return std::string();
+      size_t end = str.find_last_not_of(" \t\r\n");
+      return str.substr(start, end - start + 1);
+    };
+    std::string s = trimWs(raw);
+    if (s.empty()) return s;
+
+    std::string prefix;
+    std::string rest = s;
+    const std::string kAdminHalf = "\xE7\xAE\xA1\xE7\x90\x86\xE5\x91\x98:";
+    const std::string kAdminFull = "\xE7\xAE\xA1\xE7\x90\x86\xE5\x91\x98\xEF\xBC\x9A";
+    const std::string kAdminEn = "Administrator:";
+    if (rest.rfind(kAdminHalf, 0) == 0) {
+      prefix = kAdminHalf;
+      rest = trimWs(rest.substr(kAdminHalf.size()));
+    } else if (rest.rfind(kAdminFull, 0) == 0) {
+      prefix = kAdminHalf;
+      rest = trimWs(rest.substr(kAdminFull.size()));
+    } else if (rest.rfind(kAdminEn, 0) == 0) {
+      prefix = kAdminEn;
+      rest = trimWs(rest.substr(kAdminEn.size()));
+    }
+
+    std::string exePart = rest;
+    std::string suffix;
+    size_t dashPos = rest.find(" - ");
+    if (dashPos != std::string::npos) {
+      exePart = trimWs(rest.substr(0, dashPos));
+      suffix = rest.substr(dashPos);
+    }
+    if (exePart.size() >= 2 && exePart.front() == '"' && exePart.back() == '"') {
+      exePart = trimWs(exePart.substr(1, exePart.size() - 2));
+    }
+
+    auto toLowerAscii = [](std::string str) {
+      for (char& ch : str) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+      }
+      return str;
+    };
+    bool isDrivePath = exePart.size() >= 7 &&
+                       ((exePart[0] >= 'A' && exePart[0] <= 'Z') || (exePart[0] >= 'a' && exePart[0] <= 'z')) &&
+                       exePart[1] == ':' && (exePart[2] == '\\' || exePart[2] == '/');
+    bool isUncPath = exePart.size() >= 7 && exePart[0] == '\\' && exePart[1] == '\\';
+    std::string exeLower = toLowerAscii(exePart);
+    if ((!isDrivePath && !isUncPath) || exeLower.size() < 5 ||
+        exeLower.compare(exeLower.size() - 4, 4, ".exe") != 0) {
+      return s;
+    }
+
+    size_t sep = exePart.find_last_of("\\/");
+    if (sep == std::string::npos || sep + 1 >= exePart.size()) return s;
+    std::string base = exePart.substr(sep + 1);
+    if (base.size() <= 4) return s;
+    std::string baseLower = toLowerAscii(base);
+    std::string shortName = base.substr(0, base.size() - 4);
+    if (baseLower == "pwsh.exe" || baseLower == "pwsh-preview.exe") {
+      shortName = "PowerShell";
+    } else if (baseLower == "powershell.exe") {
+      shortName = "Windows PowerShell";
+    } else if (baseLower == "cmd.exe") {
+      shortName = "\xE5\x91\xBD\xE4\xBB\xA4\xE6\x8F\x90\xE7\xA4\xBA\xE7\xAC\xA6";
+    }
+    return prefix + shortName + suffix;
+  }
+
   void handlePipeMessage(uint8_t type, const std::vector<uint8_t>& payload) {
     switch (type) {
       case kMsgInit: {
         ldq::json::Value v;
         if (!ldq::json::parse(std::string(payload.begin(), payload.end()), v)) break;
-        deviceName_ = utf8ToWideStr(v.getString("deviceName", "远程设备"));
+        if (v.getBool("localMode", false)) localMode_ = true;
+        std::string fsid = v.getString("focusSessionId");
+        if (!fsid.empty()) pendingFocusSessionId_ = fsid;
+        deviceName_ = utf8ToWideStr(v.getString("deviceName", localMode_ ? "本机" : "远程设备"));
         hostOs_ = v.getString("hostOs", hostOs_);
         appTheme_ = v.getString("theme", appTheme_) == "light" ? "light" : "dark";
         tunnelConnected_ = v.getBool("connected", false);
@@ -804,10 +1104,12 @@ private:
         if (!ldq::json::parse(std::string(payload.begin(), payload.end()), v)) break;
         tunnelConnected_ = v.getBool("connected", false);
         routeBadge_ = formatRouteBadge(v.getString("routeLabel"), v.getNumber("rttMs", 0.0), tunnelConnected_);
-        std::string th = v.getString("theme", appTheme_) == "light" ? "light" : "dark";
-        if (th != appTheme_) {
-          appTheme_ = th;
-          applyThemeAndScheme();
+        if (v.get("theme") != nullptr) {
+          std::string th = v.getString("theme", appTheme_) == "light" ? "light" : "dark";
+          if (th != appTheme_) {
+            appTheme_ = th;
+            applyThemeAndScheme();
+          }
         }
         repaint();
         break;
@@ -819,8 +1121,8 @@ private:
         bool ok = v.getBool("ok", false);
         if (!ok) {
           if (!passive && tabs_.empty()) {
-            emptyTitle_ = L"无法打开远程终端";
-            emptyDesc_ = utf8ToWideStr(v.getString("error", "连接远程终端失败"));
+            emptyTitle_ = localMode_ ? L"无法打开本机终端" : L"无法打开远程终端";
+            emptyDesc_ = utf8ToWideStr(v.getString("error", localMode_ ? "连接本机终端失败" : "连接远程终端失败"));
             emptyShowRetry_ = true;
             showEmptyCard_ = true;
             repaint();
@@ -867,10 +1169,12 @@ private:
                         s->getBool("elevated", true), s->getString("title"),
                         s->getBool("customTitle", false), true, TabStatus::Connecting);
             }
+            applyPendingFocusSession();
           } else {
+            pendingFocusSessionId_.clear();
             std::string defShell = shells_.empty() ? "" : shells_[0].id;
             std::string defLabel = defaultShellLabel();
-            bool defElev = !isDarwinHost();
+            bool defElev = defaultNewTabElevated();
             createTab("create", "", defShell, defElev, formatDefaultTitle(defLabel, defElev), false, true, TabStatus::Connecting);
           }
         } else {
@@ -882,8 +1186,9 @@ private:
             for (auto& t : tabs_) {
               if (t->sessionId == sid) { existing = t.get(); break; }
             }
-            std::string nextTitle = s->getString("title");
+            std::string rawTitle = s->getString("title");
             bool nextCustom = s->getBool("customTitle", false);
+            std::string nextTitle = nextCustom ? rawTitle : normalizeAutoTitle(rawTitle);
             if (existing) {
               if (editingTabId_ != existing->localId && !nextTitle.empty()) {
                 if (existing->title != nextTitle || existing->hasCustomTitle != nextCustom) {
@@ -906,6 +1211,7 @@ private:
             }
           }
           applyRemoteSessionOrder(running);
+          applyPendingFocusSession();
           if (!passive) {
             if (added > 0) showToast(L"已同步 " + std::to_wstring(added) + L" 个后台终端会话（绿点标签点击接管）");
             else showToast(L"当前没有其他后台运行中的终端会话");
@@ -931,8 +1237,9 @@ private:
           if (!sid.empty()) t->sessionId = sid;
           t->shell = sess->getString("shell", t->shell);
           t->elevated = sess->getBool("elevated", t->elevated);
-          std::string ttl = sess->getString("title");
+          std::string rawTitle = sess->getString("title");
           bool custom = sess->getBool("customTitle", false);
+          std::string ttl = custom ? rawTitle : normalizeAutoTitle(rawTitle);
           if (!ttl.empty()) {
             t->title = ttl;
             t->hasCustomTitle = custom;
@@ -975,13 +1282,15 @@ private:
         if (!t || editingTabId_ == t->localId) break;
         std::string ttl = v.getString("title");
         if (!ttl.empty()) {
-          t->title = ttl;
+          bool isCustom = v.get("customTitle") ? v.getBool("customTitle") : t->hasCustomTitle;
+          std::string resolved = isCustom ? ttl : normalizeAutoTitle(ttl);
+          t->title = resolved;
           if (v.get("customTitle")) {
-            t->hasCustomTitle = v.getBool("customTitle");
-            if (t->hasCustomTitle) t->customTitle = ttl;
-            else { t->customTitle.clear(); t->autoTitle = ttl; }
+            t->hasCustomTitle = isCustom;
+            if (isCustom) t->customTitle = resolved;
+            else { t->customTitle.clear(); t->autoTitle = resolved; }
           } else if (!t->hasCustomTitle) {
-            t->autoTitle = ttl;
+            t->autoTitle = resolved;
           }
           if (t->localId == activeTabId_) updateWindowTitle();
           repaint();
@@ -1054,11 +1363,17 @@ private:
         repaint();
         break;
       }
-      case kMsgFocus:
-        if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-        ShowWindow(hwnd_, SW_SHOW);
-        SetForegroundWindow(hwnd_);
+      case kMsgFocus: {
+        std::string sid;
+        if (!payload.empty()) {
+          ldq::json::Value v;
+          if (ldq::json::parse(std::string(payload.begin(), payload.end()), v)) {
+            sid = v.getString("sessionId");
+          }
+        }
+        focusOrQueueSession(sid);
         break;
+      }
       case kMsgClose:
         PostMessageW(hwnd_, WM_CLOSE, 0, 0);
         break;
@@ -1090,8 +1405,12 @@ private:
 
   void applyThemeAndScheme() {
     scheme_ = resolveColorScheme(prefs_.colorSchemeId, prefs_.themeOverride, appTheme_);
+    const int cbMode = contrastBoostModeFromString(prefs_.contrastBoost);
     for (auto& t : tabs_) {
-      if (t->buf) t->buf->applyColorScheme(scheme_);
+      if (t->buf) {
+        t->buf->applyColorScheme(scheme_);
+        t->buf->setContrastBoostMode(cbMode);
+      }
     }
     updateFontSearchBrush();
     updateRenameBrush();
@@ -1237,25 +1556,36 @@ private:
     }
   }
 
-  void setFontSize(int size) {
-    int next = std::clamp(size, 10, 26);
-    if (next == prefs_.fontSize) return;
-    prefs_.fontSize = next;
+  void setFontSize(float sizePt) {
+    float next = clampSnapFontSizePt(sizePt);
+    if (std::fabs(next - prefs_.fontSizePt) < 0.001f) return;
+    prefs_.fontSizePt = next;
     savePrefs(prefs_);
     renderer_.updateFontSize(next);
     syncAllTabSizes();
-    showToast(L"字体大小：" + std::to_wstring(next) + L"px");
+    showToast(L"字体大小：" + formatFontSizePtWide(next));
     repaint();
   }
 
   void setLineHeight(float lh) {
-    float snapped = std::round(std::clamp(lh, 0.90f, 2.20f) * 20.0f) / 20.0f;
+    float snapped = clampSnapLineHeight(lh);
     if (std::fabs(snapped - prefs_.lineHeight) < 0.001f) return;
     prefs_.lineHeight = snapped;
     savePrefs(prefs_);
     renderer_.updateLineHeight(snapped);
     syncAllTabSizes(false);
-    showToast(L"行高：" + formatLineHeight(snapped));
+    showToast(snapped <= 0.0f ? L"行高：自动" : (L"行高：" + formatLineHeightWide(snapped)));
+    repaint();
+  }
+
+  void setCellWidth(float cw) {
+    float snapped = clampSnapCellWidth(cw);
+    if (std::fabs(snapped - prefs_.cellWidth) < 0.001f) return;
+    prefs_.cellWidth = snapped;
+    savePrefs(prefs_);
+    renderer_.updateCellWidth(snapped);
+    syncAllTabSizes(false);
+    showToast(snapped <= 0.0f ? L"单元格宽度：自动" : (L"单元格宽度：" + formatCellWidthWide(snapped)));
     repaint();
   }
 
@@ -1314,7 +1644,15 @@ private:
         list = {{"pwsh", "PowerShell 7"}, {"powershell", "PowerShell"}, {"cmd", "命令提示符"}};
       }
     }
-    if (isDarwinHost()) {
+    if (localMode_) {
+      AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0,
+                  localElevated_ ? L"新建本机管理员终端" : L"新建本机终端");
+      for (size_t i = 0; i < list.size() && i < 20; ++i) {
+        std::wstring lbl = utf8ToWideStr(list[i].label) + (i == 0 ? L"\t默认" : (localElevated_ ? L"\t管理员" : L""));
+        UINT id = (localElevated_ ? kMenuShellAdminBase : kMenuShellNormalBase) + static_cast<UINT>(i);
+        AppendMenuW(hMenu, MF_STRING, id, lbl.c_str());
+      }
+    } else if (isDarwinHost()) {
       AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, L"新建普通桌面用户终端（默认）");
       for (size_t i = 0; i < list.size() && i < 20; ++i) {
         std::wstring lbl = utf8ToWideStr(list[i].label) + (i == 0 ? L"\t默认" : L"\t用户");
@@ -1382,7 +1720,7 @@ private:
     updateRenameBrush();
     SetWindowLongPtrW(editHwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     origEditProc_ = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(editHwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&TermApp::editSubclassProc)));
-    HFONT hf = CreateFontW(-static_cast<int>(std::lround(12.5f * s)), 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+    HFONT hf = CreateFontW(-static_cast<int>(std::lround(12.0f * s)), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                            DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Microsoft YaHei UI");
     if (hf) SendMessageW(editHwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(hf), TRUE);
     SendMessageW(editHwnd_, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
@@ -1573,7 +1911,7 @@ private:
         closePanel();
         std::string sh = shells_.empty() ? "" : shells_[0].id;
         std::string lb = defaultShellLabel();
-        bool defElev = !isDarwinHost();
+        bool defElev = defaultNewTabElevated();
         createTab("create", "", sh, defElev, formatDefaultTitle(lb, defElev), false, true, TabStatus::Connecting);
         break;
       }
@@ -1629,7 +1967,7 @@ private:
       case HitKind::FontItemLatin:
         prefs_.termFontLatin = hr.data;
         savePrefs(prefs_);
-        renderer_.updateFonts(prefs_.fontSize, prefs_.termFontLatin, prefs_.termFontCjk);
+        renderer_.updateFonts(prefs_.fontSizePt, prefs_.termFontLatin, prefs_.termFontCjk);
         syncAllTabSizes(false);
         setPanelPage(PanelPage::Display);
         showToast(hr.data.empty() ? L"英文字体已恢复默认" : (L"英文字体：" + utf8ToWideStr(hr.data)));
@@ -1638,22 +1976,46 @@ private:
       case HitKind::FontItemCjk:
         prefs_.termFontCjk = hr.data;
         savePrefs(prefs_);
-        renderer_.updateFonts(prefs_.fontSize, prefs_.termFontLatin, prefs_.termFontCjk);
+        renderer_.updateFonts(prefs_.fontSizePt, prefs_.termFontLatin, prefs_.termFontCjk);
         setPanelPage(PanelPage::Display);
         showToast(hr.data.empty() ? L"中文字体已恢复默认" : (L"中文字体：" + utf8ToWideStr(hr.data)));
         repaint();
         break;
       case HitKind::FontDec:
-        setFontSize(prefs_.fontSize - 1);
+        setFontSize(prefs_.fontSizePt - 0.5f);
         break;
       case HitKind::FontInc:
-        setFontSize(prefs_.fontSize + 1);
+        setFontSize(prefs_.fontSizePt + 0.5f);
         break;
-      case HitKind::LineHeightDec:
-        setLineHeight(prefs_.lineHeight - 0.05f);
+      case HitKind::LineHeightDec: {
+        float base = prefs_.lineHeight > 0.0f ? prefs_.lineHeight : renderer_.naturalLineHeightFactor();
+        float snapped = std::round(base * 20.0f) / 20.0f;
+        setLineHeight(std::clamp(snapped - 0.05f, 0.90f, 2.20f));
         break;
-      case HitKind::LineHeightInc:
-        setLineHeight(prefs_.lineHeight + 0.05f);
+      }
+      case HitKind::LineHeightInc: {
+        float base = prefs_.lineHeight > 0.0f ? prefs_.lineHeight : renderer_.naturalLineHeightFactor();
+        float snapped = std::round(base * 20.0f) / 20.0f;
+        setLineHeight(std::clamp(snapped + 0.05f, 0.90f, 2.20f));
+        break;
+      }
+      case HitKind::LineHeightReset:
+        if (prefs_.lineHeight > 0.0f) setLineHeight(0.0f);
+        break;
+      case HitKind::CellWidthDec: {
+        float base = prefs_.cellWidth > 0.0f ? prefs_.cellWidth : renderer_.naturalCellWidthFactor();
+        float snapped = std::round(base * 50.0f) / 50.0f;
+        setCellWidth(std::clamp(snapped - 0.02f, 0.46f, 0.90f));
+        break;
+      }
+      case HitKind::CellWidthInc: {
+        float base = prefs_.cellWidth > 0.0f ? prefs_.cellWidth : renderer_.naturalCellWidthFactor();
+        float snapped = std::round(base * 50.0f) / 50.0f;
+        setCellWidth(std::clamp(snapped + 0.02f, 0.46f, 0.90f));
+        break;
+      }
+      case HitKind::CellWidthReset:
+        if (prefs_.cellWidth > 0.0f) setCellWidth(0.0f);
         break;
       case HitKind::FontSlider:
         sliderDragging_ = true;
@@ -1701,6 +2063,21 @@ private:
         applyThemeAndScheme();
         break;
       }
+      case HitKind::ContrastOff:
+        prefs_.contrastBoost = "off";
+        savePrefs(prefs_);
+        applyThemeAndScheme();
+        break;
+      case HitKind::ContrastBalanced:
+        prefs_.contrastBoost = "balanced";
+        savePrefs(prefs_);
+        applyThemeAndScheme();
+        break;
+      case HitKind::ContrastHigh:
+        prefs_.contrastBoost = "high";
+        savePrefs(prefs_);
+        applyThemeAndScheme();
+        break;
       case HitKind::SchemeChip:
         if (auto* sc = findColorScheme(hr.data)) {
           prefs_.colorSchemeId = sc->id;
@@ -1729,7 +2106,7 @@ private:
     const auto& r = renderer_.fontSliderRect();
     if (r.right <= r.left) return;
     float frac = std::clamp((dipX - r.left) / (r.right - r.left), 0.0f, 1.0f);
-    setFontSize(10 + static_cast<int>(std::lround(frac * 16.0f)));
+    setFontSize(5.0f + frac * 19.0f);
   }
 
   int currentVTermMod() const {
@@ -1753,7 +2130,7 @@ private:
     if (ctrl && shift && vk == 'T') {
       std::string sh = shells_.empty() ? "" : shells_[0].id;
       std::string lb = defaultShellLabel();
-      bool defElev = !isDarwinHost();
+      bool defElev = defaultNewTabElevated();
       createTab("create", "", sh, defElev, formatDefaultTitle(lb, defElev), false, true, TabStatus::Connecting);
       return true;
     }
@@ -1773,15 +2150,15 @@ private:
       }
     }
     if (ctrl && !alt && (vk == VK_OEM_PLUS || vk == VK_ADD)) {
-      setFontSize(prefs_.fontSize + 1);
+      setFontSize(prefs_.fontSizePt + 0.5f);
       return true;
     }
     if (ctrl && !alt && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT)) {
-      setFontSize(prefs_.fontSize - 1);
+      setFontSize(prefs_.fontSizePt - 0.5f);
       return true;
     }
     if (ctrl && !alt && (vk == '0' || vk == VK_NUMPAD0)) {
-      setFontSize(14);
+      setFontSize(10.5f);
       return true;
     }
 
@@ -2191,9 +2568,25 @@ private:
         routeBadge_.clear();
         termLog("[pipe] EOF reason=" + pipe_.lastFailReason() +
                 " err=" + std::to_string(static_cast<unsigned long>(wp)));
-        showToast(L"与主进程的终端通道已断开");
+        showToast(localMode_ ? L"与本机终端宿主的连接已断开" : L"与主进程的终端通道已断开");
         repaint();
         return 0;
+
+      case WM_COPYDATA: {
+        if (localMode_ && lp != 0) {
+          auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+          if (cds->dwData == kLocalFocusCopyDataTag) {
+            std::string sid;
+            if (cds->cbData > 0 && cds->cbData < 256 && cds->lpData != nullptr) {
+              const char* p = static_cast<const char*>(cds->lpData);
+              sid.assign(p, cds->cbData);
+            }
+            focusOrQueueSession(sid);
+            return TRUE;
+          }
+        }
+        return FALSE;
+      }
 
       case WM_KEYDOWN:
       case WM_SYSKEYDOWN:
@@ -2525,7 +2918,7 @@ private:
         if (hr.kind == HitKind::NewTabBtn) {
           std::string sh = shells_.empty() ? "" : shells_[0].id;
           std::string lb = defaultShellLabel();
-          bool defElev = !isDarwinHost();
+          bool defElev = defaultNewTabElevated();
           createTab("create", "", sh, defElev, formatDefaultTitle(lb, defElev), false, true, TabStatus::Connecting);
           return 0;
         }
@@ -2565,6 +2958,7 @@ private:
         auto* t = getActiveTab();
         int r = 0, c = 0;
         if (t && t->buf && renderer_.pointToCell(dx, dy, r, c)) {
+          claimActiveTabSize(false);
           if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
             std::string url = t->buf->urlAtViewportCell(r, c);
             if (!url.empty()) {
@@ -2788,13 +3182,31 @@ private:
         }
         auto* t = getActiveTab();
         if (!t || !t->buf) return 0;
-        int lines = (delta > 0 ? 3 : -3);
+        claimActiveTabSize(false);
+        uint64_t now = nowMs();
+        if ((now - lastWheelMs_) > 300 || (wheelAccum_ != 0 && ((delta > 0) != (wheelAccum_ > 0)))) {
+          wheelAccum_ = 0;
+        }
+        lastWheelMs_ = now;
+        wheelAccum_ += delta;
+        int steps = wheelAccum_ / WHEEL_DELTA;
+        if (steps == 0) return 0;
+        wheelAccum_ %= WHEEL_DELTA;
         if (!(GetKeyState(VK_SHIFT) & 0x8000) && t->buf->mouseMode() != VTERM_PROP_MOUSE_NONE) {
-          int btn = delta > 0 ? 4 : 5;
-          t->buf->sendMouseButton(btn, true, currentVTermMod());
+          float dx = pt.x / renderer_.dpiScale();
+          int r = 0, c = 0;
+          if (renderer_.pointToCell(dx, dy, r, c)) {
+            t->buf->sendMouseMove(r, c, currentVTermMod());
+          }
+          int btn = steps > 0 ? 4 : 5;
+          int count = std::min(std::abs(steps), 10);
+          int mod = currentVTermMod();
+          for (int i = 0; i < count; ++i) {
+            t->buf->sendMouseButton(btn, true, mod);
+          }
           return 0;
         }
-        t->buf->scrollBy(lines);
+        t->buf->scrollBy(steps * 3);
         scrollbarAlpha_ = 1.0f;
         repaint();
         return 0;
@@ -2829,6 +3241,7 @@ private:
         }
         if (editFont_) { DeleteObject(editFont_); editFont_ = nullptr; }
         if (editBgBrush_) { DeleteObject(editBgBrush_); editBgBrush_ = nullptr; }
+        if (localMode_) RemovePropW(hwnd, kLocalWindowPropName);
         destroyFontSearchEdit();
         KillTimer(hwnd, kTimerBlink);
         KillTimer(hwnd, kTimerAnim);
@@ -2866,6 +3279,10 @@ private:
 
   std::wstring pipeName_;
   std::string profileId_;
+  bool localMode_ = false;
+  bool localElevated_ = false;
+  HANDLE localMutex_ = nullptr;
+  std::string pendingFocusSessionId_;
   std::string appTheme_ = "dark";
   std::wstring deviceName_ = L"远程设备";
   std::wstring routeBadge_;
@@ -2941,6 +3358,9 @@ private:
   TermPos selOriginEnd_{};
   bool mouseReportedDown_ = false;
   uint64_t lastDblClickMs_ = 0;
+  uint64_t lastClaimMs_ = 0;
+  uint64_t lastWheelMs_ = 0;
+  int wheelAccum_ = 0;
   int lastDblClickX_ = 0;
   int lastDblClickY_ = 0;
 
@@ -2958,6 +3378,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   std::wstring pipeName;
   std::string profileId;
   std::string initTheme = "dark";
+  std::string focusSessionId;
+  bool localMode = false;
   for (int i = 1; i < argc; ++i) {
     std::wstring a = argv[i];
     if (a == L"--pipe" && i + 1 < argc) {
@@ -2966,12 +3388,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       profileId = ldq::termui::wideToUtf8(argv[++i]);
     } else if (a == L"--theme" && i + 1 < argc) {
       initTheme = ldq::termui::wideToUtf8(argv[++i]);
+    } else if (a == L"--focus-session" && i + 1 < argc) {
+      focusSessionId = ldq::termui::wideToUtf8(argv[++i]);
+    } else if (a == L"--local") {
+      localMode = true;
     }
   }
   if (argv) LocalFree(argv);
 
   ldq::termui::TermApp app;
-  app.run(hInst, pipeName, profileId, initTheme);
+  app.run(hInst, pipeName, profileId, initTheme, localMode, focusSessionId);
   CoUninitialize();
   return 0;
 }
