@@ -20,6 +20,26 @@ import kotlinx.coroutines.withContext
 const val DEFAULT_FREE_P2P_NODES_URL = "https://p2p-nodes.pages.dev/free-p2p-nodes.json"
 const val FREE_P2P_AUTO_SYNC_INTERVAL_MS = 10L * 60L * 1000L
 const val FREE_P2P_AUTO_SYNC_MAX_JITTER_MS = 2L * 60L * 1000L
+const val FREE_P2P_AUTO_SYNC_STARTUP_BASE_MS = 30L * 1000L
+const val FREE_P2P_AUTO_SYNC_STARTUP_JITTER_MS = 45L * 1000L
+private const val FREE_P2P_AUTO_SYNC_MIN_GAP_MS = 90L * 1000L
+
+/**
+ * Coordinates automatic free P2P node manifest syncs across foreground UI and the
+ * online host standby service so both do not redundantly fetch the manifest back-to-back.
+ */
+object FreeP2PAutoSyncCoordinator {
+  private val lastSuccessAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+  fun shouldRunAutoSync(nowMs: Long = System.currentTimeMillis(), minGapMs: Long = FREE_P2P_AUTO_SYNC_MIN_GAP_MS): Boolean {
+    val last = lastSuccessAtMs.get()
+    return last == 0L || (nowMs - last) >= minGapMs
+  }
+
+  fun markSynced(nowMs: Long = System.currentTimeMillis()) {
+    lastSuccessAtMs.set(nowMs)
+  }
+}
 
 fun hasFreeP2PRelayNodes(entries: List<RelayPoolEntry>): Boolean =
   entries.any { it.presetKey.trim().isNotEmpty() || isLegacyFreeP2PCandidate(it) }

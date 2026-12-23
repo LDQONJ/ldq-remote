@@ -19,6 +19,12 @@ import com.ldq.rdp.tunnel.IdleTunnelPrewarmer
 import com.ldq.rdp.tunnel.NetworkKeepAliveLocks
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.ui.session.ShareDirectShortcutManager
+import com.ldq.rdp.update.AppUpdateRepository
+import com.ldq.rdp.update.FREE_P2P_AUTO_SYNC_STARTUP_BASE_MS
+import com.ldq.rdp.update.FREE_P2P_AUTO_SYNC_STARTUP_JITTER_MS
+import com.ldq.rdp.update.FreeP2PAutoSyncCoordinator
+import com.ldq.rdp.update.hasFreeP2PRelayNodes
+import com.ldq.rdp.update.nextFreeP2PAutoSyncDelayMs
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +56,7 @@ class AndroidHostStandbyService : Service() {
   }
   private var lockReceiver: BroadcastReceiver? = null
   private var clientPrewarmJob: Job? = null
+  private var freeP2PSyncJob: Job? = null
   @Volatile private var lastClientPrewarmAtMs: Long = 0L
   @Volatile private var stopping: Boolean = false
 
@@ -120,6 +127,7 @@ class AndroidHostStandbyService : Service() {
     }
     unregisterScreenLockReceiver()
     cancelUnlockedClientPrewarm()
+    cancelFreeP2PAutoSync()
     keepAliveLocks.release()
     serviceScope.cancel()
     if (!AndroidHostCoordinator.uiState.value.hasMediaProjection) {
@@ -168,6 +176,7 @@ class AndroidHostStandbyService : Service() {
     when (decision) {
       StandbyLockDecision.SHUTDOWN_STANDBY -> {
         cancelUnlockedClientPrewarm()
+        cancelFreeP2PAutoSync()
         keepAliveLocks.release()
         shutdownSelf()
       }
@@ -176,12 +185,14 @@ class AndroidHostStandbyService : Service() {
         AndroidHostCoordinator.publishState {
           it.copy(standbyLockedWithActiveConnections = true)
         }
+        ensureFreeP2PAutoSyncLoop()
       }
       StandbyLockDecision.KEEP_PROJECTION_NO_LOCKS -> {
         keepAliveLocks.release()
         AndroidHostCoordinator.publishState {
           it.copy(standbyLockedWithActiveConnections = false)
         }
+        ensureFreeP2PAutoSyncLoop()
       }
       StandbyLockDecision.START_OR_ATTACH_UNLOCKED -> {
         keepAliveLocks.release()
@@ -190,6 +201,7 @@ class AndroidHostStandbyService : Service() {
         }
         AndroidHostTunnelController.startOrAttachStandby(applicationContext)
         scheduleUnlockedClientPrewarm()
+        ensureFreeP2PAutoSyncLoop()
       }
       StandbyLockDecision.KEEP_ALIVE_LOCKED_FOR_CONNECTIONS -> {
         cancelUnlockedClientPrewarm()
@@ -198,9 +210,11 @@ class AndroidHostStandbyService : Service() {
           it.copy(standbyPausedLocked = false, standbyLockedWithActiveConnections = true)
         }
         AndroidHostTunnelController.refreshNotificationIfNeeded(applicationContext)
+        ensureFreeP2PAutoSyncLoop()
       }
       StandbyLockDecision.PAUSE_FOR_SCREEN_LOCK -> {
         cancelUnlockedClientPrewarm()
+        cancelFreeP2PAutoSync()
         keepAliveLocks.release()
         AndroidHostTunnelController.stopForScreenLock(applicationContext)
       }
@@ -210,6 +224,60 @@ class AndroidHostStandbyService : Service() {
   private fun cancelUnlockedClientPrewarm() {
     clientPrewarmJob?.cancel()
     clientPrewarmJob = null
+  }
+
+  private fun cancelFreeP2PAutoSync() {
+    freeP2PSyncJob?.cancel()
+    freeP2PSyncJob = null
+  }
+
+  private fun ensureFreeP2PAutoSyncLoop() {
+    if (stopping || freeP2PSyncJob?.isActive == true) return
+    freeP2PSyncJob = serviceScope.launch {
+      var first = true
+      while (!stopping) {
+        val waitMs = if (first) {
+          first = false
+          nextFreeP2PAutoSyncDelayMs(
+            baseMs = FREE_P2P_AUTO_SYNC_STARTUP_BASE_MS,
+            maxJitterMs = FREE_P2P_AUTO_SYNC_STARTUP_JITTER_MS,
+          )
+        } else {
+          nextFreeP2PAutoSyncDelayMs()
+        }
+        delay(waitMs)
+        if (stopping) break
+        val repository = ProfileRepository(applicationContext)
+        val hasFree = runCatching { repository.hasFreeP2PRelayNodes() }.getOrDefault(false)
+        if (!hasFree) continue
+        if (!FreeP2PAutoSyncCoordinator.shouldRunAutoSync()) continue
+        val mirrorPrefix = runCatching { AppUpdateRepository(applicationContext).loadMirrorPrefix() }.getOrDefault("")
+        val curHostRelayIds = AndroidHostCoordinator.settings.value.relayPoolIds
+        val allowAutoMount = !AndroidHostPreferences.isHostRelayUserModified(applicationContext)
+        val res = repository.syncFreeP2PNodes(
+          mirrorPrefix = mirrorPrefix,
+          currentHostRelayIds = curHostRelayIds,
+          autoMountHostIfEmpty = allowAutoMount,
+          markAutoBootstrapDone = true,
+        )
+        res.onSuccess { outcome ->
+          FreeP2PAutoSyncCoordinator.markSynced()
+          val relaysMutated = outcome.added > 0 || outcome.updated > 0 || outcome.removed > 0
+          if (outcome.hostRelayPoolChanged || relaysMutated) {
+            AndroidHostCoordinator.applySyncedHostRelayPoolIds(
+              context = applicationContext,
+              syncedHostIds = outcome.hostRelayPoolIds,
+              forceReloadRelays = relaysMutated,
+            )
+          }
+          if (relaysMutated) {
+            Log.i(TAG, "Standby auto-synced free P2P nodes: ${outcome.message}")
+          }
+        }.onFailure { err ->
+          Log.i(TAG, "Standby periodic free P2P nodes sync deferred: ${err.message}")
+        }
+      }
+    }
   }
 
   private fun scheduleUnlockedClientPrewarm() {
@@ -358,6 +426,7 @@ class AndroidHostStandbyService : Service() {
     }
     unregisterScreenLockReceiver()
     cancelUnlockedClientPrewarm()
+    cancelFreeP2PAutoSync()
     keepAliveLocks.release()
     if (!AndroidHostCoordinator.uiState.value.hasMediaProjection) {
       AndroidHostTunnelController.stopTunnelHost(applicationContext, pausedLocked = false)

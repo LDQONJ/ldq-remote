@@ -134,6 +134,7 @@ type HostService struct {
 	overlaySlots       map[string]*hostOverlaySlot
 	lastOverlaySig     string
 	srvMu              sync.RWMutex
+	relayConfigGen     uint64
 	relayEntries       []RelayServerEntry
 	configuredSrv4     []*net.UDPAddr
 	configuredSrv6     []*net.UDPAddr
@@ -860,16 +861,56 @@ func sameUDPAddrSlice(a, b []*net.UDPAddr) bool {
 	return true
 }
 
-func (h *HostService) refreshConfiguredServers(ctx context.Context) bool {
-	if len(h.relayEntries) == 0 {
+func sameStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
 		return false
 	}
-	v4s, v6s, _, _, cfgSecrets, err := resolveRelayServerEndpointsOrdered(ctx, h.relayEntries, 34880)
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || vb != va {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *HostService) hasConfiguredRelayEntries() bool {
+	if h == nil {
+		return false
+	}
+	h.srvMu.RLock()
+	has := len(h.relayEntries) > 0 || strings.TrimSpace(h.cfg.ServerAddr) != ""
+	h.srvMu.RUnlock()
+	return has
+}
+
+func (h *HostService) configuredServerToken() string {
+	if h == nil {
+		return ""
+	}
+	h.srvMu.RLock()
+	tok := h.cfg.ServerToken
+	h.srvMu.RUnlock()
+	return tok
+}
+
+func (h *HostService) refreshConfiguredServers(ctx context.Context) bool {
+	h.srvMu.RLock()
+	gen := h.relayConfigGen
+	entries := append([]RelayServerEntry(nil), h.relayEntries...)
+	h.srvMu.RUnlock()
+	if len(entries) == 0 {
+		return false
+	}
+	v4s, v6s, _, _, cfgSecrets, err := resolveRelayServerEndpointsOrdered(ctx, entries, 34880)
 	if err != nil {
 		return false
 	}
 	h.srvMu.Lock()
-	changed := !sameUDPAddrSlice(h.configuredSrv4, v4s) || !sameUDPAddrSlice(h.configuredSrv6, v6s)
+	if h.relayConfigGen != gen {
+		h.srvMu.Unlock()
+		return false
+	}
+	changed := !sameUDPAddrSlice(h.configuredSrv4, v4s) || !sameUDPAddrSlice(h.configuredSrv6, v6s) || !sameStringMap(h.configuredSecrets, cfgSecrets)
 	h.configuredSrv4 = v4s
 	h.configuredSrv6 = v6s
 	h.configuredSecrets = cfgSecrets
@@ -882,6 +923,72 @@ func (h *HostService) refreshConfiguredServers(ctx context.Context) bool {
 		}
 	}
 	return changed
+}
+
+// UpdateRelayServers hot-swaps the host's configured signaling/relay server entries
+// and triggers immediate MsgRegister to newly added servers without closing the
+// HostService or disrupting active P2P/relay client sessions.
+func (h *HostService) UpdateRelayServers(ctx context.Context, entries []RelayServerEntry) (bool, error) {
+	if h == nil {
+		return false, errors.New("host service is nil")
+	}
+	norm := NormalizeRelayServerEntries(entries, 34880)
+	if len(norm) == 0 {
+		return false, errors.New("relay server list cannot be empty")
+	}
+	addrStr := RelayServerAddrsString(norm, 34880)
+	uniformTok, _ := uniformRelayServerToken(norm)
+
+	h.srvMu.Lock()
+	prevNorm := NormalizeRelayServerEntries(h.relayEntries, 34880)
+	entriesChanged := !RelayServerEntriesEqual(prevNorm, norm)
+	h.relayConfigGen++
+	gen := h.relayConfigGen
+	h.relayEntries = append([]RelayServerEntry(nil), norm...)
+	h.cfg.RelayServers = append([]RelayServerEntry(nil), norm...)
+	h.cfg.ServerAddr = addrStr
+	h.cfg.ServerToken = uniformTok
+	h.srvMu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dnsCtx := ctx
+	var dnsCancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		dnsCtx, dnsCancel = context.WithTimeout(ctx, 5*time.Second)
+	}
+	if dnsCancel != nil {
+		defer dnsCancel()
+	}
+
+	v4s, v6s, _, _, cfgSecrets, err := resolveRelayServerEndpointsOrdered(dnsCtx, norm, 34880)
+	if err != nil {
+		log.Printf("[host] ⚠️ 热更新节点列表后暂无法解析新地址 (%v)，已保留新配置并将在后台重试解析", err)
+		return entriesChanged, nil
+	}
+
+	h.srvMu.Lock()
+	if h.relayConfigGen != gen {
+		h.srvMu.Unlock()
+		return entriesChanged, nil
+	}
+	targetsChanged := !sameUDPAddrSlice(h.configuredSrv4, v4s) || !sameUDPAddrSlice(h.configuredSrv6, v6s) || !sameStringMap(h.configuredSecrets, cfgSecrets)
+	h.configuredSrv4 = v4s
+	h.configuredSrv6 = v6s
+	h.configuredSecrets = cfgSecrets
+	h.rebuildServerTargetsLocked()
+	h.srvMu.Unlock()
+
+	changed := entriesChanged || targetsChanged
+	if changed {
+		log.Printf("[host] ⚡ 已无缝热更新中转/信令节点列表 (count=%d v4=%d v6=%d)，保持活跃会话不断连", len(norm), len(v4s), len(v6s))
+		select {
+		case h.regNotifyCh <- struct{}{}:
+		default:
+		}
+	}
+	return changed, nil
 }
 
 func (h *HostService) effectiveRelayEntries() []RelayServerEntry {
@@ -1413,7 +1520,7 @@ func (h *HostService) BuildLocalPeerHostDescriptor() *PeerHostDescriptor {
 	_, streamPort := splitHostPortOrIP(h.cfg.StreamTargetAddr, 34890)
 	effRelays := h.effectiveRelayEntries()
 	effServerStr := RelayServerAddrsString(effRelays, 34880)
-	legacySrvToken := h.cfg.ServerToken
+	legacySrvToken := h.configuredServerToken()
 	if common, ok := uniformRelayServerToken(effRelays); ok {
 		legacySrvToken = common
 	}
@@ -3276,7 +3383,7 @@ func (h *HostService) evaluateTransportHealth(ctx context.Context) {
 			return
 		}
 
-		if strings.TrimSpace(h.cfg.ServerAddr) != "" {
+		if h.hasConfiguredRelayEntries() {
 			dnsCtx, dnsCancel := context.WithTimeout(ctx, 5*time.Second)
 			_ = h.refreshConfiguredServers(dnsCtx)
 			dnsCancel()
@@ -4051,7 +4158,7 @@ func (h *HostService) Run(ctx context.Context) error {
 				reconfirmC = nil
 				sendRegister()
 			case <-regTicker.C:
-				if strings.TrimSpace(h.cfg.ServerAddr) != "" && !h.hasServerTargets() {
+				if h.hasConfiguredRelayEntries() && !h.hasServerTargets() {
 					dnsCtx, dnsCancel := context.WithTimeout(runCtx, 5*time.Second)
 					h.refreshConfiguredServers(dnsCtx)
 					dnsCancel()
@@ -6968,7 +7075,7 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 
 	effRelays := h.effectiveRelayEntries()
 	effServerStr := RelayServerAddrsString(effRelays, 34880)
-	legacySrvToken := h.cfg.ServerToken
+	legacySrvToken := h.configuredServerToken()
 	if common, ok := uniformRelayServerToken(effRelays); ok {
 		legacySrvToken = common
 	}

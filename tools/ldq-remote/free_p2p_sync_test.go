@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	tunnel "com.ldq/ldq-tunnel"
 )
@@ -548,6 +551,87 @@ func TestNextFreeP2PAutoSyncDelayBounds(t *testing.T) {
 	}
 	if d := nextFreeP2PAutoSyncDelay(freeP2PAutoSyncBaseInterval, 0); d != freeP2PAutoSyncBaseInterval {
 		t.Fatalf("expected exact base delay when jitter=0, got %v", d)
+	}
+}
+
+func TestTrySyncRunningHostFreeP2PQuietly(t *testing.T) {
+	tmpDir := t.TempDir()
+	pipeName := fmt.Sprintf(`\\.\pipe\ldq-freep2p-test-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	handler := &mockPipeHandler{
+		cfg: tunnel.ServiceConfig{
+			Room:             "win-pc",
+			Token:            "room-tok",
+			TargetAddr:       "127.0.0.1:3389",
+			StreamTargetAddr: "127.0.0.1:34890",
+			BindIP:           "auto",
+			StateDir:         tmpDir,
+			ServerAddr:       "priv.test:34890,p2p-old.test:34880",
+			RelayServers: []tunnel.RelayServerEntry{
+				{Name: "自建广州", Addr: "priv.test:34890", Token: "priv-tok"},
+				{Name: "LDQ免费P2P节点-1", Addr: "p2p-old.test:34880", Token: "free-old", PresetKey: "k1", P2POnly: true},
+			},
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stop, err := tunnel.StartControlPipeServer(ctx, pipeName, handler)
+	if err != nil {
+		t.Fatalf("StartControlPipeServer: %v", err)
+	}
+	defer stop()
+
+	app := NewApp()
+	app.pipeName = pipeName
+	app.stateDirOverride = tmpDir
+
+	manifestJSON := `{
+		"schemaVersion": 1,
+		"updatedAt": "2026-12-23T01:00:00Z",
+		"nodes": [
+			{"presetKey": "k1", "name": "LDQ免费P2P节点-1", "addr": "p2p-new.test", "token": "free-new", "p2pOnly": true, "enabled": true},
+			{"presetKey": "k4", "name": "LDQ免费P2P节点-4", "addr": "p2p-4.test", "token": "free-4", "p2pOnly": true, "enabled": true}
+		]
+	}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(manifestJSON))
+	}))
+	defer srv.Close()
+	app.freeP2PNodesURL = srv.URL
+	app.updateHTTPClient = srv.Client()
+
+	seed := relayPoolDiskState{
+		Entries: []RelayPoolEntry{
+			{ID: "priv-1", Name: "自建广州", Addr: "priv.test:34890", Token: "priv-tok"},
+			{ID: "free-1", Name: "LDQ免费P2P节点-1", Addr: "p2p-old.test:34880", Token: "free-old", PresetKey: "k1", P2POnly: true},
+		},
+		HostRelayIDs:       []string{"priv-1", "free-1"},
+		DefaultPairIDs:     []string{"free-1"},
+		BootstrappedFromV1: true,
+		HostSyncPending:    true,
+	}
+	if err := saveRelayPoolStateAtomic(app.relayPoolFilePath(), seed); err != nil {
+		t.Fatalf("saveRelayPoolStateAtomic: %v", err)
+	}
+
+	res, ran, err := app.runPeriodicFreeP2PSyncOnce()
+	if !ran || err != nil {
+		t.Fatalf("runPeriodicFreeP2PSyncOnce failed: ran=%v err=%v", ran, err)
+	}
+	if res.HostSyncPending {
+		t.Fatalf("expected HostSyncPending cleared after quiet hot-apply, got true")
+	}
+
+	handler.mu.Lock()
+	gotRelays := append([]tunnel.RelayServerEntry(nil), handler.cfg.RelayServers...)
+	handler.mu.Unlock()
+	if len(gotRelays) != 3 {
+		t.Fatalf("expected 3 relays on service after quiet sync, got %+v", gotRelays)
+	}
+	if gotRelays[0].Addr != "priv.test:34890" || tunnel.CanonicalRelayAddrKey(gotRelays[1].Addr, 34880) != "p2p-new.test:34880" || tunnel.CanonicalRelayAddrKey(gotRelays[2].Addr, 34880) != "p2p-4.test:34880" {
+		t.Fatalf("unexpected relays applied to service: %+v", gotRelays)
+	}
+	if gotRelays[1].Token != "free-new" || gotRelays[2].Token != "free-4" {
+		t.Fatalf("expected updated free tokens applied, got %+v", gotRelays)
 	}
 }
 

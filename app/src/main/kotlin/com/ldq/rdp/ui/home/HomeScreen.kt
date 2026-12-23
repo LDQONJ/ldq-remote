@@ -850,9 +850,14 @@ fun HomeScreen(
       res.onSuccess { outcome ->
         relayPoolState = outcome.poolState
         profiles = outcome.profiles
-        if (outcome.hostRelayPoolChanged) {
-          AndroidHostCoordinator.applySyncedHostRelayPoolIds(context, outcome.hostRelayPoolIds)
+        if (outcome.hostRelayPoolChanged || outcome.added > 0 || outcome.updated > 0 || outcome.removed > 0) {
+          AndroidHostCoordinator.applySyncedHostRelayPoolIds(
+            context = context,
+            syncedHostIds = outcome.hostRelayPoolIds,
+            forceReloadRelays = outcome.added > 0 || outcome.updated > 0 || outcome.removed > 0,
+          )
         }
+        com.ldq.rdp.update.FreeP2PAutoSyncCoordinator.markSynced()
         freeP2PSyncIsError = false
         freeP2PSyncStatus = outcome.message
         if (outcome.profilesChanged) {
@@ -968,6 +973,7 @@ fun HomeScreen(
         if (freeP2PSyncing) continue
         val stillHasFree = withContext(Dispatchers.IO) { repository.hasFreeP2PRelayNodes() }
         if (!stillHasFree) break
+        if (!com.ldq.rdp.update.FreeP2PAutoSyncCoordinator.shouldRunAutoSync()) continue
         val curHostRelayIds = AndroidHostCoordinator.settings.value.relayPoolIds
         val allowAutoMount = !AndroidHostPreferences.isHostRelayUserModified(context)
         val res = withContext(Dispatchers.IO) {
@@ -979,10 +985,16 @@ fun HomeScreen(
           )
         }
         res.onSuccess { outcome ->
+          com.ldq.rdp.update.FreeP2PAutoSyncCoordinator.markSynced()
           relayPoolState = outcome.poolState
           profiles = outcome.profiles
-          if (outcome.hostRelayPoolChanged) {
-            AndroidHostCoordinator.applySyncedHostRelayPoolIds(context, outcome.hostRelayPoolIds)
+          val relaysMutated = outcome.added > 0 || outcome.updated > 0 || outcome.removed > 0
+          if (outcome.hostRelayPoolChanged || relaysMutated) {
+            AndroidHostCoordinator.applySyncedHostRelayPoolIds(
+              context = context,
+              syncedHostIds = outcome.hostRelayPoolIds,
+              forceReloadRelays = relaysMutated,
+            )
           }
           if (outcome.profilesChanged) {
             triggerProbeAndWallpaperSync(outcome.profiles, forceImmediate = true)

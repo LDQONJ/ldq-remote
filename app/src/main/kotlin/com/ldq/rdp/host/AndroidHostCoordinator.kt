@@ -407,22 +407,37 @@ object AndroidHostCoordinator {
     }
   }
 
-  fun applySyncedHostRelayPoolIds(context: Context, syncedHostIds: List<String>) {
+  fun applySyncedHostRelayPoolIds(
+    context: Context,
+    syncedHostIds: List<String>,
+    forceReloadRelays: Boolean = false,
+  ) {
     val appCtx = context.applicationContext
     ensureSettingsLoaded(appCtx)
     val cleanIds = syncedHostIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
     val prevIds = _settings.value.relayPoolIds
-    if (prevIds == cleanIds) return
-    updateSettings(appCtx) { prev ->
-      prev.copy(relayPoolIds = cleanIds)
+    val idsChanged = prevIds != cleanIds
+    if (!idsChanged && !forceReloadRelays) return
+    if (idsChanged) {
+      updateSettings(appCtx) { prev ->
+        prev.copy(relayPoolIds = cleanIds)
+      }
     }
-    if (AndroidHostStandbyService.isRunning() &&
-      shouldRemainOnlineInStandby(appCtx) &&
-      !_uiState.value.hasMediaProjection &&
-      AndroidHostTunnelController.currentHandle() > 0L
-    ) {
-      AndroidHostTunnelController.stopTunnelHost(appCtx, pausedLocked = false)
-      AndroidHostStandbyService.requestSync(appCtx)
+    if (AndroidHostTunnelController.currentHandle() > 0L) {
+      AndroidHostTunnelController.hotUpdateRelayServersAsync(
+        context = appCtx,
+        poolIds = cleanIds,
+        onFallbackRestart = {
+          if (AndroidHostStandbyService.isRunning() &&
+            shouldRemainOnlineInStandby(appCtx) &&
+            !_uiState.value.hasMediaProjection &&
+            AndroidHostTunnelController.currentHandle() > 0L
+          ) {
+            AndroidHostTunnelController.stopTunnelHost(appCtx, pausedLocked = false)
+            AndroidHostStandbyService.requestSync(appCtx)
+          }
+        },
+      )
     }
   }
 

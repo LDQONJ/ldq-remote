@@ -1163,6 +1163,34 @@ internal object AndroidHostTunnelController {
     return com.ldq.rdp.model.expandRelayPoolIds(poolState.entries, poolIds)
   }
 
+  fun hotUpdateRelayServersAsync(
+    context: Context,
+    poolIds: List<String>,
+    onFallbackRestart: (() -> Unit)? = null,
+  ) {
+    val appCtx = context.applicationContext
+    val handle = currentHandle()
+    if (handle <= 0L) return
+    scope.launch {
+      val relays = runCatching { resolveSelectedHostRelays(appCtx, poolIds) }.getOrDefault(emptyList())
+      if (relays.isEmpty()) {
+        onFallbackRestart?.invoke()
+        return@launch
+      }
+      val curHandle = currentHandle()
+      if (curHandle <= 0L) return@launch
+      val res = tunnelManager.hostUpdateRelayServers(curHandle, relays)
+      res.onSuccess { changed ->
+        if (changed) {
+          Log.i(TAG, "Hot-updated Android host relay servers without dropping active sessions (count=${relays.size})")
+        }
+      }.onFailure { err ->
+        Log.w(TAG, "Hot-update Android host relay servers failed: ${err.message}", err)
+        onFallbackRestart?.invoke()
+      }
+    }
+  }
+
   private fun registerWallpaperObserverLocked(appCtx: Context) {
     unregisterWallpaperObserverLocked(appCtx)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {

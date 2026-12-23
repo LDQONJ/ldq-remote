@@ -120,6 +120,33 @@ func ServiceRuntimeConfigEqual(a, b ServiceConfig) bool {
 	return string(ja) == string(jb)
 }
 
+// ServiceConfigOnlyRelaysChanged reports whether two ServiceConfig values are identical
+// on all host runtime parameters except relay/signaling server fields (RelayServers,
+// ServerAddr, ServerToken). Changes meeting this check can be hot-applied to a running
+// HostService without tearing down active client sessions.
+func ServiceConfigOnlyRelaysChanged(a, b ServiceConfig) bool {
+	na := applyServiceConfigDefaults(a)
+	nb := applyServiceConfigDefaults(b)
+	na.DelayedAutoStart = false
+	nb.DelayedAutoStart = false
+	na.DisableBootAutostart = false
+	nb.DisableBootAutostart = false
+	na.LocalClientFingerprint = ""
+	nb.LocalClientFingerprint = ""
+	na.ServerAddr = ""
+	nb.ServerAddr = ""
+	na.ServerToken = ""
+	nb.ServerToken = ""
+	na.RelayServers = nil
+	nb.RelayServers = nil
+	ja, errA := json.Marshal(na)
+	jb, errB := json.Marshal(nb)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return string(ja) == string(jb)
+}
+
 // ResolveServiceStateDir picks a persistent absolute state directory for SYSTEM service execution.
 // When an ordinary user installs the service without -state-dir, reusing their existing
 // %AppData%\ldq-remote directory preserves the host certificate fingerprint and client allowlist.

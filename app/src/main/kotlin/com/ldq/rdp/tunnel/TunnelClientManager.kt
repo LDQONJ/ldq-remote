@@ -575,6 +575,9 @@ interface TunnelBridge {
 
   fun hostUpdateScreenSize(handle: Long, width: Int, height: Int) = Unit
 
+  fun hostUpdateRelayServersJson(handle: Long, relayServersJson: String): String =
+    """{"ok":false,"error":"bridge does not support relay hot update"}"""
+
   fun pollHostStreamRequestJson(handle: Long, timeoutMs: Int): String =
     """{"ok":false,"error":"bridge does not support on-demand stream consent"}"""
 
@@ -847,6 +850,12 @@ object JniTunnelBridge : TunnelBridge {
 
   override fun hostUpdateScreenSize(handle: Long, width: Int, height: Int) {
     runCatching { NativeTunnel.nativeHostUpdateScreenSize(handle, width, height) }
+  }
+
+  override fun hostUpdateRelayServersJson(handle: Long, relayServersJson: String): String = runCatching {
+    NativeTunnel.nativeHostUpdateRelayServersJson(handle, relayServersJson)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "热更新节点列表失败")}}"""
   }
 
   override fun pollHostStreamRequestJson(handle: Long, timeoutMs: Int): String = runCatching {
@@ -1721,6 +1730,27 @@ class TunnelClientManager(
     if (handle > 0L && width > 0 && height > 0 && bridge.isAvailable()) {
       bridge.hostUpdateScreenSize(handle, width, height)
     }
+  }
+
+  fun hostUpdateRelayServers(handle: Long, relayServers: List<RelayServerEntry>): Result<Boolean> {
+    if (handle <= 0L || !bridge.isAvailable()) {
+      return Result.failure(IllegalStateException("被控端未启动"))
+    }
+    val clean = normalizeRelayServerEntries(relayServers)
+    if (clean.isEmpty()) {
+      return Result.failure(IllegalArgumentException("中转节点列表不能为空"))
+    }
+    val payload = buildString {
+      appendRelayServersArrayJson(this, clean)
+    }
+    val resp = parseJsonObject(bridge.hostUpdateRelayServersJson(handle, payload))
+    val ok = resp["ok"] as? Boolean ?: false
+    if (!ok) {
+      val err = (resp["error"] as? String)?.ifBlank { "热更新节点列表失败" } ?: "热更新节点列表失败"
+      return Result.failure(IllegalStateException(err))
+    }
+    val changed = resp["changed"] as? Boolean ?: false
+    return Result.success(changed)
   }
 
   fun pollHostStreamRequest(handle: Long, timeoutMs: Int = 1500): Result<HostStreamConsentEvent?> {

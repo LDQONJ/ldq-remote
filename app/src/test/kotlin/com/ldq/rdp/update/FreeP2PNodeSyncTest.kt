@@ -392,6 +392,10 @@ class FreeP2PNodeSyncTest {
       FREE_P2P_AUTO_SYNC_INTERVAL_MS + FREE_P2P_AUTO_SYNC_MAX_JITTER_MS / 2,
       nextFreeP2PAutoSyncDelayMs(randomFraction = 0.5),
     )
+
+    FreeP2PAutoSyncCoordinator.markSynced(nowMs = 1_000_000L)
+    assertFalse(FreeP2PAutoSyncCoordinator.shouldRunAutoSync(nowMs = 1_000_000L + 30_000L))
+    assertTrue(FreeP2PAutoSyncCoordinator.shouldRunAutoSync(nowMs = 1_000_000L + 120_000L))
   }
 
   private fun assertNullOrEmptyCheck(entry: RelayPoolEntry?) {

@@ -1763,6 +1763,26 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUpdateScreenSize(env *C.JNIE
 	}
 }
 
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUpdateRelayServersJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUpdateRelayServersJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jrelaysJson C.jstring) C.jstring {
+	entry, ok := loadHostHandle(jhandle)
+	if !ok {
+		return toJSONCString(env, map[string]any{"ok": false, "error": "host stopped"})
+	}
+	raw := strings.TrimSpace(fromJString(env, jrelaysJson))
+	var relays []tunnel.RelayServerEntry
+	if err := json.Unmarshal([]byte(raw), &relays); err != nil {
+		return toJSONCString(env, map[string]any{"ok": false, "error": "invalid relayServers json: " + err.Error()})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	changed, err := entry.svc.UpdateRelayServers(ctx, relays)
+	if err != nil {
+		return toJSONCString(env, map[string]any{"ok": false, "error": err.Error()})
+	}
+	return toJSONCString(env, map[string]any{"ok": true, "changed": changed})
+}
+
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollHostStreamRequestJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollHostStreamRequestJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jtimeoutMs C.jint) C.jstring {
 	entry, ok := loadHostHandle(jhandle)

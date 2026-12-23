@@ -448,8 +448,9 @@ type ldqSvcHandler struct {
 	exeDir       string
 	hostArgs     []string
 	logHandle    windows.Handle
-	reloadCh     chan struct{}
-	mu           sync.RWMutex
+	reloadCh      chan struct{}
+	configWriteMu sync.Mutex
+	mu            sync.RWMutex
 	cfg          ServiceConfig
 	configPath   string
 	hostRunning  bool
@@ -539,6 +540,68 @@ func (h *ldqSvcHandler) setRuntimeState(running bool, sessID uint32, exitCode ui
 	h.mu.Unlock()
 }
 
+func (h *ldqSvcHandler) applyConfigRuntimeDelta(norm, curCfg ServiceConfig) {
+	if !ServiceRuntimeConfigEqual(norm, curCfg) {
+		if host := h.getActiveHost(); host != nil && ServiceConfigOnlyRelaysChanged(norm, curCfg) {
+			effRelays := ResolveEffectiveRelayEntries(norm.RelayServers, norm.ServerAddr, norm.ServerToken, norm.Token, 34880)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, err := host.UpdateRelayServers(ctx, effRelays)
+			cancel()
+			if err != nil {
+				log.Printf("[service] ⚠️ 节点列表无缝热更新失败，回退重建宿主: %v", err)
+				h.triggerReload()
+			} else if norm.LocalClientFingerprint != "" {
+				host.SetHostClientFingerprint(norm.LocalClientFingerprint)
+			}
+			return
+		}
+		h.triggerReload()
+		return
+	}
+	if host := h.getActiveHost(); host != nil && norm.LocalClientFingerprint != "" {
+		host.SetHostClientFingerprint(norm.LocalClientFingerprint)
+	}
+}
+
+func (h *ldqSvcHandler) applyFreeP2PRelays(ctx context.Context, nextRelays []RelayServerEntry, _ string) error {
+	h.configWriteMu.Lock()
+	curCfg, cfgPath := h.currentConfig()
+	effCur := ResolveEffectiveRelayEntries(curCfg.RelayServers, curCfg.ServerAddr, curCfg.ServerToken, curCfg.Token, 34880)
+	if !HasFreeP2PRelayServerEntries(effCur) || RelayServerEntriesEqual(effCur, nextRelays) {
+		h.configWriteMu.Unlock()
+		return nil
+	}
+	norm, err := ApplyRelayServersToServiceConfig(curCfg, nextRelays)
+	if err != nil {
+		h.configWriteMu.Unlock()
+		return err
+	}
+	if strings.TrimSpace(cfgPath) == "" {
+		cfgPath = ServiceConfigPath(norm.StateDir)
+	}
+	if err := SaveServiceConfigAtomic(cfgPath, norm); err != nil {
+		h.configWriteMu.Unlock()
+		return err
+	}
+	h.mu.Lock()
+	h.cfg = norm
+	h.configPath = cfgPath
+	if args, aErr := norm.ToHostArgs(); aErr == nil {
+		h.hostArgs = args
+	}
+	h.mu.Unlock()
+	h.configWriteMu.Unlock()
+
+	if host := h.getActiveHost(); host != nil {
+		updCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if _, err := host.UpdateRelayServers(updCtx, norm.RelayServers); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (h *ldqSvcHandler) triggerReload() {
 	if h.reloadCh == nil {
 		return
@@ -559,6 +622,7 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		if req.Config == nil {
 			return PipeResponse{OK: false, Error: "缺少 config 参数"}
 		}
+		h.configWriteMu.Lock()
 		curCfg, _ := h.currentConfig()
 		incoming := *req.Config
 		PreserveRedactedConfigSecrets(&incoming, curCfg, req.PreserveEmptyToken, req.PreserveEmptyServerToken, req.PreserveEmptyRelayAddrs)
@@ -567,10 +631,12 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 		}
 		norm, err := incoming.Normalized()
 		if err != nil {
+			h.configWriteMu.Unlock()
 			return PipeResponse{OK: false, Error: err.Error()}
 		}
 		cfgPath := ServiceConfigPath(norm.StateDir)
 		if err := SaveServiceConfigAtomic(cfgPath, norm); err != nil {
+			h.configWriteMu.Unlock()
 			return PipeResponse{OK: false, Error: fmt.Sprintf("保存配置失败: %v", err)}
 		}
 		h.mu.Lock()
@@ -580,6 +646,7 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 			h.hostArgs = args
 		}
 		h.mu.Unlock()
+		h.configWriteMu.Unlock()
 
 		log.Printf("[service] 🔄 收到桌面控制台配置热更新 (room=%s server=%s strictMTLS=%v bootAuto=%v delayed=%v)",
 			norm.Room, norm.ServerAddr, norm.StrictMTLS, !norm.DisableBootAutostart, norm.DelayedAutoStart)
@@ -588,11 +655,7 @@ func (h *ldqSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse {
 				log.Printf("[service] ⚠️ 更新服务启动类型失败: %v", sErr)
 			}
 		}
-		if !ServiceRuntimeConfigEqual(norm, curCfg) {
-			h.triggerReload()
-		} else if host := h.getActiveHost(); host != nil && norm.LocalClientFingerprint != "" {
-			host.SetHostClientFingerprint(norm.LocalClientFingerprint)
-		}
+		h.applyConfigRuntimeDelta(norm, curCfg)
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
 
@@ -991,6 +1054,10 @@ func (h *ldqSvcHandler) Execute(_ []string, r <-chan svc.ChangeRequest, changes 
 			stopStatusPipe()
 		}
 	}()
+	go RunServiceFreeP2PAutoSyncLoop(pipeCtx, ServiceFreeP2PSyncOptions{
+		GetConfig:   h.currentConfig,
+		ApplyRelays: h.applyFreeP2PRelays,
+	})
 
 	for {
 		if h.updating.Load() {

@@ -149,6 +149,8 @@ object NativeTunnel {
 
   @JvmStatic external fun nativeHostUpdateScreenSize(handle: Long, width: Int, height: Int)
 
+  @JvmStatic external fun nativeHostUpdateRelayServersJson(handle: Long, relayServersJson: String): String
+
   @JvmStatic external fun nativePollHostStreamRequestJson(handle: Long, timeoutMs: Int): String
 
   @JvmStatic external fun nativeHostRespondStreamRequestJson(

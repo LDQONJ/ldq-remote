@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -18,6 +20,13 @@ import (
 const DefaultFreeP2PNodesURL = "https://p2p-nodes.pages.dev/free-p2p-nodes.json"
 
 const MaxFreeP2PManifestBytes = 1 << 20 // 1 MiB safety limit
+
+const (
+	FreeP2PAutoSyncBaseInterval  = 10 * time.Minute
+	FreeP2PAutoSyncMaxJitter     = 2 * time.Minute
+	FreeP2PAutoSyncStartupBase   = 30 * time.Second
+	FreeP2PAutoSyncStartupJitter = 45 * time.Second
+)
 
 // FreeP2PNodeSpec describes a single managed free P2P node in the cloud manifest JSON.
 type FreeP2PNodeSpec struct {
@@ -188,6 +197,211 @@ func FreeP2PNodesToRelayServerEntries(nodes []NormalizedFreeP2PNode) []RelayServ
 		})
 	}
 	return NormalizeRelayServerEntries(raw, 34880)
+}
+
+// IsLegacyFreeP2PDisplayName reports whether a relay entry display name matches legacy LDQ free P2P naming.
+func IsLegacyFreeP2PDisplayName(name string) bool {
+	compact := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(name), " ", ""), "　", ""))
+	return strings.Contains(compact, "ldq免费p2p")
+}
+
+// IsLegacyFreeP2PRelayEntry reports whether an un-keyed relay entry looks like a legacy managed free P2P node.
+func IsLegacyFreeP2PRelayEntry(e RelayServerEntry) bool {
+	return strings.TrimSpace(e.PresetKey) == "" && (e.P2POnly || IsLegacyFreeP2PDisplayName(e.Name))
+}
+
+// IsFreeP2PRelayServerEntry reports whether a relay server entry belongs to the managed LDQ free P2P node set.
+func IsFreeP2PRelayServerEntry(e RelayServerEntry) bool {
+	return strings.TrimSpace(e.PresetKey) != "" || IsLegacyFreeP2PRelayEntry(e)
+}
+
+// HasFreeP2PRelayServerEntries reports whether any entry in the slice is a managed free P2P node.
+func HasFreeP2PRelayServerEntries(entries []RelayServerEntry) bool {
+	for _, e := range entries {
+		if IsFreeP2PRelayServerEntry(e) {
+			return true
+		}
+	}
+	return false
+}
+
+// RelayServerEntriesEqual reports whether two normalized relay server slices are identical in order and content.
+func RelayServerEntriesEqual(a, b []RelayServerEntry) bool {
+	na := NormalizeRelayServerEntries(a, 34880)
+	nb := NormalizeRelayServerEntries(b, 34880)
+	if len(na) != len(nb) {
+		return false
+	}
+	for i := range na {
+		if CanonicalRelayAddrKey(na[i].Addr, 34880) != CanonicalRelayAddrKey(nb[i].Addr, 34880) ||
+			strings.TrimSpace(na[i].Name) != strings.TrimSpace(nb[i].Name) ||
+			na[i].Token != nb[i].Token ||
+			strings.TrimSpace(na[i].PresetKey) != strings.TrimSpace(nb[i].PresetKey) ||
+			na[i].P2POnly != nb[i].P2POnly {
+			return false
+		}
+	}
+	return true
+}
+
+// MergeFreeP2PIntoRelayEntries replaces managed free P2P entries inside current with enabledNodes
+// while preserving all user-defined relay servers and their tokens. If current does not contain
+// any managed free P2P entry (or if merging would leave the list empty), current is returned unchanged.
+func MergeFreeP2PIntoRelayEntries(current []RelayServerEntry, enabledNodes []NormalizedFreeP2PNode) ([]RelayServerEntry, bool) {
+	normCur := NormalizeRelayServerEntries(current, 34880)
+	if !HasFreeP2PRelayServerEntries(normCur) {
+		return normCur, false
+	}
+	freeEntries := FreeP2PNodesToRelayServerEntries(enabledNodes)
+	freeKeys := make(map[string]bool, len(freeEntries))
+	for _, fe := range freeEntries {
+		if k := CanonicalRelayAddrKey(fe.Addr, 34880); k != "" {
+			freeKeys[k] = true
+		}
+	}
+	next := make([]RelayServerEntry, 0, len(normCur)+len(freeEntries))
+	inserted := false
+	for _, e := range normCur {
+		if IsFreeP2PRelayServerEntry(e) {
+			if !inserted {
+				next = append(next, freeEntries...)
+				inserted = true
+			}
+			continue
+		}
+		if k := CanonicalRelayAddrKey(e.Addr, 34880); k != "" && freeKeys[k] {
+			if !inserted {
+				next = append(next, freeEntries...)
+				inserted = true
+			}
+			continue
+		}
+		next = append(next, e)
+	}
+	if !inserted && len(freeEntries) > 0 {
+		next = append(next, freeEntries...)
+	}
+	next = NormalizeRelayServerEntries(next, 34880)
+	if len(next) == 0 {
+		return normCur, false
+	}
+	if RelayServerEntriesEqual(normCur, next) {
+		return normCur, false
+	}
+	return next, true
+}
+
+// ApplyRelayServersToServiceConfig writes nextRelays into cfg and returns the normalized ServiceConfig.
+func ApplyRelayServersToServiceConfig(cfg ServiceConfig, nextRelays []RelayServerEntry) (ServiceConfig, error) {
+	normRelays := NormalizeRelayServerEntries(nextRelays, 34880)
+	if len(normRelays) == 0 {
+		return ServiceConfig{}, errors.New("节点列表不能为空")
+	}
+	cfg.RelayServers = normRelays
+	cfg.ServerAddr = RelayServerAddrsString(normRelays, 34880)
+	if commonTok, ok := uniformRelayServerToken(normRelays); ok {
+		cfg.ServerToken = commonTok
+	} else {
+		cfg.ServerToken = ""
+	}
+	return cfg.Normalized()
+}
+
+// NextFreeP2PAutoSyncDelay returns base plus a uniform random jitter in [0, maxJitter].
+func NextFreeP2PAutoSyncDelay(base, maxJitter time.Duration) time.Duration {
+	if base < 0 {
+		base = 0
+	}
+	if maxJitter <= 0 {
+		return base
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return base
+	}
+	n := binary.LittleEndian.Uint64(b[:]) % uint64(maxJitter+1)
+	return base + time.Duration(n)
+}
+
+// ServiceFreeP2PSyncOptions configures periodic background free P2P node syncing inside host services.
+type ServiceFreeP2PSyncOptions struct {
+	ManifestURL  string
+	InitialDelay time.Duration
+	BaseInterval time.Duration
+	MaxJitter    time.Duration
+	HTTPClient   *http.Client
+	UserAgent    string
+	GetConfig    func() (ServiceConfig, string)
+	ApplyRelays  func(ctx context.Context, next []RelayServerEntry, updatedAt string) error
+}
+
+func runServiceFreeP2PAutoSyncOnce(ctx context.Context, opts ServiceFreeP2PSyncOptions) (bool, bool, error) {
+	if opts.GetConfig == nil || opts.ApplyRelays == nil {
+		return false, false, nil
+	}
+	curCfg, _ := opts.GetConfig()
+	eff := ResolveEffectiveRelayEntries(curCfg.RelayServers, curCfg.ServerAddr, curCfg.ServerToken, curCfg.Token, 34880)
+	if !HasFreeP2PRelayServerEntries(eff) {
+		return false, false, nil
+	}
+	fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	nodes, updatedAt, err := FetchFreeP2PNodesManifest(fetchCtx, opts.ManifestURL, opts.HTTPClient, opts.UserAgent)
+	if err != nil {
+		return true, false, err
+	}
+	next, changed := MergeFreeP2PIntoRelayEntries(eff, nodes)
+	if !changed {
+		return true, false, nil
+	}
+	if err := opts.ApplyRelays(ctx, next, updatedAt); err != nil {
+		return true, false, err
+	}
+	return true, true, nil
+}
+
+// RunServiceFreeP2PAutoSyncLoop periodically refreshes managed free P2P nodes whenever the
+// host service currently enables at least one free P2P node, hot-applying updates without
+// restarting the HostService or disrupting active sessions.
+func RunServiceFreeP2PAutoSyncLoop(ctx context.Context, opts ServiceFreeP2PSyncOptions) {
+	if opts.BaseInterval <= 0 {
+		opts.BaseInterval = FreeP2PAutoSyncBaseInterval
+	}
+	if opts.MaxJitter <= 0 {
+		opts.MaxJitter = FreeP2PAutoSyncMaxJitter
+	}
+	first := true
+	for {
+		var delay time.Duration
+		if first {
+			first = false
+			if opts.InitialDelay > 0 {
+				delay = opts.InitialDelay
+			} else {
+				delay = NextFreeP2PAutoSyncDelay(FreeP2PAutoSyncStartupBase, FreeP2PAutoSyncStartupJitter)
+			}
+		} else {
+			delay = NextFreeP2PAutoSyncDelay(opts.BaseInterval, opts.MaxJitter)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		ran, applied, err := runServiceFreeP2PAutoSyncOnce(ctx, opts)
+		if !ran {
+			continue
+		}
+		if err != nil {
+			log.Printf("[service] ⚠️ 免费 P2P 节点自动同步失败: %v", err)
+			continue
+		}
+		if applied {
+			log.Printf("[service] ⚡ 后台已自动同步并无缝热更新免费 P2P 节点")
+		}
+	}
 }
 
 // GenerateRandomToken returns a cryptographically random 32-character lowercase hex secret.
