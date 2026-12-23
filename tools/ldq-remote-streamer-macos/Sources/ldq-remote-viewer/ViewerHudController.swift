@@ -40,6 +40,7 @@ protocol ViewerHudActionDelegate: AnyObject {
     func hudDidRequestOpenFileTransfer()
     func hudDidRequestSpecialAction(_ action: UInt8)
     func hudDidToggleAndroidBottomNav(_ enabled: Bool)
+    func hudDidToggleRequireAuth(_ enabled: Bool)
     func hudDidSwipeFromBottomNav(phase: Int, downX: Double, downY: Double, curX: Double, curY: Double)
     func hudDidRequestDarwinSpotlight()
     func hudDidRequestDarwinAppSwitch()
@@ -3612,13 +3613,25 @@ final class ViewerHudController: NSObject {
         let isMacHost = config.isHostDarwin
 
         addCard(paddingH: 12, paddingV: 4) { stack in
+            let authRow = HudUiFactory.makeToggleRow(
+                title: "连接前验证",
+                subtitle: "新建连接（远控、终端、双向文件传输、独立端口映射）前验证 Touch ID 或锁屏密码",
+                isOn: config.requireAuthBeforeConnect,
+                palette: palette
+            ) { [weak self] on in
+                guard let self else { return }
+                self.delegate?.hudDidToggleRequireAuth(on)
+                // Revert visual toggle until Go backend verifies and pushes authoritative stream_config.
+                self.rebuildCurrentTabBody(preserveScroll: true)
+            }
+
             if config.isHostAndroid {
                 let lbl = HudUiFactory.makeWrappingLabel(
                     "Android 被控端的远程控制权限与指点模式由手机端在「本机被控服务」页面统一控制",
                     size: 12,
                     color: palette.textMuted
                 )
-                stack.addArrangedSubview(lbl)
+                addDividedRows([authRow, lbl], into: stack)
                 return
             }
             if !isStream {
@@ -3627,7 +3640,7 @@ final class ViewerHudController: NSObject {
                     size: 12,
                     color: palette.textMuted
                 )
-                stack.addArrangedSubview(lbl)
+                addDividedRows([authRow, lbl], into: stack)
                 return
             }
 
@@ -3661,7 +3674,7 @@ final class ViewerHudController: NSObject {
                 self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
             }
 
-            addDividedRows([privRow, lockRow], into: stack)
+            addDividedRows([authRow, privRow, lockRow], into: stack)
         }
     }
 

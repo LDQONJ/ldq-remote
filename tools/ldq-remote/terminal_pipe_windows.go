@@ -350,6 +350,9 @@ func (b *desktopTerminalBridge) launchNativeTerminalWindow(profileID string, ses
 		_ = windows.CloseHandle(pipeH)
 		return nil, nil, fmt.Errorf("启动原生终端窗口失败: %w", err)
 	}
+	if cmd.Process != nil {
+		allowProcessForeground(cmd.Process.Pid)
+	}
 
 	native := &nativeTermUIProc{
 		bridge:    b,

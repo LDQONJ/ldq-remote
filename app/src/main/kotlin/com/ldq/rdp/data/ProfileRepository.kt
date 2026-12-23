@@ -408,6 +408,7 @@ class ProfileRepository(
               privacyScreen = obj.optBoolean("privacyScreen", !isStreamOnly),
               autoUnlockWindows = obj.optBoolean("autoUnlockWindows", false),
               lockOnDisconnect = obj.optBoolean("lockOnDisconnect", false),
+              requireAuthBeforeConnect = obj.optBoolean("requireAuthBeforeConnect", false),
               androidKeepUnlocked = hostOs == "android" && obj.optBoolean("androidKeepUnlocked", false),
               androidDimScreen = hostOs == "android" && obj.optBoolean("androidDimScreen", false),
               touchInputMode = touchInputMode,
@@ -553,6 +554,7 @@ class ProfileRepository(
           put("privacyScreen", profile.privacyScreen)
           put("autoUnlockWindows", profile.autoUnlockWindows)
           put("lockOnDisconnect", profile.lockOnDisconnect)
+          put("requireAuthBeforeConnect", profile.requireAuthBeforeConnect)
           put("androidKeepUnlocked", profile.isAndroidHost && profile.androidKeepUnlocked)
           put("androidDimScreen", profile.isAndroidHost && profile.androidDimScreen)
           put("touchInputMode", profile.touchInputMode.name)

@@ -3504,6 +3504,10 @@ function applyDetailHeroStatusBadge(el, p, st, isActiveHost, sess, isProbing = f
   el.innerHTML = `<span class="dot dot-muted"></span><span>待配对</span>`;
 }
 
+function isAuthCanceledError(err) {
+  return String(err?.message || err || "").includes("AUTH_CANCELED");
+}
+
 async function launchOrFocusRemoteProfile(p, opts = {}) {
   if (!p?.id) return;
   const activeSess = findActiveSessionByProfileId(p.id);
@@ -3546,7 +3550,9 @@ async function launchOrFocusRemoteProfile(p, opts = {}) {
       }
       opts.onSuccess?.();
     } catch (err) {
-      showToast(`连接失败：${err?.message || err}`, true);
+      if (!isAuthCanceledError(err)) {
+        showToast(`连接失败：${err?.message || err}`, true);
+      }
     } finally {
       opts.onBusyChange?.(false);
     }
@@ -3866,7 +3872,9 @@ async function openDeviceTerminalFromCard() {
   } catch (err) {
     ddFileConnecting = false;
     renderDeviceDetailCard();
-    showToast(`打开终端失败：${err?.message || err}`, true);
+    if (!isAuthCanceledError(err)) {
+      showToast(`打开终端失败：${err?.message || err}`, true);
+    }
   }
 }
 
@@ -3902,7 +3910,9 @@ async function openDeviceFileTransferFromCard() {
   } catch (err) {
     ddFileConnecting = false;
     renderDeviceDetailCard();
-    showToast(`打开文件传输失败：${err?.message || err}`, true);
+    if (!isAuthCanceledError(err)) {
+      showToast(`打开文件传输失败：${err?.message || err}`, true);
+    }
   }
 }
 
@@ -5138,6 +5148,8 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   document.getElementById("rePrivacyScreenCheck").checked = Boolean(p.privacyScreen) && (p.useVirtualDisplay !== false);
   document.getElementById("reAutoUnlockCheck").checked = p.autoUnlockWindows !== false;
   document.getElementById("reLockOnDisconnectCheck").checked = Boolean(p.lockOnDisconnect);
+  const reqAuthChk = document.getElementById("reRequireAuthCheck");
+  if (reqAuthChk) reqAuthChk.checked = Boolean(p.requireAuthBeforeConnect);
   document.getElementById("reBlockHostInputCheck").checked = Boolean(p.blockHostInput);
 
   reControlledExpanded = true;
@@ -5193,6 +5205,7 @@ function applyRemoteEditorSectionScope(sectionKey, isStream) {
   } else if (sectionKey === "INPUT") {
     allow(document.getElementById("reInterceptKeysCheck")?.closest(".switch-row"));
   } else if (sectionKey === "SECURITY") {
+    allow(document.getElementById("reRequireAuthRow"));
     allow(document.getElementById("reStreamBehaviorSection"));
     if (!isStream) {
       if (!rdpNotice) {
@@ -5255,6 +5268,8 @@ function syncRemoteEditorUI() {
   document.getElementById("reRdpCredSection").classList.toggle("hidden", isStream);
   document.getElementById("reCredHint").classList.toggle("hidden", isStream || !(userBlank || passBlank));
   document.getElementById("reVirtualDisplayRow")?.classList.toggle("hidden", !isStream || isAndroidTarget);
+  const isNewProfile = !editingRemoteProfileId;
+  document.getElementById("reRequireAuthRow")?.classList.toggle("hidden", isNewProfile);
   document.getElementById("rePrivacyScreenRow")?.classList.toggle("hidden", isAndroidTarget);
   document.getElementById("reAutoUnlockRow")?.classList.toggle("hidden", isAndroidTarget);
   document.getElementById("reLockOnDisconnectCheck")?.closest(".switch-row")?.classList.toggle("hidden", isAndroidTarget);
@@ -5711,6 +5726,33 @@ function wireRemoteClientEvents() {
   });
   document.getElementById("reVirtualDisplayCheck").addEventListener("change", syncRemoteEditorUI);
   document.getElementById("reAutoUnlockCheck").addEventListener("change", syncRemoteEditorUI);
+  document.getElementById("reRequireAuthCheck")?.addEventListener("change", async (ev) => {
+    const chk = ev.target;
+    const targetEnabled = Boolean(chk.checked);
+    const id = editingRemoteProfileId || "";
+    if (!id || !appApi().SetProfileRequireAuthBeforeConnect) {
+      chk.checked = !targetEnabled;
+      return;
+    }
+    chk.disabled = true;
+    try {
+      const next = await appApi().SetProfileRequireAuthBeforeConnect(id, targetEnabled);
+      if (next) {
+        currentClientSnap = next;
+        renderRemoteClientUI(next);
+        const updatedProf = findRemoteProfileById(id);
+        chk.checked = Boolean(updatedProf?.requireAuthBeforeConnect);
+      }
+      showToast(targetEnabled ? "已开启连接前验证" : "已关闭连接前验证");
+    } catch (err) {
+      chk.checked = !targetEnabled;
+      if (!isAuthCanceledError(err)) {
+        showToast(err?.message || String(err), true);
+      }
+    } finally {
+      chk.disabled = false;
+    }
+  });
 
   document.getElementById("reControlledToggle")?.addEventListener("click", () => {
     reControlledExpanded = !reControlledExpanded;
@@ -5825,7 +5867,9 @@ function wireRemoteClientEvents() {
       renderRemoteClientUI(next);
       showToast(enable ? "已开启独立端口映射" : "已关闭独立端口映射");
     } catch (err) {
-      showToast(`${enable ? "开启" : "关闭"}独立端口映射失败：${err?.message || err}`, true);
+      if (!isAuthCanceledError(err)) {
+        showToast(`${enable ? "开启" : "关闭"}独立端口映射失败：${err?.message || err}`, true);
+      }
     } finally {
       pfStandalonePending = false;
       if (pfModalProfileId) renderPortForwardModal(true);

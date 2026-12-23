@@ -148,9 +148,10 @@ type RemoteHostProfile struct {
 	HostVideoEncoders   *tunnel.VideoEncoderCapabilities `json:"hostVideoEncoders,omitempty"`
 	UseVirtualDisplay   bool                             `json:"useVirtualDisplay"`
 	PrivacyScreen       bool   `json:"privacyScreen"`
-	AutoUnlockWindows   bool   `json:"autoUnlockWindows"`
-	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
-	BlockHostInput      bool                     `json:"blockHostInput"`
+	AutoUnlockWindows        bool                             `json:"autoUnlockWindows"`
+	LockOnDisconnect         bool                             `json:"lockOnDisconnect"`
+	RequireAuthBeforeConnect bool                             `json:"requireAuthBeforeConnect"`
+	BlockHostInput           bool                             `json:"blockHostInput"`
 	AndroidKeepUnlocked bool                             `json:"androidKeepUnlocked,omitempty"`
 	AndroidDimScreen    bool                             `json:"androidDimScreen,omitempty"`
 	AndroidBottomNav    bool                             `json:"androidBottomNav,omitempty"`
@@ -937,9 +938,10 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			UnlockPassword:      prev.UnlockPassword,
 			TerminalUsername:    prev.TerminalUsername,
 			TerminalPassword:    prev.TerminalPassword,
-			TerminalDomain:      prev.TerminalDomain,
-			LockOnDisconnect:    prev.LockOnDisconnect,
-			BlockHostInput:      prev.BlockHostInput,
+			TerminalDomain:           prev.TerminalDomain,
+			LockOnDisconnect:         prev.LockOnDisconnect,
+			RequireAuthBeforeConnect: prev.RequireAuthBeforeConnect,
+			BlockHostInput:           prev.BlockHostInput,
 			AndroidKeepUnlocked: effOS == "android" && prev.AndroidKeepUnlocked,
 			AndroidDimScreen:    effOS == "android" && prev.AndroidDimScreen,
 			AndroidBottomNav:    effOS == "android" && prev.AndroidBottomNav,
@@ -1318,6 +1320,8 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 			if raw.HostVideoEncoders == nil && p.HostVideoEncoders != nil {
 				norm.HostVideoEncoders = cloneVideoEncoderCapsPtr(p.HostVideoEncoders)
 			}
+			// Always preserve requireAuthBeforeConnect; toggling it must go through SetProfileRequireAuthBeforeConnect.
+			norm.RequireAuthBeforeConnect = p.RequireAuthBeforeConnect
 			if (!p.UseVirtualDisplay && norm.UseVirtualDisplay) || (norm.UseVirtualDisplay && norm.PrivacyScreen) {
 				norm.SelectedDisplayID = "vdd"
 			} else if p.UseVirtualDisplay && !norm.UseVirtualDisplay && norm.SelectedDisplayID == "vdd" {
@@ -1329,6 +1333,7 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 		}
 	}
 	if !replaced {
+		norm.RequireAuthBeforeConnect = false
 		if norm.PunchStrengthUpdatedAtMs == 0 && norm.PunchStrength != tunnel.PunchStrengthAuto && norm.PunchStrength != tunnel.PunchStrengthNone {
 			norm.PunchStrengthUpdatedAtMs = time.Now().UnixMilli()
 			punchStrengthChanged = true
@@ -2101,6 +2106,31 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		return RemoteClientSnapshot{}, err
 	}
 	var targetProfile *RemoteHostProfile
+	for i := range profiles {
+		if profiles[i].ID == id {
+			cp := profiles[i]
+			targetProfile = &cp
+			break
+		}
+	}
+	if targetProfile == nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, errors.New("未找到指定的远端设备配置")
+	}
+	authCheckProfile := *targetProfile
+	a.clientMu.Unlock()
+
+	if err := a.verifyProfileConnectAuth(authCheckProfile, "连接", false); err != nil {
+		return RemoteClientSnapshot{}, err
+	}
+
+	a.clientMu.Lock()
+	profiles, err = loadRemoteProfilesFromPath(profilesPath)
+	if err != nil {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, err
+	}
+	targetProfile = nil
 	for i := range profiles {
 		if profiles[i].ID == id {
 			cp := profiles[i]

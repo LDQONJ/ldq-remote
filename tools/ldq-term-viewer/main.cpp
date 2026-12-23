@@ -418,6 +418,7 @@ public:
 
     ShowWindow(hwnd_, prefs_.winMaximized ? SW_SHOWMAXIMIZED : SW_SHOW);
     UpdateWindow(hwnd_);
+    SetForegroundWindow(hwnd_);
     windowReady_ = true;
 
     if (localMode_ && pipeName_.empty()) {

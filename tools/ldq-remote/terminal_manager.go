@@ -148,6 +148,10 @@ func (a *App) OpenRemoteTerminalWindow(profileID string) error {
 	}
 	b.mu.Unlock()
 
+	if err := a.verifyProfileConnectAuth(profile, "打开远程终端", false); err != nil {
+		return err
+	}
+
 	// Pre-acquire/reuse shared tunnel so opening the window reuses the existing long connection.
 	sess, err := b.acquireOrReuseTunnel(id)
 	if err != nil {

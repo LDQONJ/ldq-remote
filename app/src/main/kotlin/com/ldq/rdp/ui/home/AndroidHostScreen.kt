@@ -43,7 +43,9 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -78,6 +80,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.host.AndroidHostCoordinator
+import com.ldq.rdp.ui.security.DeviceConnectAuthGate
 import com.ldq.rdp.host.AndroidHostImeService
 import com.ldq.rdp.host.AndroidHostMode
 import com.ldq.rdp.host.AndroidHostPreferences
@@ -403,12 +406,82 @@ internal fun AndroidHostManagementSections(
     }
   }
 
-  fun launchMediaProjectionRequest() {
+  var showPreGrantConfirmDialog by remember { mutableStateOf(false) }
+
+  fun launchSystemMediaProjectionPrompt() {
     runCatching {
       projectionLauncher.launch(AndroidHostCoordinator.createEntireScreenCaptureIntent(context))
     }.onFailure { err ->
       Toast.makeText(context, "无法拉起屏幕共享授权: ${err.message}", Toast.LENGTH_LONG).show()
     }
+  }
+
+  fun launchMediaProjectionRequest() {
+    if (settings.requireAuthBeforeProjection) {
+      showPreGrantConfirmDialog = true
+    } else {
+      launchSystemMediaProjectionPrompt()
+    }
+  }
+
+  if (showPreGrantConfirmDialog) {
+    AlertDialog(
+      onDismissRequest = { showPreGrantConfirmDialog = false },
+      containerColor = SurfaceBase,
+      titleContentColor = TextPrimary,
+      textContentColor = TextSecondary,
+      shape = RoundedCornerShape(16.dp),
+      title = {
+        Text(
+          text = "是否提前授予屏幕录制权限",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.SemiBold,
+        )
+      },
+      text = {
+        Text(
+          text = "确认后将验证身份并打开系统屏幕录制权限授权。",
+          style = MaterialTheme.typography.bodyMedium,
+        )
+      },
+      dismissButton = {
+        TextButton(onClick = { showPreGrantConfirmDialog = false }) {
+          Text("取消", color = TextSecondary)
+        }
+      },
+      confirmButton = {
+        Button(
+          shape = RoundedCornerShape(9.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = AccentWhite,
+            contentColor = AccentOnWhite,
+          ),
+          onClick = {
+            showPreGrantConfirmDialog = false
+            DeviceConnectAuthGate.authenticate(
+              context = context,
+              title = "验证身份",
+              subtitle = "提前授予屏幕录制权限",
+              onSuccess = { launchSystemMediaProjectionPrompt() },
+              onUnavailable = { _, msg ->
+                Toast.makeText(
+                  context,
+                  "$msg，无法提前授予屏幕录制权限",
+                  Toast.LENGTH_LONG,
+                ).show()
+              },
+              onCancelledOrFailed = { msg ->
+                if (!msg.isNullOrBlank()) {
+                  Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+              },
+            )
+          },
+        ) {
+          Text("确认", fontWeight = FontWeight.SemiBold)
+        }
+      },
+    )
   }
 
   fun copyPlainText(label: String, text: String) {
@@ -852,6 +925,31 @@ internal fun AndroidHostManagementSections(
               checked = settings.keepStandby,
               onCheckedChange = { enabled ->
                 AndroidHostCoordinator.updateSettings(context) { it.copy(keepStandby = enabled) }
+              },
+            )
+
+            MinimalSwitchRow(
+              title = "授予录屏权限前验证身份",
+              subtitle = "本机或控制端请求授予屏幕录制权限前先确认并验证指纹或锁屏密码（开启或关闭均需验证；保持录屏权限期间重连不重复验证）",
+              checked = settings.requireAuthBeforeProjection,
+              onCheckedChange = { targetEnabled ->
+                if (targetEnabled != settings.requireAuthBeforeProjection) {
+                  val actionSubtitle = if (targetEnabled) {
+                    "开启授予录屏权限前验证身份"
+                  } else {
+                    "关闭授予录屏权限前验证身份"
+                  }
+                  DeviceConnectAuthGate.toggleRequireAuthWithPrompt(
+                    context = context,
+                    targetEnabled = targetEnabled,
+                    deviceLabel = settings.deviceName,
+                    customActionSubtitle = actionSubtitle,
+                  ) { nextEnabled ->
+                    AndroidHostCoordinator.updateSettings(context) {
+                      it.copy(requireAuthBeforeProjection = nextEnabled)
+                    }
+                  }
+                }
               },
             )
 

@@ -147,10 +147,21 @@
 
         <activity
             android:name=".host.AndroidHostProjectionPromptActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
             android:excludeFromRecents="true"
             android:exported="false"
             android:launchMode="singleInstance"
             android:taskAffinity="${applicationId}.host_prompt"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <activity
+            android:name=".ui.security.DeviceConnectAuthPromptActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:taskAffinity="${applicationId}.auth_prompt"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <activity

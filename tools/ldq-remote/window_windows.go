@@ -181,6 +181,14 @@ func allowExistingInstanceForeground(uniqueID string) bool {
 	return r != 0
 }
 
+func allowProcessForeground(pid int) {
+	if pid <= 0 {
+		_, _, _ = procAllowSetForegroundWindow.Call(uintptr(asfwAny))
+		return
+	}
+	_, _, _ = procAllowSetForegroundWindow.Call(uintptr(uint32(pid)))
+}
+
 func isWindowHandleValid(hwnd windows.Handle) bool {
 	if hwnd == 0 {
 		return false

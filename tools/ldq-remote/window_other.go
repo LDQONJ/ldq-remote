@@ -9,3 +9,5 @@ func allowExistingInstanceForeground(_ string) bool {
 func bringOwnMainWindowToForegroundIfVisible(_ string, _ bool) bool {
 	return true
 }
+
+func allowProcessForeground(_ int) {}

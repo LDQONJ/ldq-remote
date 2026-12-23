@@ -43,6 +43,7 @@ data class AndroidHostSettings(
   val keepStandby: Boolean = true,
   val standbyWhenUnlocked: Boolean = true,
   val standbyExplicitlyEnabled: Boolean = false,
+  val requireAuthBeforeProjection: Boolean = false,
   val resolutionMode: String = AndroidResolutionPolicy.MODE_NATIVE,
   val maxLongEdge: Int = 3840,
   val maxFps: Int = 60,
@@ -109,6 +110,7 @@ object AndroidHostPreferences {
   private const val KEY_KEEP_STANDBY = "keep_standby"
   private const val KEY_STANDBY_WHEN_UNLOCKED = "standby_when_unlocked"
   private const val KEY_STANDBY_EXPLICIT = "standby_explicitly_enabled"
+  private const val KEY_REQUIRE_AUTH_BEFORE_PROJECTION = "require_auth_before_projection"
   private const val KEY_RESOLUTION_MODE = "resolution_mode"
   private const val KEY_MAX_LONG_EDGE = "max_long_edge"
   private const val KEY_MAX_FPS = "max_fps"
@@ -246,6 +248,7 @@ object AndroidHostPreferences {
       keepStandby = prefs.getBoolean(KEY_KEEP_STANDBY, true),
       standbyWhenUnlocked = prefs.getBoolean(KEY_STANDBY_WHEN_UNLOCKED, true),
       standbyExplicitlyEnabled = prefs.getBoolean(KEY_STANDBY_EXPLICIT, false),
+      requireAuthBeforeProjection = prefs.getBoolean(KEY_REQUIRE_AUTH_BEFORE_PROJECTION, false),
       resolutionMode = mode,
       maxLongEdge = AndroidResolutionPolicy.longEdgeCapForMode(mode).takeIf { it in 720..3840 }
         ?: if (mode == AndroidResolutionPolicy.MODE_NATIVE) 3840 else legacyEdge,
@@ -277,6 +280,7 @@ object AndroidHostPreferences {
       .putBoolean(KEY_KEEP_STANDBY, settings.keepStandby)
       .putBoolean(KEY_STANDBY_WHEN_UNLOCKED, settings.standbyWhenUnlocked)
       .putBoolean(KEY_STANDBY_EXPLICIT, settings.standbyExplicitlyEnabled)
+      .putBoolean(KEY_REQUIRE_AUTH_BEFORE_PROJECTION, settings.requireAuthBeforeProjection)
       .putString(KEY_RESOLUTION_MODE, normMode)
       .putInt(KEY_MAX_LONG_EDGE, capEdge)
       .putInt(KEY_MAX_FPS, settings.maxFps.coerceIn(15, 60))

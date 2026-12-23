@@ -525,6 +525,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var privacyScreen: Bool = false
     public var autoUnlockWindows: Bool = true
     public var lockOnDisconnect: Bool = false
+    public var requireAuthBeforeConnect: Bool = false
     public var blockHostInput: Bool = false
     public var androidKeepUnlocked: Bool = false
     public var androidDimScreen: Bool = false
@@ -631,7 +632,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case scalePercent, fullscreen
         case redirectAudio, muteWhenUnfocused, redirectClipboard, dynamicResolution, interceptSystemKeys
         case streamFps, targetBitrateMbps, preferHevc, videoEncoder, hostVideoEncoders, useVirtualDisplay, privacyScreen
-        case autoUnlockWindows, lockOnDisconnect, blockHostInput, androidKeepUnlocked, androidDimScreen, androidBottomNav, themeMode, lightTheme, uiFont
+        case autoUnlockWindows, lockOnDisconnect, requireAuthBeforeConnect, blockHostInput, androidKeepUnlocked, androidDimScreen, androidBottomNav, themeMode, lightTheme, uiFont
         case portForwards, autoSwitchRelay, aggressivePunch, idlePrewarmMode, punchStrength, tunnelServer, tunnelPort
         case tunnelRoom, hasTunnelToken, hasPassword, relayPoolIds, relayPool
         case selectedDisplayId, displayOverrides
@@ -675,6 +676,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         privacyScreen = (try? c.decodeIfPresent(Bool.self, forKey: .privacyScreen)) ?? false
         autoUnlockWindows = (try? c.decodeIfPresent(Bool.self, forKey: .autoUnlockWindows)) ?? true
         lockOnDisconnect = (try? c.decodeIfPresent(Bool.self, forKey: .lockOnDisconnect)) ?? false
+        requireAuthBeforeConnect = (try? c.decodeIfPresent(Bool.self, forKey: .requireAuthBeforeConnect)) ?? false
         blockHostInput = (try? c.decodeIfPresent(Bool.self, forKey: .blockHostInput)) ?? false
         androidKeepUnlocked = (try? c.decodeIfPresent(Bool.self, forKey: .androidKeepUnlocked)) ?? false
         androidDimScreen = (try? c.decodeIfPresent(Bool.self, forKey: .androidDimScreen)) ?? false
@@ -778,6 +780,7 @@ public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var muteWhenUnfocused: Bool?
     public var redirectClipboard: Bool?
     public var lockOnDisconnect: Bool?
+    public var requireAuthBeforeConnect: Bool?
     public var blockHostInput: Bool?
     public var androidKeepUnlocked: Bool?
     public var androidDimScreen: Bool?
@@ -868,6 +871,7 @@ private struct RawControlEnvelope: Decodable {
     var muteWhenUnfocused: Bool?
     var redirectClipboard: Bool?
     var lockOnDisconnect: Bool?
+    var requireAuthBeforeConnect: Bool?
     var blockHostInput: Bool?
     var androidKeepUnlocked: Bool?
     var androidDimScreen: Bool?
@@ -962,6 +966,7 @@ public enum ViewerControlCodec {
                 muteWhenUnfocused: raw.muteWhenUnfocused,
                 redirectClipboard: raw.redirectClipboard,
                 lockOnDisconnect: raw.lockOnDisconnect,
+                requireAuthBeforeConnect: raw.requireAuthBeforeConnect,
                 blockHostInput: raw.blockHostInput,
                 androidKeepUnlocked: raw.androidKeepUnlocked,
                 androidDimScreen: raw.androidDimScreen,

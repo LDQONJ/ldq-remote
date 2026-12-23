@@ -888,20 +888,40 @@ func (a *App) ConnectRemoteFileTransfer(id string) (string, error) {
 		a.clientMu.Unlock()
 		return "", errors.New("未找到指定的远端设备配置")
 	}
+	profile := normalizeRemoteProfile(*targetProfile)
+	if profile.TransportMode == TransportDirectTCP {
+		a.clientMu.Unlock()
+		return "", errors.New("IP 直连模式不支持独立文件传输，请切换至 P2P 或中继模式")
+	}
+	if (profile.TunnelServer == "" && len(profile.RelayServers) == 0) || profile.TunnelToken == "" {
+		a.clientMu.Unlock()
+		return "", errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
+	}
+	a.clientMu.Unlock()
+
+	if err := a.verifyProfileConnectAuth(profile, "打开文件传输", false); err != nil {
+		return "", err
+	}
+
+	a.clientMu.Lock()
+	if cur := a.activeClients[id]; cur != nil && !cur.closed {
+		if cur.profile.TransportMode == TransportDirectTCP || cur.fileHub == nil {
+			a.clientMu.Unlock()
+			return "", errors.New("IP 直连模式不支持文件传输，请改用 P2P/中继隧道模式")
+		}
+		a.clientMu.Unlock()
+		return "client:" + id, nil
+	}
+	if _, sp, ok := a.standaloneFilePeerLocked(); ok && a.standaloneFile.profile.ID == id {
+		a.clientMu.Unlock()
+		return sp.PeerID, nil
+	}
 	prevStandalone := a.standaloneFile
 	a.standaloneFile = nil
 	a.clientMu.Unlock()
 
 	if prevStandalone != nil {
 		a.teardownStandaloneFileSession(prevStandalone)
-	}
-
-	profile := normalizeRemoteProfile(*targetProfile)
-	if profile.TransportMode == TransportDirectTCP {
-		return "", errors.New("IP 直连模式不支持独立文件传输，请切换至 P2P 或中继模式")
-	}
-	if (profile.TunnelServer == "" && len(profile.RelayServers) == 0) || profile.TunnelToken == "" {
-		return "", errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
 	}
 
 	fileHub := tunnel.NewFileHub()

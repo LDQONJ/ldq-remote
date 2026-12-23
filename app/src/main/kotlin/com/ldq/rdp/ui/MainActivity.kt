@@ -8,7 +8,7 @@ import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import android.view.KeyEvent
 import android.view.MotionEvent
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -46,7 +46,7 @@ internal object TerminalActivityInputBridge {
   var systemBarsLightOverride: Boolean? = null
 }
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
   private var openAndroidHostSignal by mutableStateOf(false)
 
   // First enableEdgeToEdge call registers DecorView's permanent onConfigurationChanged hook,

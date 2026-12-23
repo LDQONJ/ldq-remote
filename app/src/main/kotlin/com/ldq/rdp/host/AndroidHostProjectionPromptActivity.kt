@@ -6,24 +6,52 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.ldq.rdp.ui.security.DeviceConnectAuthGate
+import com.ldq.rdp.ui.theme.AccentOnWhite
+import com.ldq.rdp.ui.theme.AccentWhite
+import com.ldq.rdp.ui.theme.AppThemePreferences
+import com.ldq.rdp.ui.theme.LdqRemoteTheme
+import com.ldq.rdp.ui.theme.SurfaceBase
+import com.ldq.rdp.ui.theme.TextPrimary
+import com.ldq.rdp.ui.theme.TextSecondary
 import kotlinx.coroutines.launch
 
 /**
  * Transparent host consent Activity invoked when a trusted controller connects while Android is
- * running in low-power online standby without pre-granted `MediaProjection`. Launches Android's
- * system screen capture dialog and forwards the grant directly into [AndroidHostService].
+ * running in low-power online standby without pre-granted `MediaProjection`. If the host-level
+ * `requireAuthBeforeProjection` setting is enabled, presents a confirmation dialog and runs
+ * system identity verification before launching the system screen capture dialog.
  */
-class AndroidHostProjectionPromptActivity : ComponentActivity() {
+class AndroidHostProjectionPromptActivity : FragmentActivity() {
   private var reqId: Long = 0L
   private var callerName: String = ""
   private var responded: Boolean = false
   private var cancelledByRemote: Boolean = false
   private var promptLaunched: Boolean = false
+  private var awaitingDialogOrAuth: Boolean = false
+  private var activeAuthAttemptId: Long = 0L
+  private var authGeneration: Long = 0L
+
+  private val showConfirmDialogState = mutableStateOf(false)
+  private val confirmCallerNameState = mutableStateOf("")
 
   private val projectionLauncher = registerForActivityResult(
     ActivityResultContracts.StartActivityForResult(),
@@ -82,11 +110,72 @@ class AndroidHostProjectionPromptActivity : ComponentActivity() {
     }
     AndroidHostTunnelController.dismissConsentNotification(this)
 
+    setContent {
+      val themeMode by AppThemePreferences.themeFlow(applicationContext).collectAsStateWithLifecycle()
+      LdqRemoteTheme(themeMode = themeMode) {
+        if (showConfirmDialogState.value) {
+          val caller = confirmCallerNameState.value.ifBlank { "已配对控制端" }
+          AlertDialog(
+            onDismissRequest = {
+              if (showConfirmDialogState.value) {
+                showConfirmDialogState.value = false
+                rejectAndFinish()
+              }
+            },
+            containerColor = SurfaceBase,
+            titleContentColor = TextPrimary,
+            textContentColor = TextSecondary,
+            shape = RoundedCornerShape(16.dp),
+            title = {
+              Text(
+                text = "$caller 请求连接此设备",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+              )
+            },
+            text = {
+              Text(
+                text = "确认后将验证身份并打开系统屏幕录制权限授权。",
+                style = MaterialTheme.typography.bodyMedium,
+              )
+            },
+            dismissButton = {
+              TextButton(
+                onClick = {
+                  showConfirmDialogState.value = false
+                  rejectAndFinish()
+                },
+              ) {
+                Text("取消", color = TextSecondary)
+              }
+            },
+            confirmButton = {
+              Button(
+                shape = RoundedCornerShape(9.dp),
+                colors = ButtonDefaults.buttonColors(
+                  containerColor = AccentWhite,
+                  contentColor = AccentOnWhite,
+                ),
+                onClick = {
+                  showConfirmDialogState.value = false
+                  beginIdentityVerification()
+                },
+              ) {
+                Text("确认", fontWeight = FontWeight.SemiBold)
+              }
+            },
+          )
+        }
+      }
+    }
+
     lifecycleScope.launch {
       repeatOnLifecycle(Lifecycle.State.CREATED) {
         if (!responded && !AndroidHostTunnelController.isConsentRequestPending(reqId)) {
           cancelledByRemote = true
           responded = true
+          cancelPendingAuth()
+          showConfirmDialogState.value = false
           finishQuietly()
           return@repeatOnLifecycle
         }
@@ -94,14 +183,16 @@ class AndroidHostProjectionPromptActivity : ComponentActivity() {
           if (shouldCancelConsentPrompt(currentReqId = reqId, cancelledReqId = cancelledId, responded = responded)) {
             cancelledByRemote = true
             responded = true
+            cancelPendingAuth()
+            showConfirmDialogState.value = false
             finishQuietly()
           }
         }
       }
     }
 
-    if (!promptLaunched && !responded) {
-      launchScreenCapturePrompt()
+    if (!promptLaunched && !responded && !awaitingDialogOrAuth) {
+      startConsentFlow()
     }
   }
 
@@ -109,7 +200,7 @@ class AndroidHostProjectionPromptActivity : ComponentActivity() {
     super.onNewIntent(intent)
     setIntent(intent)
     val nextReqId = intent.getLongExtra(EXTRA_REQ_ID, 0L)
-    val nextCaller = intent.getStringExtra(EXTRA_CALLER_NAME).orEmpty().ifBlank { "控制端" }
+    val nextCaller = intent.getStringExtra(EXTRA_CALLER_NAME).orEmpty().ifBlank { "已配对控制端" }
     if (nextReqId <= 0L || nextReqId == reqId) return
 
     if (isFinishing || isDestroyed) {
@@ -121,13 +212,16 @@ class AndroidHostProjectionPromptActivity : ComponentActivity() {
     if (!AndroidHostTunnelController.isConsentRequestPending(nextReqId)) {
       return
     }
+    cancelPendingAuth()
+    showConfirmDialogState.value = false
     reqId = nextReqId
     callerName = nextCaller
     responded = false
     cancelledByRemote = false
     promptLaunched = false
+    awaitingDialogOrAuth = false
     AndroidHostTunnelController.dismissConsentNotification(this)
-    launchScreenCapturePrompt()
+    startConsentFlow()
   }
 
   override fun onSaveInstanceState(outState: Bundle) {
@@ -140,6 +234,7 @@ class AndroidHostProjectionPromptActivity : ComponentActivity() {
   }
 
   override fun onDestroy() {
+    cancelPendingAuth()
     if (!responded && reqId > 0L && !cancelledByRemote && isFinishing) {
       responded = true
       AndroidHostTunnelController.respondConsent(
@@ -154,7 +249,89 @@ class AndroidHostProjectionPromptActivity : ComponentActivity() {
 
   private fun bindIntentExtras(targetIntent: Intent?) {
     reqId = targetIntent?.getLongExtra(EXTRA_REQ_ID, 0L) ?: 0L
-    callerName = targetIntent?.getStringExtra(EXTRA_CALLER_NAME).orEmpty().ifBlank { "控制端" }
+    callerName = targetIntent?.getStringExtra(EXTRA_CALLER_NAME).orEmpty().ifBlank { "已配对控制端" }
+  }
+
+  private fun startConsentFlow() {
+    val requiresAuth = runCatching {
+      AndroidHostPreferences.load(applicationContext).requireAuthBeforeProjection
+    }.getOrDefault(false)
+    if (requiresAuth) {
+      awaitingDialogOrAuth = true
+      confirmCallerNameState.value = callerName.ifBlank { "已配对控制端" }
+      showConfirmDialogState.value = true
+      return
+    }
+    launchScreenCapturePrompt()
+  }
+
+  private fun beginIdentityVerification() {
+    if (responded || cancelledByRemote) return
+    val gen = ++authGeneration
+    val caller = confirmCallerNameState.value.ifBlank { callerName.ifBlank { "已配对控制端" } }
+    val attemptId = DeviceConnectAuthGate.authenticateWithActivity(
+      activity = this,
+      title = "验证身份",
+      subtitle = "允许「$caller」连接并授予屏幕录制权限",
+      onSuccess = {
+        activeAuthAttemptId = 0L
+        if (gen != authGeneration || responded || cancelledByRemote) return@authenticateWithActivity
+        awaitingDialogOrAuth = false
+        launchScreenCapturePrompt()
+      },
+      onUnavailable = { _, msg ->
+        activeAuthAttemptId = 0L
+        if (gen != authGeneration || responded || cancelledByRemote) return@authenticateWithActivity
+        Toast.makeText(
+          this,
+          "$msg，已拒绝本次屏幕共享请求",
+          Toast.LENGTH_LONG,
+        ).show()
+        rejectAndFinish()
+      },
+      onCancelledOrFailed = { msg ->
+        activeAuthAttemptId = 0L
+        if (gen != authGeneration || responded || cancelledByRemote) return@authenticateWithActivity
+        if (!msg.isNullOrBlank()) {
+          Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+        rejectAndFinish()
+      },
+    )
+    activeAuthAttemptId = attemptId
+    if (attemptId == 0L && gen == authGeneration && !responded && !cancelledByRemote) {
+      Toast.makeText(this, "当前正在进行身份验证，请稍后重试", Toast.LENGTH_SHORT).show()
+      rejectAndFinish()
+    }
+  }
+
+  private fun cancelPendingAuth() {
+    authGeneration++
+    val id = activeAuthAttemptId
+    activeAuthAttemptId = 0L
+    if (id > 0L) {
+      DeviceConnectAuthGate.cancelPrompt(id)
+    }
+  }
+
+  private fun rejectAndFinish() {
+    if (responded) {
+      finishQuietly()
+      return
+    }
+    responded = true
+    awaitingDialogOrAuth = false
+    cancelPendingAuth()
+    AndroidHostTunnelController.dismissConsentNotification(this)
+    if (!cancelledByRemote && reqId > 0L) {
+      AndroidHostTunnelController.respondConsent(
+        context = this,
+        reqId = reqId,
+        accept = false,
+        reason = "consent_rejected",
+      )
+    }
+    finishQuietly()
   }
 
   private fun launchScreenCapturePrompt() {

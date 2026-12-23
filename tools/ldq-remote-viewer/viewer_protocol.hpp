@@ -182,6 +182,7 @@ struct ViewerConfig {
   bool privacyScreen = false;
   bool autoUnlockWindows = true;
   bool lockOnDisconnect = false;
+  bool requireAuthBeforeConnect = false;
   bool blockHostInput = false;
   bool androidKeepUnlocked = false;
   bool androidDimScreen = false;
@@ -861,6 +862,7 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "privacyScreen") cfg.privacyScreen = (v == "true");
     else if (k == "autoUnlockWindows") cfg.autoUnlockWindows = (v == "true");
     else if (k == "lockOnDisconnect") cfg.lockOnDisconnect = (v == "true");
+    else if (k == "requireAuthBeforeConnect") cfg.requireAuthBeforeConnect = (v == "true");
     else if (k == "blockHostInput") cfg.blockHostInput = (v == "true");
     else if (k == "androidKeepUnlocked") cfg.androidKeepUnlocked = (v == "true");
     else if (k == "androidDimScreen") cfg.androidDimScreen = (v == "true");
@@ -951,6 +953,8 @@ struct ControlMessage {
   bool muteWhenUnfocused = false;
   bool redirectClipboard = true;
   bool lockOnDisconnect = false;
+  bool hasRequireAuthBeforeConnect = false;
+  bool requireAuthBeforeConnect = false;
   bool blockHostInput = false;
   bool hasAndroidKeepUnlocked = false;
   bool androidKeepUnlocked = false;
@@ -1068,6 +1072,10 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     }
     else if (k == "redirectClipboard") msg.redirectClipboard = (v == "true");
     else if (k == "lockOnDisconnect") msg.lockOnDisconnect = (v == "true");
+    else if (k == "requireAuthBeforeConnect") {
+      msg.requireAuthBeforeConnect = (v == "true");
+      msg.hasRequireAuthBeforeConnect = true;
+    }
     else if (k == "blockHostInput") msg.blockHostInput = (v == "true");
     else if (k == "androidKeepUnlocked") {
       msg.androidKeepUnlocked = (v == "true");
@@ -1309,6 +1317,11 @@ class DesktopControlClient {
 
   void sendDisconnect() {
     sendLine("{\"cmd\":\"disconnect\"}");
+  }
+
+  void sendSetRequireAuth(bool enabled) {
+    sendLine(std::string("{\"cmd\":\"set_require_auth\",\"requireAuthBeforeConnect\":") +
+             (enabled ? "true" : "false") + "}");
   }
 
   void sendRetryReconnect() {

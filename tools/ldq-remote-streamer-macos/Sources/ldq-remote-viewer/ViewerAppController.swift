@@ -547,6 +547,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         controlClient?.sendSaveDisplay(config)
     }
 
+    func hudDidToggleRequireAuth(_ enabled: Bool) {
+        controlClient?.sendSetRequireAuth(enabled)
+    }
+
     func hudDidSwipeFromBottomNav(phase: Int, downX: Double, downY: Double, curX: Double, curY: Double) {
         guard !isViewOnlyMode, config.isHostAndroid, hasVideoInfo else { return }
         let fit = canvasView.currentVideoFitRectTopDown()
@@ -1283,6 +1287,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if let aud = sc.redirectAudio { self.config.redirectAudio = aud }
                 if let clip = sc.redirectClipboard { self.config.redirectClipboard = clip }
                 if let lock = sc.lockOnDisconnect { self.config.lockOnDisconnect = lock }
+                if let reqAuth = sc.requireAuthBeforeConnect { self.config.requireAuthBeforeConnect = reqAuth }
                 if let blk = sc.blockHostInput { self.config.blockHostInput = blk }
                 if let muteUnfocused = sc.muteWhenUnfocused {
                     self.config.muteWhenUnfocused = muteUnfocused

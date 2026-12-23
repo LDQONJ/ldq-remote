@@ -2858,6 +2858,12 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       ++rowIdx;
     };
 
+    addSwitchRow(
+        L"连接前验证",
+        L"新建连接（远控、终端、双向文件传输、独立端口映射）前验证锁屏密码 / PIN / Windows Hello",
+        HitItem::Action::TOGGLE_REQUIRE_AUTH,
+        cfg_.requireAuthBeforeConnect);
+
     const bool isMacHost = cfg_.isMacHost();
     const bool isAndroidHost = cfg_.isAndroidHost();
     if (isAndroidHost) {
@@ -5546,6 +5552,11 @@ void HudOverlay::handlePanelClick(POINT pt) {
     case HitItem::Action::TOGGLE_STREAM_LOCK:
       cfg_.lockOnDisconnect = !cfg_.lockOnDisconnect;
       applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::TOGGLE_REQUIRE_AUTH:
+      if (callbacks_.onToggleRequireAuth) {
+        callbacks_.onToggleRequireAuth(!cfg_.requireAuthBeforeConnect);
+      }
       return;
     case HitItem::Action::TOGGLE_STREAM_BLOCK_INPUT:
       cfg_.blockHostInput = !cfg_.blockHostInput;

@@ -141,6 +141,13 @@ final class DesktopControlClient {
         sendJSONObject(["cmd": "disconnect"])
     }
 
+    func sendSetRequireAuth(_ enabled: Bool) {
+        sendJSONObject([
+            "cmd": "set_require_auth",
+            "requireAuthBeforeConnect": enabled,
+        ])
+    }
+
     func sendRetryReconnect() {
         sendJSONObject(["cmd": "retry_reconnect"])
     }

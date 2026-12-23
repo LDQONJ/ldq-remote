@@ -28,7 +28,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.Toast
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedVisibility
@@ -272,7 +272,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-class RemoteSessionActivity : ComponentActivity() {
+class RemoteSessionActivity : FragmentActivity() {
   private lateinit var session: RemoteSessionCoordinator.ActiveSession
   private val engine: SwitchableRdpEngine
     get() = session.engine

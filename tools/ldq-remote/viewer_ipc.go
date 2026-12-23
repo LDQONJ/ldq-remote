@@ -66,9 +66,10 @@ type viewerInitPayload struct {
 	HostVideoEncoders   *tunnel.VideoEncoderCapabilities `json:"hostVideoEncoders,omitempty"`
 	UseVirtualDisplay   bool                             `json:"useVirtualDisplay"`
 	PrivacyScreen       bool                     `json:"privacyScreen"`
-	AutoUnlockWindows   bool                     `json:"autoUnlockWindows"`
-	LockOnDisconnect    bool                     `json:"lockOnDisconnect"`
-	BlockHostInput      bool                     `json:"blockHostInput"`
+	AutoUnlockWindows        bool                     `json:"autoUnlockWindows"`
+	LockOnDisconnect         bool                     `json:"lockOnDisconnect"`
+	RequireAuthBeforeConnect bool                     `json:"requireAuthBeforeConnect"`
+	BlockHostInput           bool                     `json:"blockHostInput"`
 	AndroidKeepUnlocked bool                             `json:"androidKeepUnlocked"`
 	AndroidDimScreen    bool                             `json:"androidDimScreen"`
 	AndroidBottomNav    bool                             `json:"androidBottomNav"`
@@ -170,9 +171,10 @@ type viewerInboundCmd struct {
 	UseVirtualDisplay   *bool                    `json:"useVirtualDisplay,omitempty"`
 	PrivacyScreen       *bool                    `json:"privacyScreen,omitempty"`
 	RedirectAudio       *bool                    `json:"redirectAudio,omitempty"`
-	MuteWhenUnfocused   *bool                    `json:"muteWhenUnfocused,omitempty"`
-	LockOnDisconnect    *bool                    `json:"lockOnDisconnect,omitempty"`
-	BlockHostInput      *bool                    `json:"blockHostInput,omitempty"`
+	MuteWhenUnfocused        *bool                    `json:"muteWhenUnfocused,omitempty"`
+	LockOnDisconnect         *bool                    `json:"lockOnDisconnect,omitempty"`
+	RequireAuthBeforeConnect *bool                    `json:"requireAuthBeforeConnect,omitempty"`
+	BlockHostInput           *bool                    `json:"blockHostInput,omitempty"`
 	AndroidKeepUnlocked *bool                             `json:"androidKeepUnlocked,omitempty"`
 	AndroidDimScreen    *bool                             `json:"androidDimScreen,omitempty"`
 	AndroidBottomNav    *bool                             `json:"androidBottomNav,omitempty"`
@@ -331,6 +333,22 @@ func (b *viewerSessionBridge) handleCommand(cmd viewerInboundCmd) {
 		}()
 	case "save_display":
 		b.app.applyViewerDisplayUpdateForSession(active, cmd)
+	case "set_require_auth":
+		if active != nil && cmd.RequireAuthBeforeConnect != nil {
+			targetEnabled := *cmd.RequireAuthBeforeConnect
+			profileID := active.profile.ID
+			go func() {
+				if _, err := b.app.setProfileRequireAuthBeforeConnect(profileID, targetEnabled, true); err != nil {
+					b.app.clientMu.Lock()
+					curProf := active.profile
+					b.app.clientMu.Unlock()
+					b.SendStreamConfig(curProf)
+					if !isConnectAuthCanceled(err) {
+						b.SendFileTransferNotice(err.Error())
+					}
+				}
+			}()
+		}
 	case "disconnect":
 		go func() {
 			_, _ = b.app.disconnectSession(active)
@@ -591,9 +609,10 @@ func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 		"privacyScreen":     profile.PrivacyScreen,
 		"redirectAudio":         profile.RedirectAudio,
 		"muteWhenUnfocused":     profile.MuteWhenUnfocused,
-		"redirectClipboard":     profile.RedirectClipboard,
-		"lockOnDisconnect":    profile.LockOnDisconnect,
-		"blockHostInput":      profile.BlockHostInput,
+		"redirectClipboard":        profile.RedirectClipboard,
+		"lockOnDisconnect":         profile.LockOnDisconnect,
+		"requireAuthBeforeConnect": profile.RequireAuthBeforeConnect,
+		"blockHostInput":           profile.BlockHostInput,
 		"androidKeepUnlocked": profile.HostOS == "android" && profile.AndroidKeepUnlocked,
 		"androidDimScreen":    profile.HostOS == "android" && profile.AndroidDimScreen,
 		"androidBottomNav":    profile.HostOS == "android" && profile.AndroidBottomNav,
@@ -696,9 +715,10 @@ func buildViewerInitPayloadWithPrefsAndPool(profile RemoteHostProfile, targetHos
 		HostVideoEncoders:   cloneVideoEncoderCapsPtr(profile.HostVideoEncoders),
 		UseVirtualDisplay:   profile.UseVirtualDisplay,
 		PrivacyScreen:       profile.PrivacyScreen,
-		AutoUnlockWindows:   profile.AutoUnlockWindows,
-		LockOnDisconnect:    profile.LockOnDisconnect,
-		BlockHostInput:      profile.BlockHostInput,
+		AutoUnlockWindows:        profile.AutoUnlockWindows,
+		LockOnDisconnect:         profile.LockOnDisconnect,
+		RequireAuthBeforeConnect: profile.RequireAuthBeforeConnect,
+		BlockHostInput:           profile.BlockHostInput,
 		AndroidKeepUnlocked: profile.HostOS == "android" && profile.AndroidKeepUnlocked,
 		AndroidDimScreen:    profile.HostOS == "android" && profile.AndroidDimScreen,
 		AndroidBottomNav:    profile.HostOS == "android" && profile.AndroidBottomNav,
@@ -757,6 +777,9 @@ func launchBuiltInViewerProcess(app *App, viewerExe string, profile RemoteHostPr
 		_ = stdinPipe.Close()
 		bridge.Close()
 		return rdpLaunchResult{}, err
+	}
+	if cmd.Process != nil {
+		allowProcessForeground(cmd.Process.Pid)
 	}
 
 	// Pass credentials strictly via stdin pipe rather than CLI flags or temp files.

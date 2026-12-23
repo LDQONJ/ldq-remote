@@ -846,6 +846,7 @@ data class ConnectionProfile(
   val privacyScreen: Boolean = true,
   val autoUnlockWindows: Boolean = false,
   val lockOnDisconnect: Boolean = false,
+  val requireAuthBeforeConnect: Boolean = false,
   val androidKeepUnlocked: Boolean = false,
   val androidDimScreen: Boolean = false,
   val touchInputMode: TouchInputMode = TouchInputMode.FULLSCREEN_TOUCHPAD,

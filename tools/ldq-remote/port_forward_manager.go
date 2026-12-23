@@ -383,6 +383,21 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 		a.clientMu.Unlock()
 		return RemoteClientSnapshot{}, err
 	}
+	if profile.RequireAuthBeforeConnect {
+		a.clientMu.Unlock()
+		if err := a.verifyProfileConnectAuth(profile, "开启端口映射", false); err != nil {
+			return RemoteClientSnapshot{}, err
+		}
+		a.clientMu.Lock()
+		if existing := a.standalonePortForwards[id]; existing != nil && !existing.closed {
+			a.clientMu.Unlock()
+			return a.GetRemoteClientSnapshot()
+		}
+		if err := a.checkStandaloneForwardPortConflictLocked(id, profile.PortForwards); err != nil {
+			a.clientMu.Unlock()
+			return RemoteClientSnapshot{}, err
+		}
+	}
 
 	// Prefer handing off an active remote session's PortForwardHub directly so listeners
 	// stay bound uninterrupted without hitting local socket bind collisions (WSAEADDRINUSE).

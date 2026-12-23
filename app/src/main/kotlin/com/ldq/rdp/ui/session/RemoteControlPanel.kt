@@ -99,6 +99,7 @@ import com.ldq.rdp.ui.components.SegmentedControl
 import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.home.RelayPoolChipSelector
+import com.ldq.rdp.ui.security.DeviceConnectAuthGate
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
 import com.ldq.rdp.ui.theme.AppBackground
@@ -1714,6 +1715,24 @@ internal fun RemoteSessionControlPanelCard(
 
               ControlPanelPage.SECURITY -> {
                 PanelSectionCard(title = "隐私与锁屏") {
+                  MinimalSwitchRow(
+                    title = "连接前验证",
+                    subtitle = "新建连接（远控、终端、双向文件传输、独立端口映射）前验证指纹或锁屏密码",
+                    checked = profile.requireAuthBeforeConnect,
+                    onCheckedChange = { targetEnabled ->
+                      if (targetEnabled != profile.requireAuthBeforeConnect) {
+                        val deviceLabel = profile.name.ifBlank { profile.tunnelRoom.ifBlank { profile.host } }
+                        DeviceConnectAuthGate.toggleRequireAuthWithPrompt(
+                          context = panelContext,
+                          targetEnabled = targetEnabled,
+                          deviceLabel = deviceLabel,
+                        ) { nextEnabled ->
+                          onApplySettings(profile.copy(requireAuthBeforeConnect = nextEnabled), false)
+                        }
+                      }
+                    },
+                  )
+                  HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                   if (profile.isAndroidHost) {
                     Text(
                       text = "Android 被控端的远程操控开关与指点模式权限由被控端设备在「本机被控服务」页面统一配置；您仍可通过快捷面板的「仅观看」暂停发送触控输入。",

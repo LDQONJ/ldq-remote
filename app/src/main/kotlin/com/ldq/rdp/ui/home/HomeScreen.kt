@@ -166,6 +166,7 @@ import com.ldq.rdp.ui.components.ThumbnailStatusPill
 import com.ldq.rdp.ui.components.minimalTextFieldColors
 import com.ldq.rdp.ui.components.mouseHorizontalScroll
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
+import com.ldq.rdp.ui.security.DeviceConnectAuthGate
 import com.ldq.rdp.ui.session.FileTransferScreen
 import com.ldq.rdp.ui.session.StandaloneRemoteTerminalRoute
 import com.ldq.rdp.ui.session.PortForwardRuleEditorContent
@@ -331,9 +332,57 @@ fun HomeScreen(
     unifiedVm.devices.mapNotNull { item -> item.matchedClient?.let { item.profile.id to it } }.toMap()
   }
 
-  fun launchSessionForProfile(target: ConnectionProfile, isAlreadyLive: Boolean) {
+  fun persistRequireAuthImmediately(targetId: String, enabled: Boolean) {
+    val updated = profiles.map { if (it.id == targetId) it.copy(requireAuthBeforeConnect = enabled) else it }
+    profiles = updated
+    repository.saveProfiles(updated)
+    RemoteSessionCoordinator.getSession(targetId)?.let { live ->
+      RemoteSessionCoordinator.updateProfile(
+        live.sessionId,
+        live.profile.copy(requireAuthBeforeConnect = enabled),
+      )
+    }
+  }
+
+  fun runWithConnectAuthIfNeeded(
+    target: ConnectionProfile,
+    actionLabel: String,
+    onAuthorized: () -> Unit,
+  ) {
+    val effectiveTarget = RemoteSessionCoordinator.getSession(target.id)?.profileFlow?.value ?: target
+    if (!effectiveTarget.requireAuthBeforeConnect) {
+      onAuthorized()
+      return
+    }
+    val displayTarget = effectiveTarget.name.ifBlank { effectiveTarget.tunnelRoom.ifBlank { effectiveTarget.host } }.trim().ifBlank { "远程设备" }
+    DeviceConnectAuthGate.authenticate(
+      context = context,
+      title = "验证身份",
+      subtitle = "$actionLabel「$displayTarget」",
+      onSuccess = onAuthorized,
+      onUnavailable = { _, msg ->
+        Toast.makeText(
+          context,
+          "$msg，无法$actionLabel；可在该设备的「安全与隐私」中调整",
+          Toast.LENGTH_LONG,
+        ).show()
+      },
+      onCancelledOrFailed = { msg ->
+        if (!msg.isNullOrBlank()) {
+          Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+      },
+    )
+  }
+
+  fun launchSessionForProfile(
+    target: ConnectionProfile,
+    isAlreadyLive: Boolean,
+    onProceed: (() -> Unit)? = null,
+  ) {
     val existing = liveSessionById[target.id]
     if (isAlreadyLive || existing != null) {
+      onProceed?.invoke()
       val sid = existing?.sessionId ?: target.id
       if (existing?.isFloating == true) {
         RemoteSessionCoordinator.revealFloatingPopupIfDocked(sid)
@@ -373,17 +422,13 @@ fun HomeScreen(
     }
     val hasOverlay = Settings.canDrawOverlays(context)
     overlayEnabled = hasOverlay
+    val defaultOpenInPopup = FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
+      isAndroidHost = launchTarget.isAndroidHost,
+      smallestScreenWidthDp = configuration.smallestScreenWidthDp,
+      hasOverlayPermission = hasOverlay,
+    )
     if (
-      FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
-        isAndroidHost = launchTarget.isAndroidHost,
-        smallestScreenWidthDp = configuration.smallestScreenWidthDp,
-        hasOverlayPermission = hasOverlay,
-      )
-    ) {
-      if (RemoteSessionCoordinator.startInFloatingWindow(context, launchTarget)) {
-        return
-      }
-    } else if (
+      !defaultOpenInPopup &&
       RemoteSessionCoordinator.requiresOverlayForNewFullscreen(
         hasOverlayPermission = hasOverlay,
         excludeProfileId = launchTarget.id,
@@ -403,23 +448,31 @@ fun HomeScreen(
         )
       } catch (_: Throwable) {}
       return
-    } else if (
-      FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
-        isAndroidHost = launchTarget.isAndroidHost,
-        smallestScreenWidthDp = configuration.smallestScreenWidthDp,
-        hasOverlayPermission = true,
-      ) && !hasOverlay
-    ) {
-      Toast.makeText(
-        context,
-        "未授予悬浮窗权限，本次以全屏打开；开启后将默认使用小窗控制安卓设备",
-        Toast.LENGTH_SHORT,
-      ).show()
     }
-    context.startActivity(
-      RemoteSessionActivity.createIntent(context, launchTarget.id),
-      RemoteSessionActivity.createSmoothTransitionBundle(context),
-    )
+    runWithConnectAuthIfNeeded(launchTarget, "连接") {
+      onProceed?.invoke()
+      if (defaultOpenInPopup) {
+        if (RemoteSessionCoordinator.startInFloatingWindow(context, launchTarget)) {
+          return@runWithConnectAuthIfNeeded
+        }
+      } else if (
+        FloatingWindowGeometry.shouldDefaultOpenAndroidInPopup(
+          isAndroidHost = launchTarget.isAndroidHost,
+          smallestScreenWidthDp = configuration.smallestScreenWidthDp,
+          hasOverlayPermission = true,
+        ) && !hasOverlay
+      ) {
+        Toast.makeText(
+          context,
+          "未授予悬浮窗权限，本次以全屏打开；开启后将默认使用小窗控制安卓设备",
+          Toast.LENGTH_SHORT,
+        ).show()
+      }
+      context.startActivity(
+        RemoteSessionActivity.createIntent(context, launchTarget.id),
+        RemoteSessionActivity.createSmoothTransitionBundle(context),
+      )
+    }
   }
 
   LaunchedEffect(initialOpenAndroidHost) {
@@ -1839,9 +1892,10 @@ fun HomeScreen(
     val peerIdleAccessDenied = !isLive && currentStatus?.online == true && (currentStatus.controlDenied || currentStatus.idleAccessDenied)
     val matchedClient = matchedClientByProfileId[currentDetail.id]
     val launchDetailSession = {
-      editingDetailSection = null
-      detailProfileId = null
-      launchSessionForProfile(currentDetail, isAlreadyLive = isLive)
+      launchSessionForProfile(currentDetail, isAlreadyLive = isLive) {
+        editingDetailSection = null
+        detailProfileId = null
+      }
     }
     DeviceDetailDialog(
       profile = currentDetail,
@@ -1951,17 +2005,27 @@ fun HomeScreen(
           !idleTerminalAllowed -> Toast.makeText(context, "对方未开启“允许未远控本机时使用终端”", Toast.LENGTH_SHORT).show()
           !canOpenStandaloneFileTransfer(currentDetail) -> Toast.makeText(context, "IP 直连模式不支持远程终端", Toast.LENGTH_SHORT).show()
           else -> {
-            editingDetailSection = null
-            detailProfileId = null
-            standaloneTerminalProfileId = currentDetail.id
+            runWithConnectAuthIfNeeded(
+              target = currentDetail,
+              actionLabel = "打开远程终端",
+            ) {
+              editingDetailSection = null
+              detailProfileId = null
+              standaloneTerminalProfileId = currentDetail.id
+            }
           }
         }
       },
       onOpenFileTransfer = {
         if (!peerControlDenied && !peerIdleAccessDenied && canOpenStandaloneFileTransfer(currentDetail)) {
-          editingDetailSection = null
-          detailProfileId = null
-          standaloneFileTransferProfileId = currentDetail.id
+          runWithConnectAuthIfNeeded(
+            target = currentDetail,
+            actionLabel = "打开文件传输",
+          ) {
+            editingDetailSection = null
+            detailProfileId = null
+            standaloneFileTransferProfileId = currentDetail.id
+          }
         }
       },
       onOpenPortForward = {
@@ -2047,6 +2111,9 @@ fun HomeScreen(
           showSettingsScreen = true
         },
         onDismiss = { editingDetailSection = null },
+        onRequireAuthChangedImmediately = { enabled ->
+          persistRequireAuthImmediately(currentDetail.id, enabled)
+        },
         onSave = { saved ->
           applySavedProfileEdit(currentDetail, saved)
           editingDetailSection = null
@@ -2082,34 +2149,39 @@ fun HomeScreen(
           if (pfIdleAccessDenied) {
             return@StandalonePortForwardDialog
           }
-          if (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            AndroidHostCoordinator.needsPostNotificationsRuntimePermission(context)
+          runWithConnectAuthIfNeeded(
+            target = currentPf,
+            actionLabel = "开启端口映射",
           ) {
-            runCatching { notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
-          }
-          StandalonePortForwardManager.start(
-            context = context,
-            profile = currentPf,
-            onPeerFingerprintPinned = { fp ->
-              val updated = profiles.map { p ->
-                if (p.id == currentPf.id && p.peerCertFingerprint.isBlank()) p.copy(peerCertFingerprint = fp) else p
-              }
-              profiles = updated
-              repository.saveProfiles(updated)
-            },
-            onResult = { res ->
-              res.onFailure { err ->
-                coroutineScope.launch {
-                  Toast.makeText(
-                    context,
-                    err.message?.takeIf { it.isNotBlank() } ?: "开启独立端口映射失败",
-                    Toast.LENGTH_LONG,
-                  ).show()
+            if (
+              Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+              AndroidHostCoordinator.needsPostNotificationsRuntimePermission(context)
+            ) {
+              runCatching { notificationPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) }
+            }
+            StandalonePortForwardManager.start(
+              context = context,
+              profile = currentPf,
+              onPeerFingerprintPinned = { fp ->
+                val updated = profiles.map { p ->
+                  if (p.id == currentPf.id && p.peerCertFingerprint.isBlank()) p.copy(peerCertFingerprint = fp) else p
                 }
-              }
-            },
-          )
+                profiles = updated
+                repository.saveProfiles(updated)
+              },
+              onResult = { res ->
+                res.onFailure { err ->
+                  coroutineScope.launch {
+                    Toast.makeText(
+                      context,
+                      err.message?.takeIf { it.isNotBlank() } ?: "开启独立端口映射失败",
+                      Toast.LENGTH_LONG,
+                    ).show()
+                  }
+                }
+              },
+            )
+          }
         } else {
           StandalonePortForwardManager.stop(context, currentPf.id)
         }
@@ -4780,6 +4852,7 @@ private class ProfileEditorFormState(
   var privacyScreen by mutableStateOf(initial.privacyScreen)
   var autoUnlockWindows by mutableStateOf(initial.autoUnlockWindows)
   var lockOnDisconnect by mutableStateOf(initial.lockOnDisconnect)
+  var requireAuthBeforeConnect by mutableStateOf(initial.requireAuthBeforeConnect)
   var touchInputMode by mutableStateOf(initial.touchInputMode)
   var naturalScroll by mutableStateOf(initial.naturalScroll)
   var threeFingerDrag by mutableStateOf(initial.threeFingerDrag)
@@ -4889,6 +4962,7 @@ private class ProfileEditorFormState(
       privacyScreen = privacyScreen && useVirtualDisplay,
       autoUnlockWindows = autoUnlockWindows,
       lockOnDisconnect = lockOnDisconnect,
+      requireAuthBeforeConnect = requireAuthBeforeConnect,
       touchInputMode = touchInputMode,
       naturalScroll = naturalScroll,
       threeFingerDrag = threeFingerDrag,
@@ -4921,6 +4995,7 @@ private fun ProfileSectionEditorFields(
   onDismissForSubAction: () -> Unit,
   onShowA11yGuide: () -> Unit,
   includeRemarkInMore: Boolean = true,
+  onRequireAuthChangedImmediately: ((Boolean) -> Unit)? = null,
 ) {
   val textFieldColors = minimalTextFieldColors()
   when (section) {
@@ -5326,6 +5401,30 @@ private fun ProfileSectionEditorFields(
     }
 
     ProfileSettingsSection.SECURITY -> {
+      val secContext = LocalContext.current
+      MinimalSwitchRow(
+        title = "连接前验证",
+        subtitle = if (onRequireAuthChangedImmediately != null) {
+          "新建连接（远控、终端、双向文件传输、独立端口映射）前验证指纹或锁屏密码"
+        } else {
+          "新建连接（远控、终端、双向文件传输、独立端口映射）前验证指纹或锁屏密码"
+        },
+        checked = form.requireAuthBeforeConnect,
+        onCheckedChange = { targetEnabled ->
+          if (targetEnabled != form.requireAuthBeforeConnect) {
+            val deviceLabel = form.name.ifBlank { form.tunnelRoom.ifBlank { form.host } }
+            DeviceConnectAuthGate.toggleRequireAuthWithPrompt(
+              context = secContext,
+              targetEnabled = targetEnabled,
+              deviceLabel = deviceLabel,
+            ) { nextEnabled ->
+              form.requireAuthBeforeConnect = nextEnabled
+              onRequireAuthChangedImmediately?.invoke(nextEnabled)
+            }
+          }
+        },
+      )
+      HorizontalDivider(color = HairlineBorder)
       if (form.isAndroidHost) {
         Text(
           text = "Android 被控端的远程控制权限、仅共享模式及悬浮窗光圈由被控端本机的「设置 → 本机被控服务」统一控制。",
@@ -5768,6 +5867,7 @@ private fun ProfileSectionEditorDialog(
   onOpenAppDetailsSettings: () -> Unit = {},
   onOpenPoolSettings: () -> Unit,
   onDismiss: () -> Unit,
+  onRequireAuthChangedImmediately: ((Boolean) -> Unit)? = null,
   onSave: (ConnectionProfile) -> Unit,
 ) {
   val form = remember(initial.id, section, relayPool) {
@@ -5824,6 +5924,7 @@ private fun ProfileSectionEditorDialog(
             onDismissForSubAction = onDismiss,
             onShowA11yGuide = { showA11yGuideInEditor = true },
             includeRemarkInMore = true,
+            onRequireAuthChangedImmediately = onRequireAuthChangedImmediately,
           )
         }
         saveBlocker?.let { blocker ->

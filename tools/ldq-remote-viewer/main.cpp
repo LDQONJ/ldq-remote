@@ -2105,6 +2105,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->cfg.redirectAudio = m.redirectAudio;
             app->cfg.redirectClipboard = m.redirectClipboard;
             app->cfg.lockOnDisconnect = m.lockOnDisconnect;
+            if (m.hasRequireAuthBeforeConnect) {
+              app->cfg.requireAuthBeforeConnect = m.requireAuthBeforeConnect;
+            }
             app->cfg.blockHostInput = m.blockHostInput;
             if (m.hasMuteWhenUnfocused) {
               app->cfg.muteWhenUnfocused = m.muteWhenUnfocused;
@@ -2422,6 +2425,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   if (!app->isDirectStream) {
     ShowWindow(app->mainHwnd, (app->startMaximized && !cfg.fullscreen) ? SW_SHOWMAXIMIZED : SW_SHOW);
     UpdateWindow(app->mainHwnd);
+    SetForegroundWindow(app->mainHwnd);
     app->windowShown = true;
   }
 
@@ -2676,6 +2680,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     syncViewerAudioMuteState(app.get());
     refreshHudState(app.get());
   };
+  hudCb.onToggleRequireAuth = [&](bool enabled) {
+    // Hand off foreground permission while the viewer owns focus so CredentialUIBroker can surface.
+    ::AllowSetForegroundWindow(ASFW_ANY);
+    app->ctrl.sendSetRequireAuth(enabled);
+  };
   hudCb.onSwitchRoute = [&](const std::string& kind, const std::string& addr) {
     if (ldq_viewer::hud_fmt::isTargetRouteRelayDisabled(app->telemetry, kind, addr)) {
       setTransientStatusNotice(app.get(), "当前节点仅提供P2P打洞直连远控，暂不提供中继服务", 5000);
@@ -2882,6 +2891,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     syncAndroidBottomNavLayout(app.get(), false, 0);
     ShowWindow(app->mainHwnd, (app->startMaximized && !cfg.fullscreen) ? SW_SHOWMAXIMIZED : SW_SHOW);
     UpdateWindow(app->mainHwnd);
+    SetForegroundWindow(app->mainHwnd);
     app->windowShown = true;
     if (cfg.fullscreen) {
       applyFullscreenMode(app.get(), true);
