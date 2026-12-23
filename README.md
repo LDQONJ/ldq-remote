@@ -24,7 +24,7 @@
 
 ### 快速上手
 
-1. **下载安装**：前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包，**[安卓端](https://github.com/LDQONJ/ldq-remote/releases/tag/android-v0.3.8)**、**[Windows 端](https://github.com/LDQONJ/ldq-remote/releases/tag/windows-v0.3.8)**、**[macOS 端](https://github.com/LDQONJ/ldq-remote/releases/tag/darwin-v0.3.8)**。
+1. **下载安装**：前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包，**[安卓端](https://github.com/LDQONJ/ldq-remote/releases/tag/android-v0.3.9)**、**[Windows 端](https://github.com/LDQONJ/ldq-remote/releases/tag/windows-v0.3.9)**、**[macOS 端](https://github.com/LDQONJ/ldq-remote/releases/tag/darwin-v0.3.9)**。
 2. **Windows 被控端**：首次安装启动时自动配置服务并运行。
 3. **macOS 被控端**：需要授予 **录屏与系统录音**、**辅助功能** 两项系统权限。
 3. **Android 被控端**：需要授予 **无障碍服务** 等系统权限。
