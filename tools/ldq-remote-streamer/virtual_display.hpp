@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dxgi_capture.hpp"
+#include "vdd_keeper_client.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -111,6 +112,20 @@ class VirtualDisplayManager {
       bool persist_missing_mode = false);
 
   void deactivate();
+  void deactivate_and_lock();
+  void detach_for_keeper_hold();
+  void release_stale_keeper_display_if_any();
+  void sync_keeper_policy(
+      bool privacy,
+      bool extend,
+      bool lock_on_disconnect,
+      uint32_t grace_ms,
+      uint32_t req_w,
+      uint32_t req_h,
+      uint32_t req_fps,
+      bool ensure_connected_for_lock = false);
+  bool is_keeper_backed() const { return keeper_backed_; }
+  bool has_keeper_connection() const { return keeper_.is_connected(); }
   size_t clamp_offscreen_windows_if_privacy();
   bool apply_display_scale_percent(const wchar_t* gdi_device, uint32_t scale_percent);
   void restore_display_scale_if_needed();
@@ -167,6 +182,8 @@ class VirtualDisplayManager {
   void persist_physical_override_backup() const;
 
   void* vdd_handle_ = nullptr;
+  VddKeeperClient keeper_;
+  bool keeper_backed_ = false;
   int vdd_index_ = -1;
   bool privacy_active_ = false;
   bool extend_active_ = false;

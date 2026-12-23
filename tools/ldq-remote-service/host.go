@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+
+	"com.ldq/ldq-tunnel/winupdate"
 )
 
 type hostOverlaySlot struct {
@@ -361,10 +363,12 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		}
 	}
 
-	ds, err := newDualStackTransport(cfg.BindIP, true, true)
+	prefV4Port, prefV6Port := loadPreferredHostUDPPorts(stateDir)
+	ds, err := newDualStackTransportWithPreferredPorts(cfg.BindIP, true, true, prefV4Port, prefV6Port, 0)
 	if err != nil {
 		return nil, fmt.Errorf("bind dual-stack udp: %w", err)
 	}
+	savePreferredHostUDPPorts(stateDir, ds.port4(), ds.port6())
 	srvSet := make(map[string]bool)
 	for _, a := range srv4 {
 		srvSet[a.String()] = true
@@ -393,24 +397,23 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 	log.Printf("[host] 双向 mTLS=%v | 严格白名单模式=%v | 已信任设备数=%d",
 		true, strictHandshake, trusted.Count())
 
+	deferRestorePhysical := false
 	if (cfg.InServiceMode || cfg.StopEventHandle != 0) && !cfg.DisableAutoStreamer &&
 		!strings.EqualFold(strings.TrimSpace(cfg.StreamTargetAddr), "off") &&
 		!strings.EqualFold(strings.TrimSpace(cfg.StreamTargetAddr), "none") {
 		CleanupStaleUserStreamer()
-		if rErr := RestorePhysicalDisplaysViaStreamer(); rErr != nil {
-			log.Printf("[host] ⚠️ 启动前恢复物理显示器状态失败: %v", rErr)
-		}
-	}
-
-	var mapping *upnpMapping
-	if cfg.UseUPnP && ds.conn4 != nil {
-		if m, uerr := setupUPnPMapping(ds.boundV4, ds.port4()); uerr != nil {
-			log.Printf("[host] ⚠️ UPnP 映射未开启 (%v)，仍继续常规打洞与中继", uerr)
-		} else {
-			mapping = m
-			extIP, extPort, intIP, intPort := m.Summary()
-			log.Printf("[host] ✅ 路由器 UPnP 映射已开启: WAN=%s:%d -> 本机=%s:%d",
-				extIP, extPort, intIP, intPort)
+		if winupdate.IsVddKeeperHoldingDisplay() {
+			deferRestorePhysical = true
+			log.Printf("[host] 🛡️ 检测到虚拟屏保活进程仍在托管显示，跳过启动前物理显示器恢复")
+		} else if consumeUpdateRestartPendingFlag(stateDir) {
+			if HasPendingStreamerRestoreBackup() {
+				deferRestorePhysical = true
+				log.Printf("[host] ⚡ 检测到服务升级重启，暂缓恢复物理显示器（%s 内无活跃连接将自动兜底恢复）", updateRestartRestoreGrace)
+			}
+		} else if HasPendingStreamerRestoreBackup() {
+			if rErr := RestorePhysicalDisplaysViaStreamer(); rErr != nil {
+				log.Printf("[host] ⚠️ 启动前恢复物理显示器状态失败: %v", rErr)
+			}
 		}
 	}
 
@@ -456,7 +459,6 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		configuredSecrets:  cfgSecrets,
 		srvSecrets:         make(map[string]string),
 		srvAddrSet:         srvSet,
-		upnp:               mapping,
 		pairNotifyCh:       make(chan struct{}, 2),
 		regNotifyCh:        make(chan struct{}, 2),
 		regResetCh:         make(chan time.Duration, 4),
@@ -498,6 +500,12 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 	}
 	svc.hostClientFP.Store(normalizeFullFingerprintOrEmpty(cfg.HostClientFingerprint))
 	go svc.hostTerminalHub.SyncExternalSessions()
+	if deferRestorePhysical {
+		go svc.scheduleDeferredDisplayRestore(updateRestartRestoreGrace)
+	}
+	if cfg.UseUPnP && ds.conn4 != nil {
+		svc.refreshUPnPAsync(ds.boundV4, ds.port4(), true)
+	}
 	if seedGen := now.UnixMicro(); seedGen > 0 {
 		svc.ctrlStatusGen.Store(uint64(seedGen))
 	}
@@ -1740,6 +1748,10 @@ func (h *HostService) BeginHostUpdate() {
 	prev := h.updatingUntilNano.Swap(until)
 	if prev == 0 || nowNano >= prev {
 		log.Printf("[host] 🔄 收到安装/升级通知，正在通知活跃远控客户端进入更新等待状态...")
+	}
+	saveUpdateRestartPendingFlag(h.cfg.StateDir, nowNano)
+	if winupdate.HoldVddKeeperForUpdate(20000) {
+		log.Printf("[host] 🛡️ 已通知虚拟屏保活进程保持 20s 不断屏")
 	}
 	h.ctrlStatusGen.Add(1)
 	h.sendRegisterNow(false)
@@ -3052,7 +3064,7 @@ func (h *HostService) renewUPnPAsync() {
 	}()
 }
 
-func (h *HostService) refreshUPnPAsync(boundV4 string, port4 int) {
+func (h *HostService) refreshUPnPAsync(boundV4 string, port4 int, initial bool) {
 	if h == nil || !h.cfg.UseUPnP || port4 <= 0 || h.isClosed() {
 		return
 	}
@@ -3070,7 +3082,11 @@ func (h *HostService) refreshUPnPAsync(boundV4 string, port4 int) {
 		fresh, err := setupUPnPMapping(boundV4, port4)
 		if err != nil {
 			if h.upnpWarned.CompareAndSwap(false, true) {
-				log.Printf("[host] ⚠️ UDP 通道重建后 UPnP 映射更新失败 (%v)，仍继续打洞与中继", err)
+				if initial {
+					log.Printf("[host] ⚠️ UPnP 映射未开启 (%v)，仍继续常规打洞与中继", err)
+				} else {
+					log.Printf("[host] ⚠️ UDP 通道重建后 UPnP 映射更新失败 (%v)，仍继续打洞与中继", err)
+				}
 			}
 			return
 		}
@@ -3082,9 +3098,15 @@ func (h *HostService) refreshUPnPAsync(boundV4 string, port4 int) {
 		h.upnp = fresh
 		h.upnpMu.Unlock()
 		h.upnpWarned.Store(false)
+		h.sendRegisterNow(false)
 		fExtIP, fExtPort, fIntIP, fIntPort := fresh.Summary()
-		log.Printf("[host] ✅ 路由器 UPnP 映射已更新: WAN=%s:%d -> 本机=%s:%d",
-			fExtIP, fExtPort, fIntIP, fIntPort)
+		if initial {
+			log.Printf("[host] ✅ 路由器 UPnP 映射已开启: WAN=%s:%d -> 本机=%s:%d",
+				fExtIP, fExtPort, fIntIP, fIntPort)
+		} else {
+			log.Printf("[host] ✅ 路由器 UPnP 映射已更新: WAN=%s:%d -> 本机=%s:%d",
+				fExtIP, fExtPort, fIntIP, fIntPort)
+		}
 	}()
 }
 
@@ -3203,13 +3225,113 @@ func (h *HostService) rebindTransportFamily(fam string, consecutiveTimeoutBump b
 		h.hostNatLastLog = ""
 		h.hostNatMu.Unlock()
 		InvalidateServerDNSCache()
-		h.refreshUPnPAsync(newBound, newPort)
+		h.refreshUPnPAsync(newBound, newPort, false)
 	}
 	select {
 	case h.regNotifyCh <- struct{}{}:
 	default:
 	}
+	if ds := h.currentTransport(); ds != nil {
+		savePreferredHostUDPPorts(h.cfg.StateDir, ds.port4(), ds.port6())
+	}
 	return oldPort, newPort, oldBound, newBound, true
+}
+
+const (
+	lastUDPPortsFileName           = "last_udp_ports.json"
+	updateRestartPendingFileName   = "update_restart_pending.flag"
+	updateRestartPendingTTL        = 20 * time.Second
+	updateRestartRestoreGrace      = 18 * time.Second
+)
+
+func saveUpdateRestartPendingFlag(stateDir string, nowNano int64) {
+	if strings.TrimSpace(stateDir) == "" {
+		return
+	}
+	dst := filepath.Join(stateDir, updateRestartPendingFileName)
+	_ = os.WriteFile(dst, []byte(fmt.Sprintf("%d", nowNano)), 0o600)
+}
+
+func consumeUpdateRestartPendingFlag(stateDir string) bool {
+	if strings.TrimSpace(stateDir) == "" {
+		return false
+	}
+	p := filepath.Join(stateDir, updateRestartPendingFileName)
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	_ = os.Remove(p)
+	var ts int64
+	if _, sErr := fmt.Sscanf(strings.TrimSpace(string(raw)), "%d", &ts); sErr != nil || ts <= 0 {
+		return false
+	}
+	age := time.Duration(time.Now().UnixNano() - ts)
+	return age >= 0 && age <= updateRestartPendingTTL
+}
+
+func (h *HostService) scheduleDeferredDisplayRestore(grace time.Duration) {
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	select {
+	case <-h.closeCh:
+		return
+	case <-timer.C:
+	}
+	if h.isClosed() || h.hasActiveConns() || winupdate.IsVddKeeperHoldingDisplay() {
+		return
+	}
+	if HasPendingStreamerRestoreBackup() {
+		log.Printf("[host] ℹ️ 升级重启后 %s 内未收到客户端重连，正在兜底恢复物理显示器...", grace)
+		if rErr := RestorePhysicalDisplaysViaStreamer(); rErr != nil {
+			log.Printf("[host] ⚠️ 兜底恢复物理显示器状态失败: %v", rErr)
+		}
+	}
+}
+
+type savedHostUDPPorts struct {
+	V4 int `json:"v4,omitempty"`
+	V6 int `json:"v6,omitempty"`
+}
+
+func loadPreferredHostUDPPorts(stateDir string) (int, int) {
+	if strings.TrimSpace(stateDir) == "" {
+		return 0, 0
+	}
+	raw, err := os.ReadFile(filepath.Join(stateDir, lastUDPPortsFileName))
+	if err != nil {
+		return 0, 0
+	}
+	var saved savedHostUDPPorts
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		return 0, 0
+	}
+	v4, v6 := saved.V4, saved.V6
+	if v4 < 1024 || v4 > 65535 {
+		v4 = 0
+	}
+	if v6 < 1024 || v6 > 65535 {
+		v6 = 0
+	}
+	return v4, v6
+}
+
+func savePreferredHostUDPPorts(stateDir string, v4Port, v6Port int) {
+	if strings.TrimSpace(stateDir) == "" || (v4Port <= 0 && v6Port <= 0) {
+		return
+	}
+	blob, err := json.Marshal(savedHostUDPPorts{V4: v4Port, V6: v6Port})
+	if err != nil {
+		return
+	}
+	dst := filepath.Join(stateDir, lastUDPPortsFileName)
+	tmp := dst + ".tmp"
+	if err := os.WriteFile(tmp, blob, 0o600); err != nil {
+		return
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 func formatBoundAddrDesc(bound string, port int, fallbackHost string) string {
@@ -7264,7 +7386,11 @@ func (h *HostService) killStreamerProcess() {
 	h.streamerMu.Unlock()
 
 	if proc != nil {
-		proc.kill()
+		if h.isUpdating() {
+			proc.killFast()
+		} else {
+			proc.kill()
+		}
 		h.streamerMu.Lock()
 		if h.streamerRetireCh == retireCh {
 			h.streamerRetireCh = nil

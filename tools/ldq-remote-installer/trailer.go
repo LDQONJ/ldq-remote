@@ -15,14 +15,16 @@ import (
 	"strings"
 
 	"com.ldq/ldq-tunnel/winupdate"
-	"github.com/ulikunitz/xz"
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
-	TrailerMagic    = "LDQINST1"
-	FooterSize      = 64
-	MaxManifestSize = 16 << 20
-	XZDictCap       = 64 << 20
+	TrailerMagic         = "LDQINST1"
+	FooterSize           = 64
+	MaxManifestSize      = 16 << 20
+	PayloadFormatTarZstd = "tar.zst"
+	ZstdWindowSize       = 32 << 20
+	ZstdDecoderMaxWindow = 64 << 20
 )
 
 type ManifestFile struct {
@@ -39,7 +41,7 @@ type PackageManifest struct {
 	VersionTag    string         `json:"versionTag"`
 	WinVer        string         `json:"winVer"`
 	Arch          string         `json:"arch"`
-	PayloadFormat string         `json:"payloadFormat"` // "tar.xz"
+	PayloadFormat string         `json:"payloadFormat"` // "tar.zst"
 	PayloadSize   int64          `json:"payloadSize"`
 	PayloadSHA256 string         `json:"payloadSha256"`
 	StubSHA256    string         `json:"stubSha256"`
@@ -140,7 +142,7 @@ func OpenPackage(exePath string) (*OpenedPackage, error) {
 	if err := json.Unmarshal(manifestBytes, &manifest); err != nil {
 		return nil, fmt.Errorf("解析安装清单失败: %w", err)
 	}
-	if manifest.SchemaVersion != 1 || manifest.PayloadFormat != "tar.xz" {
+	if manifest.SchemaVersion != 1 || manifest.PayloadFormat != PayloadFormatTarZstd {
 		return nil, fmt.Errorf("不支持的安装包格式 (schema=%d, format=%q)", manifest.SchemaVersion, manifest.PayloadFormat)
 	}
 	if manifest.PayloadSize != int64(footer.PayloadSize) || len(manifest.Files) == 0 {
@@ -199,7 +201,7 @@ func (p *OpenedPackage) ExtractStubExecutable(dstPath string) error {
 	return nil
 }
 
-// ExtractAndVerifyPayload decompresses the solid tar.xz stream into stagingDir and verifies
+// ExtractAndVerifyPayload decompresses the solid tar.zst stream into stagingDir and verifies
 // both the compressed stream SHA-256 and every extracted file's exact size and SHA-256.
 func (p *OpenedPackage) ExtractAndVerifyPayload(stagingDir string, onProgress func(extractedBytes, totalBytes int64, currentFile string)) ([]string, error) {
 	src, err := os.Open(p.Path)
@@ -229,12 +231,17 @@ func (p *OpenedPackage) ExtractAndVerifyPayload(stagingDir string, onProgress fu
 	payloadHasher := sha256.New()
 	tee := io.TeeReader(section, payloadHasher)
 
-	xzReader, err := xz.ReaderConfig{DictCap: XZDictCap, SingleStream: true}.NewReader(tee)
+	zstdReader, err := zstd.NewReader(
+		tee,
+		zstd.WithDecoderMaxWindow(ZstdDecoderMaxWindow),
+		zstd.WithDecoderConcurrency(1),
+	)
 	if err != nil {
-		return nil, fmt.Errorf("初始化 LZMA2/XZ 解压器失败: %w", err)
+		return nil, fmt.Errorf("初始化 ZSTD 解压器失败: %w", err)
 	}
+	defer zstdReader.Close()
 
-	tarReader := tar.NewReader(xzReader)
+	tarReader := tar.NewReader(zstdReader)
 	seen := make(map[string]bool, len(expectedFiles))
 	extractedPaths := make([]string, 0, len(expectedFiles))
 	var extractedBytes int64
@@ -302,7 +309,7 @@ func (p *OpenedPackage) ExtractAndVerifyPayload(stagingDir string, onProgress fu
 		}
 	}
 
-	// Drain any trailing xz checksum/footer bytes so payloadHasher covers the entire payload.
+	// Drain any trailing zstd frame/padding bytes so payloadHasher covers the entire payload.
 	if _, err := io.Copy(io.Discard, tee); err != nil {
 		return nil, fmt.Errorf("读取安装包校验尾失败: %w", err)
 	}
@@ -323,17 +330,22 @@ func (p *OpenedPackage) ExtractAndVerifyPayload(stagingDir string, onProgress fu
 	return extractedPaths, nil
 }
 
-// VerifyXZStream validates that xzPath is readable by the exact pure-Go reader embedded in ldq-setup.
-func VerifyXZStream(xzPath string) error {
-	f, err := os.Open(xzPath)
+// VerifyZstdStream validates that zstPath is readable by the exact pure-Go reader embedded in ldq-setup.
+func VerifyZstdStream(zstPath string) error {
+	f, err := os.Open(zstPath)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	r, err := xz.ReaderConfig{DictCap: XZDictCap, SingleStream: true}.NewReader(f)
+	r, err := zstd.NewReader(
+		f,
+		zstd.WithDecoderMaxWindow(ZstdDecoderMaxWindow),
+		zstd.WithDecoderConcurrency(1),
+	)
 	if err != nil {
-		return fmt.Errorf("生成的 XZ 流不兼容内置解压器: %w", err)
+		return fmt.Errorf("生成的 ZSTD 流不兼容内置解压器: %w", err)
 	}
+	defer r.Close()
 	tr := tar.NewReader(r)
 	for {
 		_, err := tr.Next()
@@ -341,7 +353,7 @@ func VerifyXZStream(xzPath string) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("校验 XZ/TAR 流失败: %w", err)
+			return fmt.Errorf("校验 ZSTD/TAR 流失败: %w", err)
 		}
 	}
 	return nil
@@ -422,19 +434,19 @@ func BuildDeterministicTar(tarPath string, inputs []PackFileInput) ([]ManifestFi
 	return entries, total, nil
 }
 
-// AssembleInstallerExe writes stub + xzPayload + manifest.json + 64-byte footer atomically.
-func AssembleInstallerExe(outPath, stubPath, xzPath string, manifest PackageManifest) error {
+// AssembleInstallerExe writes stub + zstPayload + manifest.json + 64-byte footer atomically.
+func AssembleInstallerExe(outPath, stubPath, zstPath string, manifest PackageManifest) error {
 	stubSHA, stubSize, err := winupdate.FileSHA256Hex(stubPath)
 	if err != nil {
 		return fmt.Errorf("读取 stub 失败: %w", err)
 	}
-	payloadSHA, payloadSize, err := winupdate.FileSHA256Hex(xzPath)
+	payloadSHA, payloadSize, err := winupdate.FileSHA256Hex(zstPath)
 	if err != nil {
 		return fmt.Errorf("读取 payload 失败: %w", err)
 	}
 
 	manifest.SchemaVersion = 1
-	manifest.PayloadFormat = "tar.xz"
+	manifest.PayloadFormat = PayloadFormatTarZstd
 	manifest.PayloadSize = payloadSize
 	manifest.PayloadSHA256 = payloadSHA
 	manifest.StubSHA256 = stubSHA
@@ -469,7 +481,7 @@ func AssembleInstallerExe(outPath, stubPath, xzPath string, manifest PackageMani
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := copyFile(xzPath); err != nil {
+	if err := copyFile(zstPath); err != nil {
 		_ = out.Close()
 		_ = os.Remove(tmpPath)
 		return err
@@ -502,29 +514,40 @@ func AssembleInstallerExe(outPath, stubPath, xzPath string, manifest PackageMani
 	return winupdate.AtomicMoveFile(tmpPath, outPath)
 }
 
-// CompressTarXZPureGo compresses tarPath into xzPath using pure-Go LZMA2/XZ writer.
-func CompressTarXZPureGo(tarPath, xzPath string) error {
+// CompressTarZstd compresses tarPath into zstPath using pure-Go ZSTD with a large sliding window
+// so shared Go runtime/stdlib code across bundled executables deduplicates cleanly while keeping
+// decompression well under a second.
+func CompressTarZstd(tarPath, zstPath string, windowSize int) error {
+	if windowSize <= 0 {
+		windowSize = ZstdWindowSize
+	}
 	in, err := os.Open(tarPath)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
-	out, err := os.Create(xzPath)
+	out, err := os.Create(zstPath)
 	if err != nil {
 		return err
 	}
-	xw, err := xz.WriterConfig{DictCap: XZDictCap}.NewWriter(out)
+	zw, err := zstd.NewWriter(
+		out,
+		zstd.WithEncoderLevel(zstd.SpeedBestCompression),
+		zstd.WithWindowSize(windowSize),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithEncoderCRC(true),
+	)
 	if err != nil {
 		_ = out.Close()
 		return err
 	}
-	if _, err := io.Copy(xw, in); err != nil {
-		_ = xw.Close()
+	if _, err := io.Copy(zw, in); err != nil {
+		_ = zw.Close()
 		_ = out.Close()
 		return err
 	}
-	if err := xw.Close(); err != nil {
+	if err := zw.Close(); err != nil {
 		_ = out.Close()
 		return err
 	}

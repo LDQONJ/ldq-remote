@@ -468,20 +468,25 @@ func writeUserAquaSessionAgentPlist(loginUser, exePath string) error {
 	return nil
 }
 
+func ensureLaunchdJobRunningAfterBootstrap(domain, label string) {
+	if _, running, _ := LaunchdJobInfoInDomain(domain, label); running {
+		return
+	}
+	_, _ = runLaunchctl("kickstart", launchdDomainTarget(domain, label))
+}
+
 func bootstrapActiveConsoleSessionAgent() {
 	if uid, ok := currentDarwinConsoleUID(); ok {
 		if uid > 0 {
 			domain := "gui/" + strconv.FormatUint(uint64(uid), 10)
-			target := launchdDomainTarget(domain, LaunchdSessionAgentLabel)
 			_ = EnableLaunchdJob(domain, LaunchdSessionAgentLabel)
 			if plistPath := darwinSessionAgentPlistPathForUID(uid); plistPath != "" {
 				_, _ = RebootstrapLaunchdJob(domain, LaunchdSessionAgentLabel, plistPath)
-				_, _ = runLaunchctl("kickstart", "-k", target)
+				ensureLaunchdJobRunningAfterBootstrap(domain, LaunchdSessionAgentLabel)
 			}
 		} else if fileExistsRegular(darwinLoginWindowAgentPlistPath) {
-			lwTarget := launchdDomainTarget("loginwindow", LaunchdLoginWindowAgentLabel)
 			_, _ = RebootstrapLaunchdJob("loginwindow", LaunchdLoginWindowAgentLabel, darwinLoginWindowAgentPlistPath)
-			_, _ = runLaunchctl("kickstart", "-k", lwTarget)
+			ensureLaunchdJobRunningAfterBootstrap("loginwindow", LaunchdLoginWindowAgentLabel)
 		}
 	}
 }
@@ -591,7 +596,7 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 			if out, bErr := RebootstrapLaunchdJob(launchdDomain(), LaunchdAgentLabel, plistPath); bErr != nil {
 				return ServiceStatusInfo{}, fmt.Errorf("加载 LaunchAgent 失败 (%s): %w", out, bErr)
 			}
-			_, _ = runLaunchctl("kickstart", "-k", launchdTargetForLabel(LaunchdAgentLabel))
+			ensureLaunchdJobRunningAfterBootstrap(launchdDomain(), LaunchdAgentLabel)
 		}
 		return QueryServiceStatus()
 	}
@@ -677,11 +682,10 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 	}
 
 	if opts.StartNow {
-		sysTarget := launchdDomainTarget(launchdSystemDomain(), LaunchdAgentLabel)
 		if out, bErr := RebootstrapLaunchdJob(launchdSystemDomain(), LaunchdAgentLabel, darwinSystemDaemonPlistPath); bErr != nil {
 			return ServiceStatusInfo{}, fmt.Errorf("加载系统 LaunchDaemon 失败 (%s): %w", out, bErr)
 		}
-		_, _ = runLaunchctl("kickstart", "-k", sysTarget)
+		ensureLaunchdJobRunningAfterBootstrap(launchdSystemDomain(), LaunchdAgentLabel)
 		bootstrapActiveConsoleSessionAgent()
 	}
 

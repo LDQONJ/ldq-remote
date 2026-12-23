@@ -1455,10 +1455,11 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   }
   std::printf("[main] client connected\n");
   std::fflush(stdout);
+  const auto t_start = std::chrono::steady_clock::now();
+  auto ms_since = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) -> long long {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(b - a).count();
+  };
 
-  if (!vdd_mgr.is_active() && !vdd_mgr.is_fallback_active()) {
-    VirtualDisplayManager::restore_backup_if_present();
-  }
   HostAudioMuteGuard::restore_backup_if_present();
 
   SessionShared shared;
@@ -1630,6 +1631,14 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     }
   };
 
+  const auto t_hello = std::chrono::steady_clock::now();
+  // Defer physical display backup recovery until after MSG_HELLO so upgrade reconnects that
+  // immediately re-enable VDD do not waste seconds restoring physical monitors and switching back.
+  if (!active_cfg.use_vdd && !vdd_mgr.is_active() && !vdd_mgr.is_fallback_active()) {
+    VirtualDisplayManager::restore_backup_if_present();
+    vdd_mgr.release_stale_keeper_display_if_any();
+  }
+
   std::wstring preferred_gdi;
   std::string active_display_id;
   bool active_target_is_vdd = false;
@@ -1685,6 +1694,16 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     vdd_mgr.deactivate();
   }
 
+  const auto t_vdd = std::chrono::steady_clock::now();
+  vdd_mgr.sync_keeper_policy(
+      active_cfg.privacy_screen,
+      active_cfg.extend_display,
+      active_cfg.lock_on_disconnect,
+      ldq::vdd_keeper::kDefaultGraceMs,
+      active_cfg.width,
+      active_cfg.height,
+      active_cfg.fps,
+      active_cfg.lock_on_disconnect && !active_cfg.extend_display);
   resolve_target_display(active_cfg, active_display_id, preferred_gdi, active_target_is_vdd);
   uint32_t init_req_w = active_cfg.width;
   uint32_t init_req_h = active_cfg.height;
@@ -1708,6 +1727,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       }
     }
   }
+  const auto t_scale = std::chrono::steady_clock::now();
   shared.vdd_active.store(vdd_mgr.is_active());
   shared.unlock_settle_ms.store(topology_just_switched ? 750U : 150U);
 
@@ -1735,6 +1755,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     }
   }
 
+  const auto t_cap = std::chrono::steady_clock::now();
   ScopedThreadCaptureBoost capture_boost;
   struct ScopedPriorityReset {
     ~ScopedPriorityReset() { configure_streamer_power_and_priority(false); }
@@ -1756,6 +1777,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   }
   configure_streamer_power_and_priority(encoder.is_hardware());
 
+  const auto t_enc = std::chrono::steady_clock::now();
   {
     std::lock_guard<std::mutex> lk(shared.mu);
     shared.capture_w = capturer.capture_width();
@@ -1777,9 +1799,48 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     return send_display_list_if_changed(shared, active_display_id, displays, force);
   };
 
-  const EncoderInventory encoder_inventory = enumerate_available_encoders();
+  // Enumerate available encoders off the critical startup path (takes ~600ms+ on dual-GPU hosts)
+  // so the first video frame is never delayed by settings-UI metadata discovery.
+  std::mutex enc_inv_mu;
+  EncoderInventory encoder_inventory;
+  std::atomic<bool> enc_inv_ready{false};
+  struct ScopedEncEnumJoin {
+    std::thread worker;
+    ~ScopedEncEnumJoin() {
+      if (worker.joinable()) worker.join();
+    }
+  } enc_enum_guard;
+  enc_enum_guard.worker = std::thread([&enc_inv_mu, &encoder_inventory, &enc_inv_ready, t_start, ms_since]() {
+    const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const auto t_e0 = std::chrono::steady_clock::now();
+    EncoderInventory inv = enumerate_available_encoders();
+    const auto t_e1 = std::chrono::steady_clock::now();
+    if (SUCCEEDED(hr)) ::CoUninitialize();
+    {
+      std::lock_guard<std::mutex> lk(enc_inv_mu);
+      encoder_inventory = std::move(inv);
+    }
+    enc_inv_ready.store(true);
+    std::printf("[startup-timing] enc_enum=%lldms (ready_at=%lldms)\n",
+                ms_since(t_e0, t_e1), ms_since(t_start, t_e1));
+    std::fflush(stdout);
+  });
+  bool enc_list_initial_pushed = false;
   auto push_encoder_list = [&](bool force) {
-    return send_encoder_list_if_changed(shared, encoder_inventory, active_cfg.encoder_pref, encoder, force);
+    if (!enc_inv_ready.load()) {
+      return true;
+    }
+    EncoderInventory inv_copy;
+    {
+      std::lock_guard<std::mutex> lk(enc_inv_mu);
+      inv_copy = encoder_inventory;
+    }
+    const bool do_force = force || !enc_list_initial_pushed;
+    if (send_encoder_list_if_changed(shared, inv_copy, active_cfg.encoder_pref, encoder, do_force)) {
+      enc_list_initial_pushed = true;
+      return true;
+    }
+    return false;
   };
 
   auto is_discrete_target = [&]() -> bool {
@@ -1792,6 +1853,16 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     ::closesocket(client_sock);
     return DisconnectOutcome{false, false, true};
   }
+  const auto t_info = std::chrono::steady_clock::now();
+  std::printf("[startup-timing] hello=%lldms vdd=%lldms scale=%lldms cap=%lldms enc=%lldms send_info=%lldms total=%lldms\n",
+              ms_since(t_start, t_hello),
+              ms_since(t_hello, t_vdd),
+              ms_since(t_vdd, t_scale),
+              ms_since(t_scale, t_cap),
+              ms_since(t_cap, t_enc),
+              ms_since(t_enc, t_info),
+              ms_since(t_start, t_info));
+  std::fflush(stdout);
   (void)push_display_list(true);
   (void)push_encoder_list(true);
 
@@ -2110,6 +2181,15 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                     capturer.stream_width(), capturer.stream_height(),
                     static_cast<long long>(reinit_ms));
         std::fflush(stdout);
+        vdd_mgr.sync_keeper_policy(
+            active_cfg.privacy_screen,
+            active_cfg.extend_display,
+            active_cfg.lock_on_disconnect,
+            ldq::vdd_keeper::kDefaultGraceMs,
+            active_cfg.width,
+            active_cfg.height,
+            active_cfg.fps,
+            active_cfg.lock_on_disconnect && !active_cfg.extend_display);
         if (!active_cfg.has_display_select || active_target_is_vdd) {
           if (active_cfg.stream_scale_percent > 0 && !fallback_pending_resize) {
             const std::wstring& active_dev = vdd_mgr.active_gdi_device();
@@ -3270,15 +3350,14 @@ int main(int argc, char** argv) {
       }
       if (grace_pending && std::chrono::steady_clock::now() >= grace_deadline) {
         grace_pending = false;
-        if (persistent_vdd.is_active() || persistent_vdd.is_fallback_active() || persistent_vdd.has_physical_overrides()) {
-          std::printf("[vdd] reconnect grace expired (2500ms), restoring physical displays\n");
-          persistent_vdd.deactivate();
-        }
         if (pending_disconnect_lock) {
           pending_disconnect_lock = false;
-          std::printf("[lock] reconnect grace expired (2500ms), locking Windows workstation\n");
+          std::printf("[lock] reconnect grace expired (2500ms), locking workstation and restoring displays\n");
           std::fflush(stdout);
-          ldq::lock_windows_workstation();
+          persistent_vdd.deactivate_and_lock();
+        } else if (persistent_vdd.is_active() || persistent_vdd.is_fallback_active() || persistent_vdd.has_physical_overrides()) {
+          std::printf("[vdd] reconnect grace expired (2500ms), restoring physical displays\n");
+          persistent_vdd.deactivate();
         }
       }
     }
@@ -3298,21 +3377,19 @@ int main(int argc, char** argv) {
       }
       pending_disconnect_lock = false;
     } else if (outcome.explicit_disconnect_lock) {
-      if (persistent_vdd.is_active() || persistent_vdd.is_fallback_active() || persistent_vdd.has_physical_overrides()) {
-        std::printf("[vdd] explicit disconnect, restoring physical displays before lock\n");
-        persistent_vdd.deactivate();
-        // Give WDDM/IddCx brief settle time before switching desktop to Winlogon lock screen.
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-      }
-      std::printf("[lock] explicit disconnect requested workstation lock\n");
+      std::printf("[lock] explicit disconnect requested workstation lock (lock before display restore)\n");
       std::fflush(stdout);
-      ldq::lock_windows_workstation();
+      persistent_vdd.deactivate_and_lock();
       pending_disconnect_lock = false;
     } else {
       pending_disconnect_lock = outcome.lock_on_disconnect;
     }
   }
-  persistent_vdd.deactivate();
+  if (persistent_vdd.is_keeper_backed() || persistent_vdd.has_keeper_connection()) {
+    persistent_vdd.detach_for_keeper_hold();
+  } else {
+    persistent_vdd.deactivate();
+  }
   ldq::clear_auth_token();
 
   {

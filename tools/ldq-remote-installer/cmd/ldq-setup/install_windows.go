@@ -142,6 +142,28 @@ func RunSetupInstall(cfg SetupInstallConfig, cancelCh <-chan struct{}, emit func
 	}
 	allRels := append(append([]string(nil), extractedRels...), winupdate.UninstallerExeName)
 
+	// Skip replacing ldq-vdd-keeper.exe when unchanged so active virtual displays stay plugged
+	// and physical monitors do not flash across app updates.
+	skipKeeperSwap := false
+	curKeeperPath := filepath.Join(appDir, winupdate.VddKeeperExeName)
+	stagedKeeperPath := filepath.Join(stagingDir, winupdate.VddKeeperExeName)
+	if fileExists(curKeeperPath) && fileExists(stagedKeeperPath) {
+		curSum, curSz, err1 := winupdate.FileSHA256Hex(curKeeperPath)
+		newSum, newSz, err2 := winupdate.FileSHA256Hex(stagedKeeperPath)
+		if err1 == nil && err2 == nil && curSz == newSz && curSum == newSum {
+			skipKeeperSwap = true
+			filtered := make([]string, 0, len(allRels))
+			for _, rel := range allRels {
+				if strings.EqualFold(filepath.ToSlash(rel), winupdate.VddKeeperExeName) {
+					continue
+				}
+				filtered = append(filtered, rel)
+			}
+			allRels = filtered
+			logger.Logf("%s 未变化，升级期间保持虚拟屏保活进程运行", winupdate.VddKeeperExeName)
+		}
+	}
+
 	// 3. Snapshot existing service & client state right before cutover.
 	svc1Installed, svc1Running, _ := winupdate.ServiceQueryState(winupdate.ServiceName)
 	svc2Installed, svc2Running, _ := winupdate.ServiceQueryState(winupdate.LegacyServiceName)
@@ -149,14 +171,28 @@ func RunSetupInstall(cfg SetupInstallConfig, cancelCh <-chan struct{}, emit func
 	wasServiceRunning := svc1Running || svc2Running
 	wasTrayRunning := winupdate.IsProcessRunning(winupdate.DesktopExeName)
 	hadAutostartBefore := winupdate.GetAutostartEnabled()
+	oldSvcExe := filepath.Join(appDir, winupdate.ServiceExeName)
+	newSvcExe := filepath.Join(appDir, winupdate.ServiceExeName)
+	svcPathAlreadyMatches := svc1Installed && !svc2Installed && winupdate.ServiceExeMatches(winupdate.ServiceName, newSvcExe)
+
+	// Check before stopping the old service whether VDD driver files are unchanged and already installed,
+	// avoiding a cold Defender-scanned launch of the newly written service binary during silent cutover.
+	skipVddCheck := false
+	if cfg.Silent && svc1Installed && fileExists(oldSvcExe) &&
+		winupdate.AreDirsIdentical(filepath.Join(appDir, "vdd"), filepath.Join(stagingDir, "vdd")) {
+		if rc, out, vErr := winupdate.RunHiddenExe(oldSvcExe, []string{"vdd", "status"}, appDir, 5*time.Second); vErr == nil && rc == 0 && strings.Contains(out, "虚拟显示驱动已安装: true") {
+			skipVddCheck = true
+			logger.Logf("VDD 驱动文件未变化且已就绪，跳过静默升级重复安装检查")
+		}
+	}
 
 	enableAutostart := cfg.EnableAutostart
 	if cfg.Silent && !enableAutostart && hadAutostartBefore {
 		enableAutostart = true
 	}
 
-	logger.Logf("安装前状态: svc1=(inst=%v,run=%v) svc2=(inst=%v,run=%v) tray=%v autostart=%v",
-		svc1Installed, svc1Running, svc2Installed, svc2Running, wasTrayRunning, hadAutostartBefore)
+	logger.Logf("安装前状态: svc1=(inst=%v,run=%v) svc2=(inst=%v,run=%v) tray=%v autostart=%v pathMatch=%v skipVdd=%v",
+		svc1Installed, svc1Running, svc2Installed, svc2Running, wasTrayRunning, hadAutostartBefore, svcPathAlreadyMatches, skipVddCheck)
 
 	var stoppedSvcs []string
 	restorePreviousRuntime := func() {
@@ -172,10 +208,12 @@ func RunSetupInstall(cfg SetupInstallConfig, cancelCh <-chan struct{}, emit func
 	}
 
 	// 4. Cutover (NO Restart Manager, NO PcaSvc prompt, bounded timeouts, automatic rollback).
-	oldSvcExe := filepath.Join(appDir, winupdate.ServiceExeName)
 	if (svc1Running || svc2Running || winupdate.IsProcessRunning(winupdate.ServiceExeName)) && fileExists(oldSvcExe) {
 		report("准备切换", "通知控制端", 60, true)
 		_, _, _ = winupdate.RunHiddenExe(oldSvcExe, []string{"service", "notify-updating"}, appDir, 3*time.Second)
+	}
+	if skipKeeperSwap {
+		winupdate.HoldVddKeeperForUpdate(20000)
 	}
 
 	if svc1Installed {
@@ -203,9 +241,21 @@ func RunSetupInstall(cfg SetupInstallConfig, cancelCh <-chan struct{}, emit func
 	}
 
 	report("关闭进程", winupdate.DesktopExeName, 72, true)
+	// Signal viewer/streamer helpers to exit immediately without blocking swap on slow D3D/MF/RDP
+	// kernel teardown (atomic rename on the same NTFS volume works while an exiting exe drains).
 	winupdate.TerminateProcessesByNames(
-		[]string{winupdate.DesktopExeName, winupdate.ViewerExeName, winupdate.TermViewerExeName, winupdate.StreamerExeName},
-		8*time.Second,
+		[]string{winupdate.ViewerExeName, winupdate.TermViewerExeName, winupdate.StreamerExeName},
+		0,
+		logger.Logf,
+	)
+	if !skipKeeperSwap && winupdate.IsProcessRunning(winupdate.VddKeeperExeName) {
+		logger.Logf("%s 已变更或首次安装，正在优雅关闭旧保活进程", winupdate.VddKeeperExeName)
+		winupdate.ShutdownVddKeeper()
+		winupdate.TerminateProcessesByNames([]string{winupdate.VddKeeperExeName}, 3*time.Second, logger.Logf)
+	}
+	winupdate.TerminateProcessesByNames(
+		[]string{winupdate.DesktopExeName},
+		5*time.Second,
 		logger.Logf,
 	)
 	if _, active, _ := winupdate.ServiceQueryState(winupdate.ServiceName); !active {
@@ -240,13 +290,70 @@ func RunSetupInstall(cfg SetupInstallConfig, cancelCh <-chan struct{}, emit func
 	cleanupStaging()
 	winupdate.CleanupDirOrDefer(backupDir, logger.Logf)
 
-	// 5. Post-install setup (VDD, uninstall registry, shortcuts, autostart, service sync/bootstrap).
+	// 5. Post-install setup: bring the service & desktop back online as fast as possible, then
+	// update registry/shortcuts so non-critical shell/COM calls never extend the outage window.
 	var warnings []string
 	needsRestart := false
-	newSvcExe := filepath.Join(appDir, winupdate.ServiceExeName)
 
-	report("配置环境", "检查虚拟显示器驱动", 85, true)
-	if fileExists(newSvcExe) {
+	if wasServiceInstalled {
+		if svcPathAlreadyMatches {
+			if wasServiceRunning {
+				report("启动服务", winupdate.ServiceName, 85, true)
+				if sErr := winupdate.StartServiceWait(winupdate.ServiceName, 15*time.Second); sErr != nil {
+					logger.Logf("快速启动服务 %s 失败，回退 sync-installed: %v", winupdate.ServiceName, sErr)
+					rc, out, rErr := winupdate.RunHiddenExe(
+						newSvcExe,
+						[]string{"service", "sync-installed", "-notify-updating=false", "-start=true"},
+						appDir,
+						40*time.Second,
+					)
+					if rErr != nil || rc != 0 {
+						logger.Logf("service sync-installed 失败 (rc=%d, err=%v, out=%s)", rc, rErr, out)
+						warnings = append(warnings, fmt.Sprintf("后台服务配置同步或启动未完成（错误码 %d），请在打开 LDQ远程 后点击「开启被控」。", rc))
+					}
+				}
+			}
+		} else {
+			startArg := "-start=false"
+			if wasServiceRunning {
+				startArg = "-start=true"
+			}
+			report("启动服务", winupdate.ServiceName, 85, true)
+			rc, out, sErr := winupdate.RunHiddenExe(
+				newSvcExe,
+				[]string{"service", "sync-installed", "-notify-updating=false", startArg},
+				appDir,
+				40*time.Second,
+			)
+			if sErr != nil || rc != 0 {
+				logger.Logf("service sync-installed 失败 (rc=%d, err=%v, out=%s)", rc, sErr, out)
+				if wasServiceRunning {
+					if fbErr := winupdate.StartServiceWait(winupdate.ServiceName, 15*time.Second); fbErr != nil {
+						logger.Logf("回退启动服务失败: %v", fbErr)
+						warnings = append(warnings, fmt.Sprintf("后台服务配置同步或启动未完成（错误码 %d），请在打开 LDQ远程 后点击「开启被控」。", rc))
+					}
+				} else {
+					warnings = append(warnings, fmt.Sprintf("后台服务配置同步未完成（错误码 %d）。", rc))
+				}
+			}
+		}
+	} else {
+		report("初始化服务", "启动后台服务", 85, true)
+		rc, out, bErr := winupdate.RunHiddenExe(
+			newSvcExe,
+			[]string{"service", "bootstrap-default", "-timeout-sec=10", "-start=true"},
+			appDir,
+			35*time.Second,
+		)
+		if bErr != nil || rc != 0 {
+			logger.Logf("service bootstrap-default 未完成（非致命，rc=%d, err=%v, out=%s）", rc, bErr, out)
+		}
+	}
+
+	// Verify VDD after the service is already back online so an unchanged driver check never
+	// extends the remote-control outage window during upgrades.
+	if !skipVddCheck && fileExists(newSvcExe) {
+		report("配置环境", "检查虚拟显示器驱动", 90, true)
 		rc, out, vErr := winupdate.RunHiddenExe(newSvcExe, []string{"vdd", "install", "-if-missing"}, appDir, 45*time.Second)
 		if rc == winupdate.VddExitRebootRequired {
 			needsRestart = true
@@ -261,63 +368,31 @@ func RunSetupInstall(cfg SetupInstallConfig, cancelCh <-chan struct{}, emit func
 		}
 	}
 
-	report("完成配置", "写入快捷方式与启动项", 90, true)
-	if err := winupdate.WriteUninstallRegistry(appDir, pkg.Manifest.Version, pkg.Manifest.VersionTag, uint64(pkg.Manifest.TotalSize)); err != nil {
-		logger.Logf("写入卸载注册表失败: %v", err)
-		warnings = append(warnings, "写入系统卸载注册表失败: "+err.Error())
-	}
-	winupdate.CreateWindowsShortcuts(appDir, cfg.CreateDesktopIcon, logger.Logf)
-	if cfg.Silent {
-		if enableAutostart {
-			_ = winupdate.SetAutostartEnabled(appDir, true)
-		}
-	} else {
-		_ = winupdate.SetAutostartEnabled(appDir, enableAutostart)
-	}
-
-	if wasServiceInstalled {
-		startArg := "-start=false"
-		if wasServiceRunning {
-			startArg = "-start=true"
-		}
-		report("启动服务", winupdate.ServiceName, 95, true)
-		rc, out, sErr := winupdate.RunHiddenExe(
-			newSvcExe,
-			[]string{"service", "sync-installed", "-notify-updating=false", startArg},
-			appDir,
-			40*time.Second,
-		)
-		if sErr != nil || rc != 0 {
-			logger.Logf("service sync-installed 失败 (rc=%d, err=%v, out=%s)", rc, sErr, out)
-			if wasServiceRunning {
-				if fbErr := winupdate.StartServiceWait(winupdate.ServiceName, 15*time.Second); fbErr != nil {
-					logger.Logf("回退启动服务失败: %v", fbErr)
-					warnings = append(warnings, fmt.Sprintf("后台服务配置同步或启动未完成（错误码 %d），请在打开 LDQ远程 后点击「开启被控」。", rc))
-				}
-			} else {
-				warnings = append(warnings, fmt.Sprintf("后台服务配置同步未完成（错误码 %d）。", rc))
-			}
-		}
-	} else {
-		report("初始化服务", "启动后台服务", 95, true)
-		rc, out, bErr := winupdate.RunHiddenExe(
-			newSvcExe,
-			[]string{"service", "bootstrap-default", "-timeout-sec=10", "-start=true"},
-			appDir,
-			35*time.Second,
-		)
-		if bErr != nil || rc != 0 {
-			logger.Logf("service bootstrap-default 未完成（非致命，rc=%d, err=%v, out=%s）", rc, bErr, out)
-		}
-	}
-
-	// Launch desktop GUI when requested (silent update launches minimized unless /show requested).
+	// Launch desktop GUI right after the service is back online (don't wait for shortcut/registry writes).
 	if cfg.Silent {
 		if cfg.LaunchAfter {
 			winupdate.LaunchDesktopViaService(appDir, cfg.LaunchMinimized, logger.Logf)
 		}
 	} else if !needsRestart && wasTrayRunning && !cfg.LaunchAfter && !winupdate.IsProcessRunning(winupdate.DesktopExeName) {
 		winupdate.LaunchDesktopViaService(appDir, true, logger.Logf)
+	}
+
+	report("完成配置", "写入快捷方式与启动项", 95, true)
+	if err := winupdate.WriteUninstallRegistry(appDir, pkg.Manifest.Version, pkg.Manifest.VersionTag, uint64(pkg.Manifest.TotalSize)); err != nil {
+		logger.Logf("写入卸载注册表失败: %v", err)
+		warnings = append(warnings, "写入系统卸载注册表失败: "+err.Error())
+	}
+	if cfg.Silent && svcPathAlreadyMatches && winupdate.WindowsShortcutsExist(cfg.CreateDesktopIcon) {
+		logger.Logf("快捷方式已存在且安装路径未变，跳过静默升级重写")
+	} else {
+		winupdate.CreateWindowsShortcuts(appDir, cfg.CreateDesktopIcon, logger.Logf)
+	}
+	if cfg.Silent {
+		if enableAutostart {
+			_ = winupdate.SetAutostartEnabled(appDir, true)
+		}
+	} else {
+		_ = winupdate.SetAutostartEnabled(appDir, enableAutostart)
 	}
 
 	warnMsg := strings.Join(warnings, "\n")

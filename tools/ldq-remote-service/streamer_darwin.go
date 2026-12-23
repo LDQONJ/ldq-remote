@@ -130,6 +130,10 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 	return p, nil
 }
 
+func (p *managedStreamerProc) killFast() {
+	p.kill()
+}
+
 func (p *managedStreamerProc) kill() {
 	if p == nil {
 		return

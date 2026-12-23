@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -22,7 +21,7 @@ func main() {
 	winVer := flag.String("winver", "0.1.0.0", "Windows PE 版本号")
 	arch := flag.String("arch", "amd64", "目标架构 (amd64 | arm64)")
 	outPath := flag.String("out", "", "输出安装程序路径")
-	sevenZip := flag.String("sevenzip", "", "可选 7z.exe 路径（用于高速多线程 LZMA2 压缩）")
+	_ = flag.String("sevenzip", "", "已废弃（安装包已切换为内置纯 Go ZSTD 压缩）")
 	flag.Parse()
 
 	if *stubPath == "" || *stageDir == "" || *outPath == "" {
@@ -37,6 +36,7 @@ func main() {
 		{RelPath: winupdate.TermHostExeName, SrcPath: filepath.Join(*stageDir, winupdate.TermHostExeName)},
 		{RelPath: winupdate.TermViewerExeName, SrcPath: filepath.Join(*stageDir, winupdate.TermViewerExeName)},
 		{RelPath: winupdate.StreamerExeName, SrcPath: filepath.Join(*stageDir, winupdate.StreamerExeName)},
+		{RelPath: winupdate.VddKeeperExeName, SrcPath: filepath.Join(*stageDir, winupdate.VddKeeperExeName)},
 		{RelPath: winupdate.ViewerExeName, SrcPath: filepath.Join(*stageDir, winupdate.ViewerExeName)},
 	}
 
@@ -69,28 +69,13 @@ func main() {
 		log.Fatalf("生成 TAR 载荷失败: %v", err)
 	}
 
-	xzPath := filepath.Join(tmpDir, "payload.tar.xz")
-	used7z := false
-	if sz := strings.TrimSpace(*sevenZip); sz != "" {
-		if st, sErr := os.Stat(sz); sErr == nil && !st.IsDir() {
-			cmd := exec.Command(sz, "a", "-txz", "-mx=9", "-m0=lzma2", "-md=64m", "-mf=off", "-mmt=on", "-y", xzPath, tarPath)
-			out, cErr := cmd.CombinedOutput()
-			if cErr != nil {
-				log.Printf("7z LZMA2 压缩失败，回退纯 Go XZ 压缩: %v (%s)", cErr, strings.TrimSpace(string(out)))
-				_ = os.Remove(xzPath)
-			} else {
-				used7z = true
-			}
-		}
-	}
-	if !used7z {
-		if err := installer.CompressTarXZPureGo(tarPath, xzPath); err != nil {
-			log.Fatalf("纯 Go LZMA2/XZ 压缩失败: %v", err)
-		}
+	zstPath := filepath.Join(tmpDir, "payload.tar.zst")
+	if err := installer.CompressTarZstd(tarPath, zstPath, installer.ZstdWindowSize); err != nil {
+		log.Fatalf("ZSTD 压缩失败: %v", err)
 	}
 
-	if err := installer.VerifyXZStream(xzPath); err != nil {
-		log.Fatalf("验证 LZMA2/XZ 载荷失败: %v", err)
+	if err := installer.VerifyZstdStream(zstPath); err != nil {
+		log.Fatalf("验证 ZSTD 载荷失败: %v", err)
 	}
 
 	manifest := installer.PackageManifest{
@@ -103,17 +88,13 @@ func main() {
 		TotalSize:  totalSize,
 		Files:      entries,
 	}
-	if err := installer.AssembleInstallerExe(*outPath, *stubPath, xzPath, manifest); err != nil {
+	if err := installer.AssembleInstallerExe(*outPath, *stubPath, zstPath, manifest); err != nil {
 		log.Fatalf("组装安装包失败: %v", err)
 	}
 
 	stOut, _ := os.Stat(*outPath)
-	stXZ, _ := os.Stat(xzPath)
+	stZst, _ := os.Stat(zstPath)
 	stStub, _ := os.Stat(*stubPath)
-	comp := "pure-go-xz"
-	if used7z {
-		comp = "7z-lzma2-64m"
-	}
-	fmt.Printf("Packed %s (%s): stub=%d payload=%d (raw=%d, %d files) total=%d\n",
-		*outPath, comp, stStub.Size(), stXZ.Size(), totalSize, len(entries), stOut.Size())
+	fmt.Printf("Packed %s (zstd-best-32m): stub=%d payload=%d (raw=%d, %d files) total=%d\n",
+		*outPath, stStub.Size(), stZst.Size(), totalSize, len(entries), stOut.Size())
 }

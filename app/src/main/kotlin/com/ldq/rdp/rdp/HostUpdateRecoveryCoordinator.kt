@@ -266,6 +266,7 @@ internal class HostUpdateRecoveryCoordinator(
 
     Thread({
       try {
+        var lastTickSec = -1
         while (waitGeneration.get() == gen && active.get()) {
           val nowMs = clockMsFn()
           val elapsedMs = (nowMs - startedAtMs).coerceAtLeast(0L)
@@ -294,11 +295,25 @@ internal class HostUpdateRecoveryCoordinator(
             return@Thread
           }
 
-          emitStateForGen(gen)
+          if (elapsedSec > lastTickSec) {
+            lastTickSec = elapsedSec
+            emitStateForGen(gen)
+          }
           launchWorkerIfDue(nowMs)
 
           if (waitGeneration.get() != gen || !active.get()) break
-          val sleepMs = (TICK_MS - (elapsedMs % TICK_MS)).coerceIn(50L, TICK_MS)
+          val nextTickWaitMs = (TICK_MS - (elapsedMs % TICK_MS)).coerceIn(25L, TICK_MS)
+          val nextDueMs = when {
+            verifyingSinceMs.get() > 0L -> Long.MAX_VALUE
+            attemptInFlight.get() -> Long.MAX_VALUE
+            else -> {
+              val settleUntil = startedAtMs + INITIAL_SETTLE_MS
+              val lastEnd = lastAttemptEndMs.get()
+              val retryAt = if (lastEnd == 0L) settleUntil else maxOf(settleUntil, lastEnd + PROBE_INTERVAL_MS)
+              (retryAt - nowMs).coerceAtLeast(25L)
+            }
+          }
+          val sleepMs = minOf(nextTickWaitMs, nextDueMs).coerceIn(25L, TICK_MS)
           try {
             sleepFn(sleepMs)
           } catch (_: InterruptedException) {
@@ -332,7 +347,7 @@ internal class HostUpdateRecoveryCoordinator(
     const val DEFAULT_ONLINE_CONNECTING_DETAIL = "服务已上线，正在重新连接"
     const val DEFAULT_STAGE2_DETAIL = "服务已上线，正在等待画面"
     const val INITIAL_SETTLE_MS = 2000L
-    const val PROBE_INTERVAL_MS = 1200L
+    const val PROBE_INTERVAL_MS = 400L
     const val TICK_MS = 1000L
     const val RECOVERY_PUNCH_TIMEOUT_MS = 1600
     const val RECOVERY_DIAL_TIMEOUT_MS = 2800

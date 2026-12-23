@@ -1360,7 +1360,12 @@ bool VirtualDisplayManager::replug_vdd_monitor() {
   if (backup_paths_.empty()) {
     snapshot_physical_topology();
   }
-  if (vdd_index_ >= 0 && vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
+  if (keeper_backed_) {
+    (void)keeper_.release();
+    keeper_backed_ = false;
+    mark_topology_changed_now();
+    vdd_index_ = -1;
+  } else if (vdd_index_ >= 0 && vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
     {
       std::lock_guard<std::mutex> lk(ioctl_mu_);
       parsec_vdd::VddRemoveDisplay(static_cast<HANDLE>(vdd_handle_), vdd_index_);
@@ -1377,6 +1382,21 @@ bool VirtualDisplayManager::replug_vdd_monitor() {
       return false;
     }
     wait_topology_cooldown(cycle == 0 ? 1000 : 1200);
+    if (keeper_.ensure_connected(true)) {
+      KeeperStatus kst{};
+      int k_idx = -1;
+      bool k_reused = false;
+      if (keeper_.claim(kst) && keeper_.ensure_vdd(k_idx, k_reused) && k_idx >= 0) {
+        keeper_backed_ = true;
+        vdd_index_ = k_idx;
+        std::printf("[vdd] re-plugged virtual display index=%d via keeper (reused=%d)\n", vdd_index_, k_reused ? 1 : 0);
+        std::fflush(stdout);
+        mark_topology_changed_now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(k_reused ? 40 : 200));
+        return true;
+      }
+      keeper_.disconnect();
+    }
     if (!open_and_start_keepalive()) {
       return false;
     }
@@ -2380,32 +2400,95 @@ bool VirtualDisplayManager::activate(
     return false;
   }
 
-  // Prevent rapid DP audio (nvhda64v.sys) / UMDF IddCx PnP unload/reload storms after a physical restore.
-  wait_topology_cooldown(1200);
-  ensure_custom_vdd_slot_for_mode(req_w, req_h, req_fps);
-
-  if (!open_and_start_keepalive()) {
-    return false;
+  // Prefer the persistent out-of-process keeper so updates, crashes, and session switches never
+  // unplug ParsecVDA or expose an unlocked desktop on physical monitors.
+  bool k_reused_active = false;
+  if (keeper_.ensure_connected(true)) {
+    KeeperStatus kst{};
+    if (keeper_.claim(kst)) {
+      if (kst.active && kst.index >= 0) {
+        if (backup_paths_.empty()) {
+          (void)read_backup_file(backup_paths_, backup_modes_);
+        }
+        int k_idx = -1;
+        bool k_reused = false;
+        if (keeper_.ensure_vdd(k_idx, k_reused) && k_idx >= 0) {
+          keeper_backed_ = true;
+          vdd_index_ = k_idx;
+          k_reused_active = k_reused;
+          DISPLAYCONFIG_PATH_INFO kp{};
+          std::wstring kgdi;
+          if (k_reused && find_vdd_target_path(kp, kgdi) && !kgdi.empty()) {
+            vdd_gdi_device_ = kgdi;
+            topology_modified_ = true;
+            privacy_active_ = kst.privacy;
+            extend_active_ = kst.extend;
+            std::printf("[vdd] adopted active virtual display from keeper (index=%d dev=%ls privacy=%d extend=%d)\n",
+                        vdd_index_, vdd_gdi_device_.c_str(), privacy_active_ ? 1 : 0, extend_active_ ? 1 : 0);
+            std::fflush(stdout);
+            return reconfigure(req_w, req_h, req_fps, privacy_mode, out_gdi_device, out_rect, extend_mode, extend_placement);
+          }
+          std::printf("[vdd] attached keeper virtual display index=%d (reused=%d)\n", vdd_index_, k_reused ? 1 : 0);
+          std::fflush(stdout);
+        } else {
+          keeper_.disconnect();
+        }
+      } else {
+        wait_topology_cooldown(1200);
+        ensure_custom_vdd_slot_for_mode(req_w, req_h, req_fps);
+        if (backup_paths_.empty()) {
+          snapshot_physical_topology();
+        }
+        int k_idx = -1;
+        bool k_reused = false;
+        if (keeper_.ensure_vdd(k_idx, k_reused) && k_idx >= 0) {
+          keeper_backed_ = true;
+          vdd_index_ = k_idx;
+          k_reused_active = k_reused;
+          std::printf("[vdd] added virtual display index=%d via keeper (reused=%d)\n", vdd_index_, k_reused ? 1 : 0);
+          std::fflush(stdout);
+          if (!k_reused) {
+            mark_topology_changed_now();
+            std::this_thread::sleep_for(std::chrono::milliseconds(450));
+          }
+        } else {
+          keeper_.disconnect();
+        }
+      }
+    } else {
+      keeper_.disconnect();
+    }
   }
 
-  if (backup_paths_.empty()) {
-    snapshot_physical_topology();
-  }
+  if (!keeper_backed_) {
+    // Prevent rapid DP audio (nvhda64v.sys) / UMDF IddCx PnP unload/reload storms after a physical restore.
+    wait_topology_cooldown(1200);
+    ensure_custom_vdd_slot_for_mode(req_w, req_h, req_fps);
 
-  if (vdd_index_ < 0) {
-    vdd_index_ = add_vdd_display_with_retry(static_cast<HANDLE>(vdd_handle_), ioctl_mu_, "activate");
-    if (vdd_index_ < 0) {
-      delete_backup_file();
-      backup_paths_.clear();
-      backup_modes_.clear();
-      stop_keepalive_and_close();
+    if (!open_and_start_keepalive()) {
       return false;
     }
-    std::printf("[vdd] added virtual display index=%d\n", vdd_index_);
-    mark_topology_changed_now();
-    // Let Windows PnP/WDDM initialize the virtual monitor modes before applying CCD topology.
-    std::this_thread::sleep_for(std::chrono::milliseconds(450));
+
+    if (backup_paths_.empty()) {
+      snapshot_physical_topology();
+    }
+
+    if (vdd_index_ < 0) {
+      vdd_index_ = add_vdd_display_with_retry(static_cast<HANDLE>(vdd_handle_), ioctl_mu_, "activate");
+      if (vdd_index_ < 0) {
+        delete_backup_file();
+        backup_paths_.clear();
+        backup_modes_.clear();
+        stop_keepalive_and_close();
+        return false;
+      }
+      std::printf("[vdd] added virtual display index=%d\n", vdd_index_);
+      mark_topology_changed_now();
+      // Let Windows PnP/WDDM initialize the virtual monitor modes before applying CCD topology.
+      std::this_thread::sleep_for(std::chrono::milliseconds(450));
+    }
   }
+  (void)k_reused_active;
 
   if (!apply_topology(privacy_mode, req_w, req_h)) {
     deactivate();
@@ -3570,7 +3653,17 @@ void VirtualDisplayManager::deactivate() {
     std::this_thread::sleep_for(std::chrono::milliseconds(fast_exit ? 80 : 250));
   }
 
-  if (vdd_index_ >= 0 && vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
+  if (keeper_backed_) {
+    if (vdd_index_ >= 0) {
+      (void)keeper_.release();
+      std::printf("[vdd] released virtual display index=%d via keeper\n", vdd_index_);
+      std::fflush(stdout);
+      mark_topology_changed_now();
+      vdd_index_ = -1;
+    }
+    keeper_backed_ = false;
+    keeper_.disconnect();
+  } else if (vdd_index_ >= 0 && vdd_handle_ && vdd_handle_ != INVALID_HANDLE_VALUE) {
     {
       std::lock_guard<std::mutex> lk(ioctl_mu_);
       parsec_vdd::VddRemoveDisplay(static_cast<HANDLE>(vdd_handle_), vdd_index_);
@@ -3602,7 +3695,110 @@ void VirtualDisplayManager::deactivate() {
   backup_paths_.clear();
   backup_modes_.clear();
   stop_keepalive_and_close();
+  if (keeper_.is_connected()) {
+    (void)keeper_.release();
+    keeper_.disconnect();
+  }
   ::SetThreadExecutionState(ES_CONTINUOUS);
+}
+
+void VirtualDisplayManager::sync_keeper_policy(
+    bool privacy,
+    bool extend,
+    bool lock_on_disconnect,
+    uint32_t grace_ms,
+    uint32_t req_w,
+    uint32_t req_h,
+    uint32_t req_fps,
+    bool ensure_connected_for_lock) {
+  if (ensure_connected_for_lock && !keeper_.is_connected()) {
+    if (keeper_.ensure_connected(true)) {
+      KeeperStatus kst{};
+      if (!keeper_.claim(kst)) {
+        keeper_.disconnect();
+      }
+    }
+  }
+  if (!keeper_.is_connected()) {
+    return;
+  }
+  (void)keeper_.set_policy(privacy, extend, lock_on_disconnect, grace_ms, req_w, req_h, req_fps);
+}
+
+void VirtualDisplayManager::release_stale_keeper_display_if_any() {
+  if (keeper_backed_) {
+    return;
+  }
+  if (!keeper_.ensure_connected(false)) {
+    return;
+  }
+  KeeperStatus kst{};
+  if (keeper_.status(kst) && kst.active) {
+    std::printf("[vdd] releasing stale keeper virtual display index=%d\n", kst.index);
+    std::fflush(stdout);
+    (void)keeper_.release();
+  }
+  keeper_.disconnect();
+}
+
+void VirtualDisplayManager::detach_for_keeper_hold() {
+  if (!keeper_backed_ && !keeper_.is_connected()) {
+    return;
+  }
+  std::printf("[vdd] detaching from keeper (preserving virtual display index=%d and disconnect policy)\n", vdd_index_);
+  std::fflush(stdout);
+  keeper_.disconnect();
+  keeper_backed_ = false;
+  vdd_index_ = -1;
+  topology_modified_ = false;
+  privacy_active_ = false;
+  extend_active_ = false;
+  extend_placement_ = 0;
+  vdd_gdi_device_.clear();
+  backup_paths_.clear();
+  backup_modes_.clear();
+  ::SetThreadExecutionState(ES_CONTINUOUS);
+}
+
+void VirtualDisplayManager::deactivate_and_lock() {
+  if (keeper_backed_ || keeper_.is_connected()) {
+    std::printf("[vdd] locking workstation before releasing virtual display via keeper (index=%d)\n", vdd_index_);
+    std::fflush(stdout);
+    const bool ok = keeper_.lock_and_release(true);
+    keeper_.disconnect();
+    keeper_backed_ = false;
+    vdd_index_ = -1;
+    topology_modified_ = false;
+    privacy_active_ = false;
+    extend_active_ = false;
+    extend_placement_ = 0;
+    vdd_gdi_device_.clear();
+    backup_paths_.clear();
+    backup_modes_.clear();
+    restore_all_physical_overrides();
+    restore_fallback_display_if_needed();
+    ::SetThreadExecutionState(ES_CONTINUOUS);
+    if (ok) {
+      return;
+    }
+  }
+  // Fallback path (no keeper): lock FIRST so desktop never flashes unlocked on physical monitors.
+  if (is_default_desktop_active()) {
+    const BOOL locked = ::LockWorkStation();
+    std::printf("[lock] LockWorkStation() -> %d (err=%lu)\n", locked ? 1 : 0, static_cast<unsigned long>(::GetLastError()));
+    std::fflush(stdout);
+    if (locked) {
+      const auto min_wait = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+      const auto max_wait = std::chrono::steady_clock::now() + std::chrono::milliseconds(900);
+      while (std::chrono::steady_clock::now() < max_wait) {
+        if (!is_default_desktop_active() && std::chrono::steady_clock::now() >= min_wait) {
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      }
+    }
+  }
+  deactivate();
 }
 
 namespace {

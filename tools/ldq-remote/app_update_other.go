@@ -23,6 +23,10 @@ func openUpdateURLFallback(targetURL string) error {
 	return exec.Command("xdg-open", targetURL).Start()
 }
 
+func installerHandlesGracefulCutover() bool {
+	return runtime.GOOS == "darwin"
+}
+
 func launchSilentSetupInstaller(installerPath string) error {
 	clean := strings.TrimSpace(installerPath)
 	if clean == "" {

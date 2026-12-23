@@ -38,6 +38,10 @@ func QueryParsecVDDStatus() (bool, string) {
 	return QueryVDDStatus()
 }
 
+func HasPendingStreamerRestoreBackup() bool {
+	return false
+}
+
 func RestorePhysicalDisplaysViaStreamer() error {
 	return nil
 }

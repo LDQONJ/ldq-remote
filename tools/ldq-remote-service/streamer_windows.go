@@ -17,6 +17,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"com.ldq/ldq-tunnel/winupdate"
 )
 
 var (
@@ -160,6 +162,8 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 	}
 	defer token.Close()
 
+	ensureVddKeeperInSession(token, targetSID, filepath.Join(filepath.Dir(binPath), winupdate.VddKeeperExeName))
+
 	var stdinR, stdinW windows.Handle
 	if err := windows.CreatePipe(&stdinR, &stdinW, nil, 0); err != nil {
 		return nil, fmt.Errorf("CreatePipe(streamer stdin): %w", err)
@@ -302,9 +306,63 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 	return p, nil
 }
 
-const streamerGracefulKillWait = 4 * time.Second
+func ensureVddKeeperInSession(token windows.Token, targetSID uint32, keeperPath string) {
+	if targetSID == 0 || keeperPath == "" {
+		return
+	}
+	if _, err := os.Stat(keeperPath); err != nil {
+		return
+	}
+	if winupdate.IsVddKeeperPipeListening(targetSID) {
+		return
+	}
+	desktopPtr, _ := windows.UTF16PtrFromString("winsta0\\default")
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	si.Desktop = desktopPtr
+	appPtr, err := windows.UTF16PtrFromString(keeperPath)
+	if err != nil {
+		return
+	}
+	cmdPtr, err := windows.UTF16PtrFromString(`"` + keeperPath + `"`)
+	if err != nil {
+		return
+	}
+	dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(keeperPath))
+	var pi windows.ProcessInformation
+	// Deliberately NOT attached to any kill-on-close Job object so the keeper survives
+	// streamer restarts, crashes, watchdog kills, and app updates without unplugging VDD.
+	flags := uint32(windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NO_WINDOW | windows.CREATE_NEW_PROCESS_GROUP)
+	if err := windows.CreateProcessAsUser(token, appPtr, cmdPtr, nil, nil, false, flags, nil, dirPtr, &si, &pi); err != nil {
+		log.Printf("[host] ⚠️ 拉起 ldq-vdd-keeper.exe 失败 (Session %d): %v", targetSID, err)
+		return
+	}
+	_ = windows.CloseHandle(pi.Thread)
+	_ = windows.CloseHandle(pi.Process)
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if winupdate.IsVddKeeperPipeListening(targetSID) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	log.Printf("[host] 🛡️ 已在 Console Session %d 启动虚拟屏保活进程: %s", targetSID, keeperPath)
+}
+
+const (
+	streamerGracefulKillWait   = 4 * time.Second
+	streamerUpdateGracefulWait = 400 * time.Millisecond
+)
 
 func (p *managedStreamerProc) kill() {
+	p.killWithGrace(streamerGracefulKillWait)
+}
+
+func (p *managedStreamerProc) killFast() {
+	p.killWithGrace(streamerUpdateGracefulWait)
+}
+
+func (p *managedStreamerProc) killWithGrace(grace time.Duration) {
 	if p == nil {
 		return
 	}
@@ -315,7 +373,7 @@ func (p *managedStreamerProc) kill() {
 		if p.doneCh != nil {
 			select {
 			case <-p.doneCh:
-			case <-time.After(streamerGracefulKillWait):
+			case <-time.After(grace):
 			}
 		}
 		if p.cmd != nil && p.cmd.Process != nil {

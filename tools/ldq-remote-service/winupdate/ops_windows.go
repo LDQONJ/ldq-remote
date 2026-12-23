@@ -279,6 +279,60 @@ func queryServiceImagePath(svcName string) string {
 	return queryRegString(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Services\`+svcName, "ImagePath")
 }
 
+// ServiceExeMatches reports whether the installed service ImagePath resolves to expectedExePath.
+func ServiceExeMatches(svcName, expectedExePath string) bool {
+	img := queryServiceImagePath(svcName)
+	if img == "" || strings.TrimSpace(expectedExePath) == "" {
+		return false
+	}
+	actual := ExtractExePathFromCommandLine(img)
+	if actual == "" {
+		return false
+	}
+	return strings.EqualFold(filepath.Clean(actual), filepath.Clean(expectedExePath))
+}
+
+// AreDirsIdentical reports whether dirA and dirB contain the exact same set of regular files
+// (case-insensitive relative paths, sizes, and SHA-256 digests). Missing directories are treated as empty.
+func AreDirsIdentical(dirA, dirB string) bool {
+	collect := func(root string) (map[string]string, bool) {
+		out := make(map[string]string)
+		st, err := os.Stat(root)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return out, true
+			}
+			return nil, false
+		}
+		if !st.IsDir() {
+			return nil, false
+		}
+		rels, err := CollectRegularFiles(root)
+		if err != nil {
+			return nil, false
+		}
+		for _, rel := range rels {
+			sum, sz, err := FileSHA256Hex(filepath.Join(root, rel))
+			if err != nil {
+				return nil, false
+			}
+			out[strings.ToLower(filepath.ToSlash(rel))] = fmt.Sprintf("%d:%s", sz, sum)
+		}
+		return out, true
+	}
+	a, okA := collect(dirA)
+	b, okB := collect(dirB)
+	if !okA || !okB || len(a) != len(b) {
+		return false
+	}
+	for k, va := range a {
+		if vb, ok := b[k]; !ok || vb != va {
+			return false
+		}
+	}
+	return true
+}
+
 func ServiceQueryState(svcName string) (installed bool, active bool, state svc.State) {
 	scm, err := mgr.Connect()
 	if err != nil {
@@ -418,33 +472,57 @@ func IsProcessRunning(exeName string) bool {
 }
 
 // TerminateProcessesByNames terminates all matching processes (excluding current PID)
-// and waits up to timeout for them to fully tear down.
+// in parallel and waits up to timeout for them to fully tear down.
 func TerminateProcessesByNames(names []string, timeout time.Duration, logf func(string, ...any)) {
 	deadline := time.Now().Add(timeout)
 	for attempt := 0; ; attempt++ {
+		type targetProc struct {
+			name string
+			pid  uint32
+			h    windows.Handle
+		}
+		var targets []targetProc
 		alive := 0
+		shouldSignal := attempt == 0 || attempt%4 == 0
 		for _, name := range names {
-			pids := FindProcessIDsByExe(name)
-			for _, pid := range pids {
+			for _, pid := range FindProcessIDsByExe(name) {
 				alive++
 				h, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
 				if err != nil {
 					continue
 				}
-				if attempt == 0 || attempt%4 == 0 {
+				if shouldSignal {
 					_ = windows.TerminateProcess(h, 0)
 					if logf != nil {
 						logf("结束进程 %s (pid=%d)", name, pid)
 					}
 				}
-				_, _ = windows.WaitForSingleObject(h, 250)
-				_ = windows.CloseHandle(h)
+				targets = append(targets, targetProc{name: name, pid: pid, h: h})
 			}
 		}
-		if alive == 0 || !time.Now().Before(deadline) {
+		if alive == 0 {
 			break
 		}
-		time.Sleep(150 * time.Millisecond)
+		if len(targets) > 0 {
+			waitSlice := 80 * time.Millisecond
+			for i, t := range targets {
+				if i == 0 {
+					if rem := time.Until(deadline); rem < waitSlice {
+						waitSlice = rem
+					}
+				}
+				if waitSlice > 0 {
+					_, _ = windows.WaitForSingleObject(t.h, uint32(waitSlice/time.Millisecond))
+					// Don't serially wait on every already-exiting process once the first wait elapsed.
+					waitSlice = 0
+				}
+				_ = windows.CloseHandle(t.h)
+			}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 
@@ -566,6 +644,26 @@ func getShellFolderPath(csidl int) string {
 		return ""
 	}
 	return windows.UTF16ToString(buf)
+}
+
+// WindowsShortcutsExist reports whether the expected Start Menu (and optionally Desktop) shortcuts exist.
+func WindowsShortcutsExist(createDesktop bool) bool {
+	progDir := getShellFolderPath(csidlCommonPrograms)
+	if progDir == "" {
+		return false
+	}
+	groupDir := filepath.Join(progDir, AppDisplayName)
+	if !fileExists(filepath.Join(groupDir, AppDisplayName+".lnk")) ||
+		!fileExists(filepath.Join(groupDir, "卸载 "+AppDisplayName+".lnk")) {
+		return false
+	}
+	if createDesktop {
+		deskDir := getShellFolderPath(csidlCommonDesktopDirectory)
+		if deskDir == "" || !fileExists(filepath.Join(deskDir, AppDisplayName+".lnk")) {
+			return false
+		}
+	}
+	return true
 }
 
 func CreateWindowsShortcuts(appDir string, createDesktop bool, logf func(string, ...any)) {
@@ -797,7 +895,9 @@ func RunUninstall(opts UninstallOptions, emit func(ProgressUpdate)) error {
 	}
 
 	report("正在卸载", "关闭相关进程", 40, true)
-	TerminateProcessesByNames(append(append([]string(nil), desktopAppProcess...), TermHostExeName), 8*time.Second, logger.Logf)
+	ShutdownVddKeeper()
+	uninstallProcs := append(append([]string(nil), desktopAppProcess...), TermHostExeName, VddKeeperExeName)
+	TerminateProcessesByNames(uninstallProcs, 8*time.Second, logger.Logf)
 	if _, svcActive, _ := ServiceQueryState(ServiceName); !svcActive {
 		TerminateProcessesByNames([]string{ServiceExeName}, 5*time.Second, logger.Logf)
 	}

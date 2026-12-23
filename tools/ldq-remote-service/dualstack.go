@@ -1386,11 +1386,15 @@ func buildDualStackSnapshot(s4, s6 *familyTransportSlot) *dualStackTransport {
 }
 
 func newDualStackTransport(bindIP string, wantV4, wantV6 bool) (*dualStackTransport, error) {
-	return newDualStackTransportWithNetHandle(bindIP, wantV4, wantV6, 0)
+	return newDualStackTransportWithPreferredPorts(bindIP, wantV4, wantV6, 0, 0, 0)
 }
 
 func newDualStackTransportWithNetHandle(bindIP string, wantV4, wantV6 bool, netHandle uint64) (*dualStackTransport, error) {
-	conn4, conn6, boundV4, boundV6, err := listenDualStackWithBind(bindIP, wantV4, wantV6)
+	return newDualStackTransportWithPreferredPorts(bindIP, wantV4, wantV6, 0, 0, netHandle)
+}
+
+func newDualStackTransportWithPreferredPorts(bindIP string, wantV4, wantV6 bool, prefV4, prefV6 int, netHandle uint64) (*dualStackTransport, error) {
+	conn4, conn6, boundV4, boundV6, err := listenDualStackWithPreferredPorts(bindIP, wantV4, wantV6, prefV4, prefV6)
 	if err != nil {
 		return nil, err
 	}

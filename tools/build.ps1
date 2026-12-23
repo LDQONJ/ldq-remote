@@ -424,7 +424,6 @@ function Package-WindowsInstaller {
         Pop-Location
     }
 
-    $sevenZip = Find-7ZipExe
     $packArgs = @(
         "-stub", $stubExe,
         "-stage", $stageDir,
@@ -435,11 +434,6 @@ function Package-WindowsInstaller {
         "-arch", $Arch,
         "-out", $outExe
     )
-    if ($sevenZip) {
-        $packArgs += @("-sevenzip", $sevenZip)
-    } else {
-        Write-Warning "7-Zip (7z.exe) not found; falling back to pure-Go LZMA2/XZ compression (slower)"
-    }
     Invoke-NativeChecked "package Windows setup -> dist\ldq-remote-$TargetVersionTag-windows-$Arch-setup.exe" {
         & $packExe @packArgs
     }
@@ -468,7 +462,7 @@ function Package-WindowsPortable {
     New-Item -ItemType Directory -Force $bundleDir | Out-Null
 
     try {
-        foreach ($binName in @("ldq-remote.exe", "ldq-remote-service.exe", "ldq-term-host.exe", "ldq-term-viewer.exe", "ldq-remote-streamer.exe", "ldq-remote-viewer.exe")) {
+        foreach ($binName in @("ldq-remote.exe", "ldq-remote-service.exe", "ldq-term-host.exe", "ldq-term-viewer.exe", "ldq-remote-streamer.exe", "ldq-vdd-keeper.exe", "ldq-remote-viewer.exe")) {
             $src = Join-Path $stageDir $binName
             if (-not (Test-Path $src -PathType Leaf)) {
                 throw "Missing required portable binary: $src"
@@ -552,6 +546,7 @@ try {
     if ($Target -in @("all", "windows-amd64")) {
         if (-not $SkipCpp) {
             Invoke-NativeChecked "build ldq-remote-streamer (windows/amd64)" { cmd /c "tools\ldq-remote-streamer\build.bat" }
+            Invoke-NativeChecked "build ldq-vdd-keeper (windows/amd64)" { cmd /c "tools\ldq-vdd-keeper\build.bat" }
             Invoke-NativeChecked "build ldq-remote-viewer (windows/amd64)" { cmd /c "tools\ldq-remote-viewer\build.bat" }
             Invoke-NativeChecked "build ldq-term-viewer (windows/amd64)" { cmd /c "tools\ldq-term-viewer\build.bat" }
         }
@@ -571,6 +566,7 @@ try {
     if ($Target -in @("all", "windows-arm64")) {
         if (-not $SkipCpp) {
             Invoke-NativeChecked "build ldq-remote-streamer (windows/arm64)" { cmd /c "tools\ldq-remote-streamer\build_arm64.bat" }
+            Invoke-NativeChecked "build ldq-vdd-keeper (windows/arm64)" { cmd /c "tools\ldq-vdd-keeper\build_arm64.bat" }
             Invoke-NativeChecked "build ldq-remote-viewer (windows/arm64)" { cmd /c "tools\ldq-remote-viewer\build_arm64.bat" }
             Invoke-NativeChecked "build ldq-term-viewer (windows/arm64)" { cmd /c "tools\ldq-term-viewer\build_arm64.bat" }
         }

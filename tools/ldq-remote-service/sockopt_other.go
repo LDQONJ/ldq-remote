@@ -136,6 +136,10 @@ func listenUDPWithBind(bindIP string) (*net.UDPConn, string, error) {
 	return conn, parsed.String(), err
 }
 
+func listenDualStackWithPreferredPorts(bindIP string, wantV4, wantV6 bool, _, _ int) (*net.UDPConn, *net.UDPConn, string, string, error) {
+	return listenDualStackWithBind(bindIP, wantV4, wantV6)
+}
+
 func listenDualStackWithBind(bindIP string, wantV4, wantV6 bool) (*net.UDPConn, *net.UDPConn, string, string, error) {
 	resolved := strings.Trim(strings.TrimSpace(bindIP), "[]")
 	if resolved != "" && !strings.EqualFold(resolved, "auto") {

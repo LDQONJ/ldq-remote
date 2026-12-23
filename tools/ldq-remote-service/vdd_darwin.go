@@ -57,6 +57,11 @@ func findDarwinStreamerForRestore() (string, error) {
 	return "", fmt.Errorf("未找到 macOS 串流端二进制文件 ldq-remote-streamer")
 }
 
+// HasPendingStreamerRestoreBackup defaults to true on macOS to preserve existing recovery checks.
+func HasPendingStreamerRestoreBackup() bool {
+	return true
+}
+
 // RestorePhysicalDisplaysViaStreamer restores physical display topology (and any stale audio mute
 // backup) inside the logged-in user's Aqua session so CoreGraphics and user AppSupport align cleanly.
 func RestorePhysicalDisplaysViaStreamer() error {

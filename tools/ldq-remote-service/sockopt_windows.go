@@ -84,12 +84,24 @@ func applyBypassSocketOptions(conn *net.UDPConn, ip net.IP, ifIndex int) error {
 }
 
 func listenUDPWithBind(bindIP string) (*net.UDPConn, string, error) {
+	return listenUDPWithBindPort(bindIP, 0)
+}
+
+func listenUDPWithBindPort(bindIP string, preferredPort int) (*net.UDPConn, string, error) {
 	resolvedIP := strings.Trim(strings.TrimSpace(bindIP), "[]")
 	if strings.EqualFold(resolvedIP, "auto") || resolvedIP == "" {
 		resolvedIP = selectDefaultPhysicalIPv4()
 	}
+	tryListen := func(ip net.IP) (*net.UDPConn, error) {
+		if preferredPort > 0 && preferredPort <= 65535 {
+			if c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: preferredPort}); err == nil {
+				return c, nil
+			}
+		}
+		return net.ListenUDP("udp4", &net.UDPAddr{IP: ip, Port: 0})
+	}
 	if resolvedIP == "" {
-		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+		conn, err := tryListen(net.IPv4zero)
 		return conn, "", err
 	}
 	parsed := net.ParseIP(resolvedIP).To4()
@@ -97,7 +109,7 @@ func listenUDPWithBind(bindIP string) (*net.UDPConn, string, error) {
 		return nil, "", fmt.Errorf("invalid IPv4 bind address %q", resolvedIP)
 	}
 	ifIdx := findInterfaceIndex(parsed)
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: parsed, Port: 0})
+	conn, err := tryListen(parsed)
 	if err != nil {
 		return nil, "", err
 	}
@@ -109,6 +121,10 @@ func listenUDPWithBind(bindIP string) (*net.UDPConn, string, error) {
 }
 
 func listenUDP6WithBind(bindIP string) (*net.UDPConn, string, error) {
+	return listenUDP6WithBindPort(bindIP, 0)
+}
+
+func listenUDP6WithBindPort(bindIP string, preferredPort int) (*net.UDPConn, string, error) {
 	resolvedIP := strings.Trim(strings.TrimSpace(bindIP), "[]")
 	var parsed net.IP
 	if strings.EqualFold(resolvedIP, "auto") || resolvedIP == "" {
@@ -121,14 +137,22 @@ func listenUDP6WithBind(bindIP string) (*net.UDPConn, string, error) {
 			return nil, "", fmt.Errorf("invalid IPv6 bind address %q", bindIP)
 		}
 	}
+	tryListen6 := func(ip net.IP) (*net.UDPConn, error) {
+		if preferredPort > 0 && preferredPort <= 65535 {
+			if c, err := listenUDP6Strict(&net.UDPAddr{IP: ip, Port: preferredPort}); err == nil {
+				return c, nil
+			}
+		}
+		return listenUDP6Strict(&net.UDPAddr{IP: ip, Port: 0})
+	}
 	if parsed == nil {
 		// Still bind [::]:0 strictly v6-only so loopback/local IPv6 connections can bind cleanly;
 		// without a physical GUA IPv6 we do not advertise public IPv6 candidates.
-		conn, err := listenUDP6Strict(&net.UDPAddr{IP: net.IPv6unspecified, Port: 0})
+		conn, err := tryListen6(net.IPv6unspecified)
 		return conn, "", err
 	}
 	ifIdx := findInterfaceIndex(parsed)
-	conn, err := listenUDP6Strict(&net.UDPAddr{IP: parsed, Port: 0})
+	conn, err := tryListen6(parsed)
 	if err != nil {
 		return nil, "", err
 	}
@@ -140,6 +164,10 @@ func listenUDP6WithBind(bindIP string) (*net.UDPConn, string, error) {
 }
 
 func listenDualStackWithBind(bindIP string, wantV4, wantV6 bool) (*net.UDPConn, *net.UDPConn, string, string, error) {
+	return listenDualStackWithPreferredPorts(bindIP, wantV4, wantV6, 0, 0)
+}
+
+func listenDualStackWithPreferredPorts(bindIP string, wantV4, wantV6 bool, prefV4, prefV6 int) (*net.UDPConn, *net.UDPConn, string, string, error) {
 	resolved := strings.Trim(strings.TrimSpace(bindIP), "[]")
 	if resolved != "" && !strings.EqualFold(resolved, "auto") {
 		parsed := net.ParseIP(resolved)
@@ -151,7 +179,7 @@ func listenDualStackWithBind(bindIP string, wantV4, wantV6 bool) (*net.UDPConn, 
 			var b4 string
 			if wantV4 {
 				var err error
-				c4, b4, err = listenUDPWithBind(resolved)
+				c4, b4, err = listenUDPWithBindPort(resolved, prefV4)
 				if err != nil {
 					return nil, nil, "", "", err
 				}
@@ -161,7 +189,7 @@ func listenDualStackWithBind(bindIP string, wantV4, wantV6 bool) (*net.UDPConn, 
 			var b6 string
 			if wantV6 && !parsed.IsLoopback() {
 				if v6 := findMatchingInterfaceIPv6(parsed); v6 != "" {
-					if uc6, ub6, e6 := listenUDP6WithBind(v6); e6 == nil {
+					if uc6, ub6, e6 := listenUDP6WithBindPort(v6, prefV6); e6 == nil {
 						c6, b6 = uc6, ub6
 					}
 				} else if uc6, e6 := listenUDP6Strict(&net.UDPAddr{IP: net.IPv6unspecified, Port: 0}); e6 == nil {
@@ -176,7 +204,7 @@ func listenDualStackWithBind(bindIP string, wantV4, wantV6 bool) (*net.UDPConn, 
 		if !wantV6 {
 			return nil, nil, "", "", fmt.Errorf("bind address %q is IPv6 but v6 transport disabled", bindIP)
 		}
-		c6, b6, err := listenUDP6WithBind(resolved)
+		c6, b6, err := listenUDP6WithBindPort(resolved, prefV6)
 		if err != nil {
 			return nil, nil, "", "", err
 		}
@@ -189,10 +217,10 @@ func listenDualStackWithBind(bindIP string, wantV4, wantV6 bool) (*net.UDPConn, 
 		e4, e6 error
 	)
 	if wantV4 {
-		c4, b4, e4 = listenUDPWithBind("auto")
+		c4, b4, e4 = listenUDPWithBindPort("auto", prefV4)
 	}
 	if wantV6 {
-		c6, b6, e6 = listenUDP6WithBind("auto")
+		c6, b6, e6 = listenUDP6WithBindPort("auto", prefV6)
 	}
 	if c4 == nil && c6 == nil {
 		if e4 != nil {

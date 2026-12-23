@@ -4108,14 +4108,33 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 		}
 		a.clientMu.Unlock()
 
+		a.clientMu.Lock()
+		isUpdatingNow := a.isActiveSessionLocked(active) && active.hostUpdating && !active.sessionEnded
+		inFlightNow := active.recoveryInFlight.Load()
+		a.clientMu.Unlock()
+
+		var fastPollCh <-chan time.Time
+		var fastTimer *time.Timer
+		if isUpdatingNow && !inFlightNow {
+			fastTimer = time.NewTimer(400 * time.Millisecond)
+			fastPollCh = fastTimer.C
+		}
+
 		select {
 		case <-ctx.Done():
+			if fastTimer != nil {
+				fastTimer.Stop()
+			}
 			return
 		case <-active.retryNotifyCh:
 			forceRetry = true
 		case <-qDone:
+		case <-fastPollCh:
 		case <-ticker.C:
 			tickCount++
+		}
+		if fastTimer != nil {
+			fastTimer.Stop()
 		}
 
 		a.clientMu.Lock()
@@ -4232,7 +4251,7 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 			}
 
 			now := time.Now()
-			if (forceRetry || (now.After(settleUntil) && (lastProbeAt.IsZero() || now.Sub(lastProbeAt) >= 1200*time.Millisecond))) &&
+			if (forceRetry || (now.After(settleUntil) && (lastProbeAt.IsZero() || now.Sub(lastProbeAt) >= 400*time.Millisecond))) &&
 				active.recoveryInFlight.CompareAndSwap(false, true) {
 				a.clientMu.Lock()
 				if a.isActiveSessionLocked(active) {

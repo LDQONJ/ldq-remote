@@ -3,10 +3,12 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +16,11 @@ import (
 	"path/filepath"
 	stdruntime "runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
 )
 
 func TestCompareSemverAndMirrorNormalization(t *testing.T) {
@@ -265,8 +271,8 @@ func TestBuiltInGitHubMirrorAutoFallback(t *testing.T) {
 	if cands[len(cands)-1].URL != rawTarget || cands[len(cands)-1].MirrorPrefix != "" {
 		t.Fatalf("expected direct GitHub URL as final fallback, got %+v", cands[len(cands)-1])
 	}
-	if nonGH := buildGitHubFetchCandidates("https://cdn.example.net/manifest.json", "", ""); len(nonGH) != 1 || nonGH[0].URL != "https://cdn.example.net/manifest.json" {
-		t.Fatalf("expected non-GitHub URL to bypass built-in mirrors, got %+v", nonGH)
+	if nonGH := buildGitHubFetchCandidates("https://cdn.example.net/manifest.json", "https://ghfast.top/", ""); len(nonGH) != 1 || nonGH[0].URL != "https://cdn.example.net/manifest.json" || nonGH[0].MirrorPrefix != "" {
+		t.Fatalf("expected non-GitHub URL to bypass custom and built-in mirrors, got %+v", nonGH)
 	}
 
 	var zipBuf bytes.Buffer
@@ -457,7 +463,9 @@ func TestDarwinSelfUpdatePlanAndScriptGeneration(t *testing.T) {
 		`TARGET_APP='/Applications/LDQ远程.app'`,
 		`WAS_MINIMIZED='1'`,
 		`service notify-updating`,
-		`pkill -TERM -x "ldq-remote-viewer"`,
+		`pkgutil --expand-full`,
+		`for proc_name in "ldq-remote-viewer" "ldq-term-viewer" "ldq-remote-streamer" "ldq-remote-service"; do`,
+		`pkill -TERM -x "$proc_name"`,
 		`Contents/Helpers/ldq-remote-streamer`,
 		`--restore-audio --restore-displays`,
 		`codesign --verify --deep --strict`,
@@ -682,5 +690,93 @@ func TestUninstallAppMethodDispatch(t *testing.T) {
 	}
 	if err := appErr.UninstallApp(false); !errors.Is(err, wantErr) {
 		t.Fatalf("expected error %v, got %v", wantErr, err)
+	}
+}
+
+type updatingSpyPipeHandler struct {
+	gotHostUpdating atomic.Bool
+}
+
+func (s *updatingSpyPipeHandler) HandleControlPipeRequest(req tunnel.PipeRequest) tunnel.PipeResponse {
+	if req.Action == tunnel.PipeActionHostUpdating {
+		s.gotHostUpdating.Store(true)
+	}
+	return tunnel.PipeResponse{OK: true}
+}
+
+func TestInstallAppUpdateInstallerCutoverNotification(t *testing.T) {
+	payload := []byte("fake-setup-installer-bytes")
+	sum := sha256.Sum256(payload)
+	shaHex := hex.EncodeToString(sum[:])
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/setup.exe":
+			_, _ = w.Write(payload)
+		case "/manifest.json":
+			target := map[string]WindowsManifestTarget{
+				stdruntime.GOARCH: {
+					Version: "9.9.9",
+					Tag:     "windows-v9.9.9",
+					Setup: &UpdateAsset{
+						Name:   "ldq-remote-v9.9.9-windows-setup.exe",
+						URL:    srvURL + "/setup.exe",
+						SHA256: shaHex,
+						Size:   int64(len(payload)),
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(UpdateManifest{
+				SchemaVersion: 1,
+				Repository:    "LDQONJ/ldq-remote",
+				Windows:       target,
+				Darwin:        target,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	pipeName := fmt.Sprintf(`\\.\pipe\ldq-update-cutover-%d`, time.Now().UnixNano())
+	if stdruntime.GOOS != "windows" {
+		pipeName = filepath.Join(t.TempDir(), "update-cutover.sock")
+	}
+	spy := &updatingSpyPipeHandler{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stopPipe, err := tunnel.StartControlPipeServer(ctx, pipeName, spy)
+	if err != nil {
+		t.Fatalf("StartControlPipeServer: %v", err)
+	}
+	defer stopPipe()
+
+	var executedPath string
+	app := &App{
+		pipeName:          pipeName,
+		stateDirOverride:  t.TempDir(),
+		updateManifestURL: srvURL + "/manifest.json",
+		updateHTTPClient:  srv.Client(),
+		updateExecInstaller: func(p string) error {
+			executedPath = p
+			return nil
+		},
+	}
+	if _, err := app.CheckAppUpdate(true); err != nil {
+		t.Fatalf("CheckAppUpdate: %v", err)
+	}
+	if _, err := app.InstallAppUpdate(); err != nil {
+		t.Fatalf("InstallAppUpdate: %v", err)
+	}
+	if executedPath == "" {
+		t.Fatalf("expected updateExecInstaller to run")
+	}
+	if (stdruntime.GOOS == "windows" || stdruntime.GOOS == "darwin") && spy.gotHostUpdating.Load() {
+		t.Fatalf("expected %s installer path not to send host_updating before staging verification finishes", stdruntime.GOOS)
+	}
+	if stdruntime.GOOS != "windows" && stdruntime.GOOS != "darwin" && !spy.gotHostUpdating.Load() {
+		t.Fatalf("expected non-Windows/non-Darwin installer path to keep sending host_updating immediately")
 	}
 }

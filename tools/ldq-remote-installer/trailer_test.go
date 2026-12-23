@@ -40,16 +40,16 @@ func TestPackageRoundTripAndCorruptionDetection(t *testing.T) {
 		t.Fatalf("BuildDeterministicTar: %v", err)
 	}
 
-	xzPath := filepath.Join(tmp, "payload.tar.xz")
-	if err := CompressTarXZPureGo(tarPath, xzPath); err != nil {
-		t.Fatalf("CompressTarXZPureGo: %v", err)
+	zstPath := filepath.Join(tmp, "payload.tar.zst")
+	if err := CompressTarZstd(tarPath, zstPath, ZstdWindowSize); err != nil {
+		t.Fatalf("CompressTarZstd: %v", err)
 	}
-	if err := VerifyXZStream(xzPath); err != nil {
-		t.Fatalf("VerifyXZStream: %v", err)
+	if err := VerifyZstdStream(zstPath); err != nil {
+		t.Fatalf("VerifyZstdStream: %v", err)
 	}
 
 	outExe := filepath.Join(tmp, "setup.exe")
-	if err := AssembleInstallerExe(outExe, stubPath, xzPath, PackageManifest{
+	if err := AssembleInstallerExe(outExe, stubPath, zstPath, PackageManifest{
 		AppID:      winupdate.AppID,
 		AppName:    winupdate.AppDisplayName,
 		Version:    "0.3.8",
@@ -66,7 +66,7 @@ func TestPackageRoundTripAndCorruptionDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenPackage: %v", err)
 	}
-	if pkg.Manifest.VersionTag != "v0.3.8" || len(pkg.Manifest.Files) != 2 {
+	if pkg.Manifest.VersionTag != "v0.3.8" || pkg.Manifest.PayloadFormat != PayloadFormatTarZstd || len(pkg.Manifest.Files) != 2 {
 		t.Fatalf("unexpected manifest: %+v", pkg.Manifest)
 	}
 

@@ -257,8 +257,8 @@ func buildGitHubFetchCandidates(rawURL, customMirror, preferredMirror string) []
 	}
 	if !isGitHubHostedURL(cleanTarget) {
 		return []githubFetchCandidate{{
-			URL:          resolveMirroredURL(cleanTarget, normCustom),
-			MirrorPrefix: normCustom,
+			URL:          cleanTarget,
+			MirrorPrefix: "",
 		}}
 	}
 
@@ -816,12 +816,17 @@ func (a *App) InstallAppUpdate() (AppUpdateStatus, error) {
 	if err := execFn(destPath); err != nil {
 		return a.finishInstallWithErr(fmt.Sprintf("启动安装程序失败: %v", err))
 	}
-	a.notifyServiceUpdatingBestEffort()
-	if a.updateExecInstaller == nil {
-		go func() {
-			time.Sleep(350 * time.Millisecond)
-			a.QuitApp()
-		}()
+	// Native Windows setup performs stage-first extraction & SHA-256 verification before
+	// calling `service notify-updating` and closing running processes, so keep the service
+	// and desktop alive until cutover begins.
+	if !installerHandlesGracefulCutover() {
+		a.notifyServiceUpdatingBestEffort()
+		if a.updateExecInstaller == nil {
+			go func() {
+				time.Sleep(350 * time.Millisecond)
+				a.QuitApp()
+			}()
+		}
 	}
 	return a.GetAppUpdateStatus(), nil
 }

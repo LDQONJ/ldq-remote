@@ -1,0 +1,38 @@
+#define LDQ_KEEPER_VER_MAJOR 1
+#define LDQ_KEEPER_VER_MINOR 0
+#define LDQ_KEEPER_VER_PATCH 0
+#define LDQ_KEEPER_VER_BUILD 0
+
+#define LDQ_STR_H(x) #x
+#define LDQ_STR(x) LDQ_STR_H(x)
+#define LDQ_KEEPER_VER_STR LDQ_STR(LDQ_KEEPER_VER_MAJOR) "." LDQ_STR(LDQ_KEEPER_VER_MINOR) "." LDQ_STR(LDQ_KEEPER_VER_PATCH) "." LDQ_STR(LDQ_KEEPER_VER_BUILD)
+
+1 ICON "../ldq-remote/assets/ldq-remote.ico"
+
+1 VERSIONINFO
+ FILEVERSION LDQ_KEEPER_VER_MAJOR,LDQ_KEEPER_VER_MINOR,LDQ_KEEPER_VER_PATCH,LDQ_KEEPER_VER_BUILD
+ PRODUCTVERSION LDQ_KEEPER_VER_MAJOR,LDQ_KEEPER_VER_MINOR,LDQ_KEEPER_VER_PATCH,LDQ_KEEPER_VER_BUILD
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "LDQ"
+            VALUE "FileDescription", "LDQ Virtual Display Keeper"
+            VALUE "FileVersion", LDQ_KEEPER_VER_STR
+            VALUE "InternalName", "ldq-vdd-keeper"
+            VALUE "OriginalFilename", "ldq-vdd-keeper.exe"
+            VALUE "ProductName", "LDQ Remote"
+            VALUE "ProductVersion", LDQ_KEEPER_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

@@ -7102,7 +7102,7 @@ function renderAppUpdateUI(st) {
     installBtn.classList.toggle("hidden", !st.hasUpdate);
     installBtn.disabled = busy || !st.downloadUrl;
     if (st.installing) {
-      installBtn.textContent = "正在安装并重启...";
+      installBtn.textContent = "正在应用更新...";
     } else if (st.downloading) {
       installBtn.textContent = `下载中 ${st.progressPct || 0}%`;
     } else {
@@ -7117,7 +7117,7 @@ function renderAppUpdateUI(st) {
     const pct = st.installing ? 100 : Math.max(0, Math.min(100, Number(st.progressPct || 0)));
     progBar.style.width = `${pct}%`;
     if (st.installing) {
-      progText.textContent = "校验完成，正在拉起更新...";
+      progText.textContent = "校验完成，正在准备并应用更新...";
     } else if (st.totalBytes > 0) {
       progText.textContent = `${pct}% (${formatByteSize(st.downloadedBytes)} / ${formatByteSize(st.totalBytes)})`;
     } else {

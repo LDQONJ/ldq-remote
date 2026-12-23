@@ -216,7 +216,7 @@ find_app_bundle() {
     return 0
   fi
   local found
-  found="$(/usr/bin/find "$base" -maxdepth 2 -type d -name '*.app' 2>/dev/null | /usr/bin/head -n 1 || true)"
+  found="$(/usr/bin/find "$base" -maxdepth 4 -type d -name '*.app' 2>/dev/null | /usr/bin/head -n 1 || true)"
   if [ -n "$found" ]; then
     printf '%s\n' "$found"
     return 0
@@ -291,7 +291,14 @@ case "$PKG_KIND" in
     FOUND_APP="$(find_app_bundle "$EXTRACT_DIR" || true)"
     ;;
   pkg)
-    FOUND_PKG="$EFFECTIVE_PKG"
+    /bin/mkdir -p "$EXTRACT_DIR"
+    if /usr/sbin/pkgutil --expand-full "$EFFECTIVE_PKG" "$EXTRACT_DIR/expanded" >/dev/null 2>&1; then
+      FOUND_APP="$(find_app_bundle "$EXTRACT_DIR/expanded" || true)"
+    fi
+    if [ -z "$FOUND_APP" ]; then
+      echo "WARN: pkgutil --expand-full did not yield .app, falling back to installer -pkg"
+      FOUND_PKG="$EFFECTIVE_PKG"
+    fi
     ;;
   *)
     echo "ERROR: unsupported macOS package kind $PKG_KIND"
@@ -333,25 +340,26 @@ elif [ -z "$FOUND_PKG" ] || [ ! -f "$FOUND_PKG" ]; then
 fi
 
 # 2) Notify active remote clients cleanly before stopping the host daemon.
+echo "=== $(/bin/date '+%Y-%m-%d %H:%M:%S') stage ready, starting cutover ==="
 if [ "$WAS_RUNNING" = "1" ] && [ -n "$OLD_SVC_BIN" ]; then
   "$OLD_SVC_BIN" service notify-updating >/dev/null 2>&1 || true
-  /bin/sleep 0.35
+  /bin/sleep 0.2
 fi
 
-# 3) Wait for the exiting GUI app process.
-if [ "$APP_PID" -gt 1 ] 2>/dev/null; then
+# 3) Ask the live GUI app process to terminate promptly (it stayed online during stage #1).
+if [ "$APP_PID" -gt 1 ] 2>/dev/null && /bin/kill -0 "$APP_PID" 2>/dev/null; then
+  /bin/kill -TERM "$APP_PID" 2>/dev/null || true
   i=0
-  while /bin/kill -0 "$APP_PID" 2>/dev/null && [ $i -lt 50 ]; do
+  while /bin/kill -0 "$APP_PID" 2>/dev/null && [ $i -lt 15 ]; do
     /bin/sleep 0.1
     i=$((i + 1))
   done
   if /bin/kill -0 "$APP_PID" 2>/dev/null; then
-    /bin/kill -TERM "$APP_PID" 2>/dev/null || true
-    /bin/sleep 0.4
+    /bin/kill -KILL "$APP_PID" 2>/dev/null || true
   fi
 fi
 
-# 4) Unload launchd jobs cleanly so running binaries & audio/display guards unwind.
+# 4) Unload launchd jobs and stop remaining helper binaries concurrently.
 if [ -n "$CONSOLE_UID" ]; then
   /bin/launchctl bootout "gui/$CONSOLE_UID/com.ldq.remote.agent" >/dev/null 2>&1 || true
   /bin/launchctl bootout "gui/$CONSOLE_UID/com.ldq.remote.service" >/dev/null 2>&1 || true
@@ -363,32 +371,24 @@ if [ "$(/usr/bin/id -u)" -eq 0 ]; then
   /bin/launchctl bootout "system/com.ldq.remote.service" >/dev/null 2>&1 || true
 fi
 
-for wait_idx in $(/usr/bin/seq 1 30); do
-  if ! /usr/bin/pgrep -x "ldq-remote-service" >/dev/null 2>&1 && ! /usr/bin/pgrep -x "ldq-remote-streamer" >/dev/null 2>&1; then
-    break
-  fi
-  /bin/sleep 0.1
+for proc_name in "ldq-remote-viewer" "ldq-term-viewer" "ldq-remote-streamer" "ldq-remote-service"; do
+  /usr/bin/pkill -TERM -x "$proc_name" >/dev/null 2>&1 || true
 done
-if /usr/bin/pgrep -x "ldq-remote-viewer" >/dev/null 2>&1; then
-  /usr/bin/pkill -TERM -x "ldq-remote-viewer" >/dev/null 2>&1 || true
-  /bin/sleep 0.4
-  /usr/bin/pkill -KILL -x "ldq-remote-viewer" >/dev/null 2>&1 || true
-fi
-if /usr/bin/pgrep -x "ldq-term-viewer" >/dev/null 2>&1; then
-  /usr/bin/pkill -TERM -x "ldq-term-viewer" >/dev/null 2>&1 || true
-  /bin/sleep 0.4
-  /usr/bin/pkill -KILL -x "ldq-term-viewer" >/dev/null 2>&1 || true
-fi
-if /usr/bin/pgrep -x "ldq-remote-streamer" >/dev/null 2>&1; then
-  /usr/bin/pkill -TERM -x "ldq-remote-streamer" >/dev/null 2>&1 || true
-  /bin/sleep 0.4
-  /usr/bin/pkill -KILL -x "ldq-remote-streamer" >/dev/null 2>&1 || true
-fi
-if /usr/bin/pgrep -x "ldq-remote-service" >/dev/null 2>&1; then
-  /usr/bin/pkill -TERM -x "ldq-remote-service" >/dev/null 2>&1 || true
-  /bin/sleep 0.4
-  /usr/bin/pkill -KILL -x "ldq-remote-service" >/dev/null 2>&1 || true
-fi
+for wait_idx in $(/usr/bin/seq 1 12); do
+  still_alive=0
+  for proc_name in "ldq-remote-viewer" "ldq-term-viewer" "ldq-remote-streamer" "ldq-remote-service"; do
+    if /usr/bin/pgrep -x "$proc_name" >/dev/null 2>&1; then
+      still_alive=1
+      break
+    fi
+  done
+  [ "$still_alive" = "0" ] && break
+  /bin/sleep 0.05
+done
+for proc_name in "ldq-remote-viewer" "ldq-term-viewer" "ldq-remote-streamer" "ldq-remote-service"; do
+  /usr/bin/pkill -KILL -x "$proc_name" >/dev/null 2>&1 || true
+done
+echo "=== $(/bin/date '+%Y-%m-%d %H:%M:%S') processes stopped ==="
 
 # Safety recovery of any backed-up host mute / display state in console user context.
 RESTORE_STREAMER=""
@@ -435,10 +435,12 @@ else
   NEW_IN_PLACE="${TARGET_APP}.updating.$$"
   BACKUP_APP="${TARGET_APP}.bak.$$"
   /bin/rm -rf "$NEW_IN_PLACE" "$BACKUP_APP"
-  if ! /usr/bin/ditto "$STAGE_APP" "$NEW_IN_PLACE"; then
-    echo "ERROR: failed copying new bundle into $NEW_IN_PLACE"
-    /bin/rm -rf "$NEW_IN_PLACE"
-    exit 1
+  if ! /bin/mv "$STAGE_APP" "$NEW_IN_PLACE" 2>/dev/null; then
+    if ! /usr/bin/ditto "$STAGE_APP" "$NEW_IN_PLACE"; then
+      echo "ERROR: failed copying new bundle into $NEW_IN_PLACE"
+      /bin/rm -rf "$NEW_IN_PLACE"
+      exit 1
+    fi
   fi
   if [ -e "$TARGET_APP" ]; then
     if ! /bin/mv "$TARGET_APP" "$BACKUP_APP"; then
@@ -468,6 +470,7 @@ if [ -d "$FINAL_APP" ]; then
 fi
 
 # 6) Restore service binaries, plists, LaunchDaemon/Aqua agent, and restart for seamless reconnect.
+echo "=== $(/bin/date '+%Y-%m-%d %H:%M:%S') app swapped, syncing service ==="
 NEW_SVC_BIN="$FINAL_APP/Contents/MacOS/ldq-remote-service"
 if [ "$WAS_INSTALLED" = "1" ] && [ -x "$NEW_SVC_BIN" ]; then
   START_FLAG="false"

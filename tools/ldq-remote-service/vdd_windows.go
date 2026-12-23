@@ -1362,6 +1362,33 @@ func queryDevNodeStatusLabel(devInst windows.DEVINST) string {
 	return formatVddDevNodeProblem(prob, (status&dnHasProblem) != 0, (status&dnStarted) != 0)
 }
 
+// HasPendingStreamerRestoreBackup reports whether a display topology, physical override,
+// or audio mute crash backup exists on disk so normal restarts skip spawning the streamer.
+func HasPendingStreamerRestoreBackup() bool {
+	var candidates []string
+	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
+		base := filepath.Join(pd, "ldq-remote")
+		candidates = append(candidates,
+			filepath.Join(base, "display_backup.bin"),
+			filepath.Join(base, "physical_override_backup.txt"),
+			filepath.Join(base, "audio_mute_backup.txt"),
+		)
+	}
+	if tmp := strings.TrimSpace(os.TempDir()); tmp != "" {
+		candidates = append(candidates,
+			filepath.Join(tmp, "ldq-display-backup.bin"),
+			filepath.Join(tmp, "ldq-physical-override-backup.txt"),
+			filepath.Join(tmp, "ldq-audio-mute-backup.txt"),
+		)
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
 func RestorePhysicalDisplaysViaStreamer() error {
 	binPath, err := findStreamerBinary()
 	if err != nil {

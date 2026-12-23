@@ -21,6 +21,10 @@ func init() {
 	go winupdate.CleanupStalePortableTempDirs(time.Hour)
 }
 
+func installerHandlesGracefulCutover() bool {
+	return true
+}
+
 func launchSilentSetupInstaller(installerPath string) error {
 	args := []string{"/silent", "/norestart"}
 	if updateRelaunchMinimized.Load() {
