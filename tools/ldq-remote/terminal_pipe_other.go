@@ -50,6 +50,7 @@ func (c *termUIStreamConn) Close() error {
 func FindTermViewerBinaryPath() string {
 	platformDir := runtime.GOOS + "-" + runtime.GOARCH
 	names := []string{
+		filepath.Join("LDQ远程终端.app", "Contents", "MacOS", "ldq-term-viewer"),
 		"ldq-term-viewer-" + platformDir,
 		"ldq-term-viewer",
 	}

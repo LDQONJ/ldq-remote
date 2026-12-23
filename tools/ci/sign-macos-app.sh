@@ -214,6 +214,13 @@ sign_helper_if_present() {
 
 sign_helper_if_present "com.ldq.remote.streamer" "ldq-remote-streamer"
 sign_helper_if_present "com.ldq.remote.viewer" "ldq-remote-viewer"
+TERM_APP_BUNDLE="${HELPERS_DIR}/LDQ远程终端.app"
+if [[ -d "${TERM_APP_BUNDLE}" ]]; then
+  if [[ -f "${TERM_APP_BUNDLE}/Contents/MacOS/ldq-term-viewer" ]]; then
+    chmod +x "${TERM_APP_BUNDLE}/Contents/MacOS/ldq-term-viewer"
+  fi
+  sign_item "com.ldq.remote.termviewer" "${TERM_APP_BUNDLE}"
+fi
 sign_helper_if_present "com.ldq.remote.termviewer" "ldq-term-viewer"
 sign_helper_if_present "com.ldq.remote.termhost" "ldq-term-host"
 
@@ -232,6 +239,7 @@ if [[ "$PIN_SELF_SIGNED_LEAF" -eq 1 && -n "$LEAF_SHA1" ]]; then
     "${MACOS_DIR}/ldq-remote-streamer" \
     "${HELPERS_DIR}/ldq-remote-viewer" \
     "${MACOS_DIR}/ldq-remote-viewer" \
+    "${HELPERS_DIR}/LDQ远程终端.app" \
     "${HELPERS_DIR}/ldq-term-viewer" \
     "${MACOS_DIR}/ldq-term-viewer" \
     "${HELPERS_DIR}/ldq-term-host" \

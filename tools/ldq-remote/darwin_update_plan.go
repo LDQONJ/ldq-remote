@@ -321,6 +321,10 @@ if [ -n "$FOUND_APP" ]; then
         fi
       done
     done
+    if [ -d "$STAGE_APP/Contents/Helpers/LDQ远程终端.app" ]; then
+      [ -f "$STAGE_APP/Contents/Helpers/LDQ远程终端.app/Contents/MacOS/ldq-term-viewer" ] && /bin/chmod +x "$STAGE_APP/Contents/Helpers/LDQ远程终端.app/Contents/MacOS/ldq-term-viewer" >/dev/null 2>&1 || true
+      /usr/bin/codesign --force --sign - -i com.ldq.remote.termviewer "$STAGE_APP/Contents/Helpers/LDQ远程终端.app" >/dev/null 2>&1 || true
+    fi
     /usr/bin/codesign --force --sign - "$STAGE_APP" >/dev/null 2>&1 || true
   fi
 elif [ -z "$FOUND_PKG" ] || [ ! -f "$FOUND_PKG" ]; then
@@ -458,6 +462,9 @@ fi
 
 if [ -d "$FINAL_APP" ]; then
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$FINAL_APP" >/dev/null 2>&1 || true
+  if [ -d "$FINAL_APP/Contents/Helpers/LDQ远程终端.app" ]; then
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$FINAL_APP/Contents/Helpers/LDQ远程终端.app" >/dev/null 2>&1 || true
+  fi
 fi
 
 # 6) Restore service binaries, plists, LaunchDaemon/Aqua agent, and restart for seamless reconnect.

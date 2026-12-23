@@ -185,7 +185,15 @@ final class TermCanvasView: NSView, NSTextInputClient {
         }
         if let execURL = Bundle.main.executableURL {
             let execDir = execURL.deletingLastPathComponent()
-            // Packaged layout: LDQ远程.app/Contents/Helpers/ldq-term-viewer -> Contents/Resources/fonts
+            // Packaged nested bundle layout: LDQ远程.app/Contents/Helpers/LDQ远程终端.app/Contents/MacOS/ldq-term-viewer -> Contents/Resources/fonts
+            candidateDirs.append(
+                execDir.deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("Resources/fonts", isDirectory: true)
+            )
+            // Legacy flat layout: LDQ远程.app/Contents/Helpers/ldq-term-viewer -> Contents/Resources/fonts
             candidateDirs.append(
                 execDir.deletingLastPathComponent()
                     .appendingPathComponent("Resources/fonts", isDirectory: true)

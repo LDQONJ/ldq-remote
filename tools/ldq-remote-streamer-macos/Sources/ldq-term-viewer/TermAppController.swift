@@ -319,6 +319,12 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let exeURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
         let candidates = [
             exeURL.deletingLastPathComponent().appendingPathComponent("ldq-term-host").path,
+            // Nested bundle layout: LDQ远程.app/Contents/Helpers/LDQ远程终端.app/Contents/MacOS/ldq-term-viewer
+            exeURL.deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("ldq-term-host").path,
             "/Library/Application Support/ldq-remote/bin/ldq-term-host",
             "/Applications/LDQ远程.app/Contents/Helpers/ldq-term-host",
         ]
@@ -567,6 +573,8 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         let rect = NSRect(x: 0, y: 0, width: prefs.winWidthDip, height: prefs.winHeightDip)
         let style: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         let win = TermWindow(contentRect: rect, styleMask: style, backing: .buffered, defer: false)
+        // Prevent AppKit from over-releasing the Swift-owned NSWindow on close (avoids SIGSEGV in applicationWillTerminate).
+        win.isReleasedWhenClosed = false
         win.mouseEventInterceptor = { [weak self] event in
             self?.tabBar.handleWindowMouseEvent(event) ?? false
         }
@@ -675,6 +683,8 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     func windowWillClose(_ notification: Notification) {
         _ = notification
         saveWindowGeometry()
+        window?.delegate = nil
+        window = nil
     }
 
     private func saveWindowGeometry() {
