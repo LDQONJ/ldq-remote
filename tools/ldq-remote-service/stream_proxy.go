@@ -96,7 +96,7 @@ const (
 	tlsExporterLabel = "ldq-rdp-mutual-auth-v2"
 )
 
-var streamerStartupWatchdogTimeout = 12 * time.Second
+var streamerStartupWatchdogTimeout = 20 * time.Second
 
 func isHostUpdatingQUICError(err error) bool {
 	if err == nil {

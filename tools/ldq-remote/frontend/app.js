@@ -1757,6 +1757,11 @@ function wireEvents() {
   wireFileTransferEvents();
   wireThemeEvents();
   wireFontEvents();
+  window.LdqPrivacySettings?.installPrivacySettingsController?.({
+    appApi,
+    showToast,
+    modalBackdrop: window.LdqModalBackdrop,
+  })?.wire();
   wireEditContextMenu();
 
   const formIds = [

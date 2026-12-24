@@ -42,9 +42,13 @@ UINT send_tagged_input(UINT count, INPUT* inputs) {
 }
 
 HostInputBlockFilterState g_hook_filter_state{};
+std::atomic<bool> g_block_all_input{false};
+std::mutex g_confine_mu;
+bool g_confine_enabled = false;
+RECT g_confine_rect{};
 
 LRESULT CALLBACK ll_keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
-  if (nCode == HC_ACTION && lParam != 0) {
+  if (nCode == HC_ACTION && lParam != 0 && g_block_all_input.load()) {
     const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
     if (should_block_host_key(g_hook_filter_state, wParam, *kb)) {
       return 1;
@@ -56,8 +60,28 @@ LRESULT CALLBACK ll_keyboard_proc(int nCode, WPARAM wParam, LPARAM lParam) {
 LRESULT CALLBACK ll_mouse_proc(int nCode, WPARAM wParam, LPARAM lParam) {
   if (nCode == HC_ACTION && lParam != 0) {
     const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-    if (should_block_host_mouse(g_hook_filter_state, wParam, *ms)) {
+    if (g_block_all_input.load() && should_block_host_mouse(g_hook_filter_state, wParam, *ms)) {
       return 1;
+    }
+    constexpr DWORD kInjectedMouseFlags = LLMHF_INJECTED | 0x02U;
+    if (ms->dwExtraInfo != kLdqRemoteInputExtraInfo && (ms->flags & kInjectedMouseFlags) == 0) {
+      bool confine = false;
+      RECT rc{};
+      {
+        std::lock_guard<std::mutex> lk(g_confine_mu);
+        confine = g_confine_enabled;
+        rc = g_confine_rect;
+      }
+      if (confine && rc.right > rc.left && rc.bottom > rc.top) {
+        const LONG cx = std::clamp<LONG>(ms->pt.x, rc.left, rc.right - 1);
+        const LONG cy = std::clamp<LONG>(ms->pt.y, rc.top, rc.bottom - 1);
+        if (cx != ms->pt.x || cy != ms->pt.y) {
+          ::SetCursorPos(cx, cy);
+          if (wParam == WM_MOUSEMOVE) {
+            return 1;
+          }
+        }
+      }
     }
   }
   return ::CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -89,7 +113,28 @@ uint8_t host_mouse_button_bit(WPARAM wParam, DWORD mouseData) {
 class HostInputBlocker {
  public:
   bool set_blocked(bool blocked) {
-    if (!blocked) {
+    bool need_hook = false;
+    {
+      std::lock_guard<std::mutex> lk(g_confine_mu);
+      g_block_all_input.store(blocked);
+      need_hook = blocked || g_confine_enabled;
+    }
+    return set_hook_installed(need_hook);
+  }
+
+  bool set_confine(bool enabled, const RECT& rect) {
+    bool need_hook = false;
+    {
+      std::lock_guard<std::mutex> lk(g_confine_mu);
+      g_confine_enabled = enabled && (rect.right > rect.left) && (rect.bottom > rect.top);
+      g_confine_rect = g_confine_enabled ? rect : RECT{};
+      need_hook = g_block_all_input.load() || g_confine_enabled;
+    }
+    return set_hook_installed(need_hook);
+  }
+
+  bool set_hook_installed(bool installed) {
+    if (!installed) {
       std::thread t;
       DWORD tid = 0;
       {
@@ -3828,8 +3873,12 @@ bool set_host_input_blocked(bool blocked) {
   return g_host_input_blocker.set_blocked(blocked);
 }
 
+bool set_host_cursor_confine(bool enabled, const RECT& rect) {
+  return g_host_input_blocker.set_confine(enabled, rect);
+}
+
 bool is_host_input_blocked() {
-  return g_host_input_blocker.is_hooked();
+  return g_block_all_input.load() && g_host_input_blocker.is_hooked();
 }
 
 int run_host_input_block_self_test() {

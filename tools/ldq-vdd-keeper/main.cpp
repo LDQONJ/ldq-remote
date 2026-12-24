@@ -6,6 +6,7 @@
 #endif
 
 #include "protocol.hpp"
+#include "privacy_curtain.hpp"
 #include "../ldq-remote-streamer/third_party/parsec-vdd.h"
 
 #include <windows.h>
@@ -29,6 +30,10 @@
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "gdiplus.lib")
 #pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "cfgmgr32.lib")
 #pragma comment(lib, "wtsapi32.lib")
@@ -337,6 +342,7 @@ bool parse_kv_uint(const std::string& line, const char* key, uint32_t& out_val) 
 
 struct SessionPolicy {
   bool privacy = false;
+  bool curtain = false;
   bool extend = false;
   bool lock_on_disconnect = false;
   uint32_t grace_ms = ldq::vdd_keeper::kDefaultGraceMs;
@@ -363,6 +369,7 @@ class KeeperCore {
   }
 
   void start_watchdog() {
+    curtain_.start();
     watchdog_thread_ = std::thread([this]() { watchdog_loop(); });
   }
 
@@ -371,6 +378,11 @@ class KeeperCore {
     if (watchdog_thread_.joinable()) {
       watchdog_thread_.join();
     }
+    curtain_.stop();
+  }
+
+  void reload_privacy_curtain() {
+    curtain_.reload_config();
   }
 
   uint64_t claim_owner() {
@@ -424,9 +436,9 @@ class KeeperCore {
     } else if (has_grace_deadline_ && grace_deadline_ > now) {
       hold_left = std::chrono::duration_cast<std::chrono::milliseconds>(grace_deadline_ - now).count();
     }
-    char buf[256]{};
+    char buf[288]{};
     std::snprintf(buf, sizeof(buf),
-                  "OK ver=%d pid=%lu sid=%u active=%d index=%d owner=%d privacy=%d extend=%d lock=%d hold_ms=%lld req_w=%u req_h=%u req_fps=%u\n",
+                  "OK ver=%d pid=%lu sid=%u active=%d index=%d owner=%d privacy=%d curtain=%d extend=%d lock=%d hold_ms=%lld req_w=%u req_h=%u req_fps=%u\n",
                   ldq::vdd_keeper::kProtocolVersion,
                   static_cast<unsigned long>(::GetCurrentProcessId()),
                   static_cast<unsigned>(session_id_),
@@ -434,6 +446,7 @@ class KeeperCore {
                   vdd_index_,
                   owner_connected_ ? 1 : 0,
                   policy_.privacy ? 1 : 0,
+                  curtain_.is_showing() ? 1 : 0,
                   policy_.extend ? 1 : 0,
                   policy_.lock_on_disconnect ? 1 : 0,
                   static_cast<long long>(hold_left),
@@ -495,16 +508,23 @@ class KeeperCore {
   }
 
   std::string cmd_set_policy(const std::string& line) {
-    std::lock_guard<std::mutex> lk(mu_);
-    uint32_t v = 0;
-    if (parse_kv_uint(line, "privacy", v)) policy_.privacy = (v != 0);
-    if (parse_kv_uint(line, "extend", v)) policy_.extend = (v != 0);
-    if (parse_kv_uint(line, "lock", v)) policy_.lock_on_disconnect = (v != 0);
-    if (parse_kv_uint(line, "grace_ms", v)) policy_.grace_ms = std::min<uint32_t>(v, ldq::vdd_keeper::kMaxHoldMs);
-    if (parse_kv_uint(line, "w", v)) policy_.req_w = v;
-    if (parse_kv_uint(line, "h", v)) policy_.req_h = v;
-    if (parse_kv_uint(line, "fps", v)) policy_.req_fps = v;
-    last_activity_ = Clock::now();
+    bool want_curtain = false;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      uint32_t v = 0;
+      if (parse_kv_uint(line, "privacy", v)) policy_.privacy = (v != 0);
+      if (parse_kv_uint(line, "curtain", v)) policy_.curtain = (v != 0);
+      if (parse_kv_uint(line, "extend", v)) policy_.extend = (v != 0);
+      if (parse_kv_uint(line, "lock", v)) policy_.lock_on_disconnect = (v != 0);
+      if (parse_kv_uint(line, "grace_ms", v)) policy_.grace_ms = std::min<uint32_t>(v, ldq::vdd_keeper::kMaxHoldMs);
+      if (parse_kv_uint(line, "w", v)) policy_.req_w = v;
+      if (parse_kv_uint(line, "h", v)) policy_.req_h = v;
+      if (parse_kv_uint(line, "fps", v)) policy_.req_fps = v;
+      want_curtain = policy_.privacy && policy_.curtain && !policy_.extend && (vdd_index_ >= 0);
+      last_activity_ = Clock::now();
+    }
+    curtain_.set_enabled(want_curtain);
+    logf("SET_POLICY curtain_enabled=%d", want_curtain ? 1 : 0);
     return "OK\n";
   }
 
@@ -620,6 +640,8 @@ class KeeperCore {
     if (do_lock) {
       lock_workstation_and_wait();
     }
+    // Hide privacy curtain only after workstation lock (when requested) so the desktop never flashes uncovered.
+    curtain_.set_enabled(false);
     if (restore_if_backup) {
       (void)restore_backup_if_present();
     }
@@ -719,6 +741,7 @@ class KeeperCore {
   Clock::time_point hold_until_{};
   Clock::time_point last_activity_ = Clock::now();
   SessionPolicy policy_{};
+  ldq::vdd_keeper::PrivacyCurtainHost curtain_{};
   std::thread watchdog_thread_;
 };
 
@@ -781,6 +804,9 @@ void handle_pipe_client(HANDLE pipe, KeeperCore* core, std::function<void()> wak
       uint32_t ms = ldq::vdd_keeper::kUpdateHoldMs;
       (void)parse_kv_uint(line, "ms", ms);
       reply = core->cmd_hold(ms);
+    } else if (line == "RELOAD_PRIVACY") {
+      core->reload_privacy_curtain();
+      reply = "OK\n";
     } else if (line == "RELEASE") {
       if (claimed_id != 0 || core->can_control_session(0)) {
         reply = core->cmd_release(false);
@@ -830,6 +856,13 @@ int send_one_shot_cmd(const std::wstring& pipe_name, const std::string& cmd, std
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd_line, int) {
+  if (HMODULE u32 = ::GetModuleHandleW(L"user32.dll")) {
+    using FnSetDpiCtx = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    auto fn = reinterpret_cast<FnSetDpiCtx>(::GetProcAddress(u32, "SetProcessDpiAwarenessContext"));
+    if (fn) {
+      fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+  }
   const uint32_t sid = current_session_id();
   const std::wstring pipe_name = ldq::vdd_keeper::make_pipe_name(sid);
 

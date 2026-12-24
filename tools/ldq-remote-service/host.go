@@ -6774,8 +6774,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 				if prevDone != nil {
 					select {
 					case <-prevDone:
-					case <-time.After(1500 * time.Millisecond):
-						log.Printf("[host] ⚠️ 上一个串流会话未在 1.5s 内释放，强制重启串流捕获端以避免端口拥堵")
+					case <-time.After(4000 * time.Millisecond):
+						log.Printf("[host] ⚠️ 上一个串流会话未在 4s 内释放，强制重启串流捕获端以避免端口拥堵")
 						h.killStreamerProcess()
 					}
 				}
@@ -6787,8 +6787,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 				if prevDone != nil {
 					select {
 					case <-prevDone:
-					case <-time.After(1500 * time.Millisecond):
-						log.Printf("[host] ⚠️ 上一个串流会话未在 1.5s 内释放，强制重启串流捕获端以避免端口拥堵")
+					case <-time.After(4000 * time.Millisecond):
+						log.Printf("[host] ⚠️ 上一个串流会话未在 4s 内释放，强制重启串流捕获端以避免端口拥堵")
 						h.killStreamerProcess()
 					}
 				}

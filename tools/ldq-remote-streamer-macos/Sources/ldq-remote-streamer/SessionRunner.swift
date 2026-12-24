@@ -759,6 +759,7 @@ final class StreamServerRuntime {
         var lastLockCheckNs: UInt64 = 0
         var lastCursorMetricsCheckNs: UInt64 = 0
         var lastDisplayListCheckNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+        var lastWindowClampCheckNs: UInt64 = 0
 
         while true {
             state.lock.lock()
@@ -871,6 +872,12 @@ final class StreamServerRuntime {
                 if !sendDisplayListIfChanged(curCfg, curGeom.displayID, false) {
                     break
                 }
+            }
+
+            if curCfg.useVirtualDisplay, curCfg.privacyScreen, !curCfg.extendDisplay, !startedLocked, !usingFallback,
+               nowNs >= lastWindowClampCheckNs, (nowNs - lastWindowClampCheckNs) >= 1_200_000_000 {
+                lastWindowClampCheckNs = nowNs
+                state.vddManager.clampOpenWindowsIfPrivacy()
             }
 
             if nowNs >= lastClipCheckNs, (nowNs - lastClipCheckNs) >= 250_000_000 {

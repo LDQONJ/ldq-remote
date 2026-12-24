@@ -3544,6 +3544,104 @@ func (a *App) rebuildActiveTunnelWithOptions(
 		active.closeRdpConnsForSession(oldSess)
 	}
 
+	if !oldHealthy && prefRoute == "" && prefAddr == "" {
+		// Reuse a live compatible tunnel already maintained in sharedTunnels (e.g. established by
+		// standalone port forwarding or file transfer during host-update recovery) instead of
+		// punching a duplicate tunnel against hard symmetric NAT.
+		a.clientMu.Lock()
+		a.ensureSharedTunnelsLocked()
+		slot := a.sharedTunnels[profile.ID]
+		var (
+			reusedSess     *tunnel.ClientSession
+			reusedCtx      context.Context
+			hasStandPF     bool
+			reuseFileHub   *tunnel.FileHub
+			reuseFwdHub    *tunnel.PortForwardHub
+			reuseBridge    *viewerSessionBridge
+			reuseTargetRdp int
+			reuseStreamP   int
+			reuseViewSnap  RemoteClientSessionView
+		)
+		if slot != nil && !slot.closed && slot.sess != nil && slot.sess != oldSess &&
+			isTunnelProfileReusableMatch(slot.profile, profile) {
+			st := slot.sess.Status()
+			portReady := (profile.SessionProtocol == SessionProtocolDirectStream && slot.sess.LocalStreamPort() > 0) ||
+				(profile.SessionProtocol != SessionProtocolDirectStream && slot.sess.LocalPort() > 0)
+			if st.Connected && !st.HostUpdating && st.SessionEndedReason == "" && portReady {
+				slot.holders |= holderDesktop
+				slot.profile = profile
+				reusedSess = slot.sess
+				reusedCtx = slot.tunnelCtx
+				active.bankRetiredSessionLocked(oldSess, oldStats)
+				newPort := reusedSess.LocalPort()
+				reuseStreamP = reusedSess.LocalStreamPort()
+				active.sess = reusedSess
+				active.tunnelCtx = reusedCtx
+				active.tunnelCancel = nil // Owned by shared tunnel pool
+				if !hasStableRdpLn {
+					active.localPort = newPort
+				}
+				active.localStreamPort = reuseStreamP
+				active.preferredRoute = ""
+				active.preferredAddr = ""
+				active.lastSwitchAt = time.Now()
+				active.lastError = ""
+				active.hostUpdating = false
+				active.hostUpdatingConfirmed = false
+				active.hostUpdatingSince = time.Time{}
+				active.hostUpdatingSettle = time.Time{}
+				active.hostUpdatingOnlineSince = time.Time{}
+				active.hostUpdatingOnlineTries = 0
+				active.hostUpdatingPrevSeenMs = -1
+				active.lastUpdateProbeAt = time.Time{}
+				active.sessionEnded = false
+				active.sessionEndedReason = ""
+				active.sessionEndedBy = ""
+				active.setTransientNoticeLocked(notice, 4*time.Second)
+				reuseTargetRdp = active.localPort
+				reuseBridge = active.viewerBridge
+				reuseFwdHub = active.fwdHub
+				hasStandPF = a.hasStandalonePortForwardLocked(profile.ID)
+				reuseFileHub = active.fileHub
+				reuseViewSnap = a.buildSessionViewForSessionLocked(active)
+			}
+		}
+		a.clientMu.Unlock()
+
+		if reusedSess != nil {
+			reusedSess.SetIdleStandby(false)
+			reusedSess.SetAutoSwitchRelay(profile.AutoSwitchRelay)
+			if profile.TransportMode == TransportP2PFirst {
+				reusedSess.SetPunchStrengthWithTimestamp(profile.PunchStrength, profile.PunchStrengthUpdatedAtMs)
+				go reusedSess.SyncPunchStrengthToPeer()
+			} else {
+				reusedSess.SetAggressivePunch(false)
+			}
+			if !hasStandPF && reuseFwdHub != nil {
+				reusedSess.SetForwardHub(reuseFwdHub)
+				reuseFwdHub.AttachSession(reusedSess)
+			}
+			if reuseFileHub != nil {
+				reusedSess.SetFileHub(reuseFileHub)
+				reuseFileHub.AttachConn(reusedSess.QUICConn(), "client:"+profile.ID, profile.Name)
+			}
+			a.resetPrewarmBackoff(profile.ID)
+			log.Printf("[tunnel-pool] ⚡ 恢复远控会话时直接复用已有共享长连接: profile=%s route=%s addr=%s",
+				profile.ID, reusedSess.Status().ActiveRoute, reusedSess.Status().ActiveAddr)
+			if reuseBridge != nil {
+				if profile.SessionProtocol == SessionProtocolDirectStream {
+					if reuseStreamP > 0 {
+						reuseBridge.SendReconnect("127.0.0.1", reuseStreamP)
+					}
+				} else if reuseTargetRdp > 0 {
+					reuseBridge.SendReconnect("127.0.0.1", reuseTargetRdp)
+				}
+				reuseBridge.SendStats(reuseViewSnap)
+			}
+			return nil
+		}
+	}
+
 	stateDir := a.resolveClientStateDir()
 	listenAddr := "127.0.0.1:0"
 	if !hasStableRdpLn && fixedPort > 0 {
@@ -3685,8 +3783,12 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	active.lastSwitchAt = time.Now()
 	active.lastError = ""
 	active.hostUpdating = false
+	active.hostUpdatingConfirmed = false
 	active.hostUpdatingSince = time.Time{}
 	active.hostUpdatingSettle = time.Time{}
+	active.hostUpdatingOnlineSince = time.Time{}
+	active.hostUpdatingOnlineTries = 0
+	active.hostUpdatingPrevSeenMs = -1
 	active.lastUpdateProbeAt = time.Time{}
 	active.sessionEnded = false
 	active.sessionEndedReason = ""

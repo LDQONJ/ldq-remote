@@ -215,11 +215,192 @@ final class LocalInputAndCursorGuard {
     }
 }
 
-/// Manages solid black shielding windows over physical monitors during macOS Privacy Screen mode.
+/// Draws the macOS privacy screensaver (custom image or built-in 16:9 black LDQ logo) in physical-monitor coordinates.
+private final class PrivacyCurtainView: NSView {
+    private var config: PrivacyScreensaverConfig
+    private var customImage: NSImage?
+    private var displayPixelSize: CGSize
+    private var displayID: String
+
+    init(frame frameRect: NSRect, config: PrivacyScreensaverConfig, customImage: NSImage?, displayPixelSize: CGSize, displayID: String) {
+        self.config = config
+        self.customImage = customImage
+        self.displayPixelSize = displayPixelSize
+        self.displayID = displayID
+        super.init(frame: frameRect)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { true }
+
+    func updateContent(config: PrivacyScreensaverConfig, customImage: NSImage?, displayPixelSize: CGSize, displayID: String) {
+        self.config = config
+        self.customImage = customImage
+        self.displayPixelSize = displayPixelSize
+        self.displayID = displayID
+        self.needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        ctx.setFillColor(NSColor.black.cgColor)
+        ctx.fill(bounds)
+
+        if !config.screensaverEnabled {
+            return
+        }
+
+        let scaleX = bounds.width / max(1.0, displayPixelSize.width)
+        let scaleY = bounds.height / max(1.0, displayPixelSize.height)
+        let dstPixels = CGSize(width: max(1.0, displayPixelSize.width), height: max(1.0, displayPixelSize.height))
+
+        if let img = customImage,
+           let cgImg = img.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           cgImg.width > 0, cgImg.height > 0 {
+            let src = CGSize(width: CGFloat(cgImg.width), height: CGFloat(cgImg.height))
+            let dispCfg = config.config(forDisplayID: displayID)
+            let pxRect = PrivacyScreensaverConfig.computeFitRect(
+                destination: dstPixels,
+                source: src,
+                fitMode: dispCfg.fitMode,
+                coverOffsetX: dispCfg.coverOffsetX,
+                coverOffsetY: dispCfg.coverOffsetY
+            )
+            let drawRect = CGRect(
+                x: pxRect.origin.x * scaleX,
+                y: pxRect.origin.y * scaleY,
+                width: pxRect.width * scaleX,
+                height: pxRect.height * scaleY
+            )
+            ctx.saveGState()
+            ctx.clip(to: bounds)
+            // Flip locally so CGImage renders upright inside a flipped NSView.
+            ctx.translateBy(x: 0, y: drawRect.origin.y * 2 + drawRect.height)
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.interpolationQuality = .high
+            ctx.draw(cgImg, in: drawRect)
+            ctx.restoreGState()
+            return
+        }
+
+        // Built-in black logo screensaver drawn at logical point size so it stays consistent
+        // across landscape 2K and portrait high-DPI 4K monitors instead of scaling a 16:9 canvas.
+        drawBuiltinLogoScreensaver(in: ctx)
+    }
+
+    private func drawBuiltinLogoScreensaver(in ctx: CGContext) {
+        let dstW = max(1.0, bounds.width)
+        let dstH = max(1.0, bounds.height)
+        let baseLogo: CGFloat = 120.0
+        let maxLogo = min(dstW, dstH) * 0.34
+        let logoSize = max(32.0, min(baseLogo, maxLogo))
+        let ratio = logoSize / 120.0
+        let gap: CGFloat = 24.0 * ratio
+        let fontSize: CGFloat = 27.0 * ratio
+        let font = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.white,
+        ]
+        let text = "LDQ远程接管中" as NSString
+        let textSize = text.size(withAttributes: attrs)
+        let groupH = logoSize + gap + textSize.height
+        let topY = max(0.0, (dstH - groupH) * 0.48)
+        let logoX = (dstW - logoSize) / 2.0
+        let logoY = topY
+
+        ctx.saveGState()
+        ctx.clip(to: bounds)
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsAntialiasing(true)
+
+        ctx.setFillColor(NSColor.black.cgColor)
+        ctx.fill(bounds)
+
+        // White squircle logo with no outer stroke.
+        ctx.saveGState()
+        ctx.translateBy(x: logoX, y: logoY)
+        ctx.scaleBy(x: logoSize / 100.0, y: logoSize / 100.0)
+
+        let squircle = CGMutablePath()
+        squircle.move(to: CGPoint(x: 50, y: 0))
+        squircle.addCurve(to: CGPoint(x: 0, y: 50), control1: CGPoint(x: 10, y: 0), control2: CGPoint(x: 0, y: 10))
+        squircle.addCurve(to: CGPoint(x: 50, y: 100), control1: CGPoint(x: 0, y: 90), control2: CGPoint(x: 10, y: 100))
+        squircle.addCurve(to: CGPoint(x: 100, y: 50), control1: CGPoint(x: 90, y: 100), control2: CGPoint(x: 100, y: 90))
+        squircle.addCurve(to: CGPoint(x: 50, y: 0), control1: CGPoint(x: 100, y: 10), control2: CGPoint(x: 90, y: 0))
+        squircle.closeSubpath()
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.addPath(squircle)
+        ctx.fillPath()
+
+        ctx.translateBy(x: 50, y: 50)
+        ctx.scaleBy(x: 1.3889, y: 1.3889)
+        ctx.translateBy(x: -54, y: -54)
+        let brandBlue = NSColor(srgbRed: 0, green: 120.0 / 255.0, blue: 1.0, alpha: 1.0).cgColor
+        ctx.setFillColor(brandBlue)
+
+        // Monitor frame with inner cutout (even-odd).
+        let frame = CGMutablePath()
+        frame.addRoundedRect(in: CGRect(x: 29.72, y: 31.56, width: 48.56, height: 37.54), cornerWidth: 5.85, cornerHeight: 5.85)
+        frame.addRoundedRect(in: CGRect(x: 33.94, y: 35.78, width: 40.12, height: 29.10), cornerWidth: 1.90, cornerHeight: 1.90)
+        ctx.addPath(frame)
+        ctx.fillPath(using: .evenOdd)
+
+        // Monitor stand base.
+        let stand = CGMutablePath()
+        stand.move(to: CGPoint(x: 48.56, y: 68.96))
+        stand.addLine(to: CGPoint(x: 48.56, y: 69.84))
+        stand.addCurve(to: CGPoint(x: 44.82, y: 72.90), control1: CGPoint(x: 48.56, y: 71.88), control2: CGPoint(x: 46.86, y: 72.90))
+        stand.addLine(to: CGPoint(x: 43.87, y: 72.90))
+        stand.addArc(center: CGPoint(x: 43.87, y: 74.67), radius: 1.77, startAngle: -.pi / 2, endAngle: .pi / 2, clockwise: true)
+        stand.addLine(to: CGPoint(x: 64.13, y: 76.44))
+        stand.addArc(center: CGPoint(x: 64.13, y: 74.67), radius: 1.77, startAngle: .pi / 2, endAngle: -.pi / 2, clockwise: true)
+        stand.addLine(to: CGPoint(x: 63.18, y: 72.90))
+        stand.addCurve(to: CGPoint(x: 59.44, y: 69.84), control1: CGPoint(x: 61.14, y: 72.90), control2: CGPoint(x: 59.44, y: 71.88))
+        stand.addLine(to: CGPoint(x: 59.44, y: 68.96))
+        stand.closeSubpath()
+        ctx.addPath(stand)
+        ctx.fillPath()
+
+        // Inner "L" glyph.
+        let letterL = CGMutablePath()
+        letterL.move(to: CGPoint(x: 48.36, y: 43.32))
+        letterL.addArc(center: CGPoint(x: 50.47, y: 43.32), radius: 2.11, startAngle: .pi, endAngle: 0, clockwise: false)
+        letterL.addLine(to: CGPoint(x: 52.58, y: 54.82))
+        letterL.addArc(center: CGPoint(x: 52.98, y: 54.82), radius: 0.40, startAngle: .pi, endAngle: .pi / 2, clockwise: true)
+        letterL.addLine(to: CGPoint(x: 57.54, y: 55.22))
+        letterL.addArc(center: CGPoint(x: 57.54, y: 57.33), radius: 2.11, startAngle: -.pi / 2, endAngle: .pi / 2, clockwise: false)
+        letterL.addLine(to: CGPoint(x: 49.58, y: 59.44))
+        letterL.addArc(center: CGPoint(x: 49.58, y: 58.22), radius: 1.22, startAngle: .pi / 2, endAngle: .pi, clockwise: false)
+        letterL.closeSubpath()
+        ctx.addPath(letterL)
+        ctx.fillPath()
+
+        ctx.restoreGState()
+
+        // Caption below the logo: "LDQ远程接管中".
+        let drawPt = CGPoint(x: (dstW - textSize.width) / 2.0, y: logoY + logoSize + gap)
+        text.draw(at: drawPt, withAttributes: attrs)
+
+        ctx.restoreGState()
+    }
+}
+
+/// Manages privacy screensaver shielding windows over physical monitors during macOS Privacy Screen mode.
 final class PrivacyCurtainController {
     private var curtainWindows: [NSWindow] = []
+    private var curtainViews: [(view: PrivacyCurtainView, pixelSize: CGSize, displayID: String)] = []
     private var virtualDisplayID: CGDirectDisplayID = 0
     private var screenObserver: NSObjectProtocol?
+    private var reloadTimer: Timer?
+    private var lastSettingsStamp: String = ""
+    private var currentConfig: PrivacyScreensaverConfig = .defaultBuiltin
+    private var imageCache: [String: NSImage] = [:]
 
     func update(enabled: Bool, virtualDisplayID: CGDirectDisplayID) {
         let applyWork = { [weak self] in
@@ -231,7 +412,9 @@ final class PrivacyCurtainController {
             }
             self.ensureAccessoryAppInitializedOnMain()
             self.ensureObserverOnMain()
+            self.reloadSettingsIfChangedOnMain(force: true)
             self.rebuildCurtainsOnMain()
+            self.ensureReloadTimerOnMain()
         }
         if Thread.isMainThread {
             applyWork()
@@ -270,7 +453,68 @@ final class PrivacyCurtainController {
         }
     }
 
+    private func ensureReloadTimerOnMain() {
+        guard reloadTimer == nil else { return }
+        reloadTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+            guard let self, self.virtualDisplayID != 0 else { return }
+            if self.reloadSettingsIfChangedOnMain(force: false) {
+                for entry in self.curtainViews {
+                    entry.view.updateContent(
+                        config: self.currentConfig,
+                        customImage: self.resolvedImageOnMain(forDisplayID: entry.displayID),
+                        displayPixelSize: entry.pixelSize,
+                        displayID: entry.displayID
+                    )
+                }
+            }
+        }
+    }
+
+    private func resolvedImageOnMain(forDisplayID displayID: String) -> NSImage? {
+        let dispCfg = currentConfig.config(forDisplayID: displayID)
+        guard dispCfg.selectedID != PrivacyScreensaverConfig.builtinLogoID,
+              let path = dispCfg.customImagePath else {
+            return nil
+        }
+        return imageCache[path]
+    }
+
+    @discardableResult
+    private func reloadSettingsIfChangedOnMain(force: Bool) -> Bool {
+        let url = PrivacyScreensaverConfig.settingsFileURL()
+        var stamp = "missing"
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) {
+            let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            stamp = "\(mtime):\(size)"
+        }
+        if !force && stamp == lastSettingsStamp {
+            return false
+        }
+        lastSettingsStamp = stamp
+        let next = PrivacyScreensaverConfig.loadCurrent()
+        var wantedPaths = Set<String>()
+        if let p = next.customImagePath {
+            wantedPaths.insert(p)
+        }
+        for dc in next.displayConfigs.values {
+            if dc.selectedID != PrivacyScreensaverConfig.builtinLogoID, let p = dc.customImagePath {
+                wantedPaths.insert(p)
+            }
+        }
+        imageCache = imageCache.filter { wantedPaths.contains($0.key) }
+        for path in wantedPaths where imageCache[path] == nil {
+            if let img = NSImage(contentsOfFile: path) {
+                imageCache[path] = img
+            }
+        }
+        currentConfig = next
+        return true
+    }
+
     private func closeAllOnMain() {
+        reloadTimer?.invalidate()
+        reloadTimer = nil
         if let obs = screenObserver {
             NotificationCenter.default.removeObserver(obs)
             screenObserver = nil
@@ -280,7 +524,9 @@ final class PrivacyCurtainController {
             win.close()
         }
         curtainWindows.removeAll()
+        curtainViews.removeAll()
         virtualDisplayID = 0
+        lastSettingsStamp = ""
     }
 
     private func rebuildCurtainsOnMain() {
@@ -289,6 +535,7 @@ final class PrivacyCurtainController {
             win.close()
         }
         curtainWindows.removeAll()
+        curtainViews.removeAll()
 
         guard virtualDisplayID != 0 else { return }
         guard CGMainDisplayID() == virtualDisplayID else {
@@ -305,6 +552,19 @@ final class PrivacyCurtainController {
             if sid == 0 || sid == virtualDisplayID || CGDisplayVendorNumber(sid) == DisplayTopologyPolicy.virtualVendorID {
                 continue
             }
+            let scale = max(1.0, screen.backingScaleFactor)
+            let pixelSize = CGSize(
+                width: max(1.0, round(screen.frame.size.width * scale)),
+                height: max(1.0, round(screen.frame.size.height * scale))
+            )
+            let dispID = String(sid)
+            let view = PrivacyCurtainView(
+                frame: NSRect(origin: .zero, size: screen.frame.size),
+                config: currentConfig,
+                customImage: resolvedImageOnMain(forDisplayID: dispID),
+                displayPixelSize: pixelSize,
+                displayID: dispID
+            )
             let win = NSWindow(
                 contentRect: screen.frame,
                 styleMask: [.borderless],
@@ -318,9 +578,11 @@ final class PrivacyCurtainController {
             win.level = level
             win.ignoresMouseEvents = false
             win.isReleasedWhenClosed = false
+            win.contentView = view
             win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             win.orderFrontRegardless()
             curtainWindows.append(win)
+            curtainViews.append((view: view, pixelSize: pixelSize, displayID: dispID))
         }
     }
 }
@@ -364,6 +626,7 @@ final class MacVirtualDisplayManager {
     private var topologyObserverBox: UnsafeMutableRawPointer?
     private var lastPrimaryReassertNs: UInt64 = 0
     private var primaryReassertCount = 0
+    private var clampedWindowCooldowns: [String: TimeInterval] = [:]
     private let lockSerialBase: UInt32 = 0x4C440000
 
     private let curtain = PrivacyCurtainController()
@@ -795,6 +1058,10 @@ final class MacVirtualDisplayManager {
         }
 
         let bounds = did != 0 ? CGDisplayBounds(did) : .zero
+        if wasPrivacy != effPrivacy {
+            fputs("[vdd] privacy curtain \(effPrivacy ? "enabled" : "disabled") (virtualID=\(did) bounds=\(bounds))\n", stdout)
+            fflush(stdout)
+        }
         if !wasPrivacy && effPrivacy && did != 0 {
             clampOpenWindowsToVirtualBounds(virtualBounds: bounds)
             CGWarpMouseCursorPosition(CGPoint(x: bounds.midX, y: bounds.midY))
@@ -956,6 +1223,9 @@ final class MacVirtualDisplayManager {
     func deactivateVirtualDisplayOnly() {
         removeTopologyObserver()
         curtain.close()
+        lock.lock()
+        clampedWindowCooldowns.removeAll()
+        lock.unlock()
         inputGuard.stop()
 
         lock.lock()
@@ -988,17 +1258,38 @@ final class MacVirtualDisplayManager {
         }
     }
 
+    /// Periodically pulls stray windows back onto the virtual display while privacy mode is active.
+    func clampOpenWindowsIfPrivacy() {
+        lock.lock()
+        let isPrivacy = activePrivacyMode
+        let did = bridge?.displayID ?? 0
+        lock.unlock()
+        guard isPrivacy, did != 0, CGMainDisplayID() == did else { return }
+        let bounds = CGDisplayBounds(did)
+        clampOpenWindowsToVirtualBounds(virtualBounds: bounds)
+    }
+
     /// Best-effort moves normal user windows onto the primary virtual display when privacy mode
-    /// blanks out physical displays so existing open windows are accessible remotely.
+    /// shields physical displays so existing or newly opened windows remain accessible remotely.
     private func clampOpenWindowsToVirtualBounds(virtualBounds: CGRect) {
         guard !SessionState.current().isLockedOrPreLogin else { return }
         guard AXIsProcessTrusted() else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        clampedWindowCooldowns = clampedWindowCooldowns.filter { now - $0.value < 60.0 }
+        lock.unlock()
         let myPID = getpid()
+        let bKey = "\(Int(virtualBounds.minX)),\(Int(virtualBounds.minY)),\(Int(virtualBounds.width)),\(Int(virtualBounds.height))"
         for app in NSWorkspace.shared.runningApplications {
-            if app.processIdentifier == myPID || app.activationPolicy != .regular {
+            if app.processIdentifier == myPID || app.isTerminated {
+                continue
+            }
+            if app.activationPolicy != .regular && app.activationPolicy != .accessory {
                 continue
             }
             let appEl = AXUIElementCreateApplication(app.processIdentifier)
+            // Guard against hung apps blocking the session loop.
+            AXUIElementSetMessagingTimeout(appEl, 0.08)
             var val: CFTypeRef?
             guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &val) == .success,
                   let windows = val as? [AXUIElement]
@@ -1006,6 +1297,36 @@ final class MacVirtualDisplayManager {
                 continue
             }
             for win in windows {
+                AXUIElementSetMessagingTimeout(win, 0.08)
+                var roleVal: CFTypeRef?
+                if AXUIElementCopyAttributeValue(win, kAXRoleAttribute as CFString, &roleVal) == .success,
+                   let role = roleVal as? String,
+                   role != (kAXWindowRole as String) {
+                    continue
+                }
+                var minVal: CFTypeRef?
+                if AXUIElementCopyAttributeValue(win, kAXMinimizedAttribute as CFString, &minVal) == .success,
+                   let isMin = minVal as? Bool,
+                   isMin {
+                    continue
+                }
+                var fsVal: CFTypeRef?
+                if AXUIElementCopyAttributeValue(win, "AXFullScreen" as CFString, &fsVal) == .success,
+                   let isFS = fsVal as? Bool,
+                   isFS {
+                    continue
+                }
+                // For background/menu-bar accessory apps, only pull standard titled windows so
+                // floating status popovers / IME panels are left undisturbed.
+                if app.activationPolicy == .accessory {
+                    var subroleVal: CFTypeRef?
+                    guard AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleVal) == .success,
+                          let subrole = subroleVal as? String,
+                          subrole == (kAXStandardWindowSubrole as String)
+                    else {
+                        continue
+                    }
+                }
                 var posVal: CFTypeRef?
                 var sizeVal: CFTypeRef?
                 guard AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &posVal) == .success,
@@ -1030,17 +1351,53 @@ final class MacVirtualDisplayManager {
                 ) else {
                     continue
                 }
+                let cooldownKey = "\(app.processIdentifier)|\(Int(pt.x)),\(Int(pt.y)),\(Int(sz.width)),\(Int(sz.height))|\(bKey)"
+                lock.lock()
+                if let lastAt = clampedWindowCooldowns[cooldownKey], now - lastAt < 15.0 {
+                    lock.unlock()
+                    continue
+                }
+                lock.unlock()
+                // Shrink first when relocating from a larger physical monitor onto a smaller virtual
+                // display, then move, and re-apply size if macOS clamped it while still on the old screen.
+                if adj.needsResize {
+                    var newSz = CGSize(width: adj.width, height: adj.height)
+                    if let sRef = AXValueCreate(.cgSize, &newSz) {
+                        AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sRef)
+                    }
+                }
                 if adj.needsMove {
                     var newPt = CGPoint(x: adj.x, y: adj.y)
                     if let pRef = AXValueCreate(.cgPoint, &newPt) {
                         AXUIElementSetAttributeValue(win, kAXPositionAttribute as CFString, pRef)
                     }
                 }
-                if adj.needsResize {
+                if adj.needsResize && adj.needsMove {
                     var newSz = CGSize(width: adj.width, height: adj.height)
                     if let sRef = AXValueCreate(.cgSize, &newSz) {
                         AXUIElementSetAttributeValue(win, kAXSizeAttribute as CFString, sRef)
                     }
+                }
+                var afterPt = pt
+                var afterSz = sz
+                var postPosVal: CFTypeRef?
+                var postSizeVal: CFTypeRef?
+                if AXUIElementCopyAttributeValue(win, kAXPositionAttribute as CFString, &postPosVal) == .success,
+                   let pAX = postPosVal {
+                    AXValueGetValue(pAX as! AXValue, .cgPoint, &afterPt)
+                }
+                if AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &postSizeVal) == .success,
+                   let sAX = postSizeVal {
+                    AXValueGetValue(sAX as! AXValue, .cgSize, &afterSz)
+                }
+                let changed = abs(afterPt.x - pt.x) >= 1.0 || abs(afterPt.y - pt.y) >= 1.0
+                    || abs(afterSz.width - sz.width) >= 1.0 || abs(afterSz.height - sz.height) >= 1.0
+                lock.lock()
+                clampedWindowCooldowns[cooldownKey] = now
+                lock.unlock()
+                if changed {
+                    fputs("[vdd] clamped off-screen window pid=\(app.processIdentifier) (\(Int(pt.x)),\(Int(pt.y)) \(Int(sz.width))x\(Int(sz.height))) -> (\(Int(afterPt.x)),\(Int(afterPt.y)) \(Int(afterSz.width))x\(Int(afterSz.height)))\n", stdout)
+                    fflush(stdout)
                 }
             }
         }

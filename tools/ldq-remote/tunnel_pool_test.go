@@ -825,3 +825,139 @@ func TestSharedTunnelStandbyLatencySurvivesRemoteDisconnect(t *testing.T) {
 		t.Fatalf("expected CandidateStats fallback RTT ~28.4, got %.2f", fallbackMs)
 	}
 }
+
+func TestRebuildActiveTunnelReusesSharedTunnelAndResetsUpdatingState(t *testing.T) {
+	srv, err := tunnel.StartServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "rebuild-reuse-srv-tok",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+
+	clientDir := t.TempDir()
+	clientID, err := tunnel.LoadOrCreateIdentity(filepath.Join(clientDir, "client_identity.json"), "rebuild-reuse-desktop")
+	if err != nil {
+		t.Fatalf("LoadOrCreateIdentity: %v", err)
+	}
+	host, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:   srv.Addr().String(),
+		Room:         "rebuild-reuse-room",
+		Token:        "rebuild-reuse-tok",
+		ServerToken:  "rebuild-reuse-srv-tok",
+		TargetAddr:   "127.0.0.1:1",
+		BindIP:       "127.0.0.1",
+		StateDir:     t.TempDir(),
+		HostOS:       "darwin",
+		AllowClients: []string{clientID.Fingerprint},
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+	time.Sleep(200 * time.Millisecond)
+
+	srvHost, srvPortStr, _ := net.SplitHostPort(srv.Addr().String())
+	var srvPort int
+	_, _ = fmt.Sscanf(srvPortStr, "%d", &srvPort)
+
+	var dialCount atomic.Int32
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-rebuild-reuse-test`,
+		stateDirOverride: clientDir,
+		clientDialFn: func(dCtx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+			dialCount.Add(1)
+			cfg.BindIP = "127.0.0.1"
+			cfg.DisableOverlayDiscovery = true
+			return tunnel.StartClient(dCtx, cfg)
+		},
+	}
+	defer app.CloseAllSharedTunnels()
+
+	prof := RemoteHostProfile{
+		ID:                  "dev-rebuild-reuse",
+		Name:                "MacHost",
+		HostOS:              "darwin",
+		TransportMode:       TransportP2PFirst,
+		SessionProtocol:     SessionProtocolDirectStream,
+		TunnelServer:        srvHost,
+		TunnelPort:          srvPort,
+		TunnelRoom:          "rebuild-reuse-room",
+		TunnelToken:         "rebuild-reuse-tok",
+		TunnelServerToken:   "rebuild-reuse-srv-tok",
+		PeerCertFingerprint: host.Fingerprint(),
+		AutoSwitchRelay:     true,
+		AggressivePunch:     true,
+	}
+	if _, err := app.SaveRemoteProfile(prof); err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+
+	// Simulate standalone port forward establishing a live tunnel in sharedTunnels during host-update recovery.
+	sharedSess, _, _, err := app.acquireSharedTunnelForHolder(prof, holderPortForward, nil, nil)
+	if err != nil {
+		t.Fatalf("acquireSharedTunnelForHolder: %v", err)
+	}
+	if got := dialCount.Load(); got != 1 {
+		t.Fatalf("expected dialCount=1 after acquireSharedTunnelForHolder, got %d", got)
+	}
+
+	// Simulate desktop active session stuck in hostUpdating with stale confirmed/tries counters and dead sess=nil.
+	active := &activeClientSession{
+		profile:                 prof,
+		sess:                    nil,
+		hostUpdating:            true,
+		hostUpdatingConfirmed:   true,
+		hostUpdatingSince:       time.Now().Add(-20 * time.Second),
+		hostUpdatingSettle:      time.Now().Add(time.Second),
+		hostUpdatingOnlineSince: time.Now().Add(-15 * time.Second),
+		hostUpdatingOnlineTries: 4,
+		hostUpdatingPrevSeenMs:  123456,
+		lastUpdateProbeAt:       time.Now(),
+	}
+	app.clientMu.Lock()
+	app.activeClients = map[string]*activeClientSession{prof.ID: active}
+	app.clientMu.Unlock()
+
+	if err := app.rebuildActiveTunnelWithOptions(active, "", "", "recovered", 0, 0, 0, false); err != nil {
+		t.Fatalf("rebuildActiveTunnelWithOptions: %v", err)
+	}
+	if got := dialCount.Load(); got != 1 {
+		t.Fatalf("expected rebuildActiveTunnelWithOptions to reuse shared tunnel (dialCount=1), got %d", got)
+	}
+
+	app.clientMu.Lock()
+	gotSess := active.sess
+	gotStreamPort := active.localStreamPort
+	gotUpdating := active.hostUpdating
+	gotConfirmed := active.hostUpdatingConfirmed
+	gotOnlineSince := active.hostUpdatingOnlineSince
+	gotOnlineTries := active.hostUpdatingOnlineTries
+	gotPrevSeen := active.hostUpdatingPrevSeenMs
+	slot := app.sharedTunnels[prof.ID]
+	var slotHolders sharedTunnelHolder
+	if slot != nil {
+		slotHolders = slot.holders
+	}
+	app.clientMu.Unlock()
+
+	if gotSess != sharedSess {
+		t.Fatalf("expected active.sess to reuse sharedSess")
+	}
+	if gotStreamPort != sharedSess.LocalStreamPort() || gotStreamPort <= 0 {
+		t.Fatalf("expected active.localStreamPort=%d > 0, got %d", sharedSess.LocalStreamPort(), gotStreamPort)
+	}
+	if gotUpdating || gotConfirmed || !gotOnlineSince.IsZero() || gotOnlineTries != 0 || gotPrevSeen != -1 {
+		t.Fatalf("expected all hostUpdating* fields reset, got updating=%v confirmed=%v onlineSince=%v tries=%d prevSeen=%d",
+			gotUpdating, gotConfirmed, gotOnlineSince, gotOnlineTries, gotPrevSeen)
+	}
+	if (slotHolders & (holderDesktop | holderPortForward)) != (holderDesktop | holderPortForward) {
+		t.Fatalf("expected shared slot holders to include both desktop and portForward, got %d", slotHolders)
+	}
+}

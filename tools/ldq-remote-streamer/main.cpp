@@ -1695,6 +1695,25 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   }
 
   const auto t_vdd = std::chrono::steady_clock::now();
+  auto sync_privacy_cursor_confine = [&]() {
+    if (active_cfg.use_vdd && active_cfg.privacy_screen && vdd_mgr.is_privacy_curtain_active() && vdd_mgr.is_active()) {
+      const std::wstring& dev = vdd_mgr.gdi_device();
+      DEVMODEW dm{};
+      dm.dmSize = sizeof(dm);
+      if (!dev.empty() && ::EnumDisplaySettingsW(dev.c_str(), ENUM_CURRENT_SETTINGS, &dm) &&
+          dm.dmPelsWidth > 0 && dm.dmPelsHeight > 0) {
+        RECT confine{
+            dm.dmPosition.x,
+            dm.dmPosition.y,
+            dm.dmPosition.x + static_cast<LONG>(dm.dmPelsWidth),
+            dm.dmPosition.y + static_cast<LONG>(dm.dmPelsHeight),
+        };
+        set_host_cursor_confine(true, confine);
+        return;
+      }
+    }
+    set_host_cursor_confine(false, RECT{});
+  };
   vdd_mgr.sync_keeper_policy(
       active_cfg.privacy_screen,
       active_cfg.extend_display,
@@ -1703,7 +1722,9 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       active_cfg.width,
       active_cfg.height,
       active_cfg.fps,
-      active_cfg.lock_on_disconnect && !active_cfg.extend_display);
+      active_cfg.lock_on_disconnect && !active_cfg.extend_display,
+      vdd_mgr.is_privacy_curtain_active());
+  sync_privacy_cursor_confine();
   resolve_target_display(active_cfg, active_display_id, preferred_gdi, active_target_is_vdd);
   uint32_t init_req_w = active_cfg.width;
   uint32_t init_req_h = active_cfg.height;
@@ -1897,7 +1918,10 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   sync_audio_session(active_cfg.redirect_audio);
 
   struct ScopedHostInputReset {
-    ~ScopedHostInputReset() { set_host_input_blocked(false); }
+    ~ScopedHostInputReset() {
+      set_host_cursor_confine(false, RECT{});
+      set_host_input_blocked(false);
+    }
   } host_input_reset;
   auto last_input_block_retry = std::chrono::steady_clock::now();
   auto sync_host_input_blocker = [&](bool want_block) {
@@ -2189,7 +2213,9 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
             active_cfg.width,
             active_cfg.height,
             active_cfg.fps,
-            active_cfg.lock_on_disconnect && !active_cfg.extend_display);
+            active_cfg.lock_on_disconnect && !active_cfg.extend_display,
+            vdd_mgr.is_privacy_curtain_active());
+        sync_privacy_cursor_confine();
         if (!active_cfg.has_display_select || active_target_is_vdd) {
           if (active_cfg.stream_scale_percent > 0 && !fallback_pending_resize) {
             const std::wstring& active_dev = vdd_mgr.active_gdi_device();
@@ -2260,6 +2286,17 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                                active_cfg.extend_placement)) {
             vdd_pending_activate = false;
             vdd_pending_fails = 0;
+            vdd_mgr.sync_keeper_policy(
+                active_cfg.privacy_screen,
+                active_cfg.extend_display,
+                active_cfg.lock_on_disconnect,
+                ldq::vdd_keeper::kDefaultGraceMs,
+                active_cfg.width,
+                active_cfg.height,
+                active_cfg.fps,
+                active_cfg.lock_on_disconnect && !active_cfg.extend_display,
+                vdd_mgr.is_privacy_curtain_active());
+            sync_privacy_cursor_confine();
             if (active_cfg.stream_scale_percent > 0) {
               dpi_pending_apply = !vdd_mgr.apply_display_scale_percent(
                   next_gdi.empty() ? nullptr : next_gdi.c_str(),
@@ -2309,7 +2346,12 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
             VirtualDisplayManager::query_active_display_counts(ap, av);
             uint32_t cur_vdd_w = 0, cur_vdd_h = 0;
             (void)vdd_mgr.query_active_mode_size(cur_vdd_w, cur_vdd_h);
-            bool privacy_broken = active_cfg.privacy_screen && ap > 0;
+            const bool want_curtain_now =
+                active_cfg.privacy_screen && !active_cfg.extend_display &&
+                vdd_mgr.is_keeper_backed() && VirtualDisplayManager::is_privacy_screensaver_configured();
+            bool privacy_broken =
+                (active_cfg.privacy_screen && !want_curtain_now && (ap > 0 || vdd_mgr.is_privacy_curtain_active())) ||
+                (active_cfg.privacy_screen && want_curtain_now && !vdd_mgr.is_privacy_curtain_active());
             bool primary_broken = !active_cfg.extend_display && !vdd_mgr.is_primary_active();
             bool extend_broken = active_cfg.extend_display && !vdd_mgr.is_extend_active();
             bool res_broken = active_target_is_vdd && has_effective_resolution_drift(
@@ -2363,6 +2405,17 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
                       next_gdi.empty() ? nullptr : next_gdi.c_str(),
                       active_cfg.stream_scale_percent);
                 }
+                vdd_mgr.sync_keeper_policy(
+                    active_cfg.privacy_screen,
+                    active_cfg.extend_display,
+                    active_cfg.lock_on_disconnect,
+                    ldq::vdd_keeper::kDefaultGraceMs,
+                    active_cfg.width,
+                    active_cfg.height,
+                    active_cfg.fps,
+                    active_cfg.lock_on_disconnect && !active_cfg.extend_display,
+                    vdd_mgr.is_privacy_curtain_active());
+                sync_privacy_cursor_confine();
               }
             } else {
               vdd_drift_streak = 0;
@@ -2375,8 +2428,12 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
             VirtualDisplayManager::query_active_display_counts(hp, hv);
             uint32_t hw = 0, hh = 0;
             (void)vdd_mgr.query_active_mode_size(hw, hh);
+            const bool healthy_curtain =
+                active_cfg.privacy_screen && !active_cfg.extend_display &&
+                vdd_mgr.is_keeper_backed() && VirtualDisplayManager::is_privacy_screensaver_configured();
             const bool healthy =
-                !(active_cfg.privacy_screen && hp > 0) &&
+                !(active_cfg.privacy_screen && !healthy_curtain && hp > 0) &&
+                !(active_cfg.privacy_screen && healthy_curtain && !vdd_mgr.is_privacy_curtain_active()) &&
                 !(!active_cfg.extend_display && !vdd_mgr.is_primary_active()) &&
                 !(active_cfg.extend_display && !vdd_mgr.is_extend_active()) &&
                 !has_effective_resolution_drift(
@@ -2613,6 +2670,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   }
   ::shutdown(client_sock, SD_BOTH);
   ::closesocket(client_sock);
+  set_host_cursor_confine(false, RECT{});
   set_host_input_blocked(false);
   audio_session.stop();
   if (caret_thread.joinable()) caret_thread.join();

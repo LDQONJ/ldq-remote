@@ -10,7 +10,7 @@ if not exist "build\obj\ldq-vdd-keeper" mkdir "build\obj\ldq-vdd-keeper" || exit
 rc /nologo /fo build\obj\ldq-vdd-keeper\ldq_vdd_keeper.res tools\ldq-vdd-keeper\ldq_vdd_keeper.rc || exit /b 1
 cl /nologo /O2 /EHsc /std:c++20 /utf-8 /Brepro /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo:build\obj\ldq-vdd-keeper\ /Fe:build\stage\windows-amd64\ldq-vdd-keeper.exe ^
   tools\ldq-vdd-keeper\main.cpp ^
-  /link /SUBSYSTEM:WINDOWS /Brepro build\obj\ldq-vdd-keeper\ldq_vdd_keeper.res user32.lib advapi32.lib setupapi.lib cfgmgr32.lib wtsapi32.lib || exit /b 1
+  /link /SUBSYSTEM:WINDOWS /Brepro build\obj\ldq-vdd-keeper\ldq_vdd_keeper.res user32.lib gdi32.lib ole32.lib windowscodecs.lib gdiplus.lib advapi32.lib setupapi.lib cfgmgr32.lib wtsapi32.lib || exit /b 1
 echo Built build\stage\windows-amd64\ldq-vdd-keeper.exe
 exit /b 0
 

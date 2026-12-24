@@ -8,6 +8,6 @@ zig c++ -target aarch64-windows-gnu -std=c++20 -O2 -s -DWIN32_LEAN_AND_MEAN -DNO
   tools/ldq-vdd-keeper/main.cpp ^
   build/obj/ldq-vdd-keeper/ldq_vdd_keeper_arm64.res ^
   -o build\stage\windows-arm64\ldq-vdd-keeper.exe ^
-  -luser32 -ladvapi32 -lsetupapi -lcfgmgr32 -lwtsapi32 || exit /b 1
+  -luser32 -lgdi32 -lole32 -lwindowscodecs -lgdiplus -ladvapi32 -lsetupapi -lcfgmgr32 -lwtsapi32 -luuid || exit /b 1
 echo Built build\stage\windows-arm64\ldq-vdd-keeper.exe
 exit /b 0

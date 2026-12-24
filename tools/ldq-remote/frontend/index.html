@@ -240,6 +240,20 @@
                 <button id="uiFontResetBtn" type="button" class="btn btn-xs btn-outline">恢复默认</button>
               </div>
             </div>
+            <div class="divider"></div>
+            <div id="hostPrivacyRow" class="utility-head priv-inline-row">
+              <div>
+                <div class="switch-title">隐私屏设置</div>
+                <div id="privacyScreensaverSummary" class="switch-sub">黑屏 Logo · 等比适应</div>
+              </div>
+              <div class="priv-inline-controls">
+                <div id="privacyModeSegmented" class="theme-segmented priv-mode-segmented" role="radiogroup" aria-label="隐私屏方式">
+                  <button type="button" class="theme-seg-btn active" data-privacy-mode="off" role="radio" aria-checked="true">关闭物理屏</button>
+                  <button type="button" class="theme-seg-btn" data-privacy-mode="screensaver" role="radio" aria-checked="false">隐私屏保</button>
+                </div>
+                <button id="openPrivacyScreensaverBtn" type="button" class="btn btn-outline priv-open-btn">设置屏保</button>
+              </div>
+            </div>
           </div>
 
           <div class="card form-section">
@@ -1478,6 +1492,81 @@
     </div>
   </div>
 
+  <!-- Privacy Screensaver Settings Modal -->
+  <div id="privacyScreensaverModal" class="modal-backdrop hidden">
+    <div class="card modal-card priv-modal-card" role="dialog" aria-modal="true" aria-labelledby="privacyScreensaverModalTitle">
+      <div class="modal-header">
+        <div>
+          <div id="privacyScreensaverModalTitle" class="card-title">隐私屏保设置</div>
+          <div class="switch-sub">选择物理显示器预览效果，设置图片适应方式与屏保图片</div>
+        </div>
+        <button id="privacyModalCloseBtn" type="button" class="btn btn-xs btn-ghost">关闭</button>
+      </div>
+      <div class="modal-scroll priv-modal-body">
+        <div id="privacyModeNotice" class="inline-banner warn hidden priv-mode-banner">
+          <span>当前隐私屏方式为「关闭物理屏」，切换为「隐私屏保」后生效。</span>
+          <button id="privacyEnableScreensaverBtn" type="button" class="btn btn-xs btn-outline">切换为隐私屏保</button>
+        </div>
+        <section class="priv-section">
+          <div class="priv-section-head">
+            <span class="section-label">物理屏预览</span>
+            <span id="privacyPreviewMeta" class="muted mono-small"></span>
+          </div>
+          <div id="privacyDisplayStrip" class="priv-display-strip"></div>
+          <div class="priv-preview-stage">
+            <div id="privacyPreviewMonitor" class="priv-preview-monitor">
+              <div id="privacyPreviewScreen" class="priv-preview-screen"></div>
+            </div>
+            <div class="priv-preview-stand"></div>
+            <div class="priv-preview-base"></div>
+          </div>
+        </section>
+        <section class="priv-section">
+          <div class="priv-section-head">
+            <span class="section-label">图片适应方式</span>
+          </div>
+          <div id="privacyFitSegmented" class="theme-segmented priv-fit-segmented" role="radiogroup" aria-label="图片适应方式">
+            <button type="button" class="theme-seg-btn active" data-privacy-fit="contain" role="radio" aria-checked="true">等比适应</button>
+            <button type="button" class="theme-seg-btn" data-privacy-fit="cover" role="radio" aria-checked="false">放大铺满</button>
+            <button type="button" class="theme-seg-btn" data-privacy-fit="center" role="radio" aria-checked="false">原始居中</button>
+            <button type="button" class="theme-seg-btn" data-privacy-fit="stretch" role="radio" aria-checked="false">拉伸铺满</button>
+          </div>
+        </section>
+        <section class="priv-section">
+          <div class="priv-section-head">
+            <span class="section-label">可选隐私屏保</span>
+            <span class="muted" style="font-size:11.5px;">选中即时生效</span>
+          </div>
+          <div id="privacyGalleryGrid" class="priv-gallery-grid"></div>
+        </section>
+        <div class="switch-sub" style="font-size:11.5px;">提示：隐私屏保为物理屏幕置顶遮罩，遇系统锁屏或 UAC 安全桌面时会由系统界面临时接管。</div>
+      </div>
+      <div class="settings-footer" style="padding-top:10px; justify-content:flex-end;">
+        <button id="privacyModalDoneBtn" type="button" class="btn btn-primary">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Privacy Screensaver Delete Confirmation Modal -->
+  <div id="privacyDeleteConfirmModal" class="modal-backdrop hidden">
+    <div class="card modal-card" role="dialog" aria-modal="true" aria-labelledby="privacyDeleteConfirmTitle" style="max-width:400px;">
+      <div class="modal-header">
+        <div>
+          <div id="privacyDeleteConfirmTitle" class="card-title">确认删除屏保图片</div>
+        </div>
+      </div>
+      <div class="modal-scroll" style="padding-top:4px;">
+        <p id="privacyDeleteConfirmDesc" class="subtitle" style="line-height:1.6; color: var(--text-primary); margin:0;"></p>
+      </div>
+      <div class="settings-footer" style="padding-top:12px; justify-content:flex-end;">
+        <div class="btn-row">
+          <button id="privacyDeleteCancelBtn" type="button" class="btn btn-outline">取消</button>
+          <button id="privacyDeleteConfirmBtn" type="button" class="btn btn-danger-outline">确认删除</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="editContextMenu" class="edit-context-menu hidden" role="menu" aria-label="编辑菜单"></div>
   <div id="toast" class="toast hidden"></div>
   <script src="markdown.js"></script>
@@ -1487,6 +1576,7 @@
   <script src="quick_send_policy.js"></script>
   <script src="file_drop_hover.js"></script>
   <script src="relay_pool_view.js"></script>
+  <script src="privacy_settings.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

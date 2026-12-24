@@ -63,6 +63,7 @@ class VirtualDisplayManager {
   static bool is_driver_ready();
   static bool ensure_driver_ready_with_recovery();
   static bool is_default_desktop_active();
+  static bool is_privacy_screensaver_configured();
   static bool restore_backup_if_present();
   static void query_active_display_counts(size_t& out_physical, size_t& out_vdd);
   static void set_fast_shutdown(bool enabled);
@@ -123,9 +124,11 @@ class VirtualDisplayManager {
       uint32_t req_w,
       uint32_t req_h,
       uint32_t req_fps,
-      bool ensure_connected_for_lock = false);
+      bool ensure_connected_for_lock = false,
+      bool curtain = false);
   bool is_keeper_backed() const { return keeper_backed_; }
   bool has_keeper_connection() const { return keeper_.is_connected(); }
+  bool is_privacy_curtain_active() const { return privacy_curtain_active_; }
   size_t clamp_offscreen_windows_if_privacy();
   bool apply_display_scale_percent(const wchar_t* gdi_device, uint32_t scale_percent);
   void restore_display_scale_if_needed();
@@ -186,6 +189,7 @@ class VirtualDisplayManager {
   bool keeper_backed_ = false;
   int vdd_index_ = -1;
   bool privacy_active_ = false;
+  bool privacy_curtain_active_ = false;
   bool extend_active_ = false;
   uint8_t extend_placement_ = 0;
   bool topology_modified_ = false;
@@ -211,6 +215,10 @@ class VirtualDisplayManager {
   LUID dpi_saved_adapter_{};
   UINT32 dpi_saved_source_id_ = 0;
   int32_t dpi_saved_rel_ = 0;
+  uint32_t rejected_hz_w_ = 0;
+  uint32_t rejected_hz_h_ = 0;
+  uint32_t rejected_hz_cur_ = 0;
+  uint32_t rejected_hz_req_ = 0;
   std::map<std::string, SavedPhysicalOverride> physical_overrides_;
 };
 

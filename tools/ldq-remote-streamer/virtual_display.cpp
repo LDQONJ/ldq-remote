@@ -1136,6 +1136,41 @@ bool VirtualDisplayManager::is_default_desktop_active() {
   return ok && _wcsicmp(name, L"Default") == 0;
 }
 
+bool VirtualDisplayManager::is_privacy_screensaver_configured() {
+  wchar_t prog_data[MAX_PATH]{};
+  std::wstring path;
+  DWORD len = ::GetEnvironmentVariableW(L"ProgramData", prog_data, MAX_PATH);
+  if (len > 0 && len < MAX_PATH - 48) {
+    path = std::wstring(prog_data) + L"\\ldq-remote\\privacy_active.conf";
+  } else {
+    wchar_t tmp[MAX_PATH]{};
+    ::GetTempPathW(MAX_PATH, tmp);
+    path = std::wstring(tmp) + L"privacy_active.conf";
+  }
+  HANDLE hf = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (hf == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  char buf[2048]{};
+  DWORD nread = 0;
+  BOOL ok = ::ReadFile(hf, buf, sizeof(buf) - 1, &nread, nullptr);
+  ::CloseHandle(hf);
+  if (!ok || nread == 0) return false;
+  std::string data(buf, nread);
+  size_t pos = 0;
+  while (pos < data.size()) {
+    size_t nl = data.find('\n', pos);
+    std::string line = (nl == std::string::npos) ? data.substr(pos) : data.substr(pos, nl - pos);
+    pos = (nl == std::string::npos) ? data.size() : nl + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (line.rfind("mode=", 0) == 0) {
+      return line.substr(5) == "screensaver";
+    }
+  }
+  return false;
+}
+
 std::wstring VirtualDisplayManager::backup_file_path() {
   wchar_t prog_data[MAX_PATH]{};
   DWORD len = ::GetEnvironmentVariableW(L"ProgramData", prog_data, MAX_PATH);
@@ -1374,6 +1409,7 @@ bool VirtualDisplayManager::replug_vdd_monitor() {
     vdd_index_ = -1;
   }
   vdd_gdi_device_.clear();
+  rejected_hz_w_ = rejected_hz_h_ = rejected_hz_cur_ = rejected_hz_req_ = 0;
   stop_keepalive_and_close();
 
   for (int cycle = 0; cycle < 2; ++cycle) {
@@ -2149,10 +2185,19 @@ bool is_shell_window_class(const wchar_t* cls) {
          _wcsicmp(cls, L"Progman") == 0 ||
          _wcsicmp(cls, L"WorkerW") == 0 ||
          _wcsicmp(cls, L"NotifyIconOverflowWindow") == 0 ||
-         _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0;
+         _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+         _wcsicmp(cls, L"LdqPrivacyCurtainWnd") == 0 ||
+         _wcsicmp(cls, L"LdqPrivacyCurtainCtrlWnd") == 0 ||
+         _wcsicmp(cls, L"TaskListThumbnailWnd") == 0 ||
+         _wcsicmp(cls, L"MultitaskingViewFrame") == 0 ||
+         _wcsicmp(cls, L"ForegroundStaging") == 0 ||
+         _wcsicmp(cls, L"Shell_LightDismissOverlay") == 0 ||
+         _wcsicmp(cls, L"IME") == 0 ||
+         _wcsicmp(cls, L"MSCTFIME UI") == 0;
 }
 
-bool query_primary_work_area(const std::wstring& preferred_gdi, RECT& out_work) {
+bool query_primary_work_area(const std::wstring& preferred_gdi, RECT& out_work, HMONITOR* out_mon = nullptr) {
+  if (out_mon) *out_mon = nullptr;
   if (!preferred_gdi.empty()) {
     DEVMODEW dm{};
     dm.dmSize = sizeof(dm);
@@ -2165,11 +2210,16 @@ bool query_primary_work_area(const std::wstring& preferred_gdi, RECT& out_work) 
       mi.cbSize = sizeof(mi);
       if (hm && ::GetMonitorInfoW(hm, &mi)) {
         out_work = mi.rcWork;
+        if (out_mon) *out_mon = hm;
         return (out_work.right - out_work.left) >= 320 && (out_work.bottom - out_work.top) >= 240;
       }
     }
   }
   if (::SystemParametersInfoW(SPI_GETWORKAREA, 0, &out_work, 0)) {
+    if (out_mon) {
+      POINT pt{(out_work.left + out_work.right) / 2, (out_work.top + out_work.bottom) / 2};
+      *out_mon = ::MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    }
     return (out_work.right - out_work.left) >= 320 && (out_work.bottom - out_work.top) >= 240;
   }
   return false;
@@ -2177,6 +2227,8 @@ bool query_primary_work_area(const std::wstring& preferred_gdi, RECT& out_work) 
 
 struct WindowClampCtx {
   RECT work{};
+  HMONITOR vdd_mon = nullptr;
+  bool curtain_mode = false;
   size_t moved = 0;
 };
 
@@ -2188,9 +2240,20 @@ BOOL CALLBACK clamp_desktop_window_proc(HWND hwnd, LPARAM lp) {
   LONG_PTR style = ::GetWindowLongPtrW(hwnd, GWL_STYLE);
   LONG_PTR ex_style = ::GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
   if ((style & WS_CHILD) != 0) return TRUE;
-  if (::GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
-  if ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) return TRUE;
-  if ((style & (WS_CAPTION | WS_THICKFRAME)) == 0) return TRUE;
+  if (!ctx->curtain_mode) {
+    if (::GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
+    if ((ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) return TRUE;
+    if ((style & (WS_CAPTION | WS_THICKFRAME)) == 0) return TRUE;
+  } else {
+    // In privacy screensaver mode physical displays remain active, so pull owned popups,
+    // frameless/borderless windows, and active tool windows back onto the virtual display too.
+    if ((ex_style & WS_EX_NOACTIVATE) != 0 && (style & (WS_CAPTION | WS_THICKFRAME)) == 0) {
+      return TRUE;
+    }
+    if ((ex_style & WS_EX_TOOLWINDOW) != 0 && (ex_style & WS_EX_NOACTIVATE) != 0) {
+      return TRUE;
+    }
+  }
   if (is_window_dwm_cloaked(hwnd)) return TRUE;
   if (::IsHungAppWindow(hwnd)) return TRUE;
 
@@ -2205,38 +2268,71 @@ BOOL CALLBACK clamp_desktop_window_proc(HWND hwnd, LPARAM lp) {
     return TRUE;
   }
 
+  const LONG min_w = ctx->curtain_mode ? 120 : 160;
+  const LONG min_h = ctx->curtain_mode ? 80 : 100;
   LONG norm_w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
   LONG norm_h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
-  if (norm_w < 160 || norm_h < 100) {
-    return TRUE;
-  }
-
-  bool norm_has_mon = (::MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONULL) != nullptr);
-  if (needs_clamp_to_work_area(wp.rcNormalPosition, ctx->work, norm_has_mon)) {
-    RECT orig = wp.rcNormalPosition;
-    RECT next = clamp_rect_to_work_area(orig, ctx->work);
-    if (next.left != orig.left || next.top != orig.top ||
-        next.right != orig.right || next.bottom != orig.bottom) {
-      wp.rcNormalPosition = next;
-      if (::SetWindowPlacement(hwnd, &wp)) {
-        ++ctx->moved;
-        std::printf("[vdd] clamped off-screen window 0x%p (%ls) (%ld,%ld)-(%ld,%ld) -> (%ld,%ld)-(%ld,%ld)\n",
-                    static_cast<void*>(hwnd), cls,
-                    orig.left, orig.top, orig.right, orig.bottom,
-                    next.left, next.top, next.right, next.bottom);
-        std::fflush(stdout);
+  if (norm_w >= min_w && norm_h >= min_h) {
+    bool norm_has_mon = (::MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONULL) != nullptr);
+    if (needs_clamp_to_work_area(wp.rcNormalPosition, ctx->work, norm_has_mon)) {
+      RECT orig = wp.rcNormalPosition;
+      RECT next = clamp_rect_to_work_area(orig, ctx->work);
+      if (next.left != orig.left || next.top != orig.top ||
+          next.right != orig.right || next.bottom != orig.bottom) {
+        wp.rcNormalPosition = next;
+        if (::SetWindowPlacement(hwnd, &wp)) {
+          ++ctx->moved;
+          std::printf("[vdd] clamped off-screen window 0x%p (%ls) (%ld,%ld)-(%ld,%ld) -> (%ld,%ld)-(%ld,%ld)\n",
+                      static_cast<void*>(hwnd), cls,
+                      orig.left, orig.top, orig.right, orig.bottom,
+                      next.left, next.top, next.right, next.bottom);
+          std::fflush(stdout);
+        }
       }
     }
   }
 
-  if (wp.showCmd != SW_SHOWMINIMIZED && wp.showCmd != SW_SHOWMAXIMIZED) {
+  if (wp.showCmd == SW_SHOWMAXIMIZED) {
+    if (ctx->curtain_mode && ctx->vdd_mon) {
+      HMONITOR cur_mon = ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      if (cur_mon && cur_mon != ctx->vdd_mon) {
+        RECT next = clamp_rect_to_work_area(wp.rcNormalPosition, ctx->work);
+        WINDOWPLACEMENT restore_wp = wp;
+        restore_wp.flags = WPF_ASYNCWINDOWPLACEMENT;
+        restore_wp.showCmd = SW_SHOWNOACTIVATE;
+        restore_wp.rcNormalPosition = next;
+        if (::SetWindowPlacement(hwnd, &restore_wp)) {
+          const LONG nw = next.right - next.left;
+          const LONG nh = next.bottom - next.top;
+          ::SetWindowPos(
+              hwnd,
+              nullptr,
+              next.left,
+              next.top,
+              nw,
+              nh,
+              SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+          ::ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
+          ++ctx->moved;
+          std::printf("[vdd] relocated maximized window 0x%p (%ls) onto virtual display\n",
+                      static_cast<void*>(hwnd), cls);
+          std::fflush(stdout);
+        }
+      }
+    }
+    return TRUE;
+  }
+
+  if (wp.showCmd != SW_SHOWMINIMIZED) {
     RECT cur{};
     if (::GetWindowRect(hwnd, &cur)) {
       LONG cw = cur.right - cur.left;
       LONG ch = cur.bottom - cur.top;
-      if (cw >= 160 && ch >= 100) {
-        bool cur_has_mon = (::MonitorFromRect(&cur, MONITOR_DEFAULTTONULL) != nullptr);
-        if (needs_clamp_to_work_area(cur, ctx->work, cur_has_mon)) {
+      if (cw >= min_w && ch >= min_h) {
+        HMONITOR cur_mon = ::MonitorFromRect(&cur, MONITOR_DEFAULTTONULL);
+        bool cur_has_mon = (cur_mon != nullptr);
+        bool on_other_mon = ctx->curtain_mode && ctx->vdd_mon && cur_mon && cur_mon != ctx->vdd_mon;
+        if (on_other_mon || needs_clamp_to_work_area(cur, ctx->work, cur_has_mon)) {
           RECT next = clamp_rect_to_work_area(cur, ctx->work);
           if (::SetWindowPos(
                   hwnd,
@@ -2291,6 +2387,10 @@ bool VirtualDisplayManager::set_virtual_monitor_mode(
                    cur.dmPelsHeight != desired_dm.dmPelsHeight ||
                    hz_diff > 5;
   bool pos_diff = set_primary && (!cur_ok || cur.dmPosition.x != 0 || cur.dmPosition.y != 0);
+  bool res_pos_match = cur_ok &&
+                       cur.dmPelsWidth == desired_dm.dmPelsWidth &&
+                       cur.dmPelsHeight == desired_dm.dmPelsHeight &&
+                       !pos_diff;
   if (mode_diff || pos_diff) {
     size_t ap = 0, av = 0;
     query_active_display_counts(ap, av);
@@ -2308,7 +2408,29 @@ bool VirtualDisplayManager::set_virtual_monitor_mode(
                 av);
     std::fflush(stdout);
     bool cds_ok = false;
-    if (set_primary && (ap > 0 || av > 1)) {
+    bool hz_only_rejected = false;
+    bool used_ccd_promote = false;
+    if (res_pos_match) {
+      // Only refresh rate differs while resolution and (0,0) primary already match.
+      // Try a plain single-display GDI refresh-rate change; never fall back to CCD primary
+      // promote here because CCD leaves vRefresh unchanged and causes repeated multi-monitor stalls.
+      DEVMODEW hz_dm = desired_dm;
+      hz_dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
+      LONG rc_hz = ::ChangeDisplaySettingsExW(vdd_gdi_device_.c_str(), &hz_dm, nullptr, 0, nullptr);
+      cds_ok = (rc_hz == DISP_CHANGE_SUCCESSFUL);
+      if (!cds_ok) {
+        hz_only_rejected = true;
+        rejected_hz_w_ = cur.dmPelsWidth;
+        rejected_hz_h_ = cur.dmPelsHeight;
+        rejected_hz_cur_ = cur.dmDisplayFrequency;
+        rejected_hz_req_ = req_fps;
+        std::printf("[vdd] refresh-only switch skipped (%lux%lu@%lu -> %uHz rc=%ld); keeping active primary mode\n",
+                    cur.dmPelsWidth, cur.dmPelsHeight, cur.dmDisplayFrequency, req_fps, rc_hz);
+        std::fflush(stdout);
+      } else {
+        rejected_hz_w_ = rejected_hz_h_ = rejected_hz_cur_ = rejected_hz_req_ = 0;
+      }
+    } else if (set_primary && (ap > 0 || av > 1)) {
       cds_ok = make_vdd_primary_atomic(vdd_gdi_device_, desired_dm);
     } else {
       desired_dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_BITSPERPEL;
@@ -2323,41 +2445,65 @@ bool VirtualDisplayManager::set_virtual_monitor_mode(
       cds_ok = (::ChangeDisplaySettingsExW(vdd_gdi_device_.c_str(), &desired_dm, nullptr, cds_flags, nullptr) ==
                 DISP_CHANGE_SUCCESSFUL);
     }
-    if (!cds_ok && set_primary) {
+    if (!cds_ok && !hz_only_rejected && set_primary) {
       // Winlogon or IddCx v2 often rejects GDI ChangeDisplaySettingsExW (rc=-4 DISP_CHANGE_NOTUPDATED);
       // fall back to CCD SetDisplayConfig so ParsecVDA still promotes to (0,0) primary safely.
-      if (!promote_vdd_primary_via_ccd(desired_dm.dmPelsWidth, desired_dm.dmPelsHeight, privacy_active_) &&
-          privacy_active_) {
-        promote_vdd_primary_via_ccd(desired_dm.dmPelsWidth, desired_dm.dmPelsHeight, false);
+      // Never pass privacy=true in screensaver curtain mode, or CCD will unplug/turn off physical monitors.
+      const bool topo_blackout = privacy_active_ && !privacy_curtain_active_;
+      used_ccd_promote = promote_vdd_primary_via_ccd(desired_dm.dmPelsWidth, desired_dm.dmPelsHeight, topo_blackout);
+      if (!used_ccd_promote && topo_blackout) {
+        used_ccd_promote = promote_vdd_primary_via_ccd(desired_dm.dmPelsWidth, desired_dm.dmPelsHeight, false);
+      }
+    }
+    if (!res_pos_match && (cds_ok || used_ccd_promote)) {
+      rejected_hz_w_ = rejected_hz_h_ = rejected_hz_cur_ = rejected_hz_req_ = 0;
+    }
+
+    if (!hz_only_rejected) {
+      for (int wait_idx = 0; wait_idx < 20; ++wait_idx) {
+        if (wait_idx > 0) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(35));
+        }
+        std::vector<DISPLAYCONFIG_PATH_INFO> active_paths;
+        std::vector<DISPLAYCONFIG_MODE_INFO> active_modes;
+        if (query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, active_paths, active_modes)) {
+          for (const auto& p : active_paths) {
+            if (is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id)) {
+              std::wstring refreshed = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
+              if (!refreshed.empty()) {
+                vdd_gdi_device_ = refreshed;
+              }
+              break;
+            }
+          }
+        }
+        DEVMODEW probe_cur{};
+        probe_cur.dmSize = sizeof(probe_cur);
+        if (::EnumDisplaySettingsW(vdd_gdi_device_.c_str(), ENUM_CURRENT_SETTINGS, &probe_cur) &&
+            probe_cur.dmPelsWidth == desired_dm.dmPelsWidth &&
+            probe_cur.dmPelsHeight == desired_dm.dmPelsHeight &&
+            (!set_primary || (probe_cur.dmPosition.x == 0 && probe_cur.dmPosition.y == 0))) {
+          break;
+        }
       }
     }
 
-    for (int wait_idx = 0; wait_idx < 20; ++wait_idx) {
-      if (wait_idx > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+    DEVMODEW final_dm{};
+    final_dm.dmSize = sizeof(final_dm);
+    if (::EnumDisplaySettingsW(vdd_gdi_device_.c_str(), ENUM_CURRENT_SETTINGS, &final_dm)) {
+      out_rect.left = final_dm.dmPosition.x;
+      out_rect.top = final_dm.dmPosition.y;
+      out_rect.width = static_cast<int>(final_dm.dmPelsWidth);
+      out_rect.height = static_cast<int>(final_dm.dmPelsHeight);
+      if (cds_ok && !used_ccd_promote && !hz_only_rejected &&
+          final_dm.dmPelsWidth == desired_dm.dmPelsWidth &&
+          final_dm.dmPelsHeight == desired_dm.dmPelsHeight) {
+        // Sync the newly applied GDI mode into Windows' CCD database; skip when CCD promote already saved it.
+        (void)persist_active_ccd_mode_to_db(vdd_gdi_device_, final_dm.dmPelsWidth, final_dm.dmPelsHeight);
       }
-      std::vector<DISPLAYCONFIG_PATH_INFO> active_paths;
-      std::vector<DISPLAYCONFIG_MODE_INFO> active_modes;
-      if (query_display_config_paths(QDC_ONLY_ACTIVE_PATHS, active_paths, active_modes)) {
-        for (const auto& p : active_paths) {
-          if (is_parsec_target(p.targetInfo.adapterId, p.targetInfo.id)) {
-            std::wstring refreshed = query_gdi_source_name(p.sourceInfo.adapterId, p.sourceInfo.id);
-            if (!refreshed.empty()) {
-              vdd_gdi_device_ = refreshed;
-            }
-            break;
-          }
-        }
-      }
-      DEVMODEW probe_cur{};
-      probe_cur.dmSize = sizeof(probe_cur);
-      if (::EnumDisplaySettingsW(vdd_gdi_device_.c_str(), ENUM_CURRENT_SETTINGS, &probe_cur) &&
-          probe_cur.dmPelsWidth == desired_dm.dmPelsWidth &&
-          probe_cur.dmPelsHeight == desired_dm.dmPelsHeight &&
-          (!set_primary || (probe_cur.dmPosition.x == 0 && probe_cur.dmPosition.y == 0))) {
-        break;
-      }
+      return out_rect.width > 0 && out_rect.height > 0;
     }
+    return false;
   }
 
   DEVMODEW final_dm{};
@@ -2367,12 +2513,6 @@ bool VirtualDisplayManager::set_virtual_monitor_mode(
     out_rect.top = final_dm.dmPosition.y;
     out_rect.width = static_cast<int>(final_dm.dmPelsWidth);
     out_rect.height = static_cast<int>(final_dm.dmPelsHeight);
-    if ((mode_diff || pos_diff) &&
-        final_dm.dmPelsWidth == desired_dm.dmPelsWidth &&
-        final_dm.dmPelsHeight == desired_dm.dmPelsHeight) {
-      // Sync the newly applied mode into Windows' CCD database so desktop transitions never snap back to a previous custom mode.
-      (void)persist_active_ccd_mode_to_db(vdd_gdi_device_, final_dm.dmPelsWidth, final_dm.dmPelsHeight);
-    }
     return out_rect.width > 0 && out_rect.height > 0;
   }
   return false;
@@ -2422,9 +2562,11 @@ bool VirtualDisplayManager::activate(
             vdd_gdi_device_ = kgdi;
             topology_modified_ = true;
             privacy_active_ = kst.privacy;
+            privacy_curtain_active_ = kst.curtain;
             extend_active_ = kst.extend;
-            std::printf("[vdd] adopted active virtual display from keeper (index=%d dev=%ls privacy=%d extend=%d)\n",
-                        vdd_index_, vdd_gdi_device_.c_str(), privacy_active_ ? 1 : 0, extend_active_ ? 1 : 0);
+            std::printf("[vdd] adopted active virtual display from keeper (index=%d dev=%ls privacy=%d curtain=%d extend=%d)\n",
+                        vdd_index_, vdd_gdi_device_.c_str(),
+                        privacy_active_ ? 1 : 0, privacy_curtain_active_ ? 1 : 0, extend_active_ ? 1 : 0);
             std::fflush(stdout);
             return reconfigure(req_w, req_h, req_fps, privacy_mode, out_gdi_device, out_rect, extend_mode, extend_placement);
           }
@@ -2490,7 +2632,9 @@ bool VirtualDisplayManager::activate(
   }
   (void)k_reused_active;
 
-  if (!apply_topology(privacy_mode, req_w, req_h)) {
+  const bool want_curtain = privacy_mode && !extend_mode && keeper_backed_ && is_privacy_screensaver_configured();
+  const bool topo_blackout = privacy_mode && !want_curtain;
+  if (!apply_topology(topo_blackout, req_w, req_h)) {
     deactivate();
     return false;
   }
@@ -2514,6 +2658,7 @@ bool VirtualDisplayManager::activate(
     extend_active_ = true;
     extend_placement_ = extend_placement;
     privacy_active_ = false;
+    privacy_curtain_active_ = false;
     ::SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
     std::printf("[vdd] extend virtual display active dev=%ls rect=%dx%d pos=(%d,%d) placement=%u (active_vdd=%zu active_physical=%zu)\n",
                 out_gdi_device.c_str(), out_rect.width, out_rect.height, out_rect.left, out_rect.top,
@@ -2523,7 +2668,14 @@ bool VirtualDisplayManager::activate(
 
   extend_active_ = false;
   extend_placement_ = 0;
+  // Stage privacy/curtain flags before set_virtual_monitor_mode so any CCD primary fallback respects curtain mode.
+  const bool prev_privacy_active = privacy_active_;
+  const bool prev_curtain_active = privacy_curtain_active_;
+  privacy_active_ = privacy_mode;
+  privacy_curtain_active_ = want_curtain;
   if (!set_virtual_monitor_mode(req_w, req_h, req_fps, true, out_rect)) {
+    privacy_active_ = prev_privacy_active;
+    privacy_curtain_active_ = prev_curtain_active;
     deactivate();
     return false;
   }
@@ -2533,10 +2685,10 @@ bool VirtualDisplayManager::activate(
   query_active_display_counts(active_phys, active_vdd);
   const bool on_default_desktop = is_default_desktop_active();
   const bool need_primary_fix = (out_rect.left != 0 || out_rect.top != 0);
-  const bool need_privacy_fix = (privacy_mode && active_phys > 0);
+  const bool need_privacy_fix = (topo_blackout && active_phys > 0);
   if (need_primary_fix || need_privacy_fix) {
-    if (promote_vdd_primary_via_ccd(req_w, req_h, privacy_mode) ||
-        (need_primary_fix && privacy_mode && promote_vdd_primary_via_ccd(req_w, req_h, false))) {
+    if (promote_vdd_primary_via_ccd(req_w, req_h, topo_blackout) ||
+        (need_primary_fix && topo_blackout && promote_vdd_primary_via_ccd(req_w, req_h, false))) {
       std::this_thread::sleep_for(std::chrono::milliseconds(120));
       DEVMODEW refreshed{};
       refreshed.dmSize = sizeof(refreshed);
@@ -2553,23 +2705,25 @@ bool VirtualDisplayManager::activate(
   // On Winlogon lock screen, Windows may ignore privacy-disabling physical monitors until Default desktop
   // resumes; keep ParsecVDA active if it cleanly holds (0,0) primary so we avoid rapid unplug crashes and
   // immediately deliver the requested horizontal resolution (privacy re-enforces right after unlock).
-  bool privacy_fatal = on_default_desktop && privacy_mode && active_phys > 0;
+  bool privacy_fatal = on_default_desktop && topo_blackout && active_phys > 0;
   if (privacy_fatal || out_rect.left != 0 || out_rect.top != 0) {
     std::fprintf(stderr,
-                 "[vdd] verification failed after activate (default=%d privacy=%d active_phys=%zu pos=%d,%d %dx%d), reverting\n",
-                 on_default_desktop ? 1 : 0, privacy_mode ? 1 : 0, active_phys,
+                 "[vdd] verification failed after activate (default=%d privacy=%d curtain=%d active_phys=%zu pos=%d,%d %dx%d), reverting\n",
+                 on_default_desktop ? 1 : 0, privacy_mode ? 1 : 0, want_curtain ? 1 : 0, active_phys,
                  out_rect.left, out_rect.top, out_rect.width, out_rect.height);
     deactivate();
     return false;
   }
 
+  privacy_active_ = privacy_mode;
+  privacy_curtain_active_ = want_curtain;
   ::SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-  if (on_default_desktop && privacy_mode && active_phys == 0) {
+  if (on_default_desktop && privacy_mode && (want_curtain || active_phys == 0)) {
     clamp_offscreen_windows_if_privacy();
   }
-  std::printf("[vdd] virtual display active dev=%ls rect=%dx%d pos=(%d,%d) privacy=%d (active_vdd=%zu active_physical=%zu default=%d)\n",
+  std::printf("[vdd] virtual display active dev=%ls rect=%dx%d pos=(%d,%d) privacy=%d curtain=%d (active_vdd=%zu active_physical=%zu default=%d)\n",
               out_gdi_device.c_str(), out_rect.width, out_rect.height, out_rect.left, out_rect.top,
-              privacy_mode ? 1 : 0, active_vdd, active_phys, on_default_desktop ? 1 : 0);
+              privacy_mode ? 1 : 0, want_curtain ? 1 : 0, active_vdd, active_phys, on_default_desktop ? 1 : 0);
   return true;
 }
 
@@ -2593,6 +2747,8 @@ bool VirtualDisplayManager::reconfigure(
     snapshot_physical_topology();
   }
 
+  const bool want_curtain = privacy_mode && !extend_mode && keeper_backed_ && is_privacy_screensaver_configured();
+  const bool topo_blackout = privacy_mode && !want_curtain;
   // Fast no-op path: if the active ParsecVDA monitor already satisfies mode, placement/primary, and privacy state,
   // reuse it directly without invoking CCD/IOCTL changes that stress WUDFHost during quick reconnects.
   if (!vdd_gdi_device_.empty()) {
@@ -2601,7 +2757,9 @@ bool VirtualDisplayManager::reconfigure(
     if (::EnumDisplaySettingsW(vdd_gdi_device_.c_str(), ENUM_CURRENT_SETTINGS, &cur_dm) &&
         cur_dm.dmPelsWidth == req_w &&
         cur_dm.dmPelsHeight == req_h &&
-        std::abs(static_cast<int>(cur_dm.dmDisplayFrequency) - static_cast<int>(req_fps)) <= 5) {
+        (std::abs(static_cast<int>(cur_dm.dmDisplayFrequency) - static_cast<int>(req_fps)) <= 5 ||
+         (rejected_hz_w_ == req_w && rejected_hz_h_ == req_h &&
+          rejected_hz_cur_ == cur_dm.dmDisplayFrequency && rejected_hz_req_ == req_fps))) {
       bool pos_ok = false;
       if (extend_mode) {
         std::vector<DesktopRect> phys_rects;
@@ -2617,7 +2775,11 @@ bool VirtualDisplayManager::reconfigure(
         size_t ap_now = 0, av_now = 0;
         query_active_display_counts(ap_now, av_now);
         const bool on_def = is_default_desktop_active();
-        const bool priv_ok = (privacy_mode == privacy_active_) && (!on_def || !privacy_mode || ap_now == 0);
+        const bool priv_ok =
+            (privacy_mode == privacy_active_) &&
+            (want_curtain == privacy_curtain_active_) &&
+            (!on_def || !topo_blackout || ap_now == 0) &&
+            (!on_def || !want_curtain || ap_now > 0 || backup_paths_.empty());
         if (av_now >= 1 && priv_ok) {
           out_gdi_device = vdd_gdi_device_;
           out_rect = DesktopRect{
@@ -2626,9 +2788,9 @@ bool VirtualDisplayManager::reconfigure(
               static_cast<int>(cur_dm.dmPelsWidth),
               static_cast<int>(cur_dm.dmPelsHeight),
           };
-          std::printf("[vdd] virtual display reused directly dev=%ls rect=%dx%d pos=(%d,%d) privacy=%d extend=%d\n",
+          std::printf("[vdd] virtual display reused directly dev=%ls rect=%dx%d pos=(%d,%d) privacy=%d curtain=%d extend=%d\n",
                       out_gdi_device.c_str(), out_rect.width, out_rect.height,
-                      out_rect.left, out_rect.top, privacy_mode ? 1 : 0, extend_mode ? 1 : 0);
+                      out_rect.left, out_rect.top, privacy_mode ? 1 : 0, want_curtain ? 1 : 0, extend_mode ? 1 : 0);
           std::fflush(stdout);
           return true;
         }
@@ -2677,16 +2839,18 @@ bool VirtualDisplayManager::reconfigure(
 
   size_t cur_phys = 0, cur_vdd = 0;
   query_active_display_counts(cur_phys, cur_vdd);
-  bool need_privacy_enforce = privacy_mode && (cur_phys > 0 || !privacy_active_);
+  bool need_privacy_enforce = topo_blackout && (cur_phys > 0 || !privacy_active_ || privacy_curtain_active_);
   bool need_restore_phys_for_extend = extend_mode && (cur_phys == 0 && !backup_paths_.empty());
-  if (force_reapply || cur_vdd == 0 || privacy_mode != privacy_active_ || need_privacy_enforce || need_restore_phys_for_extend) {
+  bool need_restore_phys_for_curtain = want_curtain && (cur_phys == 0 && !backup_paths_.empty());
+  if (force_reapply || cur_vdd == 0 || privacy_mode != privacy_active_ || want_curtain != privacy_curtain_active_ ||
+      need_privacy_enforce || need_restore_phys_for_extend || need_restore_phys_for_curtain) {
     if (!replugged) {
       wait_topology_cooldown(1500);
     }
-    if (!apply_topology(privacy_mode, req_w, req_h)) {
+    if (!apply_topology(topo_blackout, req_w, req_h)) {
       if (!force_reapply && replug_vdd_monitor()) {
         replugged = true;
-        if (!apply_topology(privacy_mode, req_w, req_h)) {
+        if (!apply_topology(topo_blackout, req_w, req_h)) {
           return false;
         }
       } else {
@@ -2705,7 +2869,7 @@ bool VirtualDisplayManager::reconfigure(
       if (!replug_vdd_monitor()) {
         return false;
       }
-      if (!apply_topology(privacy_mode, req_w, req_h)) {
+      if (!apply_topology(topo_blackout, req_w, req_h)) {
         return false;
       }
     }
@@ -2727,6 +2891,7 @@ bool VirtualDisplayManager::reconfigure(
     extend_active_ = true;
     extend_placement_ = extend_placement;
     privacy_active_ = false;
+    privacy_curtain_active_ = false;
     std::printf("[vdd] extend virtual display updated dev=%ls rect=%dx%d pos=(%d,%d) placement=%u (active_vdd=%zu active_physical=%zu)\n",
                 out_gdi_device.c_str(), out_rect.width, out_rect.height, out_rect.left, out_rect.top,
                 static_cast<unsigned>(extend_placement), active_vdd, active_phys);
@@ -2735,25 +2900,34 @@ bool VirtualDisplayManager::reconfigure(
 
   extend_active_ = false;
   extend_placement_ = 0;
+  // Stage privacy/curtain flags before set_virtual_monitor_mode so any CCD primary fallback respects curtain mode.
+  const bool prev_privacy_active = privacy_active_;
+  const bool prev_curtain_active = privacy_curtain_active_;
+  privacy_active_ = privacy_mode;
+  privacy_curtain_active_ = want_curtain;
   if (!set_virtual_monitor_mode(req_w, req_h, req_fps, true, out_rect)) {
+    privacy_active_ = prev_privacy_active;
+    privacy_curtain_active_ = prev_curtain_active;
     return false;
   }
   out_gdi_device = vdd_gdi_device_;
   size_t active_phys = 0, active_vdd = 0;
   query_active_display_counts(active_phys, active_vdd);
   const bool on_default_desktop = is_default_desktop_active();
-  if ((on_default_desktop && privacy_mode && active_phys > 0) || out_rect.left != 0 || out_rect.top != 0) {
+  if ((on_default_desktop && topo_blackout && active_phys > 0) || out_rect.left != 0 || out_rect.top != 0) {
     std::fprintf(stderr,
-                 "[vdd] reconfigure verification failed (privacy=%d active_phys=%zu pos=%d,%d)\n",
-                 privacy_mode ? 1 : 0, active_phys, out_rect.left, out_rect.top);
+                 "[vdd] reconfigure verification failed (privacy=%d curtain=%d active_phys=%zu pos=%d,%d)\n",
+                 privacy_mode ? 1 : 0, want_curtain ? 1 : 0, active_phys, out_rect.left, out_rect.top);
     return false;
   }
-  if (on_default_desktop && privacy_mode && active_phys == 0) {
+  privacy_active_ = privacy_mode;
+  privacy_curtain_active_ = want_curtain;
+  if (on_default_desktop && privacy_mode && (want_curtain || active_phys == 0)) {
     clamp_offscreen_windows_if_privacy();
   }
-  std::printf("[vdd] virtual display reused dev=%ls rect=%dx%d pos=(%d,%d) privacy=%d (active_vdd=%zu active_physical=%zu)\n",
+  std::printf("[vdd] virtual display reused dev=%ls rect=%dx%d pos=(%d,%d) privacy=%d curtain=%d (active_vdd=%zu active_physical=%zu)\n",
               out_gdi_device.c_str(), out_rect.width, out_rect.height, out_rect.left, out_rect.top,
-              privacy_mode ? 1 : 0, active_vdd, active_phys);
+              privacy_mode ? 1 : 0, want_curtain ? 1 : 0, active_vdd, active_phys);
   return true;
 }
 
@@ -3038,7 +3212,7 @@ size_t VirtualDisplayManager::clamp_offscreen_windows_if_privacy() {
   }
   size_t active_phys = 0, active_vdd = 0;
   query_active_display_counts(active_phys, active_vdd);
-  if (active_vdd == 0 || active_phys > 0) {
+  if (active_vdd == 0 || (!privacy_curtain_active_ && active_phys > 0)) {
     return 0;
   }
   sync_to_active_desktop();
@@ -3051,7 +3225,8 @@ size_t VirtualDisplayManager::clamp_offscreen_windows_if_privacy() {
   }
 
   WindowClampCtx ctx{};
-  if (!query_primary_work_area(vdd_gdi_device_, ctx.work)) {
+  ctx.curtain_mode = privacy_curtain_active_;
+  if (!query_primary_work_area(vdd_gdi_device_, ctx.work, &ctx.vdd_mon)) {
     ::CloseDesktop(desk);
     return 0;
   }
@@ -3640,12 +3815,14 @@ void VirtualDisplayManager::deactivate() {
     has_topology_timestamp_ = true;
     topology_modified_ = false;
     privacy_active_ = false;
+    privacy_curtain_active_ = false;
     extend_active_ = false;
     extend_placement_ = 0;
   } else {
     extend_active_ = false;
     extend_placement_ = 0;
   }
+  rejected_hz_w_ = rejected_hz_h_ = rejected_hz_cur_ = rejected_hz_req_ = 0;
   delete_backup_file();
 
   if (had_topology && vdd_index_ >= 0) {
@@ -3710,7 +3887,8 @@ void VirtualDisplayManager::sync_keeper_policy(
     uint32_t req_w,
     uint32_t req_h,
     uint32_t req_fps,
-    bool ensure_connected_for_lock) {
+    bool ensure_connected_for_lock,
+    bool curtain) {
   if (ensure_connected_for_lock && !keeper_.is_connected()) {
     if (keeper_.ensure_connected(true)) {
       KeeperStatus kst{};
@@ -3722,7 +3900,7 @@ void VirtualDisplayManager::sync_keeper_policy(
   if (!keeper_.is_connected()) {
     return;
   }
-  (void)keeper_.set_policy(privacy, extend, lock_on_disconnect, grace_ms, req_w, req_h, req_fps);
+  (void)keeper_.set_policy(privacy, extend, lock_on_disconnect, grace_ms, req_w, req_h, req_fps, curtain);
 }
 
 void VirtualDisplayManager::release_stale_keeper_display_if_any() {
@@ -3752,6 +3930,7 @@ void VirtualDisplayManager::detach_for_keeper_hold() {
   vdd_index_ = -1;
   topology_modified_ = false;
   privacy_active_ = false;
+  privacy_curtain_active_ = false;
   extend_active_ = false;
   extend_placement_ = 0;
   vdd_gdi_device_.clear();
@@ -3770,6 +3949,7 @@ void VirtualDisplayManager::deactivate_and_lock() {
     vdd_index_ = -1;
     topology_modified_ = false;
     privacy_active_ = false;
+    privacy_curtain_active_ = false;
     extend_active_ = false;
     extend_placement_ = 0;
     vdd_gdi_device_.clear();

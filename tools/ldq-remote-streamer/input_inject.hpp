@@ -244,6 +244,7 @@ struct HostInputBlockFilterState {
 bool should_block_host_key(HostInputBlockFilterState& state, WPARAM wParam, const KBDLLHOOKSTRUCT& kb);
 bool should_block_host_mouse(HostInputBlockFilterState& state, WPARAM wParam, const MSLLHOOKSTRUCT& ms);
 bool set_host_input_blocked(bool blocked);
+bool set_host_cursor_confine(bool enabled, const RECT& rect);
 bool is_host_input_blocked();
 int run_host_input_block_self_test();
 

@@ -99,7 +99,8 @@ func main() {
 		HideWindowOnClose: stdruntime.GOOS == "windows",
 		BackgroundColour:  bgCol,
 		AssetServer: &assetserver.Options{
-			Assets: subFS,
+			Assets:  subFS,
+			Handler: app.privacyImageHTTPHandler(),
 		},
 		DragAndDrop: &options.DragAndDrop{
 			EnableFileDrop:  true,

@@ -26,6 +26,7 @@ struct KeeperStatus {
   int index = -1;
   bool owner = false;
   bool privacy = false;
+  bool curtain = false;
   bool extend = false;
   bool lock_on_disconnect = false;
   int64_t hold_ms = 0;
@@ -110,11 +111,12 @@ class VddKeeperClient {
                   uint32_t grace_ms,
                   uint32_t req_w,
                   uint32_t req_h,
-                  uint32_t req_fps) {
-    char cmd[192]{};
+                  uint32_t req_fps,
+                  bool curtain = false) {
+    char cmd[224]{};
     std::snprintf(cmd, sizeof(cmd),
-                  "SET_POLICY privacy=%d extend=%d lock=%d grace_ms=%u w=%u h=%u fps=%u",
-                  privacy ? 1 : 0, extend ? 1 : 0, lock_on_disconnect ? 1 : 0,
+                  "SET_POLICY privacy=%d curtain=%d extend=%d lock=%d grace_ms=%u w=%u h=%u fps=%u",
+                  privacy ? 1 : 0, curtain ? 1 : 0, extend ? 1 : 0, lock_on_disconnect ? 1 : 0,
                   grace_ms, req_w, req_h, req_fps);
     std::string reply;
     return transact(cmd, reply) && reply.rfind("OK", 0) == 0;
@@ -238,6 +240,7 @@ class VddKeeperClient {
     if (parse_kv_int(line, "index", i)) out.index = static_cast<int>(i);
     if (parse_kv_uint(line, "owner", u)) out.owner = (u != 0);
     if (parse_kv_uint(line, "privacy", u)) out.privacy = (u != 0);
+    if (parse_kv_uint(line, "curtain", u)) out.curtain = (u != 0);
     if (parse_kv_uint(line, "extend", u)) out.extend = (u != 0);
     if (parse_kv_uint(line, "lock", u)) out.lock_on_disconnect = (u != 0);
     if (parse_kv_int(line, "hold_ms", i)) out.hold_ms = i;
