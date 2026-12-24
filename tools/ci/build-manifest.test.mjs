@@ -123,4 +123,31 @@ test("single-component releases update only target platform and preserve others"
   assert.equal(afterDarwin.windows.amd64.version, "0.2.3");
   assert.equal(afterDarwin.android.arm64.version, "0.2.1");
   assert.equal(afterDarwin.relay.version, "0.2.0");
+
+  // Subsequent Linux desktop release updates linux targets without disturbing other platforms.
+  const afterLinux = mergeUpdateManifest({
+    existingManifest: afterDarwin,
+    repo: REPO,
+    tag: "linux-v0.1.2",
+    component: "linux",
+    semver: "0.1.2",
+    publishedAt: "2026-12-24T12:00:00Z",
+    notes: "Linux desktop release",
+    sha256SumsText: [
+      "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1  ldq-remote-v0.1.2-linux-amd64-portable.tar.gz",
+      "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2  ldq-remote-v0.1.2-linux-amd64.deb",
+    ].join("\n"),
+    assetSizes: {
+      "ldq-remote-v0.1.2-linux-amd64-portable.tar.gz": 18234567,
+    },
+  });
+  assert.equal(afterLinux.linux.amd64.version, "0.1.2");
+  assert.equal(afterLinux.linux.amd64.tag, "linux-v0.1.2");
+  assert.equal(afterLinux.linux.amd64.portable.name, "ldq-remote-v0.1.2-linux-amd64-portable.tar.gz");
+  assert.equal(afterLinux.linux.amd64.portable.size, 18234567);
+  assert.equal(afterLinux.linux.amd64.setup.name, "ldq-remote-v0.1.2-linux-amd64.deb");
+  assert.equal(afterLinux.darwin.arm64.version, "0.2.4");
+  assert.equal(afterLinux.windows.amd64.version, "0.2.3");
+  assert.equal(afterLinux.android.arm64.version, "0.2.1");
+  assert.equal(afterLinux.relay.version, "0.2.0");
 });

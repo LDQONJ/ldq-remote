@@ -111,11 +111,14 @@ func main() {
 		OnDomReady: app.onDomReady,
 		OnShutdown: app.shutdown,
 		OnBeforeClose: func(ctx context.Context) bool {
-			if app.quitting.Load() || stdruntime.GOOS != "windows" {
+			if app.quitting.Load() {
 				return false
 			}
-			app.HideToTray()
-			return true
+			if stdruntime.GOOS == "windows" || (stdruntime.GOOS == "linux" && platformHasActiveTray()) {
+				app.HideToTray()
+				return true
+			}
+			return false
 		},
 		SingleInstanceLock: &options.SingleInstanceLock{
 			UniqueId: singleInstanceUniqueID,

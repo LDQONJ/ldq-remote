@@ -335,6 +335,8 @@ func platformShowMainWindow() {}
 
 func platformInitWindowVisibility(_ bool) {}
 
+func platformHasActiveTray() bool { return true }
+
 func (t *TrayController) Close() {
 	t.mu.RLock()
 	hwnd := t.hwnd

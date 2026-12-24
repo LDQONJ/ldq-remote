@@ -71,6 +71,7 @@ object ShareDirectShortcutManager {
     return profile.name.ifBlank {
       when (os) {
         "darwin" -> "Mac 主机"
+        "linux" -> "Linux 主机"
         "android" -> "Android 设备"
         else -> profile.fallbackDisplayName()
       }
@@ -247,6 +248,7 @@ object ShareDirectShortcutManager {
     } else {
       val bgColor = when (hostOs) {
         "darwin" -> Color.parseColor("#1E2430")
+        "linux" -> Color.parseColor("#2A241A")
         "android" -> Color.parseColor("#172C26")
         else -> Color.parseColor("#182538")
       }

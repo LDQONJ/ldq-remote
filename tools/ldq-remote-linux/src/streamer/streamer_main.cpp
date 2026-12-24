@@ -210,7 +210,8 @@ struct SessionConfig {
     bool next_audio = (flags & CFG_FLAG_AUDIO_REDIRECT) != 0;
 
     bool reinit = (next_w != req_w || next_h != req_h || next_fps != fps ||
-                   next_hevc != prefer_hevc || next_vdd != use_vdd);
+                   next_hevc != prefer_hevc || next_vdd != use_vdd ||
+                   next_scale != stream_scale_percent);
     if (next_bps != bitrate_bps) {
       bitrate_dirty = true;
     }
@@ -220,6 +221,9 @@ struct SessionConfig {
     if (next_vdd && !use_vdd) {
       display_override_w = 0;
       display_override_h = 0;
+    }
+    if (!next_vdd && next_scale != stream_scale_percent) {
+      display_override_scale = 0;
     }
     req_w = next_w;
     req_h = next_h;
@@ -253,6 +257,9 @@ struct SessionConfig {
     bool changed = !has_display_select || selected_display_id != id ||
                    display_override_w != nw || display_override_h != nh ||
                    display_override_scale != nsc;
+    if (nsc == 0 && nsc != display_override_scale) {
+      stream_scale_percent = 0;
+    }
     has_display_select = true;
     selected_display_id = id;
     display_override_w = nw;
@@ -370,7 +377,7 @@ bool send_display_list(
         << ",\"isPrimary\":" << (d.is_primary ? "true" : "false")
         << ",\"width\":" << d.width << ",\"height\":" << d.height
         << ",\"nativeWidth\":" << d.native_width << ",\"nativeHeight\":" << d.native_height
-        << ",\"scalePercent\":" << d.scale_percent << ",\"nativeScalePercent\":" << d.scale_percent
+        << ",\"scalePercent\":" << d.scale_percent << ",\"nativeScalePercent\":" << d.native_scale_percent
         << ",\"refreshRate\":" << d.refresh_hz
         << ",\"modes\":[";
     for (size_t m = 0; m < d.modes.size(); ++m) {
@@ -770,6 +777,16 @@ void handle_session(int client_fd, const std::string& auth_token) {
       target_h = cfg_copy.req_h;
     }
     shared.virtual_mode_active.store(virtual_active);
+    const int target_scale = cfg_copy.use_vdd
+                                 ? static_cast<int>(cfg_copy.stream_scale_percent)
+                                 : (cfg_copy.display_override_scale > 0
+                                        ? static_cast<int>(cfg_copy.display_override_scale)
+                                        : static_cast<int>(cfg_copy.stream_scale_percent));
+    if (target_scale > 0) {
+      (void)x11.try_set_display_scale(target_scale);
+    } else if (x11.has_saved_scale()) {
+      x11.restore_original_scale();
+    }
     const auto& disp = x11.active_display();
     uint32_t sw = 0, sh = 0;
     compute_stream_dimensions(disp.width, disp.height, target_w, target_h, sw, sh);

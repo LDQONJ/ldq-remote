@@ -626,6 +626,7 @@ enum class MinimalGlyph {
   NAV_MORE,
   CONTROLLED,
   OS_ANDROID,
+  OS_LINUX,
   OS_MACOS,
   KEY_ENTER,
   KEY_BACKSPACE,
@@ -662,6 +663,7 @@ fun MinimalVectorIcon(
     MinimalGlyph.NAV_MORE -> R.drawable.ic_nav_more
     MinimalGlyph.CONTROLLED -> R.drawable.ic_controlled
     MinimalGlyph.OS_ANDROID -> R.drawable.ic_os_android
+    MinimalGlyph.OS_LINUX -> R.drawable.ic_os_linux
     MinimalGlyph.OS_MACOS -> R.drawable.ic_os_macos
     MinimalGlyph.KEY_ENTER -> R.drawable.ic_key_enter
     MinimalGlyph.KEY_BACKSPACE -> R.drawable.ic_key_backspace
@@ -1219,6 +1221,29 @@ fun HostOsBadge(
   onDarkOverlay: Boolean = false,
 ) {
   val norm = hostOs.trim().lowercase()
+  if (norm == "linux") {
+    val palette = LocalLdqPalette.current
+    val bg = when {
+      onDarkOverlay -> if (online) Color(0x2CF59E0B) else Color(0x1FA1A1AA)
+      online -> if (palette.isLight) Color(0x1FD97706) else Color(0x29F59E0B)
+      palette.isLight -> Color(0x146B7280)
+      else -> Color(0x14A1A1AA)
+    }
+    Box(
+      modifier = modifier
+        .size(18.dp)
+        .clip(RoundedCornerShape(4.dp))
+        .background(bg),
+      contentAlignment = Alignment.Center,
+    ) {
+      MinimalVectorIcon(
+        glyph = MinimalGlyph.OS_LINUX,
+        tint = Color.Unspecified,
+        modifier = Modifier.size(13.dp),
+      )
+    }
+    return
+  }
   if (norm == "darwin" || norm == "android") {
     val palette = LocalLdqPalette.current
     val isAndroid = norm == "android"

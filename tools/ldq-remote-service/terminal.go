@@ -1446,7 +1446,7 @@ func (h *TerminalHub) HandleStream(rw io.ReadWriter, clientFP, clientName string
 		return
 	}
 
-	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" && h.spawnFn == nil {
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" && runtime.GOOS != "linux" && h.spawnFn == nil {
 		_ = writeTermJSONFrame(rw, termMsgHelloResp, TerminalOpenResponse{
 			OK:        false,
 			HostOS:    runtime.GOOS,

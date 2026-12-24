@@ -3,6 +3,7 @@
 #include "keymap_win_to_x11.hpp"
 
 #include <X11/XKBlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xresource.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
@@ -11,13 +12,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <map>
+#include <sys/wait.h>
 #include <thread>
+#include <unistd.h>
 
 namespace ldq::linux_streamer {
 
@@ -138,6 +143,136 @@ int mm_for_pixels_96dpi(int px) {
   return std::max(1, static_cast<int>(std::llround(static_cast<double>(px) * 25.4 / 96.0)));
 }
 
+std::string format_scale_factor(int pct) {
+  char buf[32]{};
+  int clamped = std::clamp(pct, 50, 350);
+  std::snprintf(buf, sizeof(buf), "%d.%02d", clamped / 100, clamped % 100);
+  return std::string(buf);
+}
+
+std::string read_root_xrm_string(Display* dpy, Window root) {
+  if (!dpy) return {};
+  Atom res_atom = XInternAtom(dpy, "RESOURCE_MANAGER", True);
+  if (res_atom != None) {
+    Atom actual_type = None;
+    int actual_fmt = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char* prop_data = nullptr;
+    if (XGetWindowProperty(
+            dpy, root, res_atom, 0, 65536, False, XA_STRING,
+            &actual_type, &actual_fmt, &nitems, &bytes_after, &prop_data) == Success &&
+        prop_data && nitems > 0) {
+      std::string out(reinterpret_cast<const char*>(prop_data), nitems);
+      XFree(prop_data);
+      return out;
+    }
+    if (prop_data) XFree(prop_data);
+  }
+  const char* cached = XResourceManagerString(dpy);
+  return (cached && cached[0] != '\0') ? std::string(cached) : std::string();
+}
+
+bool run_exec_with_stdin(const std::vector<std::string>& args, const std::string& stdin_data) {
+  if (args.empty()) return false;
+  int in_pipe[2]{-1, -1};
+  if (pipe(in_pipe) != 0) return false;
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    ::close(in_pipe[0]);
+    ::close(in_pipe[1]);
+    return false;
+  }
+  if (pid == 0) {
+    ::close(in_pipe[1]);
+    dup2(in_pipe[0], STDIN_FILENO);
+    ::close(in_pipe[0]);
+    int devnull = ::open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      dup2(devnull, STDOUT_FILENO);
+      dup2(devnull, STDERR_FILENO);
+      ::close(devnull);
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& a : args) {
+      argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+    execvp(argv[0], argv.data());
+    _exit(127);
+  }
+
+  ::close(in_pipe[0]);
+  size_t off = 0;
+  while (off < stdin_data.size()) {
+    ssize_t n = ::write(in_pipe[1], stdin_data.data() + off, stdin_data.size() - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    off += static_cast<size_t>(n);
+  }
+  ::close(in_pipe[1]);
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+bool run_exec_capture_stdout(const std::vector<std::string>& args, std::string& out) {
+  out.clear();
+  if (args.empty()) return false;
+  int out_pipe[2]{-1, -1};
+  if (pipe(out_pipe) != 0) return false;
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    ::close(out_pipe[0]);
+    ::close(out_pipe[1]);
+    return false;
+  }
+  if (pid == 0) {
+    ::close(out_pipe[0]);
+    dup2(out_pipe[1], STDOUT_FILENO);
+    ::close(out_pipe[1]);
+    int devnull = ::open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      dup2(devnull, STDIN_FILENO);
+      dup2(devnull, STDERR_FILENO);
+      ::close(devnull);
+    }
+    std::vector<char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& a : args) {
+      argv.push_back(const_cast<char*>(a.c_str()));
+    }
+    argv.push_back(nullptr);
+    execvp(argv[0], argv.data());
+    _exit(127);
+  }
+
+  ::close(out_pipe[1]);
+  char buf[256];
+  while (out.size() < 256) {
+    ssize_t n = ::read(out_pipe[0], buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n == 0) break;
+    out.append(buf, static_cast<size_t>(n));
+  }
+  ::close(out_pipe[0]);
+
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 bool class_name_is_terminal(const std::string& raw) {
   if (raw.empty()) return false;
   std::string s = raw;
@@ -230,6 +365,7 @@ bool X11Backend::open(const std::string& display_name) {
 
 void X11Backend::close() {
   release_all_held_inputs();
+  restore_original_scale();
   restore_original_mode();
   destroy_created_modes();
   destroy_capture_resources();
@@ -251,9 +387,9 @@ CursorMetrics X11Backend::query_cursor_metrics() const {
   CursorMetrics out{};
   if (!cap_dpy_) return out;
 
-  const char* res_str = XResourceManagerString(cap_dpy_);
-  if (res_str && res_str[0] != '\0') {
-    XrmDatabase db = XrmGetStringDatabase(res_str);
+  const std::string res_str = read_root_xrm_string(cap_dpy_, root_);
+  if (!res_str.empty()) {
+    XrmDatabase db = XrmGetStringDatabase(res_str.c_str());
     if (db) {
       char* type = nullptr;
       XrmValue val{};
@@ -273,6 +409,96 @@ CursorMetrics X11Backend::query_cursor_metrics() const {
     }
   }
   return out;
+}
+
+bool X11Backend::try_set_display_scale(int scale_percent) {
+  if (!cap_dpy_) return false;
+  if (scale_percent <= 0) {
+    restore_original_scale();
+    return true;
+  }
+  const int pct = std::clamp(scale_percent, 100, 300);
+  if (has_saved_scale_ && applied_scale_percent_ == pct) {
+    return true;
+  }
+
+  if (!has_saved_scale_) {
+    const std::string res_str = read_root_xrm_string(cap_dpy_, root_);
+    if (!res_str.empty()) {
+      XrmDatabase db = XrmGetStringDatabase(res_str.c_str());
+      if (db) {
+        char* type = nullptr;
+        XrmValue val{};
+        if (XrmGetResource(db, "Xft.dpi", "Xft.Dpi", &type, &val) && val.addr) {
+          double dpi = std::atof(val.addr);
+          if (dpi >= 72.0 && dpi <= 384.0) {
+            saved_xft_dpi_ = dpi;
+            has_saved_xft_dpi_ = true;
+          }
+        }
+        XrmDestroyDatabase(db);
+      }
+    }
+    std::string gs_out;
+    if (run_exec_capture_stdout(
+            {"gsettings", "get", "org.gnome.desktop.interface", "text-scaling-factor"}, gs_out)) {
+      char* end_ptr = nullptr;
+      double val = std::strtod(gs_out.c_str(), &end_ptr);
+      if (end_ptr != gs_out.c_str() && val >= 0.5 && val <= 3.5) {
+        saved_gsettings_scale_ = val;
+        has_saved_gsettings_scale_ = true;
+      }
+    }
+    has_saved_scale_ = true;
+  }
+
+  const int target_dpi = static_cast<int>(std::llround(96.0 * static_cast<double>(pct) / 100.0));
+  char dpi_line[64]{};
+  std::snprintf(dpi_line, sizeof(dpi_line), "Xft.dpi: %d\n", target_dpi);
+  bool xrdb_ok = run_exec_with_stdin({"xrdb", "-merge"}, std::string(dpi_line));
+  XSync(cap_dpy_, False);
+
+  bool gs_ok = false;
+  if (has_saved_gsettings_scale_) {
+    gs_ok = run_exec_with_stdin(
+        {"gsettings", "set", "org.gnome.desktop.interface", "text-scaling-factor", format_scale_factor(pct)},
+        "");
+  }
+
+  if (xrdb_ok || gs_ok) {
+    applied_scale_percent_ = pct;
+    std::printf("[x11] display scale applied: %d%% (Xft.dpi=%d xrdb=%d gsettings=%d)\n",
+                pct, target_dpi, xrdb_ok ? 1 : 0, gs_ok ? 1 : 0);
+    std::fflush(stdout);
+    return true;
+  }
+  return false;
+}
+
+void X11Backend::restore_original_scale() {
+  if (!has_saved_scale_) return;
+  const int restore_dpi = has_saved_xft_dpi_
+                              ? static_cast<int>(std::llround(saved_xft_dpi_))
+                              : 96;
+  char dpi_line[64]{};
+  std::snprintf(dpi_line, sizeof(dpi_line), "Xft.dpi: %d\n", restore_dpi);
+  (void)run_exec_with_stdin({"xrdb", "-merge"}, std::string(dpi_line));
+  if (cap_dpy_) {
+    XSync(cap_dpy_, False);
+  }
+  if (has_saved_gsettings_scale_) {
+    const int orig_pct = static_cast<int>(std::llround(saved_gsettings_scale_ * 100.0));
+    (void)run_exec_with_stdin(
+        {"gsettings", "set", "org.gnome.desktop.interface", "text-scaling-factor", format_scale_factor(orig_pct)},
+        "");
+  }
+  std::printf("[x11] display scale restored: dpi=%d gsettings=%.2f\n",
+              restore_dpi, saved_gsettings_scale_);
+  std::fflush(stdout);
+  has_saved_scale_ = false;
+  has_saved_xft_dpi_ = false;
+  has_saved_gsettings_scale_ = false;
+  applied_scale_percent_ = 0;
 }
 
 std::vector<DisplayDescriptor> X11Backend::enumerate_displays() const {
@@ -306,6 +532,9 @@ std::vector<DisplayDescriptor> X11Backend::enumerate_displays() const {
         d.native_width = d.width;
         d.native_height = d.height;
         d.scale_percent = cm.scale_percent;
+        d.native_scale_percent = has_saved_scale_
+                                     ? std::clamp<int>(static_cast<int>(std::llround(saved_xft_dpi_ * 100.0 / 96.0)), 100, 300)
+                                     : cm.scale_percent;
         d.refresh_hz = 60;
 
         std::map<std::pair<uint32_t, uint32_t>, int> unique_modes;
@@ -371,6 +600,9 @@ std::vector<DisplayDescriptor> X11Backend::enumerate_displays() const {
     d.native_width = d.width;
     d.native_height = d.height;
     d.scale_percent = cm.scale_percent;
+    d.native_scale_percent = has_saved_scale_
+                                 ? std::clamp<int>(static_cast<int>(std::llround(saved_xft_dpi_ * 100.0 / 96.0)), 100, 300)
+                                 : cm.scale_percent;
     d.refresh_hz = 60;
     d.modes.push_back(DisplayModeOption{d.width, d.height, 60});
     out.push_back(std::move(d));

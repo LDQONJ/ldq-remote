@@ -31,6 +31,7 @@ struct DisplayDescriptor {
   uint32_t native_height = 0;
   int refresh_hz = 60;
   int scale_percent = 100;
+  int native_scale_percent = 100;
   std::vector<DisplayModeOption> modes;
 };
 
@@ -77,6 +78,9 @@ class X11Backend {
   bool try_set_display_mode(const std::string& display_id, uint32_t width, uint32_t height);
   void restore_original_mode();
   bool has_saved_mode() const { return has_saved_mode_; }
+  bool try_set_display_scale(int scale_percent);
+  void restore_original_scale();
+  bool has_saved_scale() const { return has_saved_scale_; }
   bool can_resize_display() const { return resize_supported_; }
   const DisplayDescriptor& active_display() const { return active_disp_; }
   CursorMetrics query_cursor_metrics() const;
@@ -155,6 +159,13 @@ class X11Backend {
   std::vector<std::pair<RROutput, RRMode>> created_output_modes_;
   bool resize_supported_ = true;
   bool resize_fail_logged_ = false;
+
+  bool has_saved_scale_ = false;
+  bool has_saved_xft_dpi_ = false;
+  double saved_xft_dpi_ = 96.0;
+  bool has_saved_gsettings_scale_ = false;
+  double saved_gsettings_scale_ = 1.0;
+  int applied_scale_percent_ = 0;
 
   bool shm_attached_ = false;
   bool shm_disabled_ = false;

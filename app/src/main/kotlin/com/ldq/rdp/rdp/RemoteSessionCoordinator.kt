@@ -1082,7 +1082,7 @@ object RemoteSessionCoordinator {
                 )
               } else {
                 val effOs = discoveredHostOs.ifBlank { normalizeHostOs(latest.hostOs) }
-                val isStreamOnly = effOs == "darwin" || effOs == "android"
+                val isStreamOnly = effOs == "darwin" || effOs == "android" || effOs == "linux"
                 latest.copy(
                   hostOs = effOs,
                   hostScreenWidth = if (discoveredSW > 0) discoveredSW else latest.hostScreenWidth,

@@ -1180,6 +1180,24 @@ func resolveDesktopTermHostExe() (string, error) {
 		return "", fmt.Errorf("未找到 ldq-term-host，请重新安装或更新本机组件")
 	}
 
+	if stdruntime.GOOS == "linux" {
+		var cands []string
+		if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+			cands = append(cands, filepath.Join(filepath.Dir(exe), "ldq-term-host"))
+		}
+		cands = append(cands,
+			"/opt/ldq-remote/bin/ldq-term-host",
+			"/usr/local/bin/ldq-term-host",
+			"/usr/bin/ldq-term-host",
+		)
+		for _, p := range cands {
+			if st, sErr := os.Stat(p); sErr == nil && !st.IsDir() {
+				return p, nil
+			}
+		}
+		return "", fmt.Errorf("未找到 ldq-term-host，请确认它与 ldq-remote 位于同一目录")
+	}
+
 	exe, err := os.Executable()
 	if err != nil {
 		return "", err

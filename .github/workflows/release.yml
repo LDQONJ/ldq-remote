@@ -6,12 +6,13 @@ on:
       - 'v[0-9]*.[0-9]*.[0-9]*'
       - 'windows-v[0-9]*.[0-9]*.[0-9]*'
       - 'darwin-v[0-9]*.[0-9]*.[0-9]*'
+      - 'linux-v[0-9]*.[0-9]*.[0-9]*'
       - 'android-v[0-9]*.[0-9]*.[0-9]*'
       - 'relay-v[0-9]*.[0-9]*.[0-9]*'
   workflow_dispatch:
     inputs:
       target:
-        description: '发布端范围（auto=按Tag前缀识别 / all / windows / darwin / android / relay）'
+        description: '发布端范围（auto=按Tag前缀识别 / all / windows / darwin / linux / android / relay）'
         required: false
         default: 'auto'
         type: choice
@@ -20,6 +21,7 @@ on:
           - all
           - windows
           - darwin
+          - linux
           - android
           - relay
       tag:
@@ -140,6 +142,10 @@ jobs:
             SEMVER="${BASH_REMATCH[1]}"
             TAG="darwin-v${SEMVER}"
             [[ "$COMPONENT" == "auto" ]] && COMPONENT="darwin"
+          elif [[ "$RAW_TAG" =~ ^linux-v(.+)$ ]]; then
+            SEMVER="${BASH_REMATCH[1]}"
+            TAG="linux-v${SEMVER}"
+            [[ "$COMPONENT" == "auto" ]] && COMPONENT="linux"
           elif [[ "$RAW_TAG" =~ ^android-v(.+)$ ]]; then
             SEMVER="${BASH_REMATCH[1]}"
             TAG="android-v${SEMVER}"
@@ -173,6 +179,7 @@ jobs:
           case "$COMPONENT" in
             windows) TITLE="LDQ Remote Windows v${SEMVER}" ;;
             darwin)  TITLE="LDQ Remote macOS v${SEMVER}" ;;
+            linux)   TITLE="LDQ Remote Linux v${SEMVER}" ;;
             android) TITLE="LDQ Remote Android v${SEMVER}" ;;
             relay)   TITLE="LDQ Remote Relay v${SEMVER}" ;;
             *)       TITLE="LDQ Remote v${SEMVER}" ;;
@@ -265,6 +272,62 @@ jobs:
         with:
           name: linux-relay-binaries
           path: dist/ldq-remote-relay-*
+          if-no-files-found: error
+
+  linux-desktop:
+    name: Linux Desktop amd64 (${{ needs.prepare.outputs.tag }})
+    needs: prepare
+    if: needs.prepare.outputs.component == 'all' || needs.prepare.outputs.component == 'linux'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/ldq-remote-service/go.mod
+          cache-dependency-path: |
+            tools/ldq-remote-service/go.sum
+            tools/ldq-remote/go.sum
+
+      - name: Install Linux desktop & streamer build deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config g++ \
+            libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libx11-dev libxext-dev libxtst-dev libxdamage-dev libxfixes-dev libxrandr-dev \
+            libavcodec-dev libavutil-dev libswscale-dev libpulse-dev
+
+      - name: Run Linux unit tests & manifest checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test tools/ci/build-manifest.test.mjs
+          (cd tools/ldq-remote-service && go test -count=1 ./...)
+          (cd tools/ldq-remote && go test -count=1 ./...)
+
+      - name: Build & package Linux amd64 desktop bundle
+        shell: bash
+        env:
+          RELEASE_SEMVER: ${{ needs.prepare.outputs.semver }}
+          ARTIFACT_TAG: ${{ needs.prepare.outputs.artifact_tag }}
+        run: |
+          set -euo pipefail
+          bash tools/ci/package-linux-release.sh \
+            --arch amd64 \
+            --version "$RELEASE_SEMVER" \
+            --tag "$ARTIFACT_TAG" \
+            --out-dir dist
+
+      - name: Upload Linux desktop artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-amd64-packages
+          path: dist/ldq-remote-*-linux-amd64-portable.tar.gz
           if-no-files-found: error
 
   windows-build:
@@ -559,7 +622,7 @@ jobs:
 
   publish-release:
     name: Publish Release & Manifest (${{ needs.prepare.outputs.tag }})
-    needs: [prepare, linux-relay, windows-build, darwin-build, android-arm64]
+    needs: [prepare, linux-relay, linux-desktop, windows-build, darwin-build, android-arm64]
     if: >-
       always() &&
       needs.prepare.result == 'success' &&
@@ -606,6 +669,9 @@ jobs:
               require_file "ldq-remote-${ARTIFACT_TAG}-windows-${arch}-setup.exe"
               require_file "ldq-remote-${ARTIFACT_TAG}-windows-${arch}-portable.zip"
             done
+          fi
+          if [[ "$COMPONENT" == "all" || "$COMPONENT" == "linux" ]]; then
+            require_file "ldq-remote-${ARTIFACT_TAG}-linux-amd64-portable.tar.gz"
           fi
           if [[ "$COMPONENT" == "all" || "$COMPONENT" == "android" ]]; then
             if [[ ! -f "ldq-remote-${ARTIFACT_TAG}-android-arm64.apk" && ! -f "ldq-remote-${ARTIFACT_TAG}-android-arm64-debug.apk" ]]; then

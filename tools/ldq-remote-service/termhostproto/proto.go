@@ -107,6 +107,15 @@ func FormatDefaultTitleForOS(shellLabel string, elevated bool, goos string) stri
 		}
 		return lbl
 	}
+	if goos == "linux" {
+		if lbl == "" {
+			lbl = "Bash"
+		}
+		if elevated {
+			return "root:" + lbl
+		}
+		return lbl
+	}
 	if lbl == "" {
 		lbl = "PowerShell"
 	}

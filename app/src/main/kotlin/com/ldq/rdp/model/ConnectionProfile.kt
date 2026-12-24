@@ -872,11 +872,14 @@ data class ConnectionProfile(
   val isAndroidHost: Boolean
     get() = normalizeHostOs(hostOs) == "android"
 
+  val isLinuxHost: Boolean
+    get() = normalizeHostOs(hostOs) == "linux"
+
   val isWindowsHost: Boolean
-    get() = !isMacOsHost && !isAndroidHost && normalizeHostOs(hostOs) != "linux"
+    get() = !isMacOsHost && !isAndroidHost && !isLinuxHost
 
   val isStreamOnlyHost: Boolean
-    get() = isMacOsHost || isAndroidHost
+    get() = isMacOsHost || isAndroidHost || isLinuxHost
 
   val supportsWindowsNativeTouch: Boolean
     get() = isWindowsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
@@ -918,6 +921,7 @@ data class ConnectionProfile(
 
   fun fallbackDisplayName(): String = when {
     isMacOsHost -> "Mac 主机"
+    isLinuxHost -> "Linux 主机"
     isAndroidHost -> "Android 设备"
     else -> "Windows 主机"
   }

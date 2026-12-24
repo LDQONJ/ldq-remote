@@ -845,6 +845,10 @@ internal fun RemoteSessionControlPanelCard(
                         PanelActionChip(label = "Cmd 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(1f))
                         PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1f))
                       }
+                      profile.isLinuxHost -> {
+                        PanelActionChip(label = "Super 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(1f))
+                        PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1f))
+                      }
                       else -> {
                         PanelActionChip(label = "Win 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(0.9f))
                         PanelActionChip(label = "Ctrl+Alt+Del", enabled = !viewOnly, onClick = onSendCtrlAltDel, modifier = Modifier.weight(1.25f))
@@ -961,10 +965,10 @@ internal fun RemoteSessionControlPanelCard(
                     Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                       MinimalSwitchRow(
                         title = "虚拟屏模式",
-                        subtitle = if (profile.isMacOsHost) {
-                          "通过 macOS 原生虚拟显示器创建 HiDPI 虚拟桌面"
-                        } else {
-                          "创建虚拟屏以 1:1 匹配本机分辨率"
+                        subtitle = when {
+                          profile.isMacOsHost -> "通过 macOS 原生虚拟显示器创建 HiDPI 虚拟桌面"
+                          profile.isLinuxHost -> "通过 XRandR 动态调整 Linux 桌面分辨率以匹配本机"
+                          else -> "创建虚拟屏以 1:1 匹配本机分辨率"
                         },
                         checked = pendingVirtualDisplay,
                         onCheckedChange = { pendingVirtualDisplay = it },
@@ -1754,10 +1758,10 @@ internal fun RemoteSessionControlPanelCard(
                     HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                     MinimalSwitchRow(
                       title = "断开连接后自动锁屏",
-                      subtitle = if (profile.isMacOsHost) {
-                        "退出远控后恢复屏幕并锁定 Mac"
-                      } else {
-                        "退出远控后恢复屏幕并锁定 Windows"
+                      subtitle = when {
+                        profile.isMacOsHost -> "退出远控后恢复屏幕并锁定 Mac"
+                        profile.isLinuxHost -> "退出远控后恢复屏幕并锁定 Linux 会话"
+                        else -> "退出远控后恢复屏幕并锁定 Windows"
                       },
                       checked = profile.lockOnDisconnect,
                       onCheckedChange = { enabled ->
@@ -1767,8 +1771,16 @@ internal fun RemoteSessionControlPanelCard(
                     )
                     HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                     MinimalSwitchRow(
-                      title = if (profile.isMacOsHost) "自动解锁 Mac" else "自动解锁 Windows",
-                      subtitle = if (profile.isMacOsHost) "锁屏或未登录时自动注入下方的 Mac 密码" else "锁屏时自动注入下方的锁屏 PIN / 密码",
+                      title = when {
+                        profile.isMacOsHost -> "自动解锁 Mac"
+                        profile.isLinuxHost -> "自动解锁 Linux"
+                        else -> "自动解锁 Windows"
+                      },
+                      subtitle = when {
+                        profile.isMacOsHost -> "锁屏或未登录时自动注入下方的 Mac 密码"
+                        profile.isLinuxHost -> "锁屏时自动注入下方的系统密码"
+                        else -> "锁屏时自动注入下方的锁屏 PIN / 密码"
+                      },
                       checked = pendingAutoUnlockWindows,
                       onCheckedChange = { pendingAutoUnlockWindows = it },
                     )
@@ -1776,8 +1788,16 @@ internal fun RemoteSessionControlPanelCard(
                       MinimalCompactTextField(
                         value = pendingUnlockPassword,
                         onValueChange = { pendingUnlockPassword = it },
-                        label = if (profile.isMacOsHost) "Mac 登录 / 锁屏密码" else "Windows 锁屏 PIN / 解锁密码",
-                        placeholder = if (profile.isMacOsHost) "输入 Mac 登录或锁屏密码" else "输入锁屏 PIN 或密码",
+                        label = when {
+                          profile.isMacOsHost -> "Mac 登录 / 锁屏密码"
+                          profile.isLinuxHost -> "Linux 登录 / 锁屏密码"
+                          else -> "Windows 锁屏 PIN / 解锁密码"
+                        },
+                        placeholder = when {
+                          profile.isMacOsHost -> "输入 Mac 登录或锁屏密码"
+                          profile.isLinuxHost -> "输入 Linux 登录或锁屏密码"
+                          else -> "输入锁屏 PIN 或密码"
+                        },
                         supportingText = if (pendingUnlockPassword.isBlank()) {
                           "未填写解锁 PIN / 密码，锁屏时需手动解锁"
                         } else {

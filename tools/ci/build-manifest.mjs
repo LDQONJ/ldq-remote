@@ -67,17 +67,19 @@ export function mergeUpdateManifest({
     repository: repo,
     windows: prev.windows && typeof prev.windows === "object" ? structuredClone(prev.windows) : {},
     darwin: prev.darwin && typeof prev.darwin === "object" ? structuredClone(prev.darwin) : {},
+    linux: prev.linux && typeof prev.linux === "object" ? structuredClone(prev.linux) : {},
     android: prev.android && typeof prev.android === "object" ? structuredClone(prev.android) : {},
     relay: prev.relay && typeof prev.relay === "object" ? structuredClone(prev.relay) : null,
   };
 
   const cleanVer = String(semver || tag || "")
     .trim()
-    .replace(/^(windows|darwin|android|relay)-v?/i, "")
+    .replace(/^(windows|darwin|linux|android|relay)-v?/i, "")
     .replace(/^v/i, "");
 
   const includesWindows = component === "all" || component === "windows";
   const includesDarwin = component === "all" || component === "darwin";
+  const includesLinux = component === "all" || component === "linux";
   const includesAndroid = component === "all" || component === "android";
   const includesRelay = component === "all" || component === "relay";
 
@@ -139,6 +141,36 @@ export function mergeUpdateManifest({
           entry.portable = buildAssetEntry({ fileName: portableFile, repo, tag, shaMap, sizeMap });
         }
         next.darwin[arch] = entry;
+      }
+    }
+  }
+
+  if (includesLinux) {
+    for (const arch of ["amd64", "arm64"]) {
+      const debFile = [...allFileNames].find((n) =>
+        new RegExp(`-linux-${arch}\\.deb$`, "i").test(n)
+      );
+      const tarFile = [...allFileNames].find((n) =>
+        new RegExp(`-linux-${arch}-portable\\.tar\\.gz$`, "i").test(n)
+      );
+      const zipFile = [...allFileNames].find((n) =>
+        new RegExp(`-linux-${arch}-portable\\.zip$`, "i").test(n)
+      );
+      const portableFile = tarFile || zipFile;
+      if (debFile || portableFile) {
+        const entry = {
+          version: cleanVer,
+          tag,
+          publishedAt,
+          notes,
+        };
+        if (debFile) {
+          entry.setup = buildAssetEntry({ fileName: debFile, repo, tag, shaMap, sizeMap });
+        }
+        if (portableFile) {
+          entry.portable = buildAssetEntry({ fileName: portableFile, repo, tag, shaMap, sizeMap });
+        }
+        next.linux[arch] = entry;
       }
     }
   }

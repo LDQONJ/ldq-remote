@@ -254,7 +254,7 @@ class ProfileRepository(
           val sessionProtocol =
             runCatching { SessionProtocol.valueOf(protocolName) }.getOrDefault(SessionProtocol.RDP)
           val hostOs = normalizeHostOs(obj.optString("hostOs"))
-          val isStreamOnly = hostOs == "darwin" || hostOs == "android"
+          val isStreamOnly = hostOs == "darwin" || hostOs == "android" || hostOs == "linux"
           val hasExplicitAndroidResMode = obj.has("androidResolutionMode")
           val hostScreenW = obj.optInt("hostScreenWidth", 0).coerceAtLeast(0)
           val hostScreenH = obj.optInt("hostScreenHeight", 0).coerceAtLeast(0)
@@ -1132,7 +1132,7 @@ class ProfileRepository(
     val next = current.map { p ->
       if (p.id != profileId) return@map p
       val nextOs = normOs.ifBlank { normalizeHostOs(p.hostOs) }
-      val isStreamOnly = nextOs == "darwin" || nextOs == "android"
+      val isStreamOnly = nextOs == "darwin" || nextOs == "android" || nextOs == "linux"
       val nextSW = if (hasScreen) screenWidth else p.hostScreenWidth
       val nextSH = if (hasScreen) screenHeight else p.hostScreenHeight
       val nextEncoders = if (hostVideoEncoders?.detected == true) hostVideoEncoders else p.hostVideoEncoders
@@ -1543,10 +1543,12 @@ class ProfileRepository(
         val nextPeerPairedAtMs = if (paired.pairedAtMs > 0L) paired.pairedAtMs else prev.peerPairedAtMs
         val resolvedHostOs = pairedHostOs.ifBlank { normalizeHostOs(prev.hostOs) }
         val isMacOs = resolvedHostOs == "darwin"
+        val isLinuxOs = resolvedHostOs == "linux"
         val isAndroidOs = resolvedHostOs == "android"
-        val isStreamOnly = isMacOs || isAndroidOs
+        val isStreamOnly = isMacOs || isAndroidOs || isLinuxOs
         val defaultHostName = when {
           isMacOs -> "Mac 主机"
+          isLinuxOs -> "Linux 主机"
           isAndroidOs -> "Android 设备"
           else -> "Windows 主机"
         }
@@ -1618,9 +1620,11 @@ class ProfileRepository(
       }
 
       val isCreatedMacOs = pairedHostOs == "darwin"
+      val isCreatedLinux = pairedHostOs == "linux"
       val isCreatedAndroid = pairedHostOs == "android"
       val createdDefaultName = when {
         isCreatedMacOs -> "Mac 主机"
+        isCreatedLinux -> "Linux 主机"
         isCreatedAndroid -> "Android 设备"
         else -> "Windows 主机"
       }

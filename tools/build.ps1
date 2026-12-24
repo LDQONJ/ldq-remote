@@ -7,11 +7,12 @@
     .\tools\build.ps1 -Target windows-arm64
     .\tools\build.ps1 -Target linux-amd64
     .\tools\build.ps1 -Target linux-arm64
+    .\tools\build.ps1 -Target linux-desktop-amd64
     .\tools\build.ps1 -Target android-arm64 -AndroidVariant release
     .\tools\build.ps1 -Target p2p-probe
 #>
 param(
-    [ValidateSet("all", "windows-amd64", "windows-arm64", "linux-amd64", "linux-arm64", "android-arm64", "p2p-probe")]
+    [ValidateSet("all", "windows-amd64", "windows-arm64", "linux-amd64", "linux-arm64", "linux-desktop-amd64", "android-arm64", "p2p-probe")]
     [string]$Target = "all",
     [ValidateSet("debug", "release")]
     [string]$AndroidVariant = "debug",
@@ -82,6 +83,7 @@ $DefaultComponent = switch ($Target) {
     "android-arm64" { "android" }
     "linux-amd64" { "relay" }
     "linux-arm64" { "relay" }
+    "linux-desktop-amd64" { "linux" }
     default { "windows" }
 }
 $DefaultMeta = Resolve-ComponentVersionMeta $DefaultComponent
@@ -591,6 +593,20 @@ try {
         $relayMeta = Resolve-ComponentVersionMeta "relay"
         $relayTag = $relayMeta.VersionTag
         Build-GoApp "tools/ldq-remote-service" "./cmd/ldq-remote-service" "linux" "arm64" "dist/ldq-remote-relay-$relayTag-linux-arm64" "" "-w -s" $relayTag
+    }
+
+    if ($Target -eq "linux-desktop-amd64") {
+        if ($OnWindows) {
+            throw "Target 'linux-desktop-amd64' requires a Linux build host (CGO webkit2gtk-4.1 + X11/FFmpeg)."
+        }
+        $linuxMeta = Resolve-ComponentVersionMeta "linux"
+        $linuxArgs = @("tools/ci/package-linux-release.sh", "--arch", "amd64", "--version", $linuxMeta.AppSemVer, "--tag", $linuxMeta.VersionTag, "--out-dir", "dist")
+        if ($SkipCpp) {
+            $linuxArgs += "--skip-cpp"
+        }
+        Invoke-NativeChecked "package linux desktop amd64 ($($linuxMeta.VersionTag))" {
+            & bash @linuxArgs
+        }
     }
 
     if ($Target -in @("all", "android-arm64")) {

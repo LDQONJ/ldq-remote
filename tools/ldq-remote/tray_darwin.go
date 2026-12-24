@@ -187,6 +187,8 @@ func platformInitWindowVisibility(startMinimized bool) {
 	C.ldqDarwinInitWindowVisibility(C.bool(startMinimized))
 }
 
+func platformHasActiveTray() bool { return true }
+
 //export ldqTrayDispatchAction
 func ldqTrayDispatchAction(actionCode C.int, arg C.int) {
 	t := activeDarwinTray.Load()

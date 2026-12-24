@@ -691,7 +691,7 @@ fun HomeScreen(
             } else {
               p.width to p.height
             }
-            val isStreamOnly = nextOs == "darwin" || nextOs == "android"
+            val isStreamOnly = nextOs == "darwin" || nextOs == "android" || nextOs == "linux"
             val nextProto = if (isStreamOnly) SessionProtocol.DIRECT_STREAM else p.sessionProtocol
             val discoveredOverlayIps = st?.overlayIps.orEmpty()
             val nextOverlayHints = if (discoveredOverlayIps.isNotEmpty()) {
@@ -1997,10 +1997,10 @@ fun HomeScreen(
       },
       onOpenTerminal = {
         val targetHostOs = normalizeHostOs(currentStatus?.hostOs).ifBlank { normalizeHostOs(currentDetail.hostOs) }
-        val isTermSupportedTarget = targetHostOs.isBlank() || targetHostOs == "windows" || targetHostOs == "darwin"
+        val isTermSupportedTarget = targetHostOs.isBlank() || targetHostOs == "windows" || targetHostOs == "darwin" || targetHostOs == "linux"
         val idleTerminalAllowed = isLive || (currentStatus?.online == true && !currentStatus.controlDenied && currentStatus.idleTerminalAllowed)
         when {
-          !isTermSupportedTarget -> Toast.makeText(context, "远程终端当前仅支持 Windows 和 macOS 被控端", Toast.LENGTH_SHORT).show()
+          !isTermSupportedTarget -> Toast.makeText(context, "远程终端当前仅支持 Windows、macOS 和 Linux 被控端", Toast.LENGTH_SHORT).show()
           peerControlDenied -> Toast.makeText(context, "对方未允许控制，无法打开终端", Toast.LENGTH_SHORT).show()
           !idleTerminalAllowed -> Toast.makeText(context, "对方未开启“允许未远控本机时使用终端”", Toast.LENGTH_SHORT).show()
           !canOpenStandaloneFileTransfer(currentDetail) -> Toast.makeText(context, "IP 直连模式不支持远程终端", Toast.LENGTH_SHORT).show()
@@ -2281,7 +2281,7 @@ fun HomeScreen(
         AndroidHostCoordinator.refreshTrustedClients(context)
         AndroidHostCoordinator.syncStandbyOnForeground(context)
         showPairDialog = false
-        pairingSuccessMessage = "已成功添加「${result.hostName.ifBlank { if (result.hostOs == "darwin") "Mac 主机" else if (result.hostOs == "android") "Android 设备" else "Windows 主机" }}」，点击设备卡片即可开始连接"
+        pairingSuccessMessage = "已成功添加「${result.hostName.ifBlank { if (result.hostOs == "darwin") "Mac 主机" else if (result.hostOs == "linux") "Linux 主机" else if (result.hostOs == "android") "Android 设备" else "Windows 主机" }}」，点击设备卡片即可开始连接"
         coroutineScope.launch { reloadCachedWallpapers(updated) }
         triggerProbeAndWallpaperSync(updated, forceImmediate = true)
       },
@@ -3642,6 +3642,7 @@ private fun ProfileCard(
               text = profile.name.ifBlank {
                 when (cardHostOs) {
                   "darwin" -> "Mac 主机"
+                  "linux" -> "Linux 主机"
                   "android" -> "Android 设备"
                   else -> profile.fallbackDisplayName()
                 }
@@ -4116,6 +4117,7 @@ private fun DeviceDetailDialog(
                 text = profile.name.ifBlank {
                   when (detailHostOs) {
                     "darwin" -> "Mac 主机"
+                    "linux" -> "Linux 主机"
                     "android" -> "Android 设备"
                     else -> profile.fallbackDisplayName()
                   }
@@ -4420,7 +4422,7 @@ private fun DeviceDetailDialog(
               val isTerminalTile = spec.kind == DeviceDetailTileKind.TERMINAL
               val isFileTile = spec.kind == DeviceDetailTileKind.FILE_TRANSFER
               val isPortForwardTile = spec.kind == DeviceDetailTileKind.PORT_FORWARD
-              val isTermSupportedTarget = detailHostOs.isBlank() || detailHostOs == "windows" || detailHostOs == "darwin"
+              val isTermSupportedTarget = detailHostOs.isBlank() || detailHostOs == "windows" || detailHostOs == "darwin" || detailHostOs == "linux"
               val peerIdleTerminalAllowed = isLiveSession || (isOnline && probeStatus?.controlDenied != true && probeStatus?.idleTerminalAllowed == true)
               val terminalTileEnabled = heroConnectEnabled && isTermSupportedTarget && peerIdleTerminalAllowed && canOpenStandaloneFileTransfer(profile)
               val fileTileEnabled = heroConnectEnabled && !peerIdleAccessDenied && canOpenStandaloneFileTransfer(profile)
