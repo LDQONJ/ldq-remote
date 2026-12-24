@@ -41,7 +41,7 @@ func TestDesktopPlatformServiceMessages(t *testing.T) {
 	if got := serviceApplySuccessMessage("darwin"); got != "已更新并启动 macOS 后台服务" {
 		t.Fatalf("unexpected darwin apply message: %q", got)
 	}
-	if got := serviceApplySuccessMessage("linux"); got != "已更新并启动后台服务" {
+	if got := serviceApplySuccessMessage("linux"); got != "已更新并启动 Linux 后台服务" {
 		t.Fatalf("unexpected linux apply message: %q", got)
 	}
 }

@@ -157,6 +157,7 @@ func TestCheckAndInstallWindowsUpdateOverLocalHTTP(t *testing.T) {
 				Repository:    "LDQONJ/ldq-remote",
 				Windows:       tgtMap,
 				Darwin:        tgtMap,
+				Linux:         tgtMap,
 			}
 			_ = json.NewEncoder(w).Encode(m)
 		case "/setup.exe":
@@ -181,6 +182,7 @@ func TestCheckAndInstallWindowsUpdateOverLocalHTTP(t *testing.T) {
 				Repository:    "LDQONJ/ldq-remote",
 				Windows:       badMap,
 				Darwin:        badMap,
+				Linux:         badMap,
 			}
 			_ = json.NewEncoder(w).Encode(m)
 		default:
@@ -304,6 +306,7 @@ func TestBuiltInGitHubMirrorAutoFallback(t *testing.T) {
 		Repository:    "LDQONJ/ldq-remote",
 		Windows:       mirrorTargetMap,
 		Darwin:        mirrorTargetMap,
+		Linux:         mirrorTargetMap,
 	})
 
 	var triedManifest []string
@@ -732,6 +735,7 @@ func TestInstallAppUpdateInstallerCutoverNotification(t *testing.T) {
 				Repository:    "LDQONJ/ldq-remote",
 				Windows:       target,
 				Darwin:        target,
+				Linux:         target,
 			})
 		default:
 			http.NotFound(w, r)

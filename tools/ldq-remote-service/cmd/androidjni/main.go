@@ -1628,7 +1628,7 @@ func syncAndroidHostsByStateDir(hostStateDir string) {
 
 func inferAndroidPeerDeviceType(hostOS, hostName string) string {
 	switch tunnel.NormalizeHostOS(hostOS) {
-	case "windows", "darwin":
+	case "windows", "darwin", "linux":
 		return "pc"
 	default:
 		return tunnel.NormalizeDeviceType(tunnel.ResolveClientDeviceType(hostName, ""))

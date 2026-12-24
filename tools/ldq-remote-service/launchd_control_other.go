@@ -46,3 +46,8 @@ func LaunchdJobInfo(_ string) (bool, bool, int) {
 func BootoutLaunchdAgentIfNotSelf(_ string, _ int) error {
 	return nil
 }
+
+// RebootstrapLaunchdJob is a no-op outside macOS.
+func RebootstrapLaunchdJob(_, _, _ string) (string, error) {
+	return "", nil
+}

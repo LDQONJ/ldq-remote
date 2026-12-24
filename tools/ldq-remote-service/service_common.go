@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	ServiceName        = "LdqRemoteService"
-	legacyServiceName  = "LdqTunnelService"
-	ServiceDisplayName = "LDQ Remote Service"
-	ServiceDescription = "LDQ 低延迟远程桌面与串流服务 (SYSTEM 会话托管，支持锁屏与 UAC 安全桌面控制)"
+	ServiceName          = "LdqRemoteService"
+	legacyServiceName    = "LdqTunnelService"
+	ServiceDisplayName   = "LDQ Remote Service"
+	ServiceDescription   = "LDQ 低延迟远程桌面与串流服务 (SYSTEM 会话托管，支持锁屏与 UAC 安全桌面控制)"
+	LinuxSystemdUnitName = "ldq-remote.service"
 )
 
 type ServiceInstallOptions struct {
@@ -184,6 +185,9 @@ func DefaultServiceLogPath() string {
 			return logPath
 		}
 	}
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		return "/var/log/ldq-remote/service.log"
+	}
 	if progData := strings.TrimSpace(os.Getenv("ProgramData")); progData != "" {
 		return filepath.Join(progData, "ldq-remote", "service.log")
 	}
@@ -265,6 +269,7 @@ func IsDesktopGUIBinaryName(path string) bool {
 	return base == "ldq-remote" ||
 		base == "ldq-remote.exe" ||
 		strings.HasPrefix(base, "ldq-remote-darwin-") ||
+		strings.HasPrefix(base, "ldq-remote-linux-") ||
 		(strings.HasPrefix(base, "ldq-remote-windows-") && strings.HasSuffix(base, ".exe"))
 }
 
@@ -333,7 +338,7 @@ func ReadLastLogLines(logPath string, maxLines int) ([]string, error) {
 
 func inferInitialPeerDeviceType(hostOS, hostName string) string {
 	switch NormalizeHostOS(hostOS) {
-	case "windows", "darwin":
+	case "windows", "darwin", "linux":
 		return "pc"
 	default:
 		return NormalizeDeviceType(ResolveClientDeviceType(hostName, ""))

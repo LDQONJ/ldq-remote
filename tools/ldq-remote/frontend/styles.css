@@ -1140,6 +1140,12 @@ input[type="checkbox"]:checked + .slider-pill::after {
   color: #3ddc84;
 }
 
+.device-os-badge.is-linux,
+.dd-os-badge.is-linux {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+}
+
 .active-pf-card {
   padding: 0;
   display: flex;
@@ -4414,6 +4420,12 @@ select.file-toolbar-select:focus {
 :root[data-theme="light"] .dd-os-badge.is-android {
   background: rgba(22, 163, 74, 0.12);
   color: #16a34a;
+}
+
+:root[data-theme="light"] .device-os-badge.is-linux,
+:root[data-theme="light"] .dd-os-badge.is-linux {
+  background: rgba(217, 119, 6, 0.12);
+  color: #b45309;
 }
 
 :root[data-theme="light"] .device-card.is-offline .device-os-badge {

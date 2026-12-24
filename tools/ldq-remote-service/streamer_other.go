@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -81,6 +82,14 @@ func (p *managedStreamerProc) kill() {
 			_ = p.stdin.Close()
 		}
 		if p.cmd != nil && p.cmd.Process != nil {
+			_ = p.cmd.Process.Signal(syscall.SIGTERM)
+			if p.doneCh != nil {
+				select {
+				case <-p.doneCh:
+					return
+				case <-time.After(400 * time.Millisecond):
+				}
+			}
 			_ = p.cmd.Process.Kill()
 		}
 		if p.doneCh != nil {

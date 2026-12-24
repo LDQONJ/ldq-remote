@@ -356,7 +356,10 @@ function renderStatusOverview(snap) {
   document.getElementById("hostShortFp").textContent = snap.hostShortFingerprint || "未生成";
   document.getElementById("copyHostFpBtn").disabled = !snap.hostFingerprint;
 
-  const isDarwinHost = normalizeHostOSClient(snap.hostOs) === "darwin";
+  const localHostOS = normalizeHostOSClient(snap.hostOs);
+  const isDarwinHost = localHostOS === "darwin";
+  const isLinuxHost = localHostOS === "linux";
+  const isUnixLocalHost = isDarwinHost || isLinuxHost;
   document.getElementById("uninstallAppBtn")?.classList.toggle("hidden", !isDarwinHost);
   const hideBtn = document.getElementById("hideToTrayBtn");
   if (hideBtn) {
@@ -365,24 +368,26 @@ function renderStatusOverview(snap) {
   }
   const fileLocalOsTag = document.getElementById("fileLocalOsTag");
   if (fileLocalOsTag) {
-    fileLocalOsTag.textContent = isDarwinHost ? "macOS" : "Windows";
+    fileLocalOsTag.textContent = isDarwinHost ? "macOS" : isLinuxHost ? "Linux" : "Windows";
   }
-  document.getElementById("hostLocalRdpPortField")?.classList.toggle("hidden", isDarwinHost);
+  document.getElementById("hostLocalRdpPortField")?.classList.toggle("hidden", isUnixLocalHost);
   const vddBadge = document.getElementById("metricVddBadge");
   if (vddBadge) {
-    vddBadge.classList.remove("hidden");
+    vddBadge.classList.toggle("hidden", isLinuxHost);
     vddBadge.textContent = snap.vddInstalled ? "虚拟屏就绪" : "未安装虚拟屏";
     vddBadge.className = `tag ${snap.vddInstalled ? "tag-success" : "tag-warn tag-clickable"}`;
     if (isDarwinHost) {
       vddBadge.title = snap.vddDetail || "macOS 原生虚拟显示 (CGVirtualDisplay) 已就绪，无需额外驱动";
+    } else if (isLinuxHost) {
+      vddBadge.title = "Linux 虚拟显示器将在后续版本支持";
     } else {
       vddBadge.title = snap.vddInstalled
         ? (snap.vddDetail || "虚拟显示器驱动已就绪")
         : "点击自动安装虚拟显示器驱动";
     }
   }
-  document.getElementById("hostVddDivider")?.classList.toggle("hidden", isDarwinHost);
-  document.getElementById("hostVddRow")?.classList.toggle("hidden", isDarwinHost);
+  document.getElementById("hostVddDivider")?.classList.toggle("hidden", isUnixLocalHost);
+  document.getElementById("hostVddRow")?.classList.toggle("hidden", isUnixLocalHost);
 
   const macPerms = snap.macPermissions || null;
   const macBadge = document.getElementById("metricMacPermBadge");
@@ -454,6 +459,8 @@ function renderStatusOverview(snap) {
         : daemonInstalled
           ? "已开启系统级 Daemon（开机未登录状态也可连接控制，无需打开控制台）"
           : "当前为登录态 LaunchAgent（点击上方“启用未登录可控”可升级为开机即在线）";
+    } else if (isLinuxHost) {
+      svcAutoSub.textContent = "开启后随用户会话或系统启动自动运行 Linux 后台服务（systemd）";
     } else {
       svcAutoSub.textContent = "开启后开机自动在后台启动 Windows 服务（未登录锁屏状态也可连接，无需打开控制台）";
     }
@@ -612,7 +619,7 @@ function isProfileIdleTerminalAllowed(p, st, isActiveHost = false) {
 
 function isTerminalSupportedTargetProfile(p, st) {
   const os = String(st?.hostOs || p?.hostOs || "").trim().toLowerCase();
-  return !os || os === "windows" || os === "win" || os === "win32" || os === "darwin" || os === "macos" || os === "mac";
+  return !os || os === "windows" || os === "win" || os === "win32" || os === "darwin" || os === "macos" || os === "mac" || os === "linux";
 }
 
 function isTerminalWindowOpenForProfile(profileId, snap = currentClientSnap) {
@@ -2220,7 +2227,8 @@ function wireEvents() {
   }
 
   document.getElementById("metricVddBadge").onclick = async () => {
-    if (normalizeHostOSClient(currentSnapshot?.hostOs) === "darwin") return;
+    const localOs = normalizeHostOSClient(currentSnapshot?.hostOs);
+    if (localOs === "darwin" || localOs === "linux") return;
     if (currentSnapshot?.vddInstalled) return;
     await installVirtualDisplayDriver(document.getElementById("installVddBtn"));
   };
@@ -2659,7 +2667,7 @@ function buildControllerRowElement(ctrl, {
   if (devKind === "pc") {
     const ctrlOs = normalizeHostOSClient(ctrl.hostOs);
     const osBadge = document.createElement("span");
-    osBadge.className = `device-os-badge${ctrlOs === "darwin" ? " is-mac" : ctrlOs === "android" ? " is-android" : ""}`;
+    osBadge.className = `device-os-badge${hostOsBadgeClassSuffix(ctrlOs)}`;
     osBadge.style.width = "24px";
     osBadge.style.height = "24px";
     osBadge.innerHTML = hostOsSvgIcon(ctrlOs, 12);
@@ -3071,9 +3079,12 @@ function renderLocalTerminalsCard(snap) {
     countTag.textContent = `${list.length} 个`;
     countTag.classList.remove("hidden");
   }
-  const isDarwinLocal = normalizeHostOSClient(snap?.hostOs) === "darwin";
+  const localTermOS = normalizeHostOSClient(snap?.hostOs);
+  const isDarwinLocal = localTermOS === "darwin";
+  const isLinuxLocal = localTermOS === "linux";
+  const isUnixLocal = isDarwinLocal || isLinuxLocal;
   if (wtBtn) {
-    wtBtn.classList.toggle("hidden", isDarwinLocal);
+    wtBtn.classList.toggle("hidden", isUnixLocal);
     wtBtn.onclick = () => void installWindowsTerminalProfile();
   }
   if (killAllBtn) {
@@ -3201,8 +3212,8 @@ function renderLocalTerminalsCard(snap) {
     titleRow.className = "utility-title-row";
     const nameEl = document.createElement("span");
     nameEl.className = "switch-title";
-    const defaultShellLbl = isDarwinLocal ? "Zsh" : "PowerShell";
-    const defaultPrivPrefix = isDarwinLocal ? "root:" : "管理员:";
+    const defaultShellLbl = isDarwinLocal ? "Zsh" : isLinuxLocal ? "Bash" : "PowerShell";
+    const defaultPrivPrefix = isUnixLocal ? "root:" : "管理员:";
     const displayTitle = ts.title || (ts.elevated ? `${defaultPrivPrefix}${ts.shellLabel || defaultShellLbl}` : (ts.shellLabel || defaultShellLbl));
     nameEl.textContent = displayTitle;
     nameEl.title = "双击重命名，同步至控制端";
@@ -3253,7 +3264,7 @@ function renderLocalTerminalsCard(snap) {
     if (ts.elevated) {
       const admTag = document.createElement("span");
       admTag.className = "tag tag-info";
-      admTag.textContent = isDarwinLocal ? "root" : "管理员";
+      admTag.textContent = isUnixLocal ? "root" : "管理员";
       titleRow.appendChild(admTag);
     }
 
@@ -3284,8 +3295,10 @@ function renderLocalTerminalsCard(snap) {
     hostOpenBtn.className = "btn btn-xs btn-outline";
     hostOpenBtn.title = isDarwinLocal
       ? "备选：在 macOS Terminal.app 中接管"
-      : "备选：在 Windows Terminal 中接管";
-    hostOpenBtn.textContent = isDarwinLocal ? "终端App" : "WT 打开";
+      : isLinuxLocal
+        ? "备选：在系统终端中接管"
+        : "备选：在 Windows Terminal 中接管";
+    hostOpenBtn.textContent = isDarwinLocal ? "终端App" : isLinuxLocal ? "系统终端" : "WT 打开";
     hostOpenBtn.onclick = () => void openLocalTerminalSessionInHost(ts.sessionId, displayTitle);
     actions.appendChild(hostOpenBtn);
 
@@ -3778,6 +3791,7 @@ function renderDeviceDetailCard() {
     osBadge.innerHTML = hostOsSvgIcon(effHostOS, 11);
     osBadge.classList.toggle("is-mac", effHostOS === "darwin");
     osBadge.classList.toggle("is-android", effHostOS === "android");
+    osBadge.classList.toggle("is-linux", effHostOS === "linux");
   }
   if (nameEl) nameEl.textContent = p.name || p.tunnelRoom || hostOsDisplayName(effHostOS);
   applyDetailHeroStatusBadge(statusEl, p, st, isActiveHost, sess, isProbingNow);
@@ -4667,11 +4681,24 @@ function resolveProfileHostOS(profile, liveStatus) {
   return normalizeHostOSClient(liveStatus?.hostOs || profile?.hostOs || "");
 }
 
+function hostOsBadgeClassSuffix(hostOs) {
+  const norm = normalizeHostOSClient(hostOs);
+  if (norm === "darwin") return " is-mac";
+  if (norm === "android") return " is-android";
+  if (norm === "linux") return " is-linux";
+  return "";
+}
+
 function hostOsDisplayName(hostOs) {
   const norm = normalizeHostOSClient(hostOs);
   if (norm === "darwin") return "Mac 主机";
+  if (norm === "linux") return "Linux 主机";
   if (norm === "android") return "Android 设备";
   return "Windows 主机";
+}
+
+function linuxOsSvgIcon(size = 11) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3"/><path d="M13 15h4"/></svg>`;
 }
 
 function windowsOsSvgIcon() {
@@ -4685,6 +4712,7 @@ function macosOsSvgIcon(size = 11) {
 function hostOsSvgIcon(hostOs, size = 11) {
   const norm = normalizeHostOSClient(hostOs);
   if (norm === "darwin") return macosOsSvgIcon(size);
+  if (norm === "linux") return linuxOsSvgIcon(size);
   if (norm === "android") return androidOsSvgIcon(size);
   return windowsOsSvgIcon();
 }
@@ -4823,7 +4851,7 @@ function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wa
 
     const effHostOS = resolveProfileHostOS(p, st);
     const osBadge = document.createElement("span");
-    osBadge.className = `device-os-badge${effHostOS === "darwin" ? " is-mac" : effHostOS === "android" ? " is-android" : ""}`;
+    osBadge.className = `device-os-badge${hostOsBadgeClassSuffix(effHostOS)}`;
     osBadge.innerHTML = hostOsSvgIcon(effHostOS, 11);
 
     const nameEl = document.createElement("span");
@@ -5184,7 +5212,7 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   document.getElementById("reUnlockPasswordInput").type = "password";
   document.getElementById("reToggleUnlockPassBtn").textContent = "显示";
 
-  const initialIsStream = resolvedHostOS === "darwin" || resolvedHostOS === "android" || p.sessionProtocol === "DIRECT_STREAM";
+  const initialIsStream = resolvedHostOS === "darwin" || resolvedHostOS === "linux" || resolvedHostOS === "android" || p.sessionProtocol === "DIRECT_STREAM";
   const liveScreenW = Number(liveSt?.screenWidth || p.hostScreenWidth) || 0;
   const liveScreenH = Number(liveSt?.screenHeight || p.hostScreenHeight) || 0;
   editorState = {
@@ -5361,8 +5389,9 @@ function applyRemoteEditorSectionScope(sectionKey, isStream) {
 
 function syncRemoteEditorUI() {
   const isMacTarget = editorState.hostOS === "darwin";
+  const isLinuxTarget = editorState.hostOS === "linux";
   const isAndroidTarget = editorState.hostOS === "android";
-  const isStreamOnlyTarget = isMacTarget || isAndroidTarget;
+  const isStreamOnlyTarget = isMacTarget || isLinuxTarget || isAndroidTarget;
   if (isStreamOnlyTarget) {
     editorState.sessionProtocol = "DIRECT_STREAM";
   }
@@ -5392,37 +5421,45 @@ function syncRemoteEditorUI() {
   const auLbl = document.getElementById("reUnlockPassLabel");
   const auInp = document.getElementById("reUnlockPasswordInput");
   const lockSub = document.getElementById("reLockOnDiscSub");
-  if (auTitle) auTitle.textContent = isMacTarget ? "连接时自动解锁 Mac" : "连接时自动解锁 Windows";
+  if (auTitle) auTitle.textContent = isMacTarget ? "连接时自动解锁 Mac" : isLinuxTarget ? "连接时自动解锁 Linux" : "连接时自动解锁 Windows";
   if (auSub) {
     auSub.textContent = isMacTarget
       ? "检测到 Mac 锁屏或开机未登录界面时自动输入下方登录密码解锁"
-      : "检测到锁屏界面时自动输入下方填写的锁屏 PIN / 解锁密码";
+      : isLinuxTarget
+        ? "Linux 自动解锁将在后续版本支持"
+        : "检测到锁屏界面时自动输入下方填写的锁屏 PIN / 解锁密码";
   }
-  if (auLbl) auLbl.textContent = isMacTarget ? "Mac 登录 / 锁屏密码" : "Windows 锁屏解锁 PIN / 密码";
-  if (auInp) auInp.placeholder = isMacTarget ? "填写 Mac 系统登录或锁屏密码" : "填写 Windows Hello PIN 或锁屏密码";
+  if (auLbl) auLbl.textContent = isMacTarget ? "Mac 登录 / 锁屏密码" : isLinuxTarget ? "Linux 登录密码" : "Windows 锁屏解锁 PIN / 密码";
+  if (auInp) auInp.placeholder = isMacTarget ? "填写 Mac 系统登录或锁屏密码" : isLinuxTarget ? "填写 Linux 登录密码" : "填写 Windows Hello PIN 或锁屏密码";
   if (lockSub) {
     lockSub.textContent = isMacTarget
       ? "主动关闭或掉线超时后恢复屏幕并锁定被控端 Mac"
-      : "主动关闭或掉线超时后恢复屏幕并锁定被控端 Windows";
+      : isLinuxTarget
+        ? "主动关闭或掉线超时后锁定被控端 Linux"
+        : "主动关闭或掉线超时后恢复屏幕并锁定被控端 Windows";
   }
   const vddSub = document.getElementById("reVirtualDisplaySub");
   if (vddSub) {
     vddSub.textContent = isMacTarget
       ? "通过 macOS 原生虚拟显示器创建匹配目标比例的 HiDPI 桌面，断开自动销毁"
-      : "创建匹配目标分辨率的虚拟屏幕以 1:1 对齐画面";
+      : isLinuxTarget
+        ? "Linux 虚拟显示器将在后续版本支持"
+        : "创建匹配目标分辨率的虚拟屏幕以 1:1 对齐画面";
   }
   const privSub = document.getElementById("rePrivacyScreenSub");
   if (privSub) {
     privSub.textContent = isMacTarget
       ? "串流时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复（需开启虚拟显示器）"
-      : "串流时自动熄灭被控端物理显示器，断开自动恢复（需开启虚拟显示器）";
+      : isLinuxTarget
+        ? "Linux 隐私屏将在后续版本支持"
+        : "串流时自动熄灭被控端物理显示器，断开自动恢复（需开启虚拟显示器）";
   }
 
   const edSub = document.getElementById("remoteEditorSubtitle");
   if (edSub) {
     edSub.textContent = isAndroidTarget
       ? "隧道凭据与 Android 屏幕共享串流配置"
-      : isMacTarget
+      : isMacTarget || isLinuxTarget
         ? "隧道凭据、显示参数与串流配置"
         : "隧道凭据、RDP 登录信息与显示配置";
   }
@@ -5430,9 +5467,11 @@ function syncRemoteEditorUI() {
   if (intSub) {
     intSub.textContent = isMacTarget
       ? "远控窗口位于前台并获得焦点时接管 Cmd / Option+Tab 等组合键，切出焦点或按 Ctrl+Alt 临时关闭"
-      : isAndroidTarget
-        ? "远控窗口获得焦点时将按键与导航键发送给 Android 被控端"
-        : "远控窗口位于前台并获得焦点时接管 Win / Alt+Tab / Alt+F4 等组合键，切出焦点或按 Ctrl+Alt 临时关闭";
+      : isLinuxTarget
+        ? "远控窗口获得焦点时接管 Super / Alt+Tab 等组合键，切出焦点或按 Ctrl+Alt 临时关闭"
+        : isAndroidTarget
+          ? "远控窗口获得焦点时将按键与导航键发送给 Android 被控端"
+          : "远控窗口位于前台并获得焦点时接管 Win / Alt+Tab / Alt+F4 等组合键，切出焦点或按 Ctrl+Alt 临时关闭";
   }
   const clipSub = document.getElementById("reClipSub");
   if (clipSub) {
@@ -5440,7 +5479,9 @@ function syncRemoteEditorUI() {
       ? "允许本机与被控端 Android 双向同步剪贴板"
       : isMacTarget
         ? "允许本机与被控端 Mac 双向同步剪贴板"
-        : "允许本机与被控端 Windows 双向同步剪贴板";
+        : isLinuxTarget
+          ? "允许本机与被控端 Linux 双向同步剪贴板"
+          : "允许本机与被控端 Windows 双向同步剪贴板";
   }
 
   document.querySelectorAll("#reProtocolChips .chip").forEach((c) => {
@@ -5813,7 +5854,7 @@ function wireRemoteClientEvents() {
   };
   document.querySelectorAll("#reProtocolChips .chip").forEach((c) => {
     c.onclick = () => {
-      if ((editorState.hostOS === "darwin" || editorState.hostOS === "android") && c.dataset.val === "RDP") {
+      if ((editorState.hostOS === "darwin" || editorState.hostOS === "linux" || editorState.hostOS === "android") && c.dataset.val === "RDP") {
         showToast("当前被控端仅支持串流模式 (DirectStream)");
         return;
       }

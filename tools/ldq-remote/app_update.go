@@ -53,6 +53,7 @@ type UpdateManifest struct {
 	Repository    string                           `json:"repository"`
 	Windows       map[string]WindowsManifestTarget `json:"windows"`
 	Darwin        map[string]WindowsManifestTarget `json:"darwin,omitempty"`
+	Linux         map[string]WindowsManifestTarget `json:"linux,omitempty"`
 }
 
 type AppUpdateStatus struct {
@@ -94,7 +95,7 @@ type parsedSemver struct {
 
 func stripVersionPrefix(raw string) string {
 	s := strings.TrimSpace(raw)
-	for _, prefix := range []string{"windows-v", "darwin-v", "android-v", "relay-v", "windows-", "darwin-", "android-", "relay-", "v", "V"} {
+	for _, prefix := range []string{"windows-v", "darwin-v", "linux-v", "android-v", "relay-v", "windows-", "darwin-", "linux-", "android-", "relay-", "v", "V"} {
 		if strings.HasPrefix(strings.ToLower(s), strings.ToLower(prefix)) {
 			s = s[len(prefix):]
 			break
@@ -425,12 +426,30 @@ func selectManifestTargetForOS(manifest UpdateManifest, goos, arch string) (Wind
 		tgt, ok := manifest.Darwin[arch]
 		return tgt, ok && strings.TrimSpace(tgt.Version) != ""
 	}
+	if cleanOS == "linux" {
+		tgt, ok := manifest.Linux[arch]
+		return tgt, ok && strings.TrimSpace(tgt.Version) != ""
+	}
 	tgt, ok := manifest.Windows[arch]
 	return tgt, ok && strings.TrimSpace(tgt.Version) != ""
 }
 
 func selectPlatformUpdateAsset(target WindowsManifestTarget, goos, installMode string) *UpdateAsset {
-	if strings.ToLower(strings.TrimSpace(goos)) == "darwin" {
+	cleanOS := strings.ToLower(strings.TrimSpace(goos))
+	if cleanOS == "linux" {
+		if strings.EqualFold(strings.TrimSpace(installMode), "installer") &&
+			target.Setup != nil && strings.TrimSpace(target.Setup.URL) != "" {
+			return target.Setup
+		}
+		if target.Portable != nil && strings.TrimSpace(target.Portable.URL) != "" {
+			return target.Portable
+		}
+		if target.Setup != nil && strings.TrimSpace(target.Setup.URL) != "" {
+			return target.Setup
+		}
+		return nil
+	}
+	if cleanOS == "darwin" {
 		if strings.EqualFold(strings.TrimSpace(installMode), "installer") &&
 			target.Setup != nil && strings.TrimSpace(target.Setup.URL) != "" {
 			return target.Setup

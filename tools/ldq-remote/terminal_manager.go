@@ -119,8 +119,8 @@ func (a *App) OpenRemoteTerminalWindow(profileID string) error {
 		}
 		a.hostStateMu.Unlock()
 	}
-	if hostOS != "" && hostOS != "windows" && hostOS != "darwin" {
-		return errors.New("远程终端当前仅支持 Windows 和 macOS 被控端")
+	if hostOS != "" && hostOS != "windows" && hostOS != "darwin" && hostOS != "linux" {
+		return errors.New("远程终端当前仅支持 Windows、macOS 和 Linux 被控端")
 	}
 	isActiveHost := a.hasActiveRemoteSessionForProfile(id)
 	if !isActiveHost {

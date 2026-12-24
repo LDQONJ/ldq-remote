@@ -2381,6 +2381,8 @@ func serviceApplySuccessMessage(goos string) string {
 		return "已更新并启动 LdqRemoteService 后台服务"
 	case "darwin":
 		return "已更新并启动 macOS 后台服务"
+	case "linux":
+		return "已更新并启动 Linux 后台服务"
 	default:
 		return "已更新并启动后台服务"
 	}

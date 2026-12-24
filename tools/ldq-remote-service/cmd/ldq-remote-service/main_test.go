@@ -64,12 +64,15 @@ func TestPlatformServiceWordingForOS(t *testing.T) {
 	if got := serviceLabelForOS("darwin"); got != "macOS 后台服务" {
 		t.Fatalf("unexpected darwin label: %q", got)
 	}
-	if got := serviceLabelForOS("linux"); got != "后台服务" {
+	if got := serviceLabelForOS("linux"); got != "Linux 后台服务" {
 		t.Fatalf("unexpected linux label: %q", got)
 	}
 
 	if got := serviceIdentifierForOS("darwin"); got != tunnel.LaunchdAgentLabel {
 		t.Fatalf("unexpected darwin identifier: %q", got)
+	}
+	if got := serviceIdentifierForOS("linux"); got != tunnel.LinuxSystemdUnitName {
+		t.Fatalf("unexpected linux identifier: %q", got)
 	}
 	if got := serviceIdentifierForOS("windows"); got != tunnel.ServiceName {
 		t.Fatalf("unexpected windows identifier: %q", got)
@@ -81,7 +84,7 @@ func TestPlatformServiceWordingForOS(t *testing.T) {
 	if got := formatServiceActionMessage("启动", "失败", "windows"); got != "启动 Windows 服务失败" {
 		t.Fatalf("unexpected windows error prefix: %q", got)
 	}
-	if got := formatServiceActionMessage("启动", "失败", "linux"); got != "启动后台服务失败" {
+	if got := formatServiceActionMessage("启动", "失败", "linux"); got != "启动 Linux 后台服务失败" {
 		t.Fatalf("unexpected linux error prefix: %q", got)
 	}
 

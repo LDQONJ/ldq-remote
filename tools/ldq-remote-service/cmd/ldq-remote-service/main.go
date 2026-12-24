@@ -268,22 +268,28 @@ func serviceLabelForOS(goos string) string {
 		return "Windows 服务"
 	case "darwin":
 		return "macOS 后台服务"
+	case "linux":
+		return "Linux 后台服务"
 	default:
 		return "后台服务"
 	}
 }
 
 func serviceIdentifierForOS(goos string) string {
-	if strings.EqualFold(strings.TrimSpace(goos), "darwin") {
+	switch strings.ToLower(strings.TrimSpace(goos)) {
+	case "darwin":
 		return tunnel.LaunchdAgentLabel
+	case "linux":
+		return tunnel.LinuxSystemdUnitName
+	default:
+		return tunnel.ServiceName
 	}
-	return tunnel.ServiceName
 }
 
 func formatServiceActionMessage(action, suffix, goos string) string {
 	label := serviceLabelForOS(goos)
 	switch strings.ToLower(strings.TrimSpace(goos)) {
-	case "windows", "darwin":
+	case "windows", "darwin", "linux":
 		return fmt.Sprintf("%s %s%s", action, label, suffix)
 	default:
 		return fmt.Sprintf("%s%s%s", action, label, suffix)

@@ -1,0 +1,1339 @@
+#include "x11_backend.hpp"
+
+#include "keymap_win_to_x11.hpp"
+
+#include <X11/XKBlib.h>
+#include <X11/Xresource.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/XTest.h>
+#include <X11/extensions/Xfixes.h>
+#include <X11/keysym.h>
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <thread>
+
+namespace ldq::linux_streamer {
+
+namespace {
+
+std::atomic<int> g_last_x11_err{0};
+std::atomic<bool> g_suppress_x11_err_log{false};
+
+int x11_error_handler(Display* dpy, XErrorEvent* ev) {
+  if (ev) {
+    g_last_x11_err.store(ev->error_code);
+    if (!g_suppress_x11_err_log.load() &&
+        ev->error_code != BadMatch && ev->error_code != BadWindow && ev->error_code != BadDrawable) {
+      char buf[160]{};
+      XGetErrorText(dpy, ev->error_code, buf, sizeof(buf));
+      std::fprintf(stderr, "[x11] error code=%d req=%d minor=%d: %s\n",
+                   ev->error_code, ev->request_code, ev->minor_code, buf);
+    }
+  }
+  return 0;
+}
+
+uint64_t steady_now_ms() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+uint32_t fnv1a_hash(const uint8_t* data, size_t len) {
+  uint32_t h = 2166136261U;
+  for (size_t i = 0; i < len; ++i) {
+    h ^= data[i];
+    h *= 16777619U;
+  }
+  return h == 0 ? 1U : h;
+}
+
+unsigned int wire_button_to_x11(uint8_t button) {
+  switch (button) {
+    case 1: return 1; // Left
+    case 2: return 3; // Right
+    case 3: return 2; // Middle
+    case 4: return 8; // Back / X1
+    case 5: return 9; // Forward / X2
+    default: return 0;
+  }
+}
+
+int mode_refresh_hz(const XRRModeInfo& m) {
+  if (m.hTotal == 0 || m.vTotal == 0 || m.dotClock == 0) return 60;
+  double hz = static_cast<double>(m.dotClock) /
+              (static_cast<double>(m.hTotal) * static_cast<double>(m.vTotal));
+  if (hz < 15.0 || hz > 480.0) return 60;
+  return static_cast<int>(std::llround(hz));
+}
+
+const XRRModeInfo* find_mode_info(XRRScreenResources* res, RRMode mode_id) {
+  if (!res || mode_id == 0) return nullptr;
+  for (int i = 0; i < res->nmode; ++i) {
+    if (res->modes[i].id == mode_id) return &res->modes[i];
+  }
+  return nullptr;
+}
+
+const XRRModeInfo* find_mode_by_name(XRRScreenResources* res, const std::string& name) {
+  if (!res || name.empty()) return nullptr;
+  for (int i = 0; i < res->nmode; ++i) {
+    if (res->modes[i].name && name == res->modes[i].name) return &res->modes[i];
+  }
+  return nullptr;
+}
+
+// Compute a VESA CVT Reduced Blanking v1 modeline for arbitrary WxH@hz.
+XRRModeInfo build_cvt_rb_mode_info(uint32_t width, uint32_t height, int hz, char* name_buf, size_t name_cap) {
+  int refresh = std::clamp(hz, 30, 120);
+  int v_sync = 10;
+  if (width * 3 == height * 4) v_sync = 4;
+  else if (width * 9 == height * 16) v_sync = 5;
+  else if (width * 10 == height * 16) v_sync = 6;
+  else if (width * 4 == height * 5 || width * 9 == height * 15) v_sync = 7;
+
+  constexpr uint32_t kHFront = 48;
+  constexpr uint32_t kHSync = 32;
+  constexpr uint32_t kHBlank = 160;
+  constexpr uint32_t kVFront = 3;
+  constexpr uint32_t kVBackMin = 6;
+  constexpr double kMinVBlankUs = 460.0;
+
+  double h_period_est = (1000000.0 / static_cast<double>(refresh) - kMinVBlankUs) / static_cast<double>(height);
+  uint32_t vbi_lines = static_cast<uint32_t>(std::floor(kMinVBlankUs / std::max(1.0, h_period_est))) + 1;
+  vbi_lines = std::max(vbi_lines, static_cast<uint32_t>(v_sync) + kVFront + kVBackMin);
+
+  uint32_t h_total = width + kHBlank;
+  uint32_t v_total = height + vbi_lines;
+  unsigned long dot_clock = static_cast<unsigned long>(
+      std::llround(static_cast<double>(h_total) * static_cast<double>(v_total) * static_cast<double>(refresh)));
+  dot_clock = (dot_clock / 250000UL) * 250000UL;
+  if (dot_clock == 0) dot_clock = 60000000UL;
+
+  std::snprintf(name_buf, name_cap, "ldq_%ux%u", width, height);
+  XRRModeInfo mi{};
+  mi.width = width;
+  mi.height = height;
+  mi.dotClock = dot_clock;
+  mi.hSyncStart = width + kHFront;
+  mi.hSyncEnd = width + kHFront + kHSync;
+  mi.hTotal = h_total;
+  mi.hSkew = 0;
+  mi.vSyncStart = height + kVFront;
+  mi.vSyncEnd = height + kVFront + static_cast<uint32_t>(v_sync);
+  mi.vTotal = v_total;
+  mi.name = name_buf;
+  mi.nameLength = static_cast<unsigned int>(std::strlen(name_buf));
+  mi.modeFlags = RR_HSyncPositive | RR_VSyncNegative;
+  return mi;
+}
+
+int mm_for_pixels_96dpi(int px) {
+  return std::max(1, static_cast<int>(std::llround(static_cast<double>(px) * 25.4 / 96.0)));
+}
+
+bool class_name_is_terminal(const std::string& raw) {
+  if (raw.empty()) return false;
+  std::string s = raw;
+  std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  static const char* kTerms[] = {
+      "gnome-terminal", "konsole", "xfce4-terminal", "mate-terminal",
+      "tilix", "terminator", "kitty", "alacritty", "wezterm",
+      "xterm", "urxvt", "rxvt", "foot", "ghostty", "tabby", "hyper",
+      "st-256color", "kgx", "guake", "yakuake", "sakura",
+  };
+  for (const char* t : kTerms) {
+    if (s.find(t) != std::string::npos) return true;
+  }
+  return s == "st";
+}
+
+}  // namespace
+
+X11Backend::~X11Backend() {
+  close();
+}
+
+bool X11Backend::open(const std::string& display_name) {
+  close();
+  XInitThreads();
+  XSetErrorHandler(x11_error_handler);
+
+  const char* req = display_name.empty() ? std::getenv("DISPLAY") : display_name.c_str();
+  if (!req || req[0] == '\0') {
+    req = ":0";
+  }
+  display_name_ = req;
+
+  cap_dpy_ = XOpenDisplay(display_name_.c_str());
+  if (!cap_dpy_) {
+    std::fprintf(stderr, "[x11] failed to open capture display %s\n", display_name_.c_str());
+    return false;
+  }
+  inp_dpy_ = XOpenDisplay(display_name_.c_str());
+  if (!inp_dpy_) {
+    std::fprintf(stderr, "[x11] failed to open input display %s\n", display_name_.c_str());
+    XCloseDisplay(cap_dpy_);
+    cap_dpy_ = nullptr;
+    return false;
+  }
+
+  screen_ = DefaultScreen(cap_dpy_);
+  root_ = RootWindow(cap_dpy_, screen_);
+
+  int dummy_ev = 0, dummy_err = 0;
+  use_xfixes_ = XFixesQueryExtension(cap_dpy_, &xfixes_event_base_, &dummy_err) != 0;
+  use_xtest_ = XTestQueryExtension(inp_dpy_, &dummy_ev, &dummy_err, &dummy_ev, &dummy_ev) != 0;
+  use_xdamage_ = XDamageQueryExtension(cap_dpy_, &damage_event_base_, &dummy_err) != 0;
+
+  if (use_xtest_) {
+    XTestGrabControl(inp_dpy_, True);
+  }
+
+  auto displays = enumerate_displays();
+  if (displays.empty()) {
+    std::fprintf(stderr, "[x11] no displays enumerated on %s\n", display_name_.c_str());
+    close();
+    return false;
+  }
+  active_disp_ = displays.front();
+  for (const auto& d : displays) {
+    if (d.is_primary) {
+      active_disp_ = d;
+      break;
+    }
+  }
+
+  if (!init_capture_resources()) {
+    close();
+    return false;
+  }
+
+  const CursorMetrics cm = query_cursor_metrics();
+  std::printf("[x11] opened %s display=%s %ux%u@%dHz+%d+%d scale=%d%% cursor=%upx modes=%zu shm=%d damage=%d xfixes=%d xtest=%d\n",
+              display_name_.c_str(), active_disp_.id.c_str(),
+              active_disp_.width, active_disp_.height, active_disp_.refresh_hz,
+              active_disp_.x, active_disp_.y, cm.scale_percent, cm.ref_height_px,
+              active_disp_.modes.size(),
+              shm_attached_ ? 1 : 0, damage_ ? 1 : 0, use_xfixes_ ? 1 : 0, use_xtest_ ? 1 : 0);
+  std::fflush(stdout);
+  return true;
+}
+
+void X11Backend::close() {
+  release_all_held_inputs();
+  restore_original_mode();
+  destroy_created_modes();
+  destroy_capture_resources();
+  if (inp_dpy_) {
+    XCloseDisplay(inp_dpy_);
+    inp_dpy_ = nullptr;
+  }
+  if (cap_dpy_) {
+    XCloseDisplay(cap_dpy_);
+    cap_dpy_ = nullptr;
+  }
+  root_ = 0;
+  shm_disabled_ = false;
+  resize_supported_ = true;
+  resize_fail_logged_ = false;
+}
+
+CursorMetrics X11Backend::query_cursor_metrics() const {
+  CursorMetrics out{};
+  if (!cap_dpy_) return out;
+
+  const char* res_str = XResourceManagerString(cap_dpy_);
+  if (res_str && res_str[0] != '\0') {
+    XrmDatabase db = XrmGetStringDatabase(res_str);
+    if (db) {
+      char* type = nullptr;
+      XrmValue val{};
+      if (XrmGetResource(db, "Xft.dpi", "Xft.Dpi", &type, &val) && val.addr) {
+        double dpi = std::atof(val.addr);
+        if (dpi >= 72.0 && dpi <= 384.0) {
+          out.scale_percent = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::llround(dpi * 100.0 / 96.0)), 100, 300));
+        }
+      }
+      if (XrmGetResource(db, "Xcursor.size", "Xcursor.Size", &type, &val) && val.addr) {
+        int sz = std::atoi(val.addr);
+        if (sz >= 12 && sz <= 128) {
+          out.ref_height_px = static_cast<uint16_t>(sz);
+        }
+      }
+      XrmDestroyDatabase(db);
+    }
+  }
+  return out;
+}
+
+std::vector<DisplayDescriptor> X11Backend::enumerate_displays() const {
+  std::vector<DisplayDescriptor> out;
+  if (!cap_dpy_) return out;
+
+  const CursorMetrics cm = query_cursor_metrics();
+  int rr_ev = 0, rr_err = 0;
+  if (XRRQueryExtension(cap_dpy_, &rr_ev, &rr_err)) {
+    XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+    int nmon = 0;
+    XRRMonitorInfo* mons = XRRGetMonitors(cap_dpy_, root_, True, &nmon);
+    if (mons && nmon > 0) {
+      for (int i = 0; i < nmon; ++i) {
+        if (mons[i].width <= 0 || mons[i].height <= 0) continue;
+        DisplayDescriptor d;
+        char* atom_name = XGetAtomName(cap_dpy_, mons[i].name);
+        if (atom_name && atom_name[0] != '\0') {
+          d.name = atom_name;
+          d.id = std::string("x11-") + atom_name;
+          XFree(atom_name);
+        } else {
+          d.id = "x11-" + std::to_string(i);
+          d.name = "Display " + std::to_string(i + 1);
+        }
+        d.is_primary = mons[i].primary != 0;
+        d.x = mons[i].x;
+        d.y = mons[i].y;
+        d.width = static_cast<uint32_t>(mons[i].width);
+        d.height = static_cast<uint32_t>(mons[i].height);
+        d.native_width = d.width;
+        d.native_height = d.height;
+        d.scale_percent = cm.scale_percent;
+        d.refresh_hz = 60;
+
+        std::map<std::pair<uint32_t, uint32_t>, int> unique_modes;
+        unique_modes[{d.width, d.height}] = 60;
+
+        if (res && mons[i].noutput > 0 && mons[i].outputs) {
+          XRROutputInfo* oinfo = XRRGetOutputInfo(cap_dpy_, res, mons[i].outputs[0]);
+          if (oinfo) {
+            if (oinfo->crtc) {
+              XRRCrtcInfo* cinfo = XRRGetCrtcInfo(cap_dpy_, res, oinfo->crtc);
+              if (cinfo) {
+                if (const XRRModeInfo* cur_m = find_mode_info(res, cinfo->mode)) {
+                  d.refresh_hz = mode_refresh_hz(*cur_m);
+                  unique_modes[{d.width, d.height}] = d.refresh_hz;
+                }
+                XRRFreeCrtcInfo(cinfo);
+              }
+            }
+            for (int m_idx = 0; m_idx < oinfo->nmode; ++m_idx) {
+              if (const XRRModeInfo* mi = find_mode_info(res, oinfo->modes[m_idx])) {
+                if (mi->width >= 640 && mi->height >= 480) {
+                  auto key = std::make_pair(static_cast<uint32_t>(mi->width), static_cast<uint32_t>(mi->height));
+                  int hz = mode_refresh_hz(*mi);
+                  auto it = unique_modes.find(key);
+                  if (it == unique_modes.end() || hz > it->second) {
+                    unique_modes[key] = hz;
+                  }
+                  if (m_idx < oinfo->npreferred) {
+                    d.native_width = key.first;
+                    d.native_height = key.second;
+                  }
+                }
+              }
+            }
+            XRRFreeOutputInfo(oinfo);
+          }
+        }
+
+        d.modes.reserve(unique_modes.size());
+        for (const auto& [wh, hz] : unique_modes) {
+          d.modes.push_back(DisplayModeOption{wh.first, wh.second, hz});
+        }
+        std::sort(d.modes.begin(), d.modes.end(), [](const DisplayModeOption& a, const DisplayModeOption& b) {
+          uint64_t area_a = static_cast<uint64_t>(a.width) * a.height;
+          uint64_t area_b = static_cast<uint64_t>(b.width) * b.height;
+          if (area_a != area_b) return area_a > area_b;
+          return a.width > b.width;
+        });
+        out.push_back(std::move(d));
+      }
+      XRRFreeMonitors(mons);
+    }
+    if (res) XRRFreeScreenResources(res);
+  }
+
+  if (out.empty()) {
+    DisplayDescriptor d;
+    d.id = "x11-root";
+    d.name = "X11 Desktop";
+    d.is_primary = true;
+    d.width = static_cast<uint32_t>(DisplayWidth(cap_dpy_, screen_));
+    d.height = static_cast<uint32_t>(DisplayHeight(cap_dpy_, screen_));
+    d.native_width = d.width;
+    d.native_height = d.height;
+    d.scale_percent = cm.scale_percent;
+    d.refresh_hz = 60;
+    d.modes.push_back(DisplayModeOption{d.width, d.height, 60});
+    out.push_back(std::move(d));
+  }
+  return out;
+}
+
+bool X11Backend::apply_screen_and_crtc(
+    XRRScreenResources* res,
+    RRCrtc crtc,
+    RRMode mode,
+    Rotation rotation,
+    int crtc_x,
+    int crtc_y,
+    uint32_t mode_w,
+    uint32_t mode_h,
+    const std::vector<RROutput>& outputs,
+    int fb_w,
+    int fb_h,
+    int mm_w,
+    int mm_h,
+    bool allow_disable_fallback) {
+  if (!cap_dpy_ || !res || !crtc || mode == 0 || outputs.empty()) return false;
+  if (fb_w <= 0 || fb_h <= 0) {
+    fb_w = static_cast<int>(mode_w);
+    fb_h = static_cast<int>(mode_h);
+  }
+  if (mm_w <= 0) mm_w = mm_for_pixels_96dpi(fb_w);
+  if (mm_h <= 0) mm_h = mm_for_pixels_96dpi(fb_h);
+
+  int cur_sw = DisplayWidth(cap_dpy_, screen_);
+  int cur_sh = DisplayHeight(cap_dpy_, screen_);
+  {
+    Window gw_root = 0;
+    int gx = 0, gy = 0;
+    unsigned int gw = 0, gh = 0, gbw = 0, gd = 0;
+    if (XGetGeometry(cap_dpy_, root_, &gw_root, &gx, &gy, &gw, &gh, &gbw, &gd) && gw > 0 && gh > 0) {
+      cur_sw = static_cast<int>(gw);
+      cur_sh = static_cast<int>(gh);
+    }
+  }
+  const bool need_resize = (fb_w != cur_sw || fb_h != cur_sh);
+  const bool expand_both = (fb_w >= cur_sw && fb_h >= cur_sh);
+  const bool shrink_both = (fb_w <= cur_sw && fb_h <= cur_sh);
+
+  std::vector<RROutput> out_copy = outputs;
+  XRRCrtcInfo* old_cinfo = XRRGetCrtcInfo(cap_dpy_, res, crtc);
+  RRMode old_mode = old_cinfo ? old_cinfo->mode : 0;
+  Rotation old_rot = old_cinfo ? old_cinfo->rotation : rotation;
+  int old_x = old_cinfo ? old_cinfo->x : crtc_x;
+  int old_y = old_cinfo ? old_cinfo->y : crtc_y;
+  std::vector<RROutput> old_outs;
+  if (old_cinfo && old_cinfo->noutput > 0 && old_cinfo->outputs) {
+    old_outs.assign(old_cinfo->outputs, old_cinfo->outputs + old_cinfo->noutput);
+  }
+  if (old_cinfo) XRRFreeCrtcInfo(old_cinfo);
+
+  bool ok = false;
+  bool resize_failed = false;
+  XGrabServer(cap_dpy_);
+  g_last_x11_err.store(0);
+
+  if (!need_resize) {
+    Status st = XRRSetCrtcConfig(
+        cap_dpy_, res, crtc, CurrentTime, crtc_x, crtc_y, mode, rotation,
+        out_copy.data(), static_cast<int>(out_copy.size()));
+    XSync(cap_dpy_, False);
+    ok = (st == RRSetConfigSuccess && g_last_x11_err.load() == 0);
+  } else if (expand_both) {
+    XRRSetScreenSize(cap_dpy_, root_, fb_w, fb_h, mm_w, mm_h);
+    XSync(cap_dpy_, False);
+    if (g_last_x11_err.load() == 0) {
+      Status st = XRRSetCrtcConfig(
+          cap_dpy_, res, crtc, CurrentTime, crtc_x, crtc_y, mode, rotation,
+          out_copy.data(), static_cast<int>(out_copy.size()));
+      XSync(cap_dpy_, False);
+      ok = (st == RRSetConfigSuccess && g_last_x11_err.load() == 0);
+    } else {
+      resize_failed = true;
+    }
+  } else if (shrink_both) {
+    Status st = XRRSetCrtcConfig(
+        cap_dpy_, res, crtc, CurrentTime, crtc_x, crtc_y, mode, rotation,
+        out_copy.data(), static_cast<int>(out_copy.size()));
+    XSync(cap_dpy_, False);
+    if (st == RRSetConfigSuccess && g_last_x11_err.load() == 0) {
+      g_last_x11_err.store(0);
+      XRRSetScreenSize(cap_dpy_, root_, fb_w, fb_h, mm_w, mm_h);
+      XSync(cap_dpy_, False);
+      if (g_last_x11_err.load() == 0) {
+        ok = true;
+      } else {
+        resize_failed = true;
+        // CRTC mode already switched successfully; restore original CRTC on resize failure.
+        if (old_mode != 0 && !old_outs.empty()) {
+          g_last_x11_err.store(0);
+          XRRSetCrtcConfig(
+              cap_dpy_, res, crtc, CurrentTime, old_x, old_y, old_mode, old_rot,
+              old_outs.data(), static_cast<int>(old_outs.size()));
+          XSync(cap_dpy_, False);
+        }
+      }
+    }
+  } else if (allow_disable_fallback) {
+    // Mixed expand/shrink across axes: momentarily unbind CRTC, resize screen, rebind new mode.
+    g_last_x11_err.store(0);
+    XRRSetCrtcConfig(cap_dpy_, res, crtc, CurrentTime, 0, 0, None, RR_Rotate_0, nullptr, 0);
+    XSync(cap_dpy_, False);
+    g_last_x11_err.store(0);
+    XRRSetScreenSize(cap_dpy_, root_, fb_w, fb_h, mm_w, mm_h);
+    XSync(cap_dpy_, False);
+    if (g_last_x11_err.load() == 0) {
+      Status st = XRRSetCrtcConfig(
+          cap_dpy_, res, crtc, CurrentTime, crtc_x, crtc_y, mode, rotation,
+          out_copy.data(), static_cast<int>(out_copy.size()));
+      XSync(cap_dpy_, False);
+      ok = (st == RRSetConfigSuccess && g_last_x11_err.load() == 0);
+    } else {
+      resize_failed = true;
+    }
+    if (!ok && old_mode != 0 && !old_outs.empty()) {
+      g_last_x11_err.store(0);
+      XRRSetCrtcConfig(
+          cap_dpy_, res, crtc, CurrentTime, old_x, old_y, old_mode, old_rot,
+          old_outs.data(), static_cast<int>(old_outs.size()));
+      XSync(cap_dpy_, False);
+    }
+  }
+
+  XUngrabServer(cap_dpy_);
+  XSync(cap_dpy_, False);
+
+  if (resize_failed) {
+    resize_supported_ = false;
+    if (!resize_fail_logged_) {
+      resize_fail_logged_ = true;
+      std::fprintf(stderr, "[x11] XRandR screen resize to %dx%d rejected by X server (e.g. xorgxrdp); dynamic resolution disabled\n",
+                   fb_w, fb_h);
+      std::fflush(stderr);
+    }
+  }
+  return ok;
+}
+
+bool X11Backend::try_set_display_mode(const std::string& display_id, uint32_t width, uint32_t height) {
+  if (!cap_dpy_ || width == 0 || height == 0) return false;
+  int rr_ev = 0, rr_err = 0;
+  if (!XRRQueryExtension(cap_dpy_, &rr_ev, &rr_err)) return false;
+
+  uint32_t req_w = std::clamp<uint32_t>(width, 640, 7680) & ~1U;
+  uint32_t req_h = std::clamp<uint32_t>(height, 480, 4320) & ~1U;
+
+  int min_w = 0, min_h = 0, max_w = 0, max_h = 0;
+  if (XRRGetScreenSizeRange(cap_dpy_, root_, &min_w, &min_h, &max_w, &max_h)) {
+    if (max_w > 0 && static_cast<int>(req_w) > max_w) req_w = static_cast<uint32_t>(max_w) & ~1U;
+    if (max_h > 0 && static_cast<int>(req_h) > max_h) req_h = static_cast<uint32_t>(max_h) & ~1U;
+    if (min_w > 0 && static_cast<int>(req_w) < min_w) req_w = static_cast<uint32_t>(min_w);
+    if (min_h > 0 && static_cast<int>(req_h) < min_h) req_h = static_cast<uint32_t>(min_h);
+  }
+
+  XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+  if (!res) return false;
+
+  int nmon = 0;
+  XRRMonitorInfo* mons = XRRGetMonitors(cap_dpy_, root_, True, &nmon);
+  bool matched = false;
+  bool already_at_size = false;
+  bool switched = false;
+  if (mons && nmon > 0) {
+    for (int i = 0; i < nmon; ++i) {
+      std::string id;
+      char* atom_name = XGetAtomName(cap_dpy_, mons[i].name);
+      if (atom_name && atom_name[0] != '\0') {
+        id = std::string("x11-") + atom_name;
+        XFree(atom_name);
+      } else {
+        id = "x11-" + std::to_string(i);
+      }
+      if (!display_id.empty() && id != display_id) continue;
+      if (mons[i].noutput <= 0 || !mons[i].outputs) continue;
+      matched = true;
+      if (static_cast<uint32_t>(mons[i].width) == req_w && static_cast<uint32_t>(mons[i].height) == req_h) {
+        already_at_size = true;
+        break;
+      }
+      if (!resize_supported_) {
+        break;
+      }
+
+      RROutput target_output = mons[i].outputs[0];
+      XRROutputInfo* oinfo = XRRGetOutputInfo(cap_dpy_, res, target_output);
+      if (!oinfo || !oinfo->crtc) {
+        if (oinfo) XRRFreeOutputInfo(oinfo);
+        continue;
+      }
+      RRCrtc target_crtc = oinfo->crtc;
+      RRMode best_mode = 0;
+      int best_hz = 0;
+      for (int m = 0; m < oinfo->nmode; ++m) {
+        if (const XRRModeInfo* mi = find_mode_info(res, oinfo->modes[m])) {
+          if (mi->width == req_w && mi->height == req_h) {
+            int hz = mode_refresh_hz(*mi);
+            if (best_mode == 0 || hz > best_hz) {
+              best_mode = mi->id;
+              best_hz = hz;
+            }
+          }
+        }
+      }
+
+      // Save original mode/screen BEFORE XRRCreateMode/XRRAddOutputMode so any compositor
+      // reaction to RRNotify_OutputChange (e.g. mutter resetting to modes[0]) cannot pollute
+      // the saved native resolution.
+      if (!has_saved_mode_) {
+        XRRCrtcInfo* orig_cinfo = XRRGetCrtcInfo(cap_dpy_, res, target_crtc);
+        if (orig_cinfo) {
+          saved_crtc_ = target_crtc;
+          saved_mode_ = orig_cinfo->mode;
+          saved_rotation_ = orig_cinfo->rotation;
+          saved_x_ = orig_cinfo->x;
+          saved_y_ = orig_cinfo->y;
+          saved_screen_w_ = DisplayWidth(cap_dpy_, screen_);
+          saved_screen_h_ = DisplayHeight(cap_dpy_, screen_);
+          {
+            Window gw_root = 0;
+            int gx = 0, gy = 0;
+            unsigned int gw = 0, gh = 0, gbw = 0, gd = 0;
+            if (XGetGeometry(cap_dpy_, root_, &gw_root, &gx, &gy, &gw, &gh, &gbw, &gd) && gw > 0 && gh > 0) {
+              saved_screen_w_ = static_cast<int>(gw);
+              saved_screen_h_ = static_cast<int>(gh);
+            }
+          }
+          saved_mm_w_ = DisplayWidthMM(cap_dpy_, screen_);
+          saved_mm_h_ = DisplayHeightMM(cap_dpy_, screen_);
+          saved_outputs_.assign(orig_cinfo->outputs, orig_cinfo->outputs + orig_cinfo->noutput);
+          has_saved_mode_ = true;
+          XRRFreeCrtcInfo(orig_cinfo);
+        }
+      }
+
+      if (best_mode == 0) {
+        char mode_name[64]{};
+        std::snprintf(mode_name, sizeof(mode_name), "ldq_%ux%u", req_w, req_h);
+        if (const XRRModeInfo* existing = find_mode_by_name(res, mode_name)) {
+          best_mode = existing->id;
+          best_hz = mode_refresh_hz(*existing);
+          g_last_x11_err.store(0);
+          XRRAddOutputMode(cap_dpy_, target_output, best_mode);
+          XSync(cap_dpy_, False);
+          created_output_modes_.push_back({target_output, best_mode});
+        } else {
+          XRRModeInfo new_mi = build_cvt_rb_mode_info(req_w, req_h, 60, mode_name, sizeof(mode_name));
+          g_last_x11_err.store(0);
+          RRMode created = XRRCreateMode(cap_dpy_, root_, &new_mi);
+          XSync(cap_dpy_, False);
+          if (created != 0 && g_last_x11_err.load() == 0) {
+            g_last_x11_err.store(0);
+            XRRAddOutputMode(cap_dpy_, target_output, created);
+            XSync(cap_dpy_, False);
+            if (g_last_x11_err.load() == 0) {
+              best_mode = created;
+              best_hz = 60;
+              created_output_modes_.push_back({target_output, created});
+              std::printf("[x11] created dynamic mode %s (id=0x%lx)\n",
+                          mode_name, static_cast<unsigned long>(created));
+              std::fflush(stdout);
+            } else {
+              XRRDestroyMode(cap_dpy_, created);
+              XSync(cap_dpy_, False);
+            }
+          }
+        }
+        if (best_mode != 0) {
+          // Let compositors such as mutter finish handling RRNotify_OutputChange from
+          // XRRAddOutputMode before switching the CRTC; otherwise mutter can clobber our
+          // newly selected mode back to modes[0].
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          XRRFreeOutputInfo(oinfo);
+          XRRFreeScreenResources(res);
+          res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+          oinfo = res ? XRRGetOutputInfo(cap_dpy_, res, target_output) : nullptr;
+        }
+      }
+
+      if (best_mode != 0 && res && oinfo && oinfo->crtc) {
+        XRRCrtcInfo* cinfo = XRRGetCrtcInfo(cap_dpy_, res, target_crtc);
+        if (cinfo) {
+          int fb_w = cinfo->x + static_cast<int>(req_w);
+          int fb_h = cinfo->y + static_cast<int>(req_h);
+          for (int ci = 0; ci < res->ncrtc; ++ci) {
+            if (res->crtcs[ci] == target_crtc) continue;
+            XRRCrtcInfo* other = XRRGetCrtcInfo(cap_dpy_, res, res->crtcs[ci]);
+            if (other) {
+              if (other->mode != None && other->width > 0 && other->height > 0) {
+                fb_w = std::max(fb_w, other->x + static_cast<int>(other->width));
+                fb_h = std::max(fb_h, other->y + static_cast<int>(other->height));
+              }
+              XRRFreeCrtcInfo(other);
+            }
+          }
+          std::vector<RROutput> outs(cinfo->outputs, cinfo->outputs + cinfo->noutput);
+          if (apply_screen_and_crtc(
+                  res, target_crtc, best_mode, cinfo->rotation, cinfo->x, cinfo->y,
+                  req_w, req_h, outs, fb_w, fb_h, mm_for_pixels_96dpi(fb_w), mm_for_pixels_96dpi(fb_h), true)) {
+            switched = true;
+            std::printf("[x11] switched display %s mode -> %ux%u@%dHz\n", id.c_str(), req_w, req_h, best_hz);
+            std::fflush(stdout);
+          }
+          XRRFreeCrtcInfo(cinfo);
+        }
+      }
+      if (oinfo) XRRFreeOutputInfo(oinfo);
+      break;
+    }
+    XRRFreeMonitors(mons);
+  }
+  if (res) XRRFreeScreenResources(res);
+  if (switched) {
+    reset_cursor_tracking();
+    (void)select_display(display_id);
+    return true;
+  }
+  return matched && already_at_size;
+}
+
+void X11Backend::restore_original_mode() {
+  if (!has_saved_mode_ || !cap_dpy_ || saved_outputs_.empty()) return;
+  XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+  if (res) {
+    uint32_t mw = saved_screen_w_ > 0 ? static_cast<uint32_t>(saved_screen_w_) : active_disp_.native_width;
+    uint32_t mh = saved_screen_h_ > 0 ? static_cast<uint32_t>(saved_screen_h_) : active_disp_.native_height;
+    if (const XRRModeInfo* mi = find_mode_info(res, saved_mode_)) {
+      mw = mi->width;
+      mh = mi->height;
+    }
+    (void)apply_screen_and_crtc(
+        res, saved_crtc_, saved_mode_, saved_rotation_, saved_x_, saved_y_,
+        mw, mh, saved_outputs_, saved_screen_w_, saved_screen_h_, saved_mm_w_, saved_mm_h_, true);
+    XRRFreeScreenResources(res);
+  }
+  has_saved_mode_ = false;
+  saved_outputs_.clear();
+}
+
+void X11Backend::destroy_created_modes() {
+  if (!cap_dpy_ || created_output_modes_.empty()) return;
+  for (auto it = created_output_modes_.rbegin(); it != created_output_modes_.rend(); ++it) {
+    g_last_x11_err.store(0);
+    XRRDeleteOutputMode(cap_dpy_, it->first, it->second);
+    XSync(cap_dpy_, False);
+    g_last_x11_err.store(0);
+    XRRDestroyMode(cap_dpy_, it->second);
+    XSync(cap_dpy_, False);
+  }
+  created_output_modes_.clear();
+}
+
+bool X11Backend::select_display(const std::string& display_id) {
+  auto displays = enumerate_displays();
+  if (displays.empty()) return false;
+
+  const DisplayDescriptor* chosen = nullptr;
+  if (!display_id.empty()) {
+    for (const auto& d : displays) {
+      if (d.id == display_id) {
+        chosen = &d;
+        break;
+      }
+    }
+  }
+  if (!chosen) {
+    for (const auto& d : displays) {
+      if (d.is_primary) {
+        chosen = &d;
+        break;
+      }
+    }
+  }
+  if (!chosen) {
+    chosen = &displays.front();
+  }
+
+  bool changed = chosen->id != active_disp_.id ||
+                 chosen->x != active_disp_.x ||
+                 chosen->y != active_disp_.y ||
+                 chosen->width != active_disp_.width ||
+                 chosen->height != active_disp_.height;
+  active_disp_ = *chosen;
+  if (changed || (!shm_attached_ && !fallback_img_)) {
+    reset_cursor_tracking();
+    return init_capture_resources();
+  }
+  return true;
+}
+
+void X11Backend::destroy_capture_resources() {
+  if (cap_dpy_ && damage_) {
+    XDamageDestroy(cap_dpy_, damage_);
+    damage_ = 0;
+  }
+  if (shm_attached_) {
+    if (cap_dpy_) {
+      XShmDetach(cap_dpy_, &shm_info_);
+      XSync(cap_dpy_, False);
+    }
+    if (shm_info_.shmaddr && shm_info_.shmaddr != reinterpret_cast<char*>(-1)) {
+      shmdt(shm_info_.shmaddr);
+    }
+    if (shm_info_.shmid >= 0) {
+      shmctl(shm_info_.shmid, IPC_RMID, nullptr);
+    }
+    shm_info_ = {};
+    shm_attached_ = false;
+  }
+  if (shm_img_) {
+    shm_img_->data = nullptr;
+    XDestroyImage(shm_img_);
+    shm_img_ = nullptr;
+  }
+  if (fallback_img_) {
+    XDestroyImage(fallback_img_);
+    fallback_img_ = nullptr;
+  }
+  prev_frame_buf_.clear();
+  prev_frame_w_ = 0;
+  prev_frame_h_ = 0;
+  has_prev_frame_ = false;
+}
+
+bool X11Backend::init_capture_resources() {
+  destroy_capture_resources();
+  if (!cap_dpy_ || active_disp_.width == 0 || active_disp_.height == 0) {
+    return false;
+  }
+
+  int depth = DefaultDepth(cap_dpy_, screen_);
+  Visual* visual = DefaultVisual(cap_dpy_, screen_);
+  if (!shm_disabled_ && XShmQueryExtension(cap_dpy_)) {
+    g_last_x11_err.store(0);
+    g_suppress_x11_err_log.store(true);
+    // XShmCreateImage stores the pointer to shm_info_ inside img->obdata, so it MUST be the
+    // persistent member rather than a stack local.
+    shm_info_ = {};
+    shm_info_.shmid = -1;
+    XImage* img = XShmCreateImage(cap_dpy_, visual, static_cast<unsigned int>(depth), ZPixmap, nullptr,
+                                  &shm_info_, active_disp_.width, active_disp_.height);
+    if (img) {
+      size_t bytes = static_cast<size_t>(img->bytes_per_line) * static_cast<size_t>(img->height);
+      shm_info_.shmid = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
+      if (shm_info_.shmid >= 0) {
+        shm_info_.shmaddr = static_cast<char*>(shmat(shm_info_.shmid, nullptr, 0));
+        if (shm_info_.shmaddr != reinterpret_cast<char*>(-1)) {
+          img->data = shm_info_.shmaddr;
+          shm_info_.readOnly = False;
+          XSync(cap_dpy_, False);
+          if (XShmAttach(cap_dpy_, &shm_info_)) {
+            XSync(cap_dpy_, False);
+            if (g_last_x11_err.load() == 0) {
+              // Probe once silently so servers like xorgxrdp fall back cleanly without noisy stderr.
+              if (XShmGetImage(cap_dpy_, root_, img, active_disp_.x, active_disp_.y, AllPlanes) &&
+                  g_last_x11_err.load() == 0 && img->bits_per_pixel == 32) {
+                shm_img_ = img;
+                shm_attached_ = true;
+              } else {
+                shm_disabled_ = true;
+                XShmDetach(cap_dpy_, &shm_info_);
+                XSync(cap_dpy_, False);
+              }
+            } else {
+              shm_disabled_ = true;
+              XShmDetach(cap_dpy_, &shm_info_);
+              XSync(cap_dpy_, False);
+            }
+          }
+          if (!shm_attached_) {
+            shmdt(shm_info_.shmaddr);
+            shm_info_.shmaddr = nullptr;
+          }
+        }
+        if (!shm_attached_) {
+          shmctl(shm_info_.shmid, IPC_RMID, nullptr);
+          shm_info_.shmid = -1;
+        }
+      }
+      if (!shm_attached_) {
+        shm_info_ = {};
+        img->data = nullptr;
+        XDestroyImage(img);
+      }
+    }
+    XSync(cap_dpy_, False);
+    g_suppress_x11_err_log.store(false);
+  }
+
+  if (use_xdamage_) {
+    g_last_x11_err.store(0);
+    damage_ = XDamageCreate(cap_dpy_, root_, XDamageReportNonEmpty);
+    XSync(cap_dpy_, False);
+    if (g_last_x11_err.load() != 0) {
+      damage_ = 0;
+    }
+  }
+  damage_dirty_ = true;
+  return true;
+}
+
+void X11Backend::drain_damage_events() {
+  if (!cap_dpy_ || !damage_) return;
+  while (XPending(cap_dpy_) > 0) {
+    XEvent ev{};
+    XNextEvent(cap_dpy_, &ev);
+    if (ev.type == damage_event_base_ + XDamageNotify) {
+      damage_dirty_ = true;
+      XDamageSubtract(cap_dpy_, damage_, None, None);
+    }
+  }
+}
+
+bool X11Backend::capture_frame(CapturedFrame& out) {
+  if (!cap_dpy_) return false;
+  drain_damage_events();
+
+  const bool xdamage_dirty = damage_dirty_ || !damage_;
+  damage_dirty_ = false;
+
+  const uint8_t* src_data = nullptr;
+  int src_stride = 0;
+  uint32_t src_w = 0;
+  uint32_t src_h = 0;
+
+  if (shm_attached_ && shm_img_) {
+    g_last_x11_err.store(0);
+    if (XShmGetImage(cap_dpy_, root_, shm_img_, active_disp_.x, active_disp_.y, AllPlanes) &&
+        g_last_x11_err.load() == 0 && shm_img_->bits_per_pixel == 32) {
+      src_data = reinterpret_cast<const uint8_t*>(shm_img_->data);
+      src_stride = shm_img_->bytes_per_line;
+      src_w = static_cast<uint32_t>(shm_img_->width);
+      src_h = static_cast<uint32_t>(shm_img_->height);
+    } else {
+      shm_disabled_ = true;
+      XShmDetach(cap_dpy_, &shm_info_);
+      XSync(cap_dpy_, False);
+      if (shm_info_.shmaddr && shm_info_.shmaddr != reinterpret_cast<char*>(-1)) {
+        shmdt(shm_info_.shmaddr);
+      }
+      if (shm_info_.shmid >= 0) {
+        shmctl(shm_info_.shmid, IPC_RMID, nullptr);
+      }
+      shm_info_ = {};
+      shm_attached_ = false;
+      shm_img_->data = nullptr;
+      XDestroyImage(shm_img_);
+      shm_img_ = nullptr;
+    }
+  }
+
+  if (!src_data) {
+    if (fallback_img_) {
+      XDestroyImage(fallback_img_);
+      fallback_img_ = nullptr;
+    }
+    g_last_x11_err.store(0);
+    fallback_img_ = XGetImage(cap_dpy_, root_, active_disp_.x, active_disp_.y,
+                              active_disp_.width, active_disp_.height, AllPlanes, ZPixmap);
+    if (!fallback_img_ || g_last_x11_err.load() != 0 || fallback_img_->bits_per_pixel != 32) {
+      return false;
+    }
+    src_data = reinterpret_cast<const uint8_t*>(fallback_img_->data);
+    src_stride = fallback_img_->bytes_per_line;
+    src_w = static_cast<uint32_t>(fallback_img_->width);
+    src_h = static_cast<uint32_t>(fallback_img_->height);
+  }
+
+  // Some compositors (e.g. mutter on dummy Xorg) emit continuous full-screen XDamage events
+  // even when zero pixels changed. Compare row-by-row against the previous frame so idle
+  // desktops truly drop to keepalive fps/bitrate instead of burning 30fps / ~2Mbps.
+  bool content_dirty = xdamage_dirty;
+  if (src_w > 0 && src_h > 0 && src_stride > 0) {
+    const size_t row_bytes = std::min<size_t>(static_cast<size_t>(src_w) * 4U, static_cast<size_t>(src_stride));
+    const size_t total_bytes = row_bytes * static_cast<size_t>(src_h);
+    const bool need_alloc = !has_prev_frame_ || prev_frame_w_ != src_w || prev_frame_h_ != src_h ||
+                            prev_frame_buf_.size() != total_bytes;
+    if (need_alloc) {
+      prev_frame_buf_.resize(total_bytes);
+      for (uint32_t y = 0; y < src_h; ++y) {
+        std::memcpy(prev_frame_buf_.data() + static_cast<size_t>(y) * row_bytes,
+                    src_data + static_cast<size_t>(y) * static_cast<size_t>(src_stride),
+                    row_bytes);
+      }
+      prev_frame_w_ = src_w;
+      prev_frame_h_ = src_h;
+      has_prev_frame_ = true;
+      content_dirty = true;
+    } else if (xdamage_dirty) {
+      bool changed = false;
+      for (uint32_t y = 0; y < src_h; ++y) {
+        const uint8_t* src_row = src_data + static_cast<size_t>(y) * static_cast<size_t>(src_stride);
+        uint8_t* dst_row = prev_frame_buf_.data() + static_cast<size_t>(y) * row_bytes;
+        if (!changed) {
+          if (std::memcmp(src_row, dst_row, row_bytes) != 0) {
+            changed = true;
+            std::memcpy(dst_row, src_row, row_bytes);
+          }
+        } else {
+          std::memcpy(dst_row, src_row, row_bytes);
+        }
+      }
+      content_dirty = changed;
+    }
+  }
+
+  out.data = src_data;
+  out.stride = src_stride;
+  out.width = src_w;
+  out.height = src_h;
+  out.dirty = content_dirty;
+  return true;
+}
+
+void X11Backend::reset_cursor_tracking() {
+  last_cur_x_ = -1;
+  last_cur_y_ = -1;
+  last_cur_hash_ = 0;
+  last_cur_serial_ = 0;
+  last_shape_check_ms_ = 0;
+}
+
+bool X11Backend::poll_cursor(uint32_t stream_w, uint32_t stream_h, CursorUpdate& out) {
+  out = CursorUpdate{};
+  if (!cap_dpy_ || active_disp_.width == 0 || active_disp_.height == 0 || stream_w == 0 || stream_h == 0) {
+    return false;
+  }
+
+  Window ret_root = 0, ret_child = 0;
+  int root_x = 0, root_y = 0, win_x = 0, win_y = 0;
+  unsigned int mask = 0;
+  if (!XQueryPointer(cap_dpy_, root_, &ret_root, &ret_child, &root_x, &root_y, &win_x, &win_y, &mask)) {
+    return false;
+  }
+
+  int rel_x = root_x - active_disp_.x;
+  int rel_y = root_y - active_disp_.y;
+  bool inside = rel_x >= 0 && rel_y >= 0 &&
+                rel_x < static_cast<int>(active_disp_.width) &&
+                rel_y < static_cast<int>(active_disp_.height);
+
+  int sx = std::clamp(static_cast<int>(std::llround(
+                          static_cast<double>(rel_x) * static_cast<double>(stream_w) /
+                          static_cast<double>(active_disp_.width))),
+                      0, static_cast<int>(stream_w > 0 ? stream_w - 1 : 0));
+  int sy = std::clamp(static_cast<int>(std::llround(
+                          static_cast<double>(rel_y) * static_cast<double>(stream_h) /
+                          static_cast<double>(active_disp_.height))),
+                      0, static_cast<int>(stream_h > 0 ? stream_h - 1 : 0));
+
+  bool pos_changed = (sx != last_cur_x_ || sy != last_cur_y_);
+  bool shape_changed = false;
+  uint64_t now_ms = steady_now_ms();
+
+  if (use_xfixes_ && (last_cur_hash_ == 0 || now_ms - last_shape_check_ms_ >= 16)) {
+    last_shape_check_ms_ = now_ms;
+    XFixesCursorImage* img = XFixesGetCursorImage(cap_dpy_);
+    if (img) {
+      if (img->cursor_serial != last_cur_serial_ || last_cur_hash_ == 0) {
+        last_cur_serial_ = img->cursor_serial;
+        if (img->width > 0 && img->height > 0 && img->width <= 256 && img->height <= 256 && img->pixels) {
+          size_t count = static_cast<size_t>(img->width) * static_cast<size_t>(img->height);
+          std::vector<uint8_t> rgba(count * 4);
+          for (size_t i = 0; i < count; ++i) {
+            uint32_t argb = static_cast<uint32_t>(img->pixels[i]);
+            uint8_t a = static_cast<uint8_t>((argb >> 24) & 0xFF);
+            uint8_t r = static_cast<uint8_t>((argb >> 16) & 0xFF);
+            uint8_t g = static_cast<uint8_t>((argb >> 8) & 0xFF);
+            uint8_t b = static_cast<uint8_t>(argb & 0xFF);
+            if (a > 0 && a < 255) {
+              r = static_cast<uint8_t>(std::min<unsigned>(255, (static_cast<unsigned>(r) * 255U) / a));
+              g = static_cast<uint8_t>(std::min<unsigned>(255, (static_cast<unsigned>(g) * 255U) / a));
+              b = static_cast<uint8_t>(std::min<unsigned>(255, (static_cast<unsigned>(b) * 255U) / a));
+            }
+            rgba[i * 4 + 0] = r;
+            rgba[i * 4 + 1] = g;
+            rgba[i * 4 + 2] = b;
+            rgba[i * 4 + 3] = a;
+          }
+          uint32_t h = fnv1a_hash(rgba.data(), rgba.size());
+          if (h != last_cur_hash_) {
+            last_cur_hash_ = h;
+            last_cur_w_ = static_cast<uint16_t>(img->width);
+            last_cur_h_ = static_cast<uint16_t>(img->height);
+            last_cur_hot_x_ = static_cast<uint16_t>(std::min<unsigned>(img->xhot, img->width - 1));
+            last_cur_hot_y_ = static_cast<uint16_t>(std::min<unsigned>(img->yhot, img->height - 1));
+            out.rgba = std::move(rgba);
+            shape_changed = true;
+          }
+        }
+      }
+      XFree(img);
+    }
+  }
+
+  if (!pos_changed && !shape_changed) {
+    return false;
+  }
+
+  last_cur_x_ = sx;
+  last_cur_y_ = sy;
+  out.visible = inside;
+  out.position_changed = pos_changed;
+  out.shape_changed = shape_changed;
+  out.x = static_cast<uint16_t>(sx);
+  out.y = static_cast<uint16_t>(sy);
+  out.shape_w = last_cur_w_;
+  out.shape_h = last_cur_h_;
+  out.hot_x = last_cur_hot_x_;
+  out.hot_y = last_cur_hot_y_;
+  out.shape_hash = last_cur_hash_;
+  return true;
+}
+
+bool X11Backend::map_stream_to_root(
+    uint16_t sx, uint16_t sy, uint32_t sw, uint32_t sh, int& rx, int& ry) const {
+  if (sw == 0 || sh == 0 || active_disp_.width == 0 || active_disp_.height == 0) {
+    return false;
+  }
+  double nx = std::clamp(static_cast<double>(sx) / static_cast<double>(sw), 0.0, 1.0);
+  double ny = std::clamp(static_cast<double>(sy) / static_cast<double>(sh), 0.0, 1.0);
+  rx = active_disp_.x + static_cast<int>(std::llround(nx * static_cast<double>(active_disp_.width - 1)));
+  ry = active_disp_.y + static_cast<int>(std::llround(ny * static_cast<double>(active_disp_.height - 1)));
+  return true;
+}
+
+void X11Backend::inject_key_scancode(
+    uint16_t scancode,
+    bool is_down,
+    bool extended,
+    bool has_numlock,
+    bool desired_numlock_on) {
+  if (!inp_dpy_ || !use_xtest_) return;
+  unsigned int kc = keymap::win_scancode_to_x11_keycode(scancode, extended);
+  if (kc == 0) return;
+
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  if (has_numlock && is_down) {
+    unsigned int numlock_mod = XkbKeysymToModifiers(inp_dpy_, XK_Num_Lock);
+    if (numlock_mod == 0) {
+      numlock_mod = Mod2Mask;
+    }
+    XkbStateRec st{};
+    if (XkbGetState(inp_dpy_, XkbUseCoreKbd, &st) == Success) {
+      const bool host_on = (st.locked_mods & numlock_mod) != 0;
+      if (host_on != desired_numlock_on) {
+        XkbLockModifiers(inp_dpy_, XkbUseCoreKbd, numlock_mod, desired_numlock_on ? numlock_mod : 0);
+        XSync(inp_dpy_, False);
+      }
+    }
+  }
+  XTestFakeKeyEvent(inp_dpy_, kc, is_down ? True : False, CurrentTime);
+  XFlush(inp_dpy_);
+  if (is_down) {
+    held_keys_.insert(kc);
+  } else {
+    held_keys_.erase(kc);
+  }
+}
+
+void X11Backend::inject_mouse_move(uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h) {
+  if (!inp_dpy_ || !use_xtest_) return;
+  int rx = 0, ry = 0;
+  if (!map_stream_to_root(stream_x, stream_y, stream_w, stream_h, rx, ry)) return;
+
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  XTestFakeMotionEvent(inp_dpy_, -1, rx, ry, CurrentTime);
+  XFlush(inp_dpy_);
+}
+
+void X11Backend::inject_mouse_button(
+    uint8_t button, bool is_down, uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h) {
+  if (!inp_dpy_ || !use_xtest_) return;
+  unsigned int xbtn = wire_button_to_x11(button);
+  if (xbtn == 0) return;
+
+  int rx = 0, ry = 0;
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  if (map_stream_to_root(stream_x, stream_y, stream_w, stream_h, rx, ry)) {
+    XTestFakeMotionEvent(inp_dpy_, -1, rx, ry, CurrentTime);
+  }
+  XTestFakeButtonEvent(inp_dpy_, xbtn, is_down ? True : False, CurrentTime);
+  XFlush(inp_dpy_);
+  if (is_down) {
+    held_buttons_.insert(xbtn);
+  } else {
+    held_buttons_.erase(xbtn);
+  }
+}
+
+void X11Backend::inject_mouse_scroll(int16_t dx, int16_t dy) {
+  if (!inp_dpy_ || !use_xtest_) return;
+  std::lock_guard<std::mutex> lk(inp_mu_);
+
+  scroll_accum_y_ += dy;
+  scroll_accum_x_ += dx;
+  constexpr int kStep = 120;
+
+  auto fire = [&](unsigned int btn) {
+    XTestFakeButtonEvent(inp_dpy_, btn, True, CurrentTime);
+    XTestFakeButtonEvent(inp_dpy_, btn, False, CurrentTime);
+  };
+  int emitted = 0;
+  while (scroll_accum_y_ >= kStep && emitted < 16) {
+    fire(4);
+    scroll_accum_y_ -= kStep;
+    ++emitted;
+  }
+  while (scroll_accum_y_ <= -kStep && emitted < 16) {
+    fire(5);
+    scroll_accum_y_ += kStep;
+    ++emitted;
+  }
+  while (scroll_accum_x_ <= -kStep && emitted < 16) {
+    fire(6);
+    scroll_accum_x_ += kStep;
+    ++emitted;
+  }
+  while (scroll_accum_x_ >= kStep && emitted < 16) {
+    fire(7);
+    scroll_accum_x_ -= kStep;
+    ++emitted;
+  }
+  if (emitted > 0) {
+    XFlush(inp_dpy_);
+  }
+}
+
+void X11Backend::inject_ascii_text(const std::string& utf8) {
+  if (!inp_dpy_ || !use_xtest_ || utf8.empty()) return;
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  KeyCode shift_kc = XKeysymToKeycode(inp_dpy_, XK_Shift_L);
+  for (unsigned char ch : utf8) {
+    KeySym sym = NoSymbol;
+    bool need_shift = false;
+    if (ch == '\n' || ch == '\r') {
+      sym = XK_Return;
+    } else if (ch == '\t') {
+      sym = XK_Tab;
+    } else if (ch >= 0x20 && ch <= 0x7E) {
+      sym = static_cast<KeySym>(ch);
+      if (ch >= 'A' && ch <= 'Z') {
+        need_shift = true;
+      } else if (std::strchr("~!@#$%^&*()_+{}|:\"<>?", static_cast<int>(ch)) != nullptr) {
+        need_shift = true;
+      }
+    } else {
+      continue;
+    }
+    KeyCode kc = XKeysymToKeycode(inp_dpy_, sym);
+    if (kc == 0) continue;
+    if (need_shift && shift_kc != 0) {
+      XTestFakeKeyEvent(inp_dpy_, shift_kc, True, CurrentTime);
+    }
+    XTestFakeKeyEvent(inp_dpy_, kc, True, CurrentTime);
+    XTestFakeKeyEvent(inp_dpy_, kc, False, CurrentTime);
+    if (need_shift && shift_kc != 0) {
+      XTestFakeKeyEvent(inp_dpy_, shift_kc, False, CurrentTime);
+    }
+  }
+  XFlush(inp_dpy_);
+}
+
+bool X11Backend::is_focused_window_terminal() {
+  if (!inp_dpy_) return false;
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  Window cur = None;
+  int revert_to = 0;
+  XGetInputFocus(inp_dpy_, &cur, &revert_to);
+  for (int depth = 0; depth < 8 && cur != None && cur != PointerRoot && cur != root_; ++depth) {
+    XClassHint ch{};
+    if (XGetClassHint(inp_dpy_, cur, &ch)) {
+      bool hit = false;
+      if (ch.res_name) {
+        if (class_name_is_terminal(ch.res_name)) hit = true;
+        XFree(ch.res_name);
+      }
+      if (ch.res_class) {
+        if (class_name_is_terminal(ch.res_class)) hit = true;
+        XFree(ch.res_class);
+      }
+      if (hit) return true;
+    }
+    Window root_ret = None, parent = None;
+    Window* children = nullptr;
+    unsigned int nchildren = 0;
+    if (!XQueryTree(inp_dpy_, cur, &root_ret, &parent, &children, &nchildren)) break;
+    if (children) XFree(children);
+    cur = parent;
+  }
+  return false;
+}
+
+void X11Backend::inject_paste_shortcut() {
+  if (!inp_dpy_ || !use_xtest_) return;
+  const bool is_term = is_focused_window_terminal();
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  KeyCode ctrl = XKeysymToKeycode(inp_dpy_, XK_Control_L);
+  KeyCode shift = XKeysymToKeycode(inp_dpy_, XK_Shift_L);
+  KeyCode v_key = XKeysymToKeycode(inp_dpy_, XK_v);
+  if (ctrl == 0 || v_key == 0) return;
+
+  XTestFakeKeyEvent(inp_dpy_, ctrl, True, CurrentTime);
+  if (is_term && shift != 0) {
+    XTestFakeKeyEvent(inp_dpy_, shift, True, CurrentTime);
+  }
+  XTestFakeKeyEvent(inp_dpy_, v_key, True, CurrentTime);
+  XTestFakeKeyEvent(inp_dpy_, v_key, False, CurrentTime);
+  if (is_term && shift != 0) {
+    XTestFakeKeyEvent(inp_dpy_, shift, False, CurrentTime);
+  }
+  XTestFakeKeyEvent(inp_dpy_, ctrl, False, CurrentTime);
+  XFlush(inp_dpy_);
+}
+
+void X11Backend::inject_special_action(uint8_t action) {
+  if (!inp_dpy_ || !use_xtest_) return;
+  if (action == 1) {
+    unsigned int kc = keymap::win_scancode_to_x11_keycode(0x5B, true);
+    if (kc) {
+      std::lock_guard<std::mutex> lk(inp_mu_);
+      XTestFakeKeyEvent(inp_dpy_, kc, True, CurrentTime);
+      XTestFakeKeyEvent(inp_dpy_, kc, False, CurrentTime);
+      XFlush(inp_dpy_);
+    }
+  } else if (action == 2) {
+    unsigned int ctrl = keymap::win_scancode_to_x11_keycode(0x1D, false);
+    unsigned int alt = keymap::win_scancode_to_x11_keycode(0x38, false);
+    unsigned int del = keymap::win_scancode_to_x11_keycode(0x53, true);
+    if (ctrl && alt && del) {
+      std::lock_guard<std::mutex> lk(inp_mu_);
+      XTestFakeKeyEvent(inp_dpy_, ctrl, True, CurrentTime);
+      XTestFakeKeyEvent(inp_dpy_, alt, True, CurrentTime);
+      XTestFakeKeyEvent(inp_dpy_, del, True, CurrentTime);
+      XTestFakeKeyEvent(inp_dpy_, del, False, CurrentTime);
+      XTestFakeKeyEvent(inp_dpy_, alt, False, CurrentTime);
+      XTestFakeKeyEvent(inp_dpy_, ctrl, False, CurrentTime);
+      XFlush(inp_dpy_);
+    }
+  }
+}
+
+void X11Backend::release_all_held_inputs() {
+  if (!inp_dpy_ || !use_xtest_) return;
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  for (unsigned int btn : held_buttons_) {
+    XTestFakeButtonEvent(inp_dpy_, btn, False, CurrentTime);
+  }
+  held_buttons_.clear();
+  for (unsigned int kc : held_keys_) {
+    XTestFakeKeyEvent(inp_dpy_, kc, False, CurrentTime);
+  }
+  held_keys_.clear();
+  XFlush(inp_dpy_);
+}
+
+int X11Backend::x11_fd() const {
+  return cap_dpy_ ? ConnectionNumber(cap_dpy_) : -1;
+}
+
+}  // namespace ldq::linux_streamer

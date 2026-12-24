@@ -243,7 +243,50 @@ func writeFileAtomic0644(path string, data []byte) error {
 	return nil
 }
 
+func linuxAutostartDesktopPath() (string, error) {
+	cfgDir, err := os.UserConfigDir()
+	if err != nil || strings.TrimSpace(cfgDir) == "" {
+		home, hErr := os.UserHomeDir()
+		if hErr != nil || strings.TrimSpace(home) == "" {
+			return "", errors.New("无法定位用户配置目录")
+		}
+		cfgDir = filepath.Join(home, ".config")
+	}
+	return filepath.Join(cfgDir, "autostart", "ldq-remote.desktop"), nil
+}
+
+func renderLinuxAutostartDesktop(exePath string) []byte {
+	quoted := strings.ReplaceAll(exePath, `"`, `\"`)
+	content := fmt.Sprintf(`[Desktop Entry]
+Type=Application
+Name=LDQ Remote
+Comment=LDQ 跨平台远程桌面
+Exec="%s" -minimized
+Terminal=false
+X-GNOME-Autostart-enabled=true
+StartupWMClass=ldq-remote
+`, quoted)
+	return []byte(content)
+}
+
 func GetAutostartEnabled() (bool, error) {
+	if runtime.GOOS == "linux" {
+		p, err := linuxAutostartDesktopPath()
+		if err != nil {
+			return false, nil
+		}
+		raw, rErr := os.ReadFile(p)
+		if rErr != nil {
+			return false, nil
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			t := strings.TrimSpace(strings.ToLower(line))
+			if t == "hidden=true" || t == "x-gnome-autostart-enabled=false" {
+				return false, nil
+			}
+		}
+		return true, nil
+	}
 	if runtime.GOOS != "darwin" {
 		return false, nil
 	}
@@ -261,6 +304,23 @@ func GetAutostartEnabled() (bool, error) {
 }
 
 func SetAutostartEnabled(enabled bool) error {
+	if runtime.GOOS == "linux" {
+		p, err := linuxAutostartDesktopPath()
+		if err != nil {
+			return err
+		}
+		if !enabled {
+			if rmErr := os.Remove(p); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return rmErr
+			}
+			return nil
+		}
+		exe, err := resolveDesktopExecutablePath()
+		if err != nil {
+			return err
+		}
+		return writeFileAtomic0644(p, renderLinuxAutostartDesktop(exe))
+	}
 	if runtime.GOOS != "darwin" {
 		return errors.New("当前系统暂不支持开机自启配置")
 	}
@@ -408,6 +468,14 @@ func openDirectoryInFileManager(dir string) error {
 func openSystemDisplaySettings() error {
 	if runtime.GOOS == "darwin" {
 		return exec.Command("open", "x-apple.systempreferences:com.apple.Displays-Settings.extension").Start()
+	}
+	if runtime.GOOS == "linux" {
+		if bin, err := exec.LookPath("gnome-control-center"); err == nil {
+			return exec.Command(bin, "display").Start()
+		}
+		if bin, err := exec.LookPath("systemsettings"); err == nil {
+			return exec.Command(bin, "kcm_kscreen").Start()
+		}
 	}
 	return errors.New("当前系统不支持快速打开显示设置")
 }
