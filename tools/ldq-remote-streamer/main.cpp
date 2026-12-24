@@ -1300,10 +1300,13 @@ void recv_loop(SessionShared& s) {
         if (body.size() >= 3) {
           uint16_t sc = read_u16be(body.data());
           uint8_t kf = body[2];
+          const bool is_down = (kf & KEY_FLAG_DOWN) != 0;
+          const bool extended = (kf & KEY_FLAG_EXTENDED) != 0;
+          track_remote_key_scancode(sc, is_down, extended);
           inject_key_scancode(
               sc,
-              (kf & KEY_FLAG_DOWN) != 0,
-              (kf & KEY_FLAG_EXTENDED) != 0,
+              is_down,
+              extended,
               (kf & KEY_FLAG_HAS_NUMLOCK) != 0,
               (kf & KEY_FLAG_NUMLOCK_ON) != 0);
           s.notify_caret_probe();
@@ -1415,6 +1418,7 @@ void recv_loop(SessionShared& s) {
         break;
     }
   }
+  release_remote_held_modifiers();
   reset_touch_injection();
 }
 
@@ -2675,6 +2679,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   audio_session.stop();
   if (caret_thread.joinable()) caret_thread.join();
   if (rx_thread.joinable()) rx_thread.join();
+  release_remote_held_modifiers();
   reset_touch_injection();
   reset_pen_injection();
   shared.clipboard_sync = nullptr;
@@ -3062,6 +3067,7 @@ int main(int argc, char** argv) {
   bool input_block_test = false;
   bool mouse_move_test = false;
   bool numlock_sync_test = false;
+  bool mod_cleanup_test = false;
   bool native_size = false;
   bool vdd_test = false;
   bool restore_displays = false;
@@ -3110,6 +3116,8 @@ int main(int argc, char** argv) {
       mouse_move_test = true;
     } else if (arg == "--numlock-sync-test") {
       numlock_sync_test = true;
+    } else if (arg == "--mod-cleanup-test") {
+      mod_cleanup_test = true;
     } else if (arg == "--native-size") {
       native_size = true;
     } else if (arg == "--vdd-test") {
@@ -3298,6 +3306,11 @@ int main(int argc, char** argv) {
   }
   if (numlock_sync_test) {
     rc = ldq::run_numlock_sync_self_test();
+    ::CoUninitialize();
+    return rc;
+  }
+  if (mod_cleanup_test) {
+    rc = ldq::run_remote_modifier_cleanup_self_test();
     ::CoUninitialize();
     return rc;
   }

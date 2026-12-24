@@ -198,6 +198,9 @@ void inject_key_scancode(
     bool extended,
     bool has_numlock = false,
     bool desired_numlock_on = false);
+void track_remote_key_scancode(uint16_t scancode, bool is_down, bool extended);
+void release_remote_held_modifiers();
+int run_remote_modifier_cleanup_self_test();
 void inject_text_utf8(std::string_view text_utf8);
 int run_text_input_self_test();
 int run_caret_probe_self_test();

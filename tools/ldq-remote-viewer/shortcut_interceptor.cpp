@@ -88,6 +88,7 @@ void ShortcutInterceptor::init(
 void ShortcutInterceptor::destroy() {
   uninstallMouseHook();
   uninstallHookAndRelease();
+  advanceReleaseGeneration();
   if (instance_ == this) {
     instance_ = nullptr;
   }
@@ -203,8 +204,11 @@ WPARAM ShortcutInterceptor::packForwardWParam(DWORD vkCode, LONG scanCode) {
       (vkCode & 0xFFFFu) | ((static_cast<DWORD>(scanCode) & 0xFFFFu) << 16));
 }
 
-LPARAM ShortcutInterceptor::packForwardLParam(bool isUp, bool altDown) {
-  return static_cast<LPARAM>((isUp ? 1 : 0) | (altDown ? 2 : 0));
+LPARAM ShortcutInterceptor::packForwardLParam(bool isUp, bool altDown, uint32_t releaseGeneration) {
+  return static_cast<LPARAM>(
+      (isUp ? 1ULL : 0ULL) |
+      (altDown ? 2ULL : 0ULL) |
+      ((static_cast<uintptr_t>(releaseGeneration) & 0x3FFFFFFFu) << 2));
 }
 
 void ShortcutInterceptor::unpackForwardParams(
@@ -213,11 +217,62 @@ void ShortcutInterceptor::unpackForwardParams(
     UINT& vkCodeOut,
     LONG& scanCodeOut,
     bool& isUpOut,
-    bool& altDownOut) {
+    bool& altDownOut,
+    uint32_t* releaseGenerationOut) {
   vkCodeOut = static_cast<UINT>(wp & 0xFFFFu);
   scanCodeOut = static_cast<LONG>((wp >> 16) & 0xFFFFu);
   isUpOut = (lp & 1) != 0;
   altDownOut = (lp & 2) != 0;
+  if (releaseGenerationOut) {
+    *releaseGenerationOut = static_cast<uint32_t>((static_cast<uintptr_t>(lp) >> 2) & 0x3FFFFFFFu);
+  }
+}
+
+bool ShortcutInterceptor::shouldDropForwardedKey(
+    bool isUp,
+    bool interceptorActive,
+    uint32_t packetGeneration,
+    uint32_t currentGeneration) {
+  if (isUp) {
+    return false;
+  }
+  return !interceptorActive || ((packetGeneration & 0x3FFFFFFFu) != (currentGeneration & 0x3FFFFFFFu));
+}
+
+uint32_t ShortcutInterceptor::syncModifierKeyStateBytes(BYTE kb[256], const bool asyncDown[8], bool* changedOut) {
+  if (changedOut) *changedOut = false;
+  if (!kb || !asyncDown) return 0;
+  static constexpr UINT kModVks[8] = {
+      VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN,
+  };
+  bool changed = false;
+  uint32_t clearedMask = 0;
+  for (int i = 0; i < 8; ++i) {
+    const UINT vk = kModVks[i];
+    const BYTE prev = kb[vk];
+    const BYTE next = asyncDown[i] ? static_cast<BYTE>(prev | 0x80u) : static_cast<BYTE>(prev & 0x7Fu);
+    if (next != prev) {
+      kb[vk] = next;
+      changed = true;
+      if ((prev & 0x80u) != 0 && (next & 0x80u) == 0) {
+        clearedMask |= (1u << i);
+      }
+    }
+  }
+  auto syncAgg = [&](UINT aggVk, UINT leftVk, UINT rightVk) {
+    const bool anyDown = ((kb[leftVk] | kb[rightVk]) & 0x80u) != 0;
+    const BYTE prev = kb[aggVk];
+    const BYTE next = anyDown ? static_cast<BYTE>(prev | 0x80u) : static_cast<BYTE>(prev & 0x7Fu);
+    if (next != prev) {
+      kb[aggVk] = next;
+      changed = true;
+    }
+  };
+  syncAgg(VK_SHIFT, VK_LSHIFT, VK_RSHIFT);
+  syncAgg(VK_CONTROL, VK_LCONTROL, VK_RCONTROL);
+  syncAgg(VK_MENU, VK_LMENU, VK_RMENU);
+  if (changedOut) *changedOut = changed;
+  return clearedMask;
 }
 
 LONG ShortcutInterceptor::computeRdpScanCode(DWORD vkCode, DWORD scanCode, DWORD flags) {
@@ -381,6 +436,20 @@ std::vector<ShortcutInterceptor::HeldRemoteKey> ShortcutInterceptor::drainHeldKe
   }
   swallowedRemoteKeys_.clear();
   locallyConsumedKeys_.clear();
+  if (!toRelease.empty()) {
+    ++releaseGeneration_;
+    std::string summary;
+    for (size_t i = 0; i < toRelease.size(); ++i) {
+      if (i > 0) summary += ",";
+      char item[32]{};
+      std::snprintf(item, sizeof(item), "0x%lX:0x%lX",
+                    static_cast<unsigned long>(toRelease[i].vkCode),
+                    static_cast<unsigned long>(toRelease[i].scanCode));
+      summary += item;
+    }
+    logViewer("[hook] drainHeldKeys count=%zu gen=%u keys=%s",
+              toRelease.size(), releaseGeneration_, summary.c_str());
+  }
   return toRelease;
 }
 
@@ -764,9 +833,10 @@ bool ShortcutInterceptor::handleHookEvent(WPARAM wp, const KBDLLHOOKSTRUCT& kbd)
   }
 
   auto logHookKey = [&](const KeyDecision& dec) {
-    if (isModOrSys || ((dec.swallow || dec.triggerToggleTempSuspend) && !isShiftKey(kbd.vkCode))) {
+    const bool logShiftEdge = isShiftKey(kbd.vkCode) && (dec.forwardScan || dec.triggerToggleTempSuspend || isUpEvent);
+    if (isModOrSys || logShiftEdge || ((dec.swallow || dec.triggerToggleTempSuspend) && !isShiftKey(kbd.vkCode))) {
       logViewer(
-          "[hook] vk=0x%lX sc=0x%lX fl=0x%lX up=%d set=%d byp=%d ch=%d cM=%u aM=%u p=%d pol=%d oth=%zu sw=%d fwd=%d tmp=%d",
+          "[hook] vk=0x%lX sc=0x%lX fl=0x%lX up=%d set=%d byp=%d ch=%d cM=%u aM=%u p=%d pol=%d oth=%zu sw=%d fwd=%d tmp=%d gen=%u",
           static_cast<unsigned long>(kbd.vkCode),
           static_cast<unsigned long>(kbd.scanCode),
           static_cast<unsigned long>(kbd.flags),
@@ -781,7 +851,8 @@ bool ShortcutInterceptor::handleHookEvent(WPARAM wp, const KBDLLHOOKSTRUCT& kbd)
           otherHeldKeys_.size(),
           dec.swallow ? 1 : 0,
           dec.forwardScan ? 1 : 0,
-          dec.triggerToggleTempSuspend ? 1 : 0);
+          dec.triggerToggleTempSuspend ? 1 : 0,
+          releaseGeneration_);
     }
   };
 
@@ -822,7 +893,7 @@ bool ShortcutInterceptor::handleHookEvent(WPARAM wp, const KBDLLHOOKSTRUCT& kbd)
           mainHwnd_,
           msgForwardScan_,
           packForwardWParam(dec.vkCode, dec.scanCode),
-          packForwardLParam(dec.isUp, dec.altDown));
+          packForwardLParam(dec.isUp, dec.altDown, releaseGeneration_));
     }
   }
   return dec.swallow;

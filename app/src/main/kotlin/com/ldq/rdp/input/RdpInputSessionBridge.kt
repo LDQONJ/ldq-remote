@@ -626,7 +626,8 @@ object RdpInputSessionBridge {
         releaseList = if (!WindowsScancodeMap.isModifier(scancode)) {
           collectClearedSyntheticModifiersLocked(input.metaState)
         } else {
-          emptyList()
+          val targetFamily = ModifierFamily.entries.firstOrNull { input.keyCode in it.keyCodes }
+          collectClearedSyntheticModifiersOnModifierUpLocked(input.metaState, targetFamily)
         }
       }
       upRepeatCancel?.cancel()
@@ -749,6 +750,7 @@ object RdpInputSessionBridge {
     }
 
     val modsToPress: List<RdpScancode>
+    var syntheticSiblingsToRelease: List<RdpScancode> = emptyList()
     var skipSelfPress = false
     var repeatHandleToCancel: RepeatTaskHandle? = null
     var newRepeatState: ActiveRepeatState? = null
@@ -760,6 +762,10 @@ object RdpInputSessionBridge {
         // Physical press promotes any prior synthesized modifier of the same keyCode without duplicate DOWN.
         if (syntheticModifiers.remove(input.keyCode) && input.keyCode in heldKeys) {
           skipSelfPress = true
+        }
+        val modFamily = ModifierFamily.entries.firstOrNull { input.keyCode in it.keyCodes }
+        if (modFamily != null) {
+          syntheticSiblingsToRelease = collectSyntheticSiblingsLocked(modFamily, input.keyCode)
         }
         emptyList()
       }
@@ -800,6 +806,7 @@ object RdpInputSessionBridge {
     if (!skipSelfPress) {
       sink.sendKey(scancode, isDown = true)
     }
+    syntheticSiblingsToRelease.forEach { sibling -> sink.sendKey(sibling, isDown = false) }
     newRepeatState?.let { state ->
       scheduleRepeatTick(state, initialRepeatDelayMs)
     }
@@ -826,6 +833,44 @@ object RdpInputSessionBridge {
           heldKeys.remove(modKeyCode)?.let { released.add(it) }
           heldKeyDeviceIds.remove(modKeyCode)
           syntheticModifiers.remove(modKeyCode)
+        }
+      }
+    }
+    return released
+  }
+
+  private fun collectSyntheticSiblingsLocked(
+    family: ModifierFamily,
+    keepKeyCode: Int,
+  ): List<RdpScancode> {
+    if (syntheticModifiers.isEmpty()) return emptyList()
+    val released = mutableListOf<RdpScancode>()
+    for (modKeyCode in family.keyCodes) {
+      if (modKeyCode == keepKeyCode) continue
+      if (syntheticModifiers.remove(modKeyCode)) {
+        heldKeys.remove(modKeyCode)?.let { released.add(it) }
+        heldKeyDeviceIds.remove(modKeyCode)
+      }
+    }
+    return released
+  }
+
+  private fun collectClearedSyntheticModifiersOnModifierUpLocked(
+    metaState: Int,
+    releasedFamily: ModifierFamily?,
+  ): List<RdpScancode> {
+    if (syntheticModifiers.isEmpty()) return emptyList()
+    val released = mutableListOf<RdpScancode>()
+    for (family in ModifierFamily.entries) {
+      val familyClearedByMeta = !family.isPressed(metaState)
+      val releasedLastPhysicalInFamily =
+        family == releasedFamily &&
+          family.keyCodes.none { it in heldKeys && it !in syntheticModifiers }
+      if (!familyClearedByMeta && !releasedLastPhysicalInFamily) continue
+      for (modKeyCode in family.keyCodes) {
+        if (syntheticModifiers.remove(modKeyCode)) {
+          heldKeys.remove(modKeyCode)?.let { released.add(it) }
+          heldKeyDeviceIds.remove(modKeyCode)
         }
       }
     }

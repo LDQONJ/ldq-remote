@@ -50,6 +50,7 @@ class RdpAxHost {
   void setDisplayPreferences(int width, int height, int scalePercent, bool dynamicResolution);
   void focusControl();
   void focusHostWindow();
+  void syncThreadModifierKeyState(const char* reason);
   bool updateDisplaySettings(uint32_t desktopW, uint32_t desktopH, uint32_t desktopScaleFactor, uint32_t deviceScaleFactor = 100);
   bool reconnect(uint32_t width, uint32_t height);
   bool reconnectTarget(const std::string& host, int port, uint32_t width, uint32_t height);

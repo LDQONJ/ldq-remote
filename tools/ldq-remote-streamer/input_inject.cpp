@@ -1301,7 +1301,87 @@ bool query_host_numlock_on() {
   return (ks & 0x0001) != 0;
 }
 
+struct TrackedModifierEntry {
+  uint16_t scancode;
+  bool extended;
+  const char* name;
+};
+
+constexpr std::array<TrackedModifierEntry, 8> kTrackedRemoteModifiers = {{
+    {0x2A, false, "LShift"},
+    {0x36, false, "RShift"},
+    {0x1D, false, "LCtrl"},
+    {0x1D, true, "RCtrl"},
+    {0x38, false, "LAlt"},
+    {0x38, true, "RAlt"},
+    {0x5B, true, "LWin"},
+    {0x5C, true, "RWin"},
+}};
+
+struct RemoteModifierTracker {
+  uint8_t held_mask = 0;
+
+  static int index_of(uint16_t scancode, bool extended) {
+    for (size_t i = 0; i < kTrackedRemoteModifiers.size(); ++i) {
+      if (kTrackedRemoteModifiers[i].scancode == scancode &&
+          kTrackedRemoteModifiers[i].extended == extended) {
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+  void on_key(uint16_t scancode, bool is_down, bool extended) {
+    const int idx = index_of(scancode, extended);
+    if (idx < 0) return;
+    const uint8_t bit = static_cast<uint8_t>(1U << idx);
+    if (is_down) {
+      held_mask |= bit;
+    } else {
+      held_mask &= static_cast<uint8_t>(~bit);
+    }
+  }
+
+  std::vector<TrackedModifierEntry> drain_held() {
+    std::vector<TrackedModifierEntry> out;
+    const uint8_t mask = held_mask;
+    held_mask = 0;
+    for (size_t i = 0; i < kTrackedRemoteModifiers.size(); ++i) {
+      if ((mask & (1U << i)) != 0) {
+        out.push_back(kTrackedRemoteModifiers[i]);
+      }
+    }
+    return out;
+  }
+};
+
+std::mutex g_remote_mod_mu;
+RemoteModifierTracker g_remote_mod_tracker;
+
 }  // namespace
+
+void track_remote_key_scancode(uint16_t scancode, bool is_down, bool extended) {
+  std::lock_guard<std::mutex> lk(g_remote_mod_mu);
+  g_remote_mod_tracker.on_key(scancode, is_down, extended);
+}
+
+void release_remote_held_modifiers() {
+  std::vector<TrackedModifierEntry> held;
+  {
+    std::lock_guard<std::mutex> lk(g_remote_mod_mu);
+    held = g_remote_mod_tracker.drain_held();
+  }
+  if (held.empty()) return;
+  std::string names;
+  for (size_t i = 0; i < held.size(); ++i) {
+    if (i > 0) names += ",";
+    names += held[i].name;
+    inject_key_scancode(held[i].scancode, false, held[i].extended);
+  }
+  std::printf("[input] released %zu held remote modifier(s) on disconnect: %s\n",
+              held.size(), names.c_str());
+  std::fflush(stdout);
+}
 
 void inject_key_scancode(
     uint16_t scancode,
@@ -4049,6 +4129,36 @@ int run_numlock_sync_self_test() {
   }
 
   std::printf("[numlock-test] PASS numpad digit/decimal NumLock sync predicate and anti-double-toggle tracker\n");
+  return 0;
+}
+
+int run_remote_modifier_cleanup_self_test() {
+  RemoteModifierTracker tracker;
+  tracker.on_key(0x2A, true, false);  // LShift down
+  tracker.on_key(0x1D, true, true);   // RCtrl down
+  tracker.on_key(0x1E, true, false);  // 'A' ignored
+  tracker.on_key(0x2A, true, false);  // repeat LShift down stays idempotent
+  tracker.on_key(0x1D, false, false); // LCtrl up must NOT clear RCtrl
+  auto held1 = tracker.drain_held();
+  if (held1.size() != 2 ||
+      held1[0].scancode != 0x2A || held1[0].extended != false ||
+      held1[1].scancode != 0x1D || held1[1].extended != true) {
+    std::fprintf(stderr, "[mod-cleanup-test] FAILED expected LShift+RCtrl held, got %zu\n", held1.size());
+    return 1;
+  }
+  if (!tracker.drain_held().empty()) {
+    std::fprintf(stderr, "[mod-cleanup-test] FAILED drain_held was not idempotent\n");
+    return 1;
+  }
+  tracker.on_key(0x1D, true, false);  // LCtrl down
+  tracker.on_key(0x36, true, false);  // RShift down
+  tracker.on_key(0x1D, false, false); // LCtrl up
+  auto held2 = tracker.drain_held();
+  if (held2.size() != 1 || held2[0].scancode != 0x36 || held2[0].extended != false) {
+    std::fprintf(stderr, "[mod-cleanup-test] FAILED expected only RShift held, got %zu\n", held2.size());
+    return 1;
+  }
+  std::printf("[mod-cleanup-test] PASS remote modifier press/release tracking and idempotent drain\n");
   return 0;
 }
 

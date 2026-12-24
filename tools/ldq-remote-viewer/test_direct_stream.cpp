@@ -1212,6 +1212,56 @@ void testDirectStreamImeAndShiftInterception() {
     assert(si.evaluateKey(WM_KEYDOWN, kLShift, false, false, false, true, true, true, true).forwardScan);
     auto drained = si.drainHeldKeys();
     assert(drained.size() == 2);
+    assert(si.releaseGeneration() == 1);
+    {
+      // Stale queued DOWN from gen=0 must be dropped even after hook becomes active again;
+      // UP stays allowed so Ctrl+Alt temporary suspend never drops its trailing modifier UP.
+      UINT uvk = 0;
+      LONG usc = 0;
+      bool uUp = false;
+      bool uAlt = false;
+      uint32_t uGen = 99;
+      LPARAM lpDown = ShortcutInterceptor::packForwardLParam(false, false, 0);
+      ShortcutInterceptor::unpackForwardParams(
+          ShortcutInterceptor::packForwardWParam(VK_LCONTROL, 0x1D),
+          lpDown, uvk, usc, uUp, uAlt, &uGen);
+      assert(uvk == VK_LCONTROL && usc == 0x1D && !uUp && !uAlt && uGen == 0);
+      assert(ShortcutInterceptor::shouldDropForwardedKey(false, true, 0, si.releaseGeneration()));
+      assert(ShortcutInterceptor::shouldDropForwardedKey(false, false, 1, si.releaseGeneration()));
+      assert(!ShortcutInterceptor::shouldDropForwardedKey(false, true, 1, si.releaseGeneration()));
+      assert(!ShortcutInterceptor::shouldDropForwardedKey(true, true, 0, si.releaseGeneration()));
+      assert(!ShortcutInterceptor::shouldDropForwardedKey(true, false, 0, si.releaseGeneration()));
+    }
+    {
+      // mstscax.dll latches 0x80 in thread GetKeyboardState() on WM_KEYDOWN and never clears it on posted WM_KEYUP.
+      // Verify syncModifierKeyStateBytes clears stale 0x80 bits while preserving toggle bit 0x01 and real held keys.
+      BYTE kb[256]{};
+      kb[VK_LSHIFT] = 0x81;   // latched down + toggle bit
+      kb[VK_RSHIFT] = 0x80;   // physically held right shift
+      kb[VK_SHIFT] = 0x80;
+      kb[VK_LCONTROL] = 0x80; // latched down
+      kb[VK_CONTROL] = 0x80;
+      kb[VK_CAPITAL] = 0x01;  // CapsLock must stay untouched
+      bool asyncDown[8]{false, true, false, false, false, false, false, false};
+      bool changed = false;
+      uint32_t cleared = ShortcutInterceptor::syncModifierKeyStateBytes(kb, asyncDown, &changed);
+      assert(changed);
+      assert(cleared == ((1u << 0) | (1u << 2)));  // LShift, LCtrl cleared; RShift kept
+      assert(kb[VK_LSHIFT] == 0x01);
+      assert(kb[VK_RSHIFT] == 0x80);
+      assert(kb[VK_SHIFT] == 0x80);   // RShift still down
+      assert(kb[VK_LCONTROL] == 0x00);
+      assert(kb[VK_CONTROL] == 0x00);
+      assert(kb[VK_CAPITAL] == 0x01);
+      // Clearing RShift clears aggregate VK_SHIFT too.
+      asyncDown[1] = false;
+      cleared = ShortcutInterceptor::syncModifierKeyStateBytes(kb, asyncDown, &changed);
+      assert(changed && cleared == (1u << 1));
+      assert(kb[VK_RSHIFT] == 0x00 && kb[VK_SHIFT] == 0x00);
+      // Idempotent second call.
+      cleared = ShortcutInterceptor::syncModifierKeyStateBytes(kb, asyncDown, &changed);
+      assert(!changed && cleared == 0);
+    }
     assert(!si.evaluateKey(WM_KEYDOWN, kLCtrl, false, false, false, true, true, true, true).triggerToggleTempSuspend);
     assert(!si.evaluateKey(WM_SYSKEYDOWN, kLAlt, false, true, false, true, true, true, true).triggerToggleTempSuspend);
     assert(si.evaluateKey(WM_SYSKEYUP, kLAlt, false, true, false, true, true, true, true).triggerToggleTempSuspend);

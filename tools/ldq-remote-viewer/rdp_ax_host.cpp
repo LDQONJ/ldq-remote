@@ -1,5 +1,6 @@
 #include "stream_protocol.hpp"
 #include "rdp_ax_host.hpp"
+#include "shortcut_interceptor.hpp"
 #include "viewer_log.hpp"
 
 #include <dwmapi.h>
@@ -337,11 +338,13 @@ class RdpAxHost::EventSink final : public IDispatch {
       case 2:  // OnConnected
         logViewer("[rdp] OnConnected");
         owner_->autoReconnecting_ = false;
+        owner_->syncThreadModifierKeyState("on_connected");
         if (cb.onConnected) cb.onConnected();
         break;
       case 3:  // OnLoginComplete
         logViewer("[rdp] OnLoginComplete");
         owner_->autoReconnecting_ = false;
+        owner_->syncThreadModifierKeyState("on_login_complete");
         if (cb.onLoginComplete) cb.onLoginComplete();
         break;
       case 4: {  // OnDisconnected(long discReason)
@@ -422,6 +425,7 @@ class RdpAxHost::EventSink final : public IDispatch {
       case 33:  // OnAutoReconnected
         owner_->autoReconnecting_ = false;
         logViewer("[rdp] OnAutoReconnected");
+        owner_->syncThreadModifierKeyState("on_auto_reconnected");
         if (cb.onAutoReconnected) cb.onAutoReconnected();
         break;
       case 34: {  // OnAutoReconnecting2(reason, networkAvailable, attemptCount, maxAttemptCount)
@@ -687,14 +691,19 @@ LRESULT CALLBACK RdpAxHost::wrapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     return DefWindowProcW(hwnd, msg, wp, lp);
   }
   auto* self = reinterpret_cast<RdpAxHost*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-  if (self && self->upscaling_) {
+  if (self) {
     if (msg == WM_MOUSEACTIVATE) {
-      return MA_NOACTIVATE;
+      self->syncThreadModifierKeyState("wrap_mouseactivate");
     }
-    if (msg == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE &&
-        self->hostHwnd_ && IsWindow(self->hostHwnd_)) {
-      SetWindowPos(hwnd, self->hostHwnd_, 0, 0, 0, 0,
-                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (self->upscaling_) {
+      if (msg == WM_MOUSEACTIVATE) {
+        return MA_NOACTIVATE;
+      }
+      if (msg == WM_ACTIVATE && LOWORD(wp) != WA_INACTIVE &&
+          self->hostHwnd_ && IsWindow(self->hostHwnd_)) {
+        SetWindowPos(hwnd, self->hostHwnd_, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      }
     }
   }
   return DefWindowProcW(hwnd, msg, wp, lp);
@@ -966,6 +975,7 @@ bool RdpAxHost::handleUpscaleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       if (GetFocus() != hwnd) {
         ::SetFocus(hwnd);
       } else {
+        syncThreadModifierKeyState("upscale_click_setfocus");
         SendMessageW(ih, WM_SETFOCUS, reinterpret_cast<WPARAM>(hwnd), 0);
       }
       if (GetCapture() != hwnd) {
@@ -1080,6 +1090,7 @@ void RdpAxHost::syncViewportToParent() {
             (curFocus == wrapHwnd_ || (curFocus && IsChild(wrapHwnd_, curFocus)))) {
           ::SetFocus(hostHwnd_);
           if (HWND ih = findInputHandlerWindow()) {
+            syncThreadModifierKeyState("upscale_enter_setfocus");
             SendMessageW(ih, WM_SETFOCUS, reinterpret_cast<WPARAM>(hostHwnd_), 0);
           }
         }
@@ -1195,6 +1206,36 @@ HWND RdpAxHost::findInputHandlerWindow() const {
   return found;
 }
 
+void RdpAxHost::syncThreadModifierKeyState(const char* reason) {
+  BYTE kb[256]{};
+  if (!GetKeyboardState(kb)) return;
+  static constexpr UINT kModVks[8] = {
+      VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN,
+  };
+  static constexpr const char* kModNames[8] = {
+      "LShift", "RShift", "LCtrl", "RCtrl", "LAlt", "RAlt", "LWin", "RWin",
+  };
+  bool asyncDown[8]{};
+  for (int i = 0; i < 8; ++i) {
+    asyncDown[i] = (GetAsyncKeyState(static_cast<int>(kModVks[i])) & 0x8000) != 0;
+  }
+  bool changed = false;
+  const uint32_t clearedMask = ShortcutInterceptor::syncModifierKeyStateBytes(kb, asyncDown, &changed);
+  if (!changed) return;
+  const BOOL ok = SetKeyboardState(kb);
+  if (clearedMask != 0) {
+    std::string names;
+    for (int i = 0; i < 8; ++i) {
+      if ((clearedMask & (1u << i)) != 0) {
+        if (!names.empty()) names += ",";
+        names += kModNames[i];
+      }
+    }
+    logViewer("[rdp] cleared latched thread modifier state (%s) ok=%d keys=%s",
+              reason ? reason : "unknown", ok ? 1 : 0, names.c_str());
+  }
+}
+
 void RdpAxHost::focusControl() {
   if (viewOnly_) {
     focusHostWindow();
@@ -1202,6 +1243,9 @@ void RdpAxHost::focusControl() {
   }
   if (!oleObj_ || !hostHwnd_ || !IsWindow(hostHwnd_)) return;
   if (GetForegroundWindow() != hostHwnd_) return;
+  // Clear latched 0x80 modifier bits written by mstscax.dll's SetKeyboardState() on WM_KEYDOWN
+  // before WM_SETFOCUS triggers mstscax.dll's modifier re-sync (0x18011D158 / GetKeyState).
+  syncThreadModifierKeyState("focus_control");
   if (upscaling_) {
     if (GetFocus() != hostHwnd_) {
       ::SetFocus(hostHwnd_);

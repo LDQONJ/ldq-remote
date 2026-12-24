@@ -98,8 +98,24 @@ class ShortcutInterceptor {
   static LONG computeRdpScanCode(DWORD vkCode, DWORD scanCode, DWORD flags);
 
   static WPARAM packForwardWParam(DWORD vkCode, LONG scanCode);
-  static LPARAM packForwardLParam(bool isUp, bool altDown);
-  static void unpackForwardParams(WPARAM wp, LPARAM lp, UINT& vkCodeOut, LONG& scanCodeOut, bool& isUpOut, bool& altDownOut);
+  static LPARAM packForwardLParam(bool isUp, bool altDown, uint32_t releaseGeneration = 0);
+  static void unpackForwardParams(
+      WPARAM wp,
+      LPARAM lp,
+      UINT& vkCodeOut,
+      LONG& scanCodeOut,
+      bool& isUpOut,
+      bool& altDownOut,
+      uint32_t* releaseGenerationOut = nullptr);
+  static bool shouldDropForwardedKey(
+      bool isUp,
+      bool interceptorActive,
+      uint32_t packetGeneration,
+      uint32_t currentGeneration);
+  // Syncs the 0x80 "down" bit of L/R Shift, Ctrl, Alt, Win and aggregate VK_SHIFT/CONTROL/MENU
+  // inside a 256-byte GetKeyboardState() table to the given async-down states, returning the
+  // bitmask of modifier entries whose latched 0x80 bit was cleared (bit order matches indices).
+  static uint32_t syncModifierKeyStateBytes(BYTE kb[256], const bool asyncDown[8], bool* changedOut = nullptr);
 
   // Pure key-state classifier exposed cleanly for direct unit testing.
   struct KeyDecision {
@@ -124,6 +140,8 @@ class ShortcutInterceptor {
       bool interceptImeKeys = false,
       bool interceptAllKeys = true);
   std::vector<HeldRemoteKey> drainHeldKeys();
+  uint32_t releaseGeneration() const { return releaseGeneration_; }
+  uint32_t advanceReleaseGeneration() { return ++releaseGeneration_; }
   void resetCtrlAltChord();
   void promoteHookToFront();
 
@@ -174,6 +192,7 @@ class ShortcutInterceptor {
   std::unordered_set<DWORD> locallyConsumedKeys_;
   std::string lastBlockReason_;
   HWND lastLoggedFgHwnd_ = nullptr;
+  uint32_t releaseGeneration_ = 0;
 };
 
 }  // namespace ldq_viewer

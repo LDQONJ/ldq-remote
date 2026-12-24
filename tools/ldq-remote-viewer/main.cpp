@@ -700,6 +700,7 @@ void syncViewerAudioMuteState(ViewerApp* app) {
 void releaseRemoteModifiersOnTempSuspend(ViewerApp* app) {
   if (!app) return;
   if (app->isDirectStream) {
+    app->interceptor.advanceReleaseGeneration();
     app->directStream.releaseAllHeldKeys();
     return;
   }
@@ -708,10 +709,14 @@ void releaseRemoteModifiersOnTempSuspend(ViewerApp* app) {
     LONG scan;
   };
   static constexpr ModKey kMods[] = {
+      {VK_LSHIFT, 0x2A},
+      {VK_RSHIFT, 0x36},
       {VK_LCONTROL, 0x1D},
       {VK_RCONTROL, 0x11D},
       {VK_LMENU, 0x38},
       {VK_RMENU, 0x138},
+      {VK_LWIN, 0x15B},
+      {VK_RWIN, 0x15C},
   };
   for (const auto& m : kMods) {
     if ((GetAsyncKeyState(static_cast<int>(m.vk)) & 0x8000) != 0) {
@@ -797,6 +802,7 @@ void enterSessionEndedState(
   }
   app->statusNotice = !msg.empty() ? msg : stream::formatSessionEndedMessage(app->sessionEndedReason, app->sessionEndedBy);
   if (newlyEntered && app->isDirectStream) {
+    app->interceptor.advanceReleaseGeneration();
     app->directStream.releaseAllHeldKeys();
   }
   syncInterceptAndHud(app);
@@ -824,6 +830,7 @@ void enterHostUpdatingState(ViewerApp* app, int waitSec, const std::string& msg)
   app->hostUpdatingWaitSec = (std::max)(waitSec, localElapsed);
   app->statusNotice = !msg.empty() ? msg : "更新完成后将自动重连";
   if (newlyEntered && app->isDirectStream) {
+    app->interceptor.advanceReleaseGeneration();
     app->directStream.releaseAllHeldKeys();
   }
   syncInterceptAndHud(app);
@@ -847,6 +854,7 @@ void enterReconnectingState(ViewerApp* app, const std::string& msg) {
   app->hostUpdatingWaitSec = static_cast<int>((GetTickCount64() - app->hostUpdatingStartedTick) / 1000ULL);
   app->statusNotice = !msg.empty() ? msg : "网络波动，正在尝试恢复";
   if (newlyEntered && app->isDirectStream) {
+    app->interceptor.advanceReleaseGeneration();
     app->directStream.releaseAllHeldKeys();
   }
   syncInterceptAndHud(app);
@@ -1052,6 +1060,7 @@ void applyFloatingMode(ViewerApp* app, bool wantFloating) {
   if (wantFloating) {
     app->hud.closePanel();
     if (app->isDirectStream) {
+      app->interceptor.advanceReleaseGeneration();
       app->directStream.releaseAllHeldKeys();
     } else {
       releaseRemoteModifiersOnTempSuspend(app);
@@ -1439,8 +1448,17 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
 
+    case WM_MOUSEACTIVATE:
+      if (app && !app->isDirectStream) {
+        app->rdp.syncThreadModifierKeyState("main_mouseactivate");
+      }
+      return DefWindowProcW(hwnd, msg, wp, lp);
+
     case WM_ACTIVATE:
       if (app) {
+        if (!app->isDirectStream) {
+          app->rdp.syncThreadModifierKeyState(LOWORD(wp) == WA_INACTIVE ? "wm_activate_inactive" : "wm_activate_active");
+        }
         if (LOWORD(wp) == WA_INACTIVE) {
           HWND nextHwnd = reinterpret_cast<HWND>(lp);
           if (app->tempInterceptSuspended && !isInternalHudWindow(app, nextHwnd)) {
@@ -1477,6 +1495,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_ACTIVATEAPP:
       if (app) {
+        if (!app->isDirectStream) {
+          app->rdp.syncThreadModifierKeyState(wp == FALSE ? "wm_activateapp_false" : "wm_activateapp_true");
+        }
         if (wp == FALSE) {
           if (app->tempInterceptSuspended) {
             app->suspendedLostFocus = true;
@@ -1501,6 +1522,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_SETFOCUS:
       if (app) {
+        if (!app->isDirectStream) {
+          app->rdp.syncThreadModifierKeyState("wm_setfocus");
+        }
         if (app->tempInterceptSuspended && app->suspendedLostFocus && !app->hud.isPanelOpen()) {
           setTempInterceptSuspended(app, false, "wm_setfocus");
         }
@@ -1515,6 +1539,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_KILLFOCUS:
       if (app) {
+        if (!app->isDirectStream) {
+          app->rdp.syncThreadModifierKeyState("wm_killfocus");
+        }
         HWND nextFocus = reinterpret_cast<HWND>(wp);
         if (!nextFocus || (nextFocus != hwnd && !IsChild(hwnd, nextFocus))) {
           if (app->tempInterceptSuspended && !isInternalHudWindow(app, nextFocus)) {
@@ -1752,7 +1779,15 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         LONG sc = 0;
         bool isUp = false;
         bool altDown = false;
-        ldq_viewer::ShortcutInterceptor::unpackForwardParams(wp, lp, vk, sc, isUp, altDown);
+        uint32_t pktGen = 0;
+        ldq_viewer::ShortcutInterceptor::unpackForwardParams(wp, lp, vk, sc, isUp, altDown, &pktGen);
+        const uint32_t curGen = app->interceptor.releaseGeneration();
+        if (ldq_viewer::ShortcutInterceptor::shouldDropForwardedKey(
+                isUp, app->interceptor.isActive(), pktGen, curGen)) {
+          logViewer("[hook] dropped stale forwarded key-down vk=0x%X sc=0x%lX pktGen=%u curGen=%u active=%d",
+                    vk, static_cast<unsigned long>(sc), pktGen, curGen, app->interceptor.isActive() ? 1 : 0);
+          return 0;
+        }
         if (app->isDirectStream) {
           app->directStream.onHookScanCode(
               static_cast<uint16_t>(sc & 0xFF),
@@ -1774,6 +1809,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (app) {
         app->hud.openControlPanel();
         if (app->isDirectStream) {
+          app->interceptor.advanceReleaseGeneration();
           app->directStream.releaseAllHeldKeys();
         } else {
           app->rdp.focusHostWindow();
@@ -2462,6 +2498,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
           } else {
             app->rdp.sendHookKey(static_cast<UINT>(k.vkCode), k.scanCode, true, k.altDown);
           }
+        }
+        if (!app->isDirectStream) {
+          app->rdp.syncThreadModifierKeyState("drain_held_keys");
         }
       });
 

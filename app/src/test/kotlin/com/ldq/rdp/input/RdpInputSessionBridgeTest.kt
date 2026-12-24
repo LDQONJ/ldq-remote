@@ -1127,4 +1127,143 @@ class RdpInputSessionBridgeTest {
     assertEquals(listOf("DOWN:B", "UP:B"), engine.events)
     assertEquals(emptyList<String>(), terminalEvents)
   }
+
+  @Test
+  fun `releases synthetic left modifier when real right modifier presses or releases`() {
+    val engine = RecordingEngine()
+    attach(engine)
+
+    // Case 1: 'A' arrives first with generic META_SHIFT_ON -> synthesizes LShift.
+    // Then physical RShift DOWN arrives -> presses RShift first, releases stale synthetic LShift immediately.
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_A,
+          action = KeyEvent.ACTION_DOWN,
+          metaState = KeyEvent.META_SHIFT_ON,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_SHIFT_RIGHT,
+          action = KeyEvent.ACTION_DOWN,
+          metaState = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_RIGHT_ON,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_A,
+          action = KeyEvent.ACTION_UP,
+          metaState = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_RIGHT_ON,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_SHIFT_RIGHT,
+          action = KeyEvent.ACTION_UP,
+          metaState = 0,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertEquals(
+      listOf("DOWN:LShift", "DOWN:A", "DOWN:RShift", "UP:LShift", "UP:A", "UP:RShift"),
+      engine.events,
+    )
+
+    // Case 2: RShift DOWN was missed; RShift UP arrives even with stale META_SHIFT_ON still set.
+    engine.events.clear()
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_C,
+          action = KeyEvent.ACTION_DOWN,
+          metaState = KeyEvent.META_CTRL_ON,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_C,
+          action = KeyEvent.ACTION_UP,
+          metaState = KeyEvent.META_CTRL_ON,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_CTRL_RIGHT,
+          action = KeyEvent.ACTION_UP,
+          metaState = KeyEvent.META_CTRL_ON,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertEquals(
+      listOf("DOWN:LCtrl", "DOWN:C", "UP:C", "UP:RCtrl", "UP:LCtrl"),
+      engine.events,
+    )
+  }
+
+  @Test
+  fun `releasing one physical shift keeps the other physical shift held`() {
+    val engine = RecordingEngine()
+    attach(engine)
+
+    val shiftMeta = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON or KeyEvent.META_SHIFT_RIGHT_ON
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_SHIFT_LEFT,
+          action = KeyEvent.ACTION_DOWN,
+          metaState = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_SHIFT_RIGHT,
+          action = KeyEvent.ACTION_DOWN,
+          metaState = shiftMeta,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertTrue(
+      RdpInputSessionBridge.handlePhysicalKeyEvent(
+        RdpInputSessionBridge.PhysicalKeyInput(
+          keyCode = KeyEvent.KEYCODE_SHIFT_RIGHT,
+          action = KeyEvent.ACTION_UP,
+          metaState = KeyEvent.META_SHIFT_ON or KeyEvent.META_SHIFT_LEFT_ON,
+          deviceId = 7,
+        ),
+        "A11y",
+      ),
+    )
+    assertEquals(listOf("DOWN:LShift", "DOWN:RShift", "UP:RShift"), engine.events)
+  }
 }
