@@ -3723,6 +3723,7 @@ function openDeviceDetailCardModal(profile) {
   resetDeviceDetailDeleteArm();
   renderDeviceDetailCard();
   document.getElementById("deviceDetailModal")?.classList.remove("hidden");
+  document.getElementById("ddTilesRow")?.scrollTo(0, 0);
   void triggerDetailCardProbe(profile.id, ddDetailProbeSeq);
 }
 
@@ -5572,6 +5573,66 @@ function syncRemoteEditorUI() {
   applyRemoteEditorSectionScope(editingRemoteSection, isStream);
 }
 
+function wireDeviceTileScroll(row) {
+  if (!row) return;
+  const strip = document.createElement("div");
+  strip.className = "dd-tiles-strip";
+  row.before(strip);
+  strip.appendChild(row);
+
+  function makeArrow(direction, label) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "dd-tiles-arrow hidden";
+    btn.title = label;
+    btn.setAttribute("aria-label", label);
+    btn.setAttribute("aria-controls", row.id);
+    btn.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"></polyline></svg>';
+    btn.addEventListener("click", () => {
+      // Overlap one tile so a partially visible action isn't skipped on narrow screens.
+      const page = Math.max(1, row.clientWidth - 2 * btn.offsetWidth - row.firstElementChild.offsetWidth);
+      row.scrollBy({
+        left: direction * page,
+        behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+      });
+    });
+    return btn;
+  }
+
+  const prev = makeArrow(-1, "向左查看更多操作");
+  const next = makeArrow(1, "向右查看更多操作");
+  strip.prepend(prev);
+  strip.append(next);
+
+  function syncArrows() {
+    // Fractional display scaling can leave a one-pixel difference at the edge.
+    const atStart = row.scrollLeft <= 1;
+    const atEnd = row.scrollWidth - row.clientWidth - row.scrollLeft <= 1;
+    const focused = document.activeElement;
+    prev.classList.toggle("hidden", atStart);
+    next.classList.toggle("hidden", atEnd);
+    if (focused === next && atEnd && !atStart) prev.focus({ preventScroll: true });
+    if (focused === prev && atStart && !atEnd) next.focus({ preventScroll: true });
+  }
+  row.addEventListener("scroll", syncArrows, { passive: true });
+  row.addEventListener("focusin", (ev) => {
+    if (ev.target.matches(".dd-tile:focus-visible")) {
+      ev.target.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  });
+  const observer = new ResizeObserver(syncArrows);
+  observer.observe(row);
+  for (const tile of row.children) observer.observe(tile);
+  strip.addEventListener("wheel", (ev) => {
+    if (row.scrollWidth <= row.clientWidth) return;
+    const delta = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
+    if (delta !== 0) {
+      ev.preventDefault();
+      row.scrollLeft += delta;
+    }
+  }, { passive: false });
+}
+
 function wireRemoteClientEvents() {
   document.getElementById("disconnectAllRemoteBtn")?.addEventListener("click", async (e) => {
     const btn = e.currentTarget;
@@ -5928,15 +5989,7 @@ function wireRemoteClientEvents() {
     }
   });
 
-  const tilesRow = document.getElementById("ddTilesRow");
-  tilesRow?.addEventListener("wheel", (ev) => {
-    if (tilesRow.scrollWidth <= tilesRow.clientWidth) return;
-    const delta = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
-    if (delta !== 0) {
-      ev.preventDefault();
-      tilesRow.scrollLeft += delta;
-    }
-  }, { passive: false });
+  wireDeviceTileScroll(document.getElementById("ddTilesRow"));
   document.querySelectorAll("#ddTilesRow .dd-tile").forEach((tileBtn) => {
     tileBtn.addEventListener("click", () => {
       if (ddFileConnecting) return;

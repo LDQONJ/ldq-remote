@@ -3679,12 +3679,19 @@ select.file-toolbar-select:focus {
   text-overflow: ellipsis;
 }
 
+.dd-tiles-strip {
+  --dd-arrow-width: 40px;
+  --dd-tile-gap: 8px;
+  position: relative;
+  flex-shrink: 0;
+}
+
 .dd-tiles-row {
   display: flex;
   align-items: stretch;
-  gap: 8px;
+  gap: var(--dd-tile-gap);
   overflow-x: auto;
-  flex-shrink: 0;
+  scroll-padding-inline: var(--dd-arrow-width);
   scrollbar-width: none;
   -ms-overflow-style: none;
 }
@@ -3693,10 +3700,54 @@ select.file-toolbar-select:focus {
   display: none;
 }
 
+.dd-tiles-arrow {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  right: 0;
+  width: var(--dd-arrow-width);
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding-right: 2px;
+  border: 0;
+  background: linear-gradient(to right, transparent, var(--surface) 6px);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.dd-tiles-arrow:first-child {
+  left: 0;
+  right: auto;
+  transform: rotate(180deg);
+}
+
+.dd-tiles-arrow svg {
+  width: 30px;
+  height: 30px;
+  padding: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+}
+
+.dd-tiles-arrow:hover svg {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.dd-tiles-arrow:focus-visible,
+.dd-tile:focus-visible {
+  outline: 2px solid var(--text-secondary);
+  outline-offset: -2px;
+}
+
 .dd-tile {
   position: relative;
-  flex: 0 0 72px;
-  width: 72px;
+  /* Keep six whole actions visible beside the arrow at the normal dialog width. */
+  flex: 0 0 clamp(60px, (100% - var(--dd-arrow-width) - 5 * var(--dd-tile-gap)) / 6, 72px);
   height: 72px;
   display: flex;
   flex-direction: column;
