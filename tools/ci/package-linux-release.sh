@@ -63,7 +63,7 @@ mkdir -p "$STAGE_DIR/deploy"
 echo "[linux-pkg] Packaging ${BUNDLE_NAME} (version=${VERSION}, arch=${GO_ARCH})"
 
 if [[ -n "$PREBUILT_BIN_DIR" ]]; then
-  for bin in ldq-remote ldq-remote-service ldq-term-host ldq-remote-streamer; do
+  for bin in ldq-remote ldq-remote-service ldq-term-host ldq-remote-streamer ldq-remote-viewer ldq-term-viewer; do
     if [[ ! -f "${PREBUILT_BIN_DIR}/${bin}" ]]; then
       echo "[linux-pkg] Missing prebuilt binary: ${PREBUILT_BIN_DIR}/${bin}" >&2
       exit 1
@@ -97,11 +97,13 @@ else
   )
 
   if [[ "$SKIP_CPP" != "true" ]]; then
-    echo "[linux-pkg] Building ldq-remote-streamer (CMake Release)..."
+    echo "[linux-pkg] Building ldq-remote-streamer, ldq-remote-viewer & ldq-term-viewer (CMake Release)..."
     CMAKE_BUILD_DIR="${REPO_ROOT}/build/linux-${GO_ARCH}"
     cmake -S "${REPO_ROOT}/tools/ldq-remote-linux" -B "$CMAKE_BUILD_DIR" -DCMAKE_BUILD_TYPE=Release
     cmake --build "$CMAKE_BUILD_DIR" -j"$(nproc 2>/dev/null || echo 4)"
     install -m 0755 "${CMAKE_BUILD_DIR}/ldq-remote-streamer" "${STAGE_DIR}/ldq-remote-streamer"
+    install -m 0755 "${CMAKE_BUILD_DIR}/ldq-remote-viewer" "${STAGE_DIR}/ldq-remote-viewer"
+    install -m 0755 "${CMAKE_BUILD_DIR}/ldq-term-viewer" "${STAGE_DIR}/ldq-term-viewer"
   fi
 fi
 
@@ -115,6 +117,21 @@ if [[ -f "${REPO_ROOT}/tools/ldq-remote/frontend/icon.png" ]]; then
   cp -f "${REPO_ROOT}/tools/ldq-remote/frontend/icon.png" "${STAGE_DIR}/icon.png"
 fi
 
+if [[ -f "${REPO_ROOT}/docs/logo.svg" ]]; then
+  cp -f "${REPO_ROOT}/docs/logo.svg" "${STAGE_DIR}/ldq-remote.svg"
+fi
+
+for icon_name in ldq-remote-viewer.png ldq-term-viewer.png; do
+  if [[ -f "${REPO_ROOT}/tools/ldq-remote-linux/assets/${icon_name}" ]]; then
+    cp -f "${REPO_ROOT}/tools/ldq-remote-linux/assets/${icon_name}" "${STAGE_DIR}/${icon_name}"
+  fi
+done
+
+if [[ -d "${REPO_ROOT}/tools/ldq-term-viewer/fonts" ]]; then
+  mkdir -p "${STAGE_DIR}/fonts"
+  cp -f "${REPO_ROOT}/tools/ldq-term-viewer/fonts/"* "${STAGE_DIR}/fonts/"
+fi
+
 cat > "${STAGE_DIR}/ldq-remote.desktop" <<'DESKTOP'
 [Desktop Entry]
 Name=LDQ远程
@@ -125,6 +142,30 @@ Terminal=false
 Type=Application
 Categories=Network;RemoteAccess;
 StartupWMClass=ldq-remote
+DESKTOP
+
+cat > "${STAGE_DIR}/ldq-remote-viewer.desktop" <<'DESKTOP'
+[Desktop Entry]
+Name=LDQ远程串流
+Comment=LDQ Remote Stream Viewer
+Exec=ldq-remote-viewer
+Icon=ldq-remote-viewer
+Terminal=false
+Type=Application
+NoDisplay=true
+StartupWMClass=ldq-remote-viewer
+DESKTOP
+
+cat > "${STAGE_DIR}/ldq-term-viewer.desktop" <<'DESKTOP'
+[Desktop Entry]
+Name=LDQ远程终端
+Comment=LDQ Remote Terminal
+Exec=ldq-term-viewer
+Icon=ldq-term-viewer
+Terminal=false
+Type=Application
+NoDisplay=true
+StartupWMClass=ldq-term-viewer
 DESKTOP
 
 if [[ -d "${REPO_ROOT}/tools/ldq-remote-linux/deploy" ]]; then

@@ -65,15 +65,21 @@ class VideoEncoder {
       bool force_idr,
       std::vector<EncodedPacket>& out_packets);
 
-  // Reconfigures encoder bitrate when delta is material (>=10% or >=400kbps).
+  // Reconfigures encoder bitrate. User slider changes apply immediately;
+  // congestion-driven updates require a material delta to avoid software encoder churn.
   // Returns true if an immediate IDR frame should be requested.
-  bool update_bitrate(uint32_t bitrate_bps);
+  bool update_bitrate(uint32_t bitrate_bps, bool is_user_change = false);
 
+  bool is_open() const { return ctx_ != nullptr; }
+  uint32_t src_width() const { return sws_src_w_; }
+  uint32_t src_height() const { return sws_src_h_; }
   uint32_t width() const { return dst_w_; }
   uint32_t height() const { return dst_h_; }
   uint32_t fps() const { return fps_; }
   uint32_t bitrate_bps() const { return bitrate_bps_; }
   bool is_hevc() const { return is_hevc_; }
+  bool prefer_hevc() const { return prefer_hevc_; }
+  const std::string& encoder_pref() const { return encoder_pref_; }
   bool is_hardware() const { return is_hw_; }
   const std::string& codec_name() const { return codec_name_; }
   const std::string& active_encoder_id() const { return active_encoder_id_; }

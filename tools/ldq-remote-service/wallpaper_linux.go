@@ -50,7 +50,20 @@ func collectLinuxWallpaperCandidates() []string {
 
 	// 1. GNOME (respect color-scheme preference, falling back to the alternate URI).
 	scheme := strings.ToLower(strings.Trim(strings.TrimSpace(runShortCmd("gsettings", "get", "org.gnome.desktop.interface", "color-scheme")), "'\""))
-	if strings.Contains(scheme, "dark") {
+	preferDark := strings.Contains(scheme, "dark")
+	if !preferDark {
+		portalScheme := strings.ToLower(strings.TrimSpace(runShortCmd(
+			"gdbus", "call", "--session",
+			"--dest", "org.freedesktop.portal.Desktop",
+			"--object-path", "/org/freedesktop/portal/desktop",
+			"--method", "org.freedesktop.portal.Settings.Read",
+			"org.freedesktop.appearance", "color-scheme",
+		)))
+		if strings.Contains(portalScheme, "uint32 1") {
+			preferDark = true
+		}
+	}
+	if preferDark {
 		add(runShortCmd("gsettings", "get", "org.gnome.desktop.background", "picture-uri-dark"))
 		add(runShortCmd("gsettings", "get", "org.gnome.desktop.background", "picture-uri"))
 	} else {
@@ -58,14 +71,80 @@ func collectLinuxWallpaperCandidates() []string {
 		add(runShortCmd("gsettings", "get", "org.gnome.desktop.background", "picture-uri-dark"))
 	}
 
-	// 2. KDE Plasma.
+	addKDEPackage := func(pkgDir string) {
+		p := normalizeLinuxWallpaperPath(pkgDir)
+		if p == "" {
+			return
+		}
+		st, err := os.Stat(p)
+		if err != nil {
+			return
+		}
+		if !st.IsDir() {
+			add(p)
+			return
+		}
+		subDirs := []string{"contents/images", "contents/images_dark"}
+		if preferDark {
+			subDirs = []string{"contents/images_dark", "contents/images"}
+		}
+		for _, sub := range subDirs {
+			imgDir := filepath.Join(p, sub)
+			entries, err := os.ReadDir(imgDir)
+			if err != nil {
+				continue
+			}
+			var files []string
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				lower := strings.ToLower(e.Name())
+				if strings.HasSuffix(lower, ".jpg") || strings.HasSuffix(lower, ".jpeg") || strings.HasSuffix(lower, ".png") {
+					files = append(files, filepath.Join(imgDir, e.Name()))
+				}
+			}
+			// Prefer standard 16:9 landscape resolutions (e.g. 1920x1080, 2560x1440, 3840x2160, 5120x2880).
+			sort.Slice(files, func(i, j int) bool {
+				score := func(fp string) int {
+					base := strings.ToLower(filepath.Base(fp))
+					switch {
+					case strings.HasPrefix(base, "1920x1080"):
+						return 0
+					case strings.HasPrefix(base, "2560x1440"):
+						return 1
+					case strings.HasPrefix(base, "1920x1200"):
+						return 2
+					case strings.HasPrefix(base, "3840x2160"):
+						return 3
+					case strings.HasPrefix(base, "5120x2880"):
+						return 4
+					case strings.HasPrefix(base, "1600x900"), strings.HasPrefix(base, "1280x720"):
+						return 5
+					default:
+						return 10
+					}
+				}
+				si, sj := score(files[i]), score(files[j])
+				if si != sj {
+					return si < sj
+				}
+				return files[i] < files[j]
+			})
+			for _, f := range files {
+				add(f)
+			}
+		}
+	}
+
+	// 2. KDE Plasma (supports both direct image paths and KDE wallpaper package directories).
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		kdeCfg := filepath.Join(home, ".config", "plasma-org.kde.plasma.desktop-appletsrc")
 		if data, err := os.ReadFile(kdeCfg); err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
 				line = strings.TrimSpace(line)
 				if strings.HasPrefix(line, "Image=") {
-					add(strings.TrimPrefix(line, "Image="))
+					addKDEPackage(strings.TrimPrefix(line, "Image="))
 				}
 			}
 		}
@@ -74,7 +153,22 @@ func collectLinuxWallpaperCandidates() []string {
 	// 3. XFCE.
 	add(runShortCmd("xfconf-query", "-c", "xfce4-desktop", "-p", "/backdrop/screen0/monitor0/workspace0/last-image"))
 
-	// 4. Common distro default wallpaper fallbacks.
+	// 4. Common distro & KDE/GNOME default wallpaper fallbacks.
+	for _, kdePkg := range []string{"/usr/share/wallpapers/Fedora", "/usr/share/wallpapers/Next"} {
+		addKDEPackage(kdePkg)
+	}
+	if wpEntries, err := os.ReadDir("/usr/share/wallpapers"); err == nil {
+		var dirs []string
+		for _, e := range wpEntries {
+			if e.IsDir() || (e.Type()&os.ModeSymlink != 0) {
+				dirs = append(dirs, filepath.Join("/usr/share/wallpapers", e.Name()))
+			}
+		}
+		sort.Strings(dirs)
+		for _, d := range dirs {
+			addKDEPackage(d)
+		}
+	}
 	fallbacks := []string{
 		"/usr/share/backgrounds/gnome/adwaita-l.jpg",
 		"/usr/share/backgrounds/gnome/adwaita-d.jpg",

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "display_backend.hpp"
+
 #include <X11/Xlib.h>
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/Xdamage.h>
@@ -13,100 +15,52 @@
 
 namespace ldq::linux_streamer {
 
-struct DisplayModeOption {
-  uint32_t width = 0;
-  uint32_t height = 0;
-  int refresh_hz = 60;
-};
-
-struct DisplayDescriptor {
-  std::string id;
-  std::string name;
-  bool is_primary = false;
-  int x = 0;
-  int y = 0;
-  uint32_t width = 0;
-  uint32_t height = 0;
-  uint32_t native_width = 0;
-  uint32_t native_height = 0;
-  int refresh_hz = 60;
-  int scale_percent = 100;
-  int native_scale_percent = 100;
-  std::vector<DisplayModeOption> modes;
-};
-
-struct CursorMetrics {
-  uint16_t ref_height_px = 24;
-  uint16_t scale_percent = 100;
-};
-
-struct CursorUpdate {
-  bool visible = true;
-  bool position_changed = false;
-  bool shape_changed = false;
-  uint16_t x = 0;
-  uint16_t y = 0;
-  uint16_t shape_w = 0;
-  uint16_t shape_h = 0;
-  uint16_t hot_x = 0;
-  uint16_t hot_y = 0;
-  uint32_t shape_hash = 0;
-  std::vector<uint8_t> rgba;
-};
-
-struct CapturedFrame {
-  const uint8_t* data = nullptr;
-  int stride = 0;
-  uint32_t width = 0;
-  uint32_t height = 0;
-  bool dirty = false;
-};
-
-class X11Backend {
+class X11Backend final : public IDisplayBackend {
  public:
   X11Backend() = default;
-  ~X11Backend();
+  ~X11Backend() override;
 
   X11Backend(const X11Backend&) = delete;
   X11Backend& operator=(const X11Backend&) = delete;
 
-  bool open(const std::string& display_name = "");
-  void close();
+  const char* backend_name() const override { return "x11"; }
+  bool open(const std::string& display_name = "") override;
+  void close() override;
 
-  std::vector<DisplayDescriptor> enumerate_displays() const;
-  bool select_display(const std::string& display_id);
-  bool try_set_display_mode(const std::string& display_id, uint32_t width, uint32_t height);
-  void restore_original_mode();
-  bool has_saved_mode() const { return has_saved_mode_; }
-  bool try_set_display_scale(int scale_percent);
-  void restore_original_scale();
-  bool has_saved_scale() const { return has_saved_scale_; }
-  bool can_resize_display() const { return resize_supported_; }
-  const DisplayDescriptor& active_display() const { return active_disp_; }
-  CursorMetrics query_cursor_metrics() const;
+  std::vector<DisplayDescriptor> enumerate_displays() const override;
+  bool select_display(const std::string& display_id) override;
+  bool try_set_display_mode(const std::string& display_id, uint32_t width, uint32_t height) override;
+  void restore_original_mode() override;
+  bool has_saved_mode() const override { return has_saved_mode_; }
+  bool try_set_display_scale(int scale_percent) override;
+  void restore_original_scale() override;
+  bool has_saved_scale() const override { return has_saved_scale_; }
+  bool can_resize_display() const override { return resize_supported_; }
+  const DisplayDescriptor& active_display() const override { return active_disp_; }
+  CursorMetrics query_cursor_metrics() const override;
 
-  bool capture_frame(CapturedFrame& out);
-  bool poll_cursor(uint32_t stream_w, uint32_t stream_h, CursorUpdate& out);
-  void reset_cursor_tracking();
+  bool capture_frame(CapturedFrame& out) override;
+  bool poll_cursor(uint32_t stream_w, uint32_t stream_h, CursorUpdate& out) override;
+  void reset_cursor_tracking() override;
 
   void inject_key_scancode(
       uint16_t scancode,
       bool is_down,
       bool extended,
       bool has_numlock = false,
-      bool desired_numlock_on = false);
-  void inject_mouse_move(uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h);
-  void inject_mouse_button(uint8_t button, bool is_down, uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h);
-  void inject_mouse_scroll(int16_t dx, int16_t dy);
-  void inject_ascii_text(const std::string& utf8);
-  void inject_paste_shortcut();
-  void inject_special_action(uint8_t action);
-  void release_all_held_inputs();
+      bool desired_numlock_on = false) override;
+  void inject_mouse_move(uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h) override;
+  void inject_mouse_button(uint8_t button, bool is_down, uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h) override;
+  void inject_mouse_scroll(int16_t dx, int16_t dy) override;
+  void inject_ascii_text(const std::string& utf8) override;
+  void inject_paste_shortcut() override;
+  void inject_special_action(uint8_t action) override;
+  void release_all_held_inputs() override;
   bool is_focused_window_terminal();
 
   int x11_fd() const;
   bool has_shm() const { return shm_attached_; }
-  bool has_damage() const { return damage_ != 0; }
+  bool has_damage() const override { return damage_ != 0; }
 
  private:
   bool init_capture_resources();
@@ -129,6 +83,7 @@ class X11Backend {
       int mm_h,
       bool allow_disable_fallback);
   bool map_stream_to_root(uint16_t sx, uint16_t sy, uint32_t sw, uint32_t sh, int& rx, int& ry) const;
+  unsigned int resolve_x11_keycode_locked(uint16_t scancode, bool extended) const;
 
   Display* cap_dpy_ = nullptr;
   Display* inp_dpy_ = nullptr;

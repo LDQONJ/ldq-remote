@@ -1,0 +1,2699 @@
+#include "wayland_mutter_backend.hpp"
+
+#include "keymap_win_to_x11.hpp"
+#include "protocol.hpp"
+
+#include <gio/gio.h>
+#include <gio/gunixfdlist.h>
+#include <glib.h>
+#include <linux/input-event-codes.h>
+#include <pipewire/pipewire.h>
+#include <spa/buffer/meta.h>
+#include <spa/param/props.h>
+#include <spa/param/video/format-utils.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <numeric>
+#include <poll.h>
+#include <unistd.h>
+
+namespace ldq::linux_streamer {
+
+namespace {
+
+constexpr const char* kDisplayConfigBus = "org.gnome.Mutter.DisplayConfig";
+constexpr const char* kDisplayConfigPath = "/org/gnome/Mutter/DisplayConfig";
+constexpr const char* kDisplayConfigIface = "org.gnome.Mutter.DisplayConfig";
+
+constexpr const char* kRemoteDesktopBus = "org.gnome.Mutter.RemoteDesktop";
+constexpr const char* kRemoteDesktopPath = "/org/gnome/Mutter/RemoteDesktop";
+constexpr const char* kRemoteDesktopIface = "org.gnome.Mutter.RemoteDesktop";
+constexpr const char* kRemoteDesktopSessionIface = "org.gnome.Mutter.RemoteDesktop.Session";
+
+constexpr const char* kScreenCastBus = "org.gnome.Mutter.ScreenCast";
+constexpr const char* kScreenCastPath = "/org/gnome/Mutter/ScreenCast";
+constexpr const char* kScreenCastIface = "org.gnome.Mutter.ScreenCast";
+constexpr const char* kScreenCastSessionIface = "org.gnome.Mutter.ScreenCast.Session";
+constexpr const char* kScreenCastStreamIface = "org.gnome.Mutter.ScreenCast.Stream";
+
+std::once_flag g_pw_init_once;
+
+uint64_t steady_now_ms() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+uint32_t fnv1a_cursor_hash(
+    uint16_t w, uint16_t h, uint16_t hx, uint16_t hy, const uint8_t* data, size_t len) {
+  uint32_t hash = 2166136261U;
+  const uint8_t meta[8] = {
+      static_cast<uint8_t>(w >> 8), static_cast<uint8_t>(w & 0xFF),
+      static_cast<uint8_t>(h >> 8), static_cast<uint8_t>(h & 0xFF),
+      static_cast<uint8_t>(hx >> 8), static_cast<uint8_t>(hx & 0xFF),
+      static_cast<uint8_t>(hy >> 8), static_cast<uint8_t>(hy & 0xFF),
+  };
+  for (uint8_t b : meta) {
+    hash ^= b;
+    hash *= 16777619U;
+  }
+  for (size_t i = 0; i < len; ++i) {
+    hash ^= data[i];
+    hash *= 16777619U;
+  }
+  return hash == 0 ? 1U : hash;
+}
+
+int32_t wire_button_to_evdev(uint8_t button) {
+  switch (button) {
+    case 1: return BTN_LEFT;
+    case 2: return BTN_RIGHT;
+    case 3: return BTN_MIDDLE;
+    case 4: return BTN_SIDE;
+    case 5: return BTN_EXTRA;
+    default: return 0;
+  }
+}
+
+bool is_numpad_data_scancode(uint16_t sc, bool extended) {
+  if (extended) return false;
+  switch (sc) {
+    case 0x47: case 0x48: case 0x49:
+    case 0x4B: case 0x4C: case 0x4D:
+    case 0x4F: case 0x50: case 0x51:
+    case 0x52: case 0x53:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::vector<DisplayModeOption> default_virtual_mode_presets() {
+  return {
+      {3840, 2160, 60},
+      {2560, 1600, 60},
+      {2560, 1440, 60},
+      {1920, 1200, 60},
+      {1920, 1080, 60},
+      {1680, 1050, 60},
+      {1600, 900, 60},
+      {1440, 900, 60},
+      {1280, 800, 60},
+      {1280, 720, 60},
+  };
+}
+
+const spa_pod* build_pw_enum_format(
+    spa_pod_builder* b, bool fixed_size, uint32_t w, uint32_t h, uint32_t fps) {
+  spa_fraction fzero = SPA_FRACTION(0, 1);
+  spa_fraction fdef = SPA_FRACTION(std::clamp<uint32_t>(fps, 15, 120), 1);
+  spa_fraction fmn = SPA_FRACTION(1, 1);
+  spa_fraction fmx = SPA_FRACTION(120, 1);
+
+  if (fixed_size && w >= 320 && h >= 240) {
+    spa_rectangle sz = SPA_RECTANGLE(w, h);
+    return reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
+        b,
+        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(
+            5,
+            SPA_VIDEO_FORMAT_BGRx,
+            SPA_VIDEO_FORMAT_BGRx,
+            SPA_VIDEO_FORMAT_BGRA,
+            SPA_VIDEO_FORMAT_RGBx,
+            SPA_VIDEO_FORMAT_RGBA),
+        SPA_FORMAT_VIDEO_size, SPA_POD_Rectangle(&sz),
+        SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fzero),
+        SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&fdef, &fmn, &fmx)));
+  }
+
+  spa_rectangle def = SPA_RECTANGLE(w >= 320 ? w : 1920, h >= 240 ? h : 1080);
+  spa_rectangle mn = SPA_RECTANGLE(320, 240);
+  spa_rectangle mx = SPA_RECTANGLE(7680, 4320);
+  return reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
+      b,
+      SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+      SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+      SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+      SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(
+          5,
+          SPA_VIDEO_FORMAT_BGRx,
+          SPA_VIDEO_FORMAT_BGRx,
+          SPA_VIDEO_FORMAT_BGRA,
+          SPA_VIDEO_FORMAT_RGBx,
+          SPA_VIDEO_FORMAT_RGBA),
+      SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def, &mn, &mx),
+      SPA_FORMAT_VIDEO_framerate, SPA_POD_Fraction(&fzero),
+      SPA_FORMAT_VIDEO_maxFramerate, SPA_POD_CHOICE_RANGE_Fraction(&fdef, &fmn, &fmx)));
+}
+
+const pw_stream_events kPwEvents = {
+    PW_VERSION_STREAM_EVENTS,
+    nullptr,  // destroy
+    [](void* data, enum pw_stream_state old, enum pw_stream_state state, const char* err) {
+      WaylandMutterBackend::on_pw_state_changed(data, static_cast<int>(old), static_cast<int>(state), err);
+    },
+    nullptr,  // control_info
+    nullptr,  // io_changed
+    [](void* data, uint32_t id, const struct spa_pod* param) {
+      WaylandMutterBackend::on_pw_param_changed(data, id, param);
+    },
+    nullptr,  // add_buffer
+    nullptr,  // remove_buffer
+    [](void* data) { WaylandMutterBackend::on_pw_process(data); },
+    nullptr,  // drained
+    nullptr,  // command
+    nullptr,  // trigger_done
+};
+
+bool decode_next_utf8(const std::string& s, size_t& pos, uint32_t& cp) {
+  if (pos >= s.size()) return false;
+  unsigned char c0 = static_cast<unsigned char>(s[pos]);
+  if (c0 < 0x80) {
+    cp = c0;
+    pos += 1;
+    return true;
+  }
+  if ((c0 & 0xE0) == 0xC0 && pos + 1 < s.size()) {
+    unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+    if ((c1 & 0xC0) == 0x80) {
+      cp = ((c0 & 0x1FU) << 6) | (c1 & 0x3FU);
+      pos += 2;
+      return true;
+    }
+  } else if ((c0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+    unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+    unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+    if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+      cp = ((c0 & 0x0FU) << 12) | ((c1 & 0x3FU) << 6) | (c2 & 0x3FU);
+      pos += 3;
+      return true;
+    }
+  } else if ((c0 & 0xF8) == 0xF0 && pos + 3 < s.size()) {
+    unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+    unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+    unsigned char c3 = static_cast<unsigned char>(s[pos + 3]);
+    if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+      cp = ((c0 & 0x07U) << 18) | ((c1 & 0x3FU) << 12) | ((c2 & 0x3FU) << 6) | (c3 & 0x3FU);
+      pos += 4;
+      return true;
+    }
+  }
+  pos += 1;
+  cp = 0;
+  return true;
+}
+
+}  // namespace
+
+WaylandMutterBackend::~WaylandMutterBackend() {
+  close();
+}
+
+void WaylandMutterBackend::on_pw_state_changed(void* userdata, int old_state, int state, const char* err) {
+  auto* self = static_cast<WaylandMutterBackend*>(userdata);
+  if (err && err[0] != '\0') {
+    std::fprintf(stderr, "[wayland] pipewire state %d -> %d error: %s\n", old_state, state, err);
+    std::fflush(stderr);
+  }
+  if (self && !self->shutting_down_.load() && !self->pw_tearing_down_.load()) {
+    if (state == PW_STREAM_STATE_ERROR ||
+        (old_state == PW_STREAM_STATE_STREAMING && state == PW_STREAM_STATE_UNCONNECTED)) {
+      std::fprintf(stderr, "[wayland] PipeWire stream lost (state %d -> %d); marking session dead\n", old_state, state);
+      std::fflush(stderr);
+      self->session_lost_.store(true);
+    }
+  }
+}
+
+void WaylandMutterBackend::on_pw_param_changed(void* userdata, uint32_t id, const spa_pod* param) {
+  auto* self = static_cast<WaylandMutterBackend*>(userdata);
+  if (self) self->handle_pw_param_changed(id, param);
+}
+
+void WaylandMutterBackend::on_pw_process(void* userdata) {
+  auto* self = static_cast<WaylandMutterBackend*>(userdata);
+  if (self) self->handle_pw_process();
+}
+
+bool WaylandMutterBackend::is_virtual_monitor_info(const MonitorInfo& m) {
+  return m.vendor == "MetaVendor" ||
+         m.product.find("Virtual") != std::string::npos ||
+         m.connector.rfind("Meta-", 0) == 0;
+}
+
+bool WaylandMutterBackend::is_remote_virtual_monitor_info(const MonitorInfo& m) {
+  return m.product == "Virtual remote monitor" ||
+         m.product.find("remote monitor") != std::string::npos;
+}
+
+double WaylandMutterBackend::pick_closest_scale(const std::vector<double>& supported, double target) {
+  if (supported.empty()) return 1.0;
+  double best = supported[0];
+  double best_diff = std::fabs(best - target);
+  for (double s : supported) {
+    double d = std::fabs(s - target);
+    if (d < best_diff) {
+      best = s;
+      best_diff = d;
+    }
+  }
+  return best;
+}
+
+void WaylandMutterBackend::align_virtual_dimensions_for_scale(
+    uint32_t req_w, uint32_t req_h, int scale_pct, uint32_t& out_w, uint32_t& out_h) {
+  uint32_t w = std::clamp<uint32_t>(req_w > 0 ? req_w : 1920, 320, 7680);
+  uint32_t h = std::clamp<uint32_t>(req_h > 0 ? req_h : 1080, 240, 4320);
+  int pct = scale_pct > 0 ? std::clamp(scale_pct, 100, 300) : 100;
+  int g = std::gcd(pct, 100);
+  int num = pct / g;
+  uint32_t step = static_cast<uint32_t>(std::lcm(2, num));
+  if (step < 2) step = 2;
+  // Round to nearest multiple of `step` so both physical (even) and logical (W/scale, H/scale)
+  // are exact integers — guaranteeing Mutter exposes exact `scale_pct / 100.0` in supported_scales.
+  uint32_t aw = ((w + step / 2) / step) * step;
+  uint32_t ah = ((h + step / 2) / step) * step;
+  out_w = std::clamp<uint32_t>(aw, std::max<uint32_t>(320, step), (7680 / step) * step);
+  out_h = std::clamp<uint32_t>(ah, std::max<uint32_t>(240, step), (4320 / step) * step);
+}
+
+std::string WaylandMutterBackend::normalize_utf8(const std::string& raw) {
+  if (raw.empty()) return {};
+  std::string out;
+  out.reserve(std::min(raw.size(), ldq::kMaxClipboardUtf8Bytes));
+  for (size_t i = 0; i < raw.size() && out.size() < ldq::kMaxClipboardUtf8Bytes; ++i) {
+    char c = raw[i];
+    if (c == '\0') continue;
+    if (c == '\r') {
+      if (i + 1 < raw.size() && raw[i + 1] == '\n') continue;
+      out.push_back('\n');
+      continue;
+    }
+    out.push_back(c);
+  }
+  if (out.size() >= 3 &&
+      static_cast<unsigned char>(out[0]) == 0xEF &&
+      static_cast<unsigned char>(out[1]) == 0xBB &&
+      static_cast<unsigned char>(out[2]) == 0xBF) {
+    out.erase(0, 3);
+  }
+  return out;
+}
+
+void WaylandMutterBackend::dbus_thread_main() {
+  gctx_ = g_main_context_new();
+  gloop_ = g_main_loop_new(gctx_, FALSE);
+  g_main_context_push_thread_default(gctx_);
+
+  GError* err = nullptr;
+  gchar* addr = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+  if (!addr) {
+    if (err) {
+      std::fprintf(stderr, "[wayland] session D-Bus unavailable: %s\n", err->message);
+      g_error_free(err);
+    }
+    {
+      std::lock_guard<std::mutex> lk(dbus_init_mu_);
+      dbus_init_done_ = true;
+      dbus_init_ok_ = false;
+    }
+    dbus_init_cv_.notify_all();
+    g_main_context_pop_thread_default(gctx_);
+    return;
+  }
+
+  bus_ = g_dbus_connection_new_for_address_sync(
+      addr,
+      static_cast<GDBusConnectionFlags>(
+          G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+          G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION),
+      nullptr,
+      nullptr,
+      &err);
+  g_free(addr);
+
+  if (!bus_) {
+    if (err) {
+      std::fprintf(stderr, "[wayland] failed to connect private session D-Bus: %s\n", err->message);
+      g_error_free(err);
+    }
+    {
+      std::lock_guard<std::mutex> lk(dbus_init_mu_);
+      dbus_init_done_ = true;
+      dbus_init_ok_ = false;
+    }
+    dbus_init_cv_.notify_all();
+    g_main_context_pop_thread_default(gctx_);
+    return;
+  }
+
+  g_dbus_connection_set_exit_on_close(bus_, FALSE);
+
+  auto sig_cb = [](GDBusConnection*, const gchar* sender, const gchar* path,
+                   const gchar* iface, const gchar* sig, GVariant* params, gpointer data) {
+    auto* self = static_cast<WaylandMutterBackend*>(data);
+    if (self && !self->shutting_down_.load()) {
+      self->on_dbus_signal(sender, path, iface, sig, params);
+    }
+  };
+
+  sub_pw_added_ = g_dbus_connection_signal_subscribe(
+      bus_, kScreenCastBus, kScreenCastStreamIface, "PipeWireStreamAdded",
+      nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, sig_cb, this, nullptr);
+  sub_rd_closed_ = g_dbus_connection_signal_subscribe(
+      bus_, kRemoteDesktopBus, kRemoteDesktopSessionIface, "Closed",
+      nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, sig_cb, this, nullptr);
+  sub_sel_owner_ = g_dbus_connection_signal_subscribe(
+      bus_, kRemoteDesktopBus, kRemoteDesktopSessionIface, "SelectionOwnerChanged",
+      nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, sig_cb, this, nullptr);
+  sub_sel_xfer_ = g_dbus_connection_signal_subscribe(
+      bus_, kRemoteDesktopBus, kRemoteDesktopSessionIface, "SelectionTransfer",
+      nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, sig_cb, this, nullptr);
+  sub_rd_props_ = g_dbus_connection_signal_subscribe(
+      bus_, kRemoteDesktopBus, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+      nullptr, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, sig_cb, this, nullptr);
+  sub_mon_changed_ = g_dbus_connection_signal_subscribe(
+      bus_, kDisplayConfigBus, kDisplayConfigIface, "MonitorsChanged",
+      kDisplayConfigPath, nullptr, G_DBUS_SIGNAL_FLAGS_NONE, sig_cb, this, nullptr);
+
+  {
+    std::lock_guard<std::mutex> lk(dbus_init_mu_);
+    dbus_init_done_ = true;
+    dbus_init_ok_ = true;
+  }
+  dbus_init_cv_.notify_all();
+
+  g_main_loop_run(gloop_);
+
+  if (mon_reconcile_timer_id_ != 0 && gctx_) {
+    if (GSource* src = g_main_context_find_source_by_id(gctx_, mon_reconcile_timer_id_)) {
+      g_source_destroy(src);
+    }
+    mon_reconcile_timer_id_ = 0;
+  }
+
+  if (bus_) {
+    if (sub_pw_added_) g_dbus_connection_signal_unsubscribe(bus_, sub_pw_added_);
+    if (sub_rd_closed_) g_dbus_connection_signal_unsubscribe(bus_, sub_rd_closed_);
+    if (sub_sel_owner_) g_dbus_connection_signal_unsubscribe(bus_, sub_sel_owner_);
+    if (sub_sel_xfer_) g_dbus_connection_signal_unsubscribe(bus_, sub_sel_xfer_);
+    if (sub_rd_props_) g_dbus_connection_signal_unsubscribe(bus_, sub_rd_props_);
+    if (sub_mon_changed_) g_dbus_connection_signal_unsubscribe(bus_, sub_mon_changed_);
+    sub_pw_added_ = sub_rd_closed_ = sub_sel_owner_ = sub_sel_xfer_ = sub_rd_props_ = sub_mon_changed_ = 0;
+    g_dbus_connection_close_sync(bus_, nullptr, nullptr);
+    g_object_unref(bus_);
+    bus_ = nullptr;
+  }
+
+  g_main_context_pop_thread_default(gctx_);
+  g_main_loop_unref(gloop_);
+  gloop_ = nullptr;
+  g_main_context_unref(gctx_);
+  gctx_ = nullptr;
+}
+
+void WaylandMutterBackend::on_dbus_signal(
+    const char* sender,
+    const char* path,
+    const char* iface,
+    const char* signal_name,
+    _GVariant* params) {
+  (void)sender;
+  if (!iface || !signal_name) return;
+
+  if (std::strcmp(iface, kScreenCastStreamIface) == 0 &&
+      std::strcmp(signal_name, "PipeWireStreamAdded") == 0) {
+    if (path && !sc_stream_path_.empty() && sc_stream_path_ == path && params) {
+      guint32 node_id = 0;
+      g_variant_get(params, "(u)", &node_id);
+      {
+        std::lock_guard<std::mutex> lk(node_mu_);
+        pw_node_id_ = node_id;
+        pw_node_ready_ = true;
+      }
+      node_cv_.notify_all();
+    }
+    return;
+  }
+
+  if (std::strcmp(iface, kRemoteDesktopSessionIface) == 0 &&
+      path && !rd_session_path_.empty() && rd_session_path_ == path) {
+    if (std::strcmp(signal_name, "SelectionOwnerChanged") == 0) {
+      handle_selection_owner_changed(params);
+    } else if (std::strcmp(signal_name, "SelectionTransfer") == 0 && params) {
+      const gchar* mime = nullptr;
+      guint32 serial = 0;
+      g_variant_get(params, "(&su)", &mime, &serial);
+      if (mime) {
+        handle_selection_transfer(std::string(mime), serial);
+      }
+    } else if (std::strcmp(signal_name, "Closed") == 0) {
+      std::printf("[wayland] Mutter RemoteDesktop session closed by compositor\n");
+      std::fflush(stdout);
+      if (!shutting_down_.load() && !pw_tearing_down_.load()) {
+        session_lost_.store(true);
+      }
+    }
+    return;
+  }
+
+  if (std::strcmp(iface, kDisplayConfigIface) == 0 &&
+      std::strcmp(signal_name, "MonitorsChanged") == 0) {
+    monitors_changed_gen_.fetch_add(1);
+    schedule_monitors_changed_reconcile();
+    return;
+  }
+
+  if (std::strcmp(iface, "org.freedesktop.DBus.Properties") == 0 &&
+      std::strcmp(signal_name, "PropertiesChanged") == 0 &&
+      path && !rd_session_path_.empty() && rd_session_path_ == path) {
+    handle_rd_properties_changed(params);
+  }
+}
+
+bool WaylandMutterBackend::extract_monitor_layout_state(
+    const DisplayState& st,
+    const std::string& connector,
+    double& out_scale,
+    uint32_t& out_w,
+    uint32_t& out_h,
+    bool& out_sole_logical) {
+  out_scale = 1.0;
+  out_w = 0;
+  out_h = 0;
+  out_sole_logical = false;
+  if (connector.empty()) return false;
+
+  bool found_lm = false;
+  for (const auto& lm : st.logical_monitors) {
+    if (std::find(lm.connectors.begin(), lm.connectors.end(), connector) != lm.connectors.end()) {
+      out_scale = lm.scale > 0.1 ? lm.scale : 1.0;
+      out_sole_logical = (st.logical_monitors.size() == 1 && lm.connectors.size() == 1);
+      found_lm = true;
+      break;
+    }
+  }
+  for (const auto& m : st.monitors) {
+    if (m.connector != connector) continue;
+    for (const auto& md : m.modes) {
+      if (md.is_current) {
+        out_w = md.width;
+        out_h = md.height;
+        break;
+      }
+    }
+    if (out_w == 0 && !m.modes.empty()) {
+      out_w = m.modes[0].width;
+      out_h = m.modes[0].height;
+    }
+    break;
+  }
+  return found_lm;
+}
+
+void WaylandMutterBackend::schedule_monitors_changed_reconcile() {
+  if (!gctx_ || shutting_down_.load() || pw_tearing_down_.load()) return;
+  if (mon_reconcile_timer_id_ != 0) {
+    if (GSource* old = g_main_context_find_source_by_id(gctx_, mon_reconcile_timer_id_)) {
+      g_source_destroy(old);
+    }
+    mon_reconcile_timer_id_ = 0;
+  }
+  GSource* src = g_timeout_source_new(120);
+  g_source_set_callback(
+      src,
+      [](gpointer data) -> gboolean {
+        auto* self = static_cast<WaylandMutterBackend*>(data);
+        if (self) self->handle_monitors_changed_timer();
+        return G_SOURCE_REMOVE;
+      },
+      this,
+      nullptr);
+  mon_reconcile_timer_id_ = g_source_attach(src, gctx_);
+  g_source_unref(src);
+}
+
+void WaylandMutterBackend::handle_monitors_changed_timer() {
+  mon_reconcile_timer_id_ = 0;
+  if (shutting_down_.load() || pw_tearing_down_.load() || !bus_) return;
+
+  std::string vconn;
+  std::string vmode;
+  std::string active_id;
+  double vscale = 1.0;
+  uint64_t enforce_until = 0;
+  int retries = 0;
+  bool is_virt = stream_is_virtual_atomic_.load();
+  {
+    std::lock_guard<std::mutex> lk(disp_mu_);
+    vconn = desired_vconn_;
+    vmode = desired_vmode_;
+    vscale = desired_vscale_;
+    enforce_until = enforce_vconfig_until_ms_;
+    retries = enforce_vconfig_retries_;
+    active_id = active_disp_.id;
+  }
+
+  DisplayState st;
+  if (!query_display_state(st)) return;
+
+  const std::string target_conn = !vconn.empty() ? vconn : active_id;
+  double actual_sc = 1.0;
+  uint32_t actual_w = 0;
+  uint32_t actual_h = 0;
+  bool sole = false;
+  bool found = extract_monitor_layout_state(st, target_conn, actual_sc, actual_w, actual_h, sole);
+
+  // Mutter 46 can asynchronously reset a newly resized virtual monitor's layout back to
+  // 1.0x alongside Meta-0 shortly after pipewire renegotiation. Re-apply our desired scale
+  // if it drifted within the post-reconfigure enforcement window.
+  if (is_virt && !vconn.empty() && !vmode.empty() &&
+      steady_now_ms() < enforce_until && retries < 6) {
+    bool mode_present = false;
+    double valid_sc = vscale;
+    for (const auto& m : st.monitors) {
+      if (m.connector != vconn) continue;
+      for (const auto& md : m.modes) {
+        if (md.id == vmode) {
+          mode_present = true;
+          valid_sc = pick_closest_scale(md.supported_scales, vscale);
+          break;
+        }
+      }
+      break;
+    }
+    if (mode_present && (!found || !sole || std::fabs(actual_sc - valid_sc) > 0.015)) {
+      int next_retry = retries + 1;
+      {
+        std::lock_guard<std::mutex> lk(disp_mu_);
+        enforce_vconfig_retries_ = next_retry;
+      }
+      if (apply_single_monitor_config(vconn, vmode, valid_sc)) {
+        DisplayState after;
+        if (query_display_state(after)) {
+          found = extract_monitor_layout_state(after, vconn, actual_sc, actual_w, actual_h, sole);
+        }
+        std::printf(
+            "[wayland] re-applied virtual monitor config after MonitorsChanged: %s %s target=%.4f actual=%.4f sole=%d retry=%d\n",
+            vconn.c_str(), vmode.c_str(), valid_sc, actual_sc, sole ? 1 : 0, next_retry);
+        std::fflush(stdout);
+      }
+    }
+  }
+
+  if (found && actual_sc > 0.1) {
+    const double prev_sc = active_scale_.exchange(actual_sc);
+    if (actual_w > 0 && actual_h > 0) {
+      active_phys_w_.store(actual_w);
+      active_phys_h_.store(actual_h);
+    }
+    const int pct = std::clamp<int>(static_cast<int>(std::llround(actual_sc * 100.0)), 100, 300);
+    {
+      std::lock_guard<std::mutex> lk(disp_mu_);
+      active_disp_.scale_percent = pct;
+    }
+    if (std::fabs(prev_sc - actual_sc) > 0.01) {
+      std::printf("[wayland] synced active scale from DisplayConfig: %s %.4f -> %.4f (%d%%)\n",
+                  target_conn.c_str(), prev_sc, actual_sc, pct);
+      std::fflush(stdout);
+    }
+  }
+}
+
+void WaylandMutterBackend::handle_rd_properties_changed(_GVariant* params) {
+  if (!params) return;
+  const gchar* iface = nullptr;
+  GVariantIter* changed = nullptr;
+  GVariantIter* invalidated = nullptr;
+  g_variant_get(params, "(&sa{sv}as)", &iface, &changed, &invalidated);
+  if (changed) {
+    const gchar* key = nullptr;
+    GVariant* val = nullptr;
+    while (g_variant_iter_next(changed, "{&sv}", &key, &val)) {
+      if (key && std::strcmp(key, "NumLockState") == 0 && val && g_variant_is_of_type(val, G_VARIANT_TYPE_BOOLEAN)) {
+        numlock_state_.store(g_variant_get_boolean(val) != FALSE);
+        numlock_known_.store(true);
+      }
+      if (val) g_variant_unref(val);
+    }
+    g_variant_iter_free(changed);
+  }
+  if (invalidated) g_variant_iter_free(invalidated);
+}
+
+void WaylandMutterBackend::handle_selection_owner_changed(_GVariant* params) {
+  if (!params || !clipboard_enabled_) return;
+  GVariant* opts = g_variant_get_child_value(params, 0);
+  if (!opts) return;
+
+  gboolean is_owner = FALSE;
+  if (GVariant* v = g_variant_lookup_value(opts, "session-is-owner", G_VARIANT_TYPE_BOOLEAN)) {
+    is_owner = g_variant_get_boolean(v);
+    g_variant_unref(v);
+  }
+  if (is_owner) {
+    g_variant_unref(opts);
+    return;
+  }
+
+  std::string chosen_mime;
+  if (GVariant* mimes = g_variant_lookup_value(opts, "mime-types", G_VARIANT_TYPE("(as)"))) {
+    GVariant* arr = g_variant_get_child_value(mimes, 0);
+    if (arr) {
+      GVariantIter iter;
+      g_variant_iter_init(&iter, arr);
+      const gchar* m = nullptr;
+      while (g_variant_iter_next(&iter, "&s", &m)) {
+        if (!m) continue;
+        std::string ms(m);
+        if (ms == "text/plain;charset=utf-8") {
+          chosen_mime = ms;
+          break;
+        }
+        if (ms == "UTF8_STRING" && chosen_mime.empty()) {
+          chosen_mime = ms;
+        } else if (ms == "text/plain" && chosen_mime.empty()) {
+          chosen_mime = ms;
+        }
+      }
+      g_variant_unref(arr);
+    }
+    g_variant_unref(mimes);
+  }
+  g_variant_unref(opts);
+
+  if (!chosen_mime.empty()) {
+    read_remote_selection_async(chosen_mime);
+  }
+}
+
+void WaylandMutterBackend::read_remote_selection_async(const std::string& mime_type) {
+  if (!bus_ || rd_session_path_.empty() || shutting_down_.load()) return;
+  GError* err = nullptr;
+  GUnixFDList* fd_list = nullptr;
+  GVariant* res = g_dbus_connection_call_with_unix_fd_list_sync(
+      bus_,
+      kRemoteDesktopBus,
+      rd_session_path_.c_str(),
+      kRemoteDesktopSessionIface,
+      "SelectionRead",
+      g_variant_new("(s)", mime_type.c_str()),
+      G_VARIANT_TYPE("(h)"),
+      G_DBUS_CALL_FLAGS_NONE,
+      1500,
+      nullptr,
+      &fd_list,
+      nullptr,
+      &err);
+  if (err) {
+    g_error_free(err);
+    if (res) g_variant_unref(res);
+    if (fd_list) g_object_unref(fd_list);
+    return;
+  }
+  int fd = -1;
+  if (res && fd_list) {
+    gint32 idx = -1;
+    g_variant_get(res, "(h)", &idx);
+    if (idx >= 0) {
+      fd = g_unix_fd_list_get(fd_list, idx, nullptr);
+    }
+  }
+  if (res) g_variant_unref(res);
+  if (fd_list) g_object_unref(fd_list);
+  if (fd < 0) return;
+
+  // Read clipboard pipe on a short detached worker so the D-Bus main loop never stalls.
+  {
+    std::lock_guard<std::mutex> wlk(clip_worker_mu_);
+    ++active_clip_workers_;
+  }
+  std::thread([this, fd]() {
+    struct WorkerGuard {
+      WaylandMutterBackend* self;
+      ~WorkerGuard() {
+        {
+          std::lock_guard<std::mutex> wlk(self->clip_worker_mu_);
+          --self->active_clip_workers_;
+        }
+        self->clip_worker_cv_.notify_all();
+      }
+    } guard{this};
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    std::string raw;
+    raw.reserve(4096);
+    uint8_t buf[8192];
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (!shutting_down_.load() && raw.size() < ldq::kMaxClipboardUtf8Bytes) {
+      auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) break;
+      int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+      struct pollfd pfd{};
+      pfd.fd = fd;
+      pfd.events = POLLIN;
+      int prc = ::poll(&pfd, 1, std::max(1, std::min(rem, 100)));
+      if (prc <= 0) continue;
+      ssize_t n = ::read(fd, buf, std::min<size_t>(sizeof(buf), ldq::kMaxClipboardUtf8Bytes - raw.size()));
+      if (n > 0) {
+        raw.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+      } else if (n == 0) {
+        break;
+      } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+        break;
+      }
+    }
+    ::close(fd);
+    if (shutting_down_.load()) return;
+
+    std::string clean = normalize_utf8(raw);
+    if (clean.empty()) return;
+
+    ClipboardChangeCallback cb;
+    bool emit = false;
+    {
+      std::lock_guard<std::mutex> lk(clip_mu_);
+      bool suppress = (steady_now_ms() < clip_suppress_until_ms_) && (clean == last_sent_clip_text_);
+      if (!suppress && clean != last_sent_clip_text_) {
+        last_sent_clip_text_ = clean;
+        ++clip_gen_;
+        cb = clip_cb_;
+        emit = static_cast<bool>(cb);
+      }
+    }
+    if (emit && cb) {
+      cb(clean);
+    }
+  }).detach();
+}
+
+void WaylandMutterBackend::handle_selection_transfer(const std::string& mime_type, uint32_t serial) {
+  (void)mime_type;
+  std::string data;
+  {
+    std::lock_guard<std::mutex> lk(clip_mu_);
+    data = owned_clip_text_;
+  }
+  write_selection_async(serial, std::move(data));
+}
+
+void WaylandMutterBackend::write_selection_async(uint32_t serial, std::string data) {
+  if (!bus_ || rd_session_path_.empty() || shutting_down_.load()) return;
+  GError* err = nullptr;
+  GUnixFDList* fd_list = nullptr;
+  GVariant* res = g_dbus_connection_call_with_unix_fd_list_sync(
+      bus_,
+      kRemoteDesktopBus,
+      rd_session_path_.c_str(),
+      kRemoteDesktopSessionIface,
+      "SelectionWrite",
+      g_variant_new("(u)", static_cast<guint32>(serial)),
+      G_VARIANT_TYPE("(h)"),
+      G_DBUS_CALL_FLAGS_NONE,
+      1500,
+      nullptr,
+      &fd_list,
+      nullptr,
+      &err);
+  if (err) {
+    g_error_free(err);
+    if (res) g_variant_unref(res);
+    if (fd_list) g_object_unref(fd_list);
+    return;
+  }
+  int fd = -1;
+  if (res && fd_list) {
+    gint32 idx = -1;
+    g_variant_get(res, "(h)", &idx);
+    if (idx >= 0) {
+      fd = g_unix_fd_list_get(fd_list, idx, nullptr);
+    }
+  }
+  if (res) g_variant_unref(res);
+  if (fd_list) g_object_unref(fd_list);
+  if (fd < 0) return;
+
+  GDBusConnection* bus_ref = G_DBUS_CONNECTION(g_object_ref(bus_));
+  std::string sess_path = rd_session_path_;
+  std::thread([bus_ref, sess_path, serial, fd, payload = std::move(data)]() {
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    bool ok = true;
+    size_t off = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (off < payload.size()) {
+      auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        ok = false;
+        break;
+      }
+      int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+      struct pollfd pfd{};
+      pfd.fd = fd;
+      pfd.events = POLLOUT;
+      int prc = ::poll(&pfd, 1, std::max(1, std::min(rem, 100)));
+      if (prc <= 0) continue;
+      ssize_t n = ::write(fd, payload.data() + off, payload.size() - off);
+      if (n > 0) {
+        off += static_cast<size_t>(n);
+      } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        continue;
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    ::close(fd);
+    GError* werr = nullptr;
+    GVariant* wr = g_dbus_connection_call_sync(
+        bus_ref,
+        kRemoteDesktopBus,
+        sess_path.c_str(),
+        kRemoteDesktopSessionIface,
+        "SelectionWriteDone",
+        g_variant_new("(ub)", static_cast<guint32>(serial), ok ? TRUE : FALSE),
+        nullptr,
+        G_DBUS_CALL_FLAGS_NONE,
+        1500,
+        nullptr,
+        &werr);
+    if (werr) g_error_free(werr);
+    if (wr) g_variant_unref(wr);
+    g_object_unref(bus_ref);
+  }).detach();
+}
+
+bool WaylandMutterBackend::open(const std::string& display_name) {
+  (void)display_name;
+  close();
+
+  std::call_once(g_pw_init_once, []() { pw_init(nullptr, nullptr); });
+
+  shutting_down_.store(false);
+  session_lost_.store(false);
+  pw_tearing_down_.store(false);
+  {
+    std::lock_guard<std::mutex> lk(dbus_init_mu_);
+    dbus_init_done_ = false;
+    dbus_init_ok_ = false;
+  }
+
+  dbus_thread_ = std::thread([this]() { dbus_thread_main(); });
+  {
+    std::unique_lock<std::mutex> lk(dbus_init_mu_);
+    dbus_init_cv_.wait_for(lk, std::chrono::seconds(4), [this]() { return dbus_init_done_; });
+    if (!dbus_init_done_ || !dbus_init_ok_ || !bus_) {
+      lk.unlock();
+      close();
+      return false;
+    }
+  }
+
+  DisplayState st;
+  if (!query_display_state(st)) {
+    std::fprintf(stderr, "[wayland] org.gnome.Mutter.DisplayConfig not available\n");
+    std::fflush(stderr);
+    close();
+    return false;
+  }
+
+  // Require native Wayland renderer (avoid intercepting X11 GNOME sessions that use renderer="xrandr").
+  if (!st.renderer.empty() && st.renderer != "native") {
+    std::fprintf(stderr, "[wayland] Mutter renderer is '%s' (not native Wayland); skipping Wayland backend\n",
+                 st.renderer.c_str());
+    std::fflush(stderr);
+    close();
+    return false;
+  }
+
+  bool any_non_virtual = false;
+  for (const auto& m : st.monitors) {
+    if (!is_virtual_monitor_info(m)) {
+      any_non_virtual = true;
+      break;
+    }
+  }
+  headless_virtual_host_ = !st.monitors.empty() && !any_non_virtual;
+
+  std::printf("[wayland] Mutter Wayland backend opened (monitors=%zu, headlessVirtual=%d, renderer=%s)\n",
+              st.monitors.size(), headless_virtual_host_ ? 1 : 0, st.renderer.c_str());
+  std::fflush(stdout);
+  return true;
+}
+
+void WaylandMutterBackend::close() {
+  shutting_down_.store(true);
+  release_all_held_inputs();
+  stop_native_clipboard();
+  stop_sessions();
+  restore_saved_display_config();
+
+  if (gloop_) {
+    g_main_loop_quit(gloop_);
+  }
+  if (dbus_thread_.joinable()) {
+    dbus_thread_.join();
+  }
+  {
+    std::unique_lock<std::mutex> wlk(clip_worker_mu_);
+    clip_worker_cv_.wait_for(wlk, std::chrono::seconds(2), [this]() { return active_clip_workers_ == 0; });
+  }
+  {
+    std::lock_guard<std::mutex> dlk(disp_mu_);
+    active_disp_ = DisplayDescriptor{};
+    desired_vconn_.clear();
+    desired_vmode_.clear();
+    desired_vscale_ = 1.0;
+    enforce_vconfig_until_ms_ = 0;
+    enforce_vconfig_retries_ = 0;
+  }
+  active_scale_.store(1.0);
+  active_phys_w_.store(0);
+  active_phys_h_.store(0);
+  stream_is_virtual_atomic_.store(false);
+  has_saved_config_ = false;
+  saved_config_ = DisplayState{};
+}
+
+bool WaylandMutterBackend::query_display_state(DisplayState& out) const {
+  out = DisplayState{};
+  if (!bus_) return false;
+
+  GError* err = nullptr;
+  GVariant* res = g_dbus_connection_call_sync(
+      bus_,
+      kDisplayConfigBus,
+      kDisplayConfigPath,
+      kDisplayConfigIface,
+      "GetCurrentState",
+      nullptr,
+      G_VARIANT_TYPE("(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})"),
+      G_DBUS_CALL_FLAGS_NONE,
+      4000,
+      nullptr,
+      &err);
+  if (err || !res) {
+    if (err) g_error_free(err);
+    if (res) g_variant_unref(res);
+    return false;
+  }
+
+  guint32 serial = 0;
+  GVariantIter* mon_iter = nullptr;
+  GVariantIter* lm_iter = nullptr;
+  GVariantIter* prop_iter = nullptr;
+  g_variant_get(res, "(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})",
+                &serial, &mon_iter, &lm_iter, &prop_iter);
+  out.serial = serial;
+
+  if (prop_iter) {
+    const gchar* k = nullptr;
+    GVariant* v = nullptr;
+    while (g_variant_iter_next(prop_iter, "{&sv}", &k, &v)) {
+      if (k && std::strcmp(k, "renderer") == 0 && v && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING)) {
+        out.renderer = g_variant_get_string(v, nullptr);
+      }
+      if (v) g_variant_unref(v);
+    }
+    g_variant_iter_free(prop_iter);
+  }
+
+  if (mon_iter) {
+    const gchar *conn = nullptr, *vendor = nullptr, *prod = nullptr, *mser = nullptr;
+    GVariantIter* modes_iter = nullptr;
+    GVariantIter* mprops_iter = nullptr;
+    while (g_variant_iter_next(mon_iter, "((&s&s&s&s)a(siiddada{sv})a{sv})",
+                               &conn, &vendor, &prod, &mser, &modes_iter, &mprops_iter)) {
+      MonitorInfo mi;
+      mi.connector = conn ? conn : "";
+      mi.vendor = vendor ? vendor : "";
+      mi.product = prod ? prod : "";
+      mi.serial = mser ? mser : "";
+      mi.display_name = mi.connector;
+
+      if (modes_iter) {
+        const gchar* mid = nullptr;
+        gint32 mw = 0, mh = 0;
+        gdouble mref = 60.0, mpref = 1.0;
+        GVariantIter* scales_iter = nullptr;
+        GVariantIter* mode_props = nullptr;
+        while (g_variant_iter_next(modes_iter, "(&siiddada{sv})",
+                                   &mid, &mw, &mh, &mref, &mpref, &scales_iter, &mode_props)) {
+          ModeInfo mode;
+          mode.id = mid ? mid : "";
+          mode.width = mw > 0 ? static_cast<uint32_t>(mw) : 0;
+          mode.height = mh > 0 ? static_cast<uint32_t>(mh) : 0;
+          mode.refresh = mref > 1.0 ? mref : 60.0;
+          mode.pref_scale = mpref > 0.1 ? mpref : 1.0;
+          if (scales_iter) {
+            gdouble sc = 1.0;
+            while (g_variant_iter_next(scales_iter, "d", &sc)) {
+              if (sc > 0.1) mode.supported_scales.push_back(sc);
+            }
+            g_variant_iter_free(scales_iter);
+          }
+          if (mode_props) {
+            const gchar* pk = nullptr;
+            GVariant* pv = nullptr;
+            while (g_variant_iter_next(mode_props, "{&sv}", &pk, &pv)) {
+              if (pk && pv && g_variant_is_of_type(pv, G_VARIANT_TYPE_BOOLEAN)) {
+                if (std::strcmp(pk, "is-current") == 0) mode.is_current = g_variant_get_boolean(pv) != FALSE;
+                if (std::strcmp(pk, "is-preferred") == 0) mode.is_preferred = g_variant_get_boolean(pv) != FALSE;
+              }
+              if (pv) g_variant_unref(pv);
+            }
+            g_variant_iter_free(mode_props);
+          }
+          mi.modes.push_back(std::move(mode));
+        }
+        g_variant_iter_free(modes_iter);
+      }
+
+      if (mprops_iter) {
+        const gchar* pk = nullptr;
+        GVariant* pv = nullptr;
+        while (g_variant_iter_next(mprops_iter, "{&sv}", &pk, &pv)) {
+          if (pk && std::strcmp(pk, "display-name") == 0 && pv && g_variant_is_of_type(pv, G_VARIANT_TYPE_STRING)) {
+            const char* dn = g_variant_get_string(pv, nullptr);
+            if (dn && dn[0] != '\0') mi.display_name = dn;
+          } else if (pk && std::strcmp(pk, "is-builtin") == 0 && pv && g_variant_is_of_type(pv, G_VARIANT_TYPE_BOOLEAN)) {
+            mi.is_builtin = g_variant_get_boolean(pv) != FALSE;
+          }
+          if (pv) g_variant_unref(pv);
+        }
+        g_variant_iter_free(mprops_iter);
+      }
+
+      out.monitors.push_back(std::move(mi));
+    }
+    g_variant_iter_free(mon_iter);
+  }
+
+  if (lm_iter) {
+    gint32 lx = 0, ly = 0;
+    gdouble lscale = 1.0;
+    guint32 lxf = 0;
+    gboolean lprim = FALSE;
+    GVariantIter* lmons = nullptr;
+    GVariantIter* lprops = nullptr;
+    while (g_variant_iter_next(lm_iter, "(iiduba(ssss)a{sv})",
+                               &lx, &ly, &lscale, &lxf, &lprim, &lmons, &lprops)) {
+      LogicalMonitorInfo lm;
+      lm.x = lx;
+      lm.y = ly;
+      lm.scale = lscale > 0.1 ? lscale : 1.0;
+      lm.transform = lxf;
+      lm.primary = (lprim != FALSE);
+      if (lmons) {
+        const gchar *c = nullptr, *v = nullptr, *p = nullptr, *s = nullptr;
+        while (g_variant_iter_next(lmons, "(&s&s&s&s)", &c, &v, &p, &s)) {
+          if (c) lm.connectors.emplace_back(c);
+        }
+        g_variant_iter_free(lmons);
+      }
+      if (lprops) g_variant_iter_free(lprops);
+      out.logical_monitors.push_back(std::move(lm));
+    }
+    g_variant_iter_free(lm_iter);
+  }
+
+  g_variant_unref(res);
+  return true;
+}
+
+bool WaylandMutterBackend::apply_monitors_config(
+    uint32_t serial,
+    const std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>>& layout) const {
+  if (!bus_ || layout.empty()) return false;
+
+  GVariantBuilder lm_builder;
+  g_variant_builder_init(&lm_builder, G_VARIANT_TYPE("a(iiduba(ssa{sv}))"));
+  for (const auto& entry : layout) {
+    const auto& lm = entry.first;
+    GVariantBuilder mon_builder;
+    g_variant_builder_init(&mon_builder, G_VARIANT_TYPE("a(ssa{sv})"));
+    for (const auto& cm : entry.second) {
+      GVariantBuilder mprops;
+      g_variant_builder_init(&mprops, G_VARIANT_TYPE("a{sv}"));
+      g_variant_builder_add(&mon_builder, "(ssa{sv})", cm.first.c_str(), cm.second.c_str(), &mprops);
+    }
+    g_variant_builder_add(&lm_builder, "(iiduba(ssa{sv}))",
+                          static_cast<gint32>(lm.x),
+                          static_cast<gint32>(lm.y),
+                          static_cast<gdouble>(lm.scale),
+                          static_cast<guint32>(lm.transform),
+                          lm.primary ? TRUE : FALSE,
+                          &mon_builder);
+  }
+
+  GVariantBuilder props_builder;
+  g_variant_builder_init(&props_builder, G_VARIANT_TYPE("a{sv}"));
+
+  // method=1: temporary configuration (never writes permanently to monitors.xml).
+  GVariant* args = g_variant_new("(uua(iiduba(ssa{sv}))a{sv})",
+                                 static_cast<guint32>(serial),
+                                 static_cast<guint32>(1),
+                                 &lm_builder,
+                                 &props_builder);
+
+  GError* err = nullptr;
+  GVariant* res = g_dbus_connection_call_sync(
+      bus_,
+      kDisplayConfigBus,
+      kDisplayConfigPath,
+      kDisplayConfigIface,
+      "ApplyMonitorsConfig",
+      args,
+      nullptr,
+      G_DBUS_CALL_FLAGS_NONE,
+      5000,
+      nullptr,
+      &err);
+  if (err) {
+    std::fprintf(stderr, "[wayland] ApplyMonitorsConfig failed: %s\n", err->message);
+    std::fflush(stderr);
+    g_error_free(err);
+    if (res) g_variant_unref(res);
+    return false;
+  }
+  if (res) g_variant_unref(res);
+  return true;
+}
+
+bool WaylandMutterBackend::apply_single_monitor_config(
+    const std::string& connector,
+    const std::string& mode_id,
+    double scale,
+    uint32_t transform) const {
+  DisplayState st;
+  if (!query_display_state(st)) return false;
+  LogicalMonitorInfo lm;
+  lm.x = 0;
+  lm.y = 0;
+  lm.scale = scale;
+  lm.transform = transform;
+  lm.primary = true;
+  lm.connectors = {connector};
+  std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>> layout;
+  layout.push_back({lm, {{connector, mode_id}}});
+  return apply_monitors_config(st.serial, layout);
+}
+
+void WaylandMutterBackend::save_initial_display_config_once(const DisplayState& st) {
+  if (has_saved_config_ || st.logical_monitors.empty()) return;
+  saved_config_ = st;
+  has_saved_config_ = true;
+}
+
+void WaylandMutterBackend::restore_saved_display_config() {
+  if (!has_saved_config_ || !bus_) return;
+  DisplayState cur;
+  if (!query_display_state(cur)) {
+    has_saved_config_ = false;
+    return;
+  }
+  std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>> layout;
+  for (const auto& lm : saved_config_.logical_monitors) {
+    std::vector<std::pair<std::string, std::string>> mons;
+    for (const auto& conn : lm.connectors) {
+      // Only restore monitors still present in Mutter.
+      auto cur_it = std::find_if(cur.monitors.begin(), cur.monitors.end(),
+                                 [&](const MonitorInfo& m) { return m.connector == conn; });
+      if (cur_it == cur.monitors.end() || cur_it->modes.empty()) continue;
+      // Look up original mode_id if still valid, else preferred/first mode.
+      std::string mode_id = cur_it->modes[0].id;
+      auto saved_it = std::find_if(saved_config_.monitors.begin(), saved_config_.monitors.end(),
+                                   [&](const MonitorInfo& m) { return m.connector == conn; });
+      if (saved_it != saved_config_.monitors.end()) {
+        for (const auto& sm : saved_it->modes) {
+          if (sm.is_current) {
+            auto match = std::find_if(cur_it->modes.begin(), cur_it->modes.end(),
+                                      [&](const ModeInfo& cm) { return cm.id == sm.id; });
+            if (match != cur_it->modes.end()) {
+              mode_id = match->id;
+            }
+            break;
+          }
+        }
+      }
+      mons.push_back({conn, mode_id});
+    }
+    if (!mons.empty()) {
+      LogicalMonitorInfo restored = lm;
+      // Ensure saved scale is valid for the current monitor mode.
+      auto cur_it = std::find_if(cur.monitors.begin(), cur.monitors.end(),
+                                 [&](const MonitorInfo& m) { return m.connector == mons[0].first; });
+      if (cur_it != cur.monitors.end()) {
+        for (const auto& cm : cur_it->modes) {
+          if (cm.id == mons[0].second && !cm.supported_scales.empty()) {
+            restored.scale = pick_closest_scale(cm.supported_scales, restored.scale);
+            break;
+          }
+        }
+      }
+      layout.push_back({restored, std::move(mons)});
+    }
+  }
+  if (!layout.empty()) {
+    (void)apply_monitors_config(cur.serial, layout);
+  }
+  has_saved_config_ = false;
+}
+
+std::vector<DisplayDescriptor> WaylandMutterBackend::enumerate_displays() const {
+  std::vector<DisplayDescriptor> out;
+  DisplayState st;
+  if (!query_display_state(st)) return out;
+
+  for (const auto& lm : st.logical_monitors) {
+    for (const auto& conn : lm.connectors) {
+      auto mit = std::find_if(st.monitors.begin(), st.monitors.end(),
+                              [&](const MonitorInfo& m) { return m.connector == conn; });
+      if (mit == st.monitors.end() || mit->modes.empty()) continue;
+
+      const ModeInfo* cur_mode = &mit->modes[0];
+      const ModeInfo* pref_mode = &mit->modes[0];
+      for (const auto& md : mit->modes) {
+        if (md.is_current) cur_mode = &md;
+        if (md.is_preferred) pref_mode = &md;
+      }
+
+      DisplayDescriptor d;
+      d.id = mit->connector;
+      d.name = is_virtual_monitor_info(*mit)
+                   ? ("Wayland 虚拟显示器 (" + mit->connector + ")")
+                   : (mit->display_name.empty() ? mit->connector : (mit->display_name + " (" + mit->connector + ")"));
+      d.is_primary = lm.primary;
+      d.x = lm.x;
+      d.y = lm.y;
+      d.width = cur_mode->width;
+      d.height = cur_mode->height;
+      d.native_width = pref_mode->width;
+      d.native_height = pref_mode->height;
+      d.refresh_hz = std::max(1, static_cast<int>(std::llround(cur_mode->refresh)));
+      d.scale_percent = std::clamp<int>(static_cast<int>(std::llround(lm.scale * 100.0)), 100, 300);
+      d.native_scale_percent = std::clamp<int>(static_cast<int>(std::llround(pref_mode->pref_scale * 100.0)), 100, 300);
+
+      if (is_virtual_monitor_info(*mit)) {
+        d.modes = default_virtual_mode_presets();
+      } else {
+        for (const auto& md : mit->modes) {
+          bool dup = false;
+          for (const auto& existing : d.modes) {
+            if (existing.width == md.width && existing.height == md.height) {
+              dup = true;
+              break;
+            }
+          }
+          if (!dup && md.width >= 640 && md.height >= 480) {
+            d.modes.push_back({md.width, md.height, std::max(1, static_cast<int>(std::llround(md.refresh)))});
+          }
+        }
+      }
+      bool cur_present = false;
+      for (const auto& existing : d.modes) {
+        if (existing.width == d.width && existing.height == d.height) {
+          cur_present = true;
+          break;
+        }
+      }
+      if (!cur_present && d.width > 0 && d.height > 0) {
+        d.modes.insert(d.modes.begin(), {d.width, d.height, d.refresh_hz});
+      }
+      std::sort(d.modes.begin(), d.modes.end(), [](const DisplayModeOption& a, const DisplayModeOption& b) {
+        if (a.width != b.width) return a.width > b.width;
+        return a.height > b.height;
+      });
+      out.push_back(std::move(d));
+    }
+  }
+  return out;
+}
+
+bool WaylandMutterBackend::select_display(const std::string& display_id) {
+  auto list = enumerate_displays();
+  if (list.empty()) return false;
+  const DisplayDescriptor* chosen = &list[0];
+  if (!display_id.empty()) {
+    for (const auto& d : list) {
+      if (d.id == display_id) {
+        chosen = &d;
+        break;
+      }
+    }
+  } else {
+    for (const auto& d : list) {
+      if (d.is_primary) {
+        chosen = &d;
+        break;
+      }
+    }
+  }
+  {
+    std::lock_guard<std::mutex> lk(disp_mu_);
+    active_disp_ = *chosen;
+  }
+  active_scale_.store(std::max(1.0, static_cast<double>(chosen->scale_percent) / 100.0));
+  active_phys_w_.store(chosen->width);
+  active_phys_h_.store(chosen->height);
+  return true;
+}
+
+bool WaylandMutterBackend::try_set_display_mode(const std::string& display_id, uint32_t width, uint32_t height) {
+  DisplayState st;
+  if (!query_display_state(st)) return false;
+  save_initial_display_config_once(st);
+
+  for (const auto& m : st.monitors) {
+    if (m.connector != display_id) continue;
+    for (const auto& md : m.modes) {
+      if (md.width == width && md.height == height) {
+        double sc = pick_closest_scale(md.supported_scales, active_scale_.load());
+        if (apply_single_monitor_config(m.connector, md.id, sc)) {
+          active_scale_.store(sc);
+          (void)select_display(display_id);
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+void WaylandMutterBackend::restore_original_mode() {
+  restore_saved_display_config();
+}
+
+bool WaylandMutterBackend::try_set_display_scale(int scale_percent) {
+  DisplayState st;
+  if (!query_display_state(st)) return false;
+  save_initial_display_config_once(st);
+
+  std::string cur_id;
+  {
+    std::lock_guard<std::mutex> lk(disp_mu_);
+    cur_id = active_disp_.id;
+  }
+  const double target = std::clamp(scale_percent, 100, 300) / 100.0;
+  for (const auto& m : st.monitors) {
+    if (m.connector != cur_id) continue;
+    const ModeInfo* cur = nullptr;
+    for (const auto& md : m.modes) {
+      if (md.is_current) {
+        cur = &md;
+        break;
+      }
+    }
+    if (!cur && !m.modes.empty()) cur = &m.modes[0];
+    if (!cur) return false;
+    double chosen = pick_closest_scale(cur->supported_scales, target);
+    if (apply_single_monitor_config(m.connector, cur->id, chosen)) {
+      active_scale_.store(chosen);
+      const int pct = std::clamp<int>(static_cast<int>(std::llround(chosen * 100.0)), 100, 300);
+      {
+        std::lock_guard<std::mutex> lk(disp_mu_);
+        active_disp_.scale_percent = pct;
+        if (stream_is_virtual_) {
+          desired_vconn_ = m.connector;
+          desired_vmode_ = cur->id;
+          desired_vscale_ = chosen;
+          enforce_vconfig_until_ms_ = steady_now_ms() + 4000;
+          enforce_vconfig_retries_ = 0;
+        }
+      }
+      std::printf("[wayland] native fractional scale applied: %s %.4f (%d%%)\n",
+                  m.connector.c_str(), chosen, pct);
+      std::fflush(stdout);
+      return true;
+    }
+  }
+  return false;
+}
+
+void WaylandMutterBackend::restore_original_scale() {
+  restore_saved_display_config();
+}
+
+bool WaylandMutterBackend::ensure_sessions_started(
+    bool want_virtual, const std::string& connector, uint32_t target_w, uint32_t target_h, uint32_t fps) {
+  if (session_started_ && stream_is_virtual_ == want_virtual &&
+      (want_virtual || stream_connector_ == connector)) {
+    if (want_virtual) {
+      return resize_pipewire_virtual(target_w, target_h, fps);
+    }
+    return true;
+  }
+
+  stop_sessions();
+  if (!bus_) return false;
+
+  GError* err = nullptr;
+  GVariant* rd_res = g_dbus_connection_call_sync(
+      bus_, kRemoteDesktopBus, kRemoteDesktopPath, kRemoteDesktopIface, "CreateSession",
+      nullptr, G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &err);
+  if (err || !rd_res) {
+    std::fprintf(stderr, "[wayland] RemoteDesktop.CreateSession failed: %s\n", err ? err->message : "unknown");
+    std::fflush(stderr);
+    if (err) g_error_free(err);
+    if (rd_res) g_variant_unref(rd_res);
+    return false;
+  }
+  const gchar* rd_path_c = nullptr;
+  g_variant_get(rd_res, "(&o)", &rd_path_c);
+  rd_session_path_ = rd_path_c ? rd_path_c : "";
+  g_variant_unref(rd_res);
+
+  // Fetch RemoteDesktop SessionId to bind ScreenCast session.
+  GVariant* id_res = g_dbus_connection_call_sync(
+      bus_, kRemoteDesktopBus, rd_session_path_.c_str(),
+      "org.freedesktop.DBus.Properties", "Get",
+      g_variant_new("(ss)", kRemoteDesktopSessionIface, "SessionId"),
+      G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &err);
+  if (err || !id_res) {
+    std::fprintf(stderr, "[wayland] failed to read RemoteDesktop SessionId: %s\n", err ? err->message : "unknown");
+    std::fflush(stderr);
+    if (err) g_error_free(err);
+    if (id_res) g_variant_unref(id_res);
+    stop_sessions();
+    return false;
+  }
+  GVariant* id_inner = nullptr;
+  g_variant_get(id_res, "(v)", &id_inner);
+  if (id_inner && g_variant_is_of_type(id_inner, G_VARIANT_TYPE_STRING)) {
+    rd_session_id_ = g_variant_get_string(id_inner, nullptr);
+  }
+  if (id_inner) g_variant_unref(id_inner);
+  g_variant_unref(id_res);
+
+  // Read initial NumLockState property.
+  GVariant* nl_res = g_dbus_connection_call_sync(
+      bus_, kRemoteDesktopBus, rd_session_path_.c_str(),
+      "org.freedesktop.DBus.Properties", "Get",
+      g_variant_new("(ss)", kRemoteDesktopSessionIface, "NumLockState"),
+      G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr);
+  if (nl_res) {
+    GVariant* nl_inner = nullptr;
+    g_variant_get(nl_res, "(v)", &nl_inner);
+    if (nl_inner && g_variant_is_of_type(nl_inner, G_VARIANT_TYPE_BOOLEAN)) {
+      numlock_state_.store(g_variant_get_boolean(nl_inner) != FALSE);
+      numlock_known_.store(true);
+    }
+    if (nl_inner) g_variant_unref(nl_inner);
+    g_variant_unref(nl_res);
+  }
+
+  // Enable native Wayland clipboard on the RemoteDesktop session before Start().
+  {
+    GVariantBuilder cb_opts;
+    g_variant_builder_init(&cb_opts, G_VARIANT_TYPE("a{sv}"));
+    GError* cb_err = nullptr;
+    GVariant* cb_res = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "EnableClipboard", g_variant_new("(a{sv})", &cb_opts),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 3000, nullptr, &cb_err);
+    if (cb_err) {
+      std::fprintf(stderr, "[wayland] EnableClipboard warning: %s\n", cb_err->message);
+      g_error_free(cb_err);
+      clipboard_enabled_ = false;
+    } else {
+      clipboard_enabled_ = true;
+    }
+    if (cb_res) g_variant_unref(cb_res);
+  }
+
+  // Create ScreenCast session linked to RemoteDesktop session.
+  GVariantBuilder sc_props;
+  g_variant_builder_init(&sc_props, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_add(&sc_props, "{sv}", "remote-desktop-session-id", g_variant_new_string(rd_session_id_.c_str()));
+  GVariant* sc_res = g_dbus_connection_call_sync(
+      bus_, kScreenCastBus, kScreenCastPath, kScreenCastIface, "CreateSession",
+      g_variant_new("(a{sv})", &sc_props), G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &err);
+  if (err || !sc_res) {
+    std::fprintf(stderr, "[wayland] ScreenCast.CreateSession failed: %s\n", err ? err->message : "unknown");
+    std::fflush(stderr);
+    if (err) g_error_free(err);
+    if (sc_res) g_variant_unref(sc_res);
+    stop_sessions();
+    return false;
+  }
+  const gchar* sc_path_c = nullptr;
+  g_variant_get(sc_res, "(&o)", &sc_path_c);
+  sc_session_path_ = sc_path_c ? sc_path_c : "";
+  g_variant_unref(sc_res);
+
+  // RecordVirtual or RecordMonitor with cursor-mode=2 (SPA_META_Cursor metadata).
+  GVariant* st_res = nullptr;
+  if (want_virtual) {
+    GVariantBuilder props;
+    g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&props, "{sv}", "cursor-mode", g_variant_new_uint32(2));
+    g_variant_builder_add(&props, "{sv}", "is-platform", g_variant_new_boolean(TRUE));
+    st_res = g_dbus_connection_call_sync(
+        bus_, kScreenCastBus, sc_session_path_.c_str(), kScreenCastSessionIface, "RecordVirtual",
+        g_variant_new("(a{sv})", &props), G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &err);
+  } else {
+    GVariantBuilder props;
+    g_variant_builder_init(&props, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&props, "{sv}", "cursor-mode", g_variant_new_uint32(2));
+    st_res = g_dbus_connection_call_sync(
+        bus_, kScreenCastBus, sc_session_path_.c_str(), kScreenCastSessionIface, "RecordMonitor",
+        g_variant_new("(sa{sv})", connector.c_str(), &props),
+        G_VARIANT_TYPE("(o)"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &err);
+  }
+  if (err || !st_res) {
+    std::fprintf(stderr, "[wayland] %s failed: %s\n",
+                 want_virtual ? "RecordVirtual" : "RecordMonitor", err ? err->message : "unknown");
+    std::fflush(stderr);
+    if (err) g_error_free(err);
+    if (st_res) g_variant_unref(st_res);
+    stop_sessions();
+    return false;
+  }
+  const gchar* st_path_c = nullptr;
+  g_variant_get(st_res, "(&o)", &st_path_c);
+  sc_stream_path_ = st_path_c ? st_path_c : "";
+  g_variant_unref(st_res);
+
+  {
+    std::lock_guard<std::mutex> lk(node_mu_);
+    pw_node_id_ = 0;
+    pw_node_ready_ = false;
+  }
+
+  // Starting the RemoteDesktop session automatically starts the bound ScreenCast session.
+  GVariant* start_res = g_dbus_connection_call_sync(
+      bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface, "Start",
+      nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 5000, nullptr, &err);
+  if (err) {
+    std::fprintf(stderr, "[wayland] RemoteDesktop.Session.Start failed: %s\n", err->message);
+    std::fflush(stderr);
+    g_error_free(err);
+    if (start_res) g_variant_unref(start_res);
+    stop_sessions();
+    return false;
+  }
+  if (start_res) g_variant_unref(start_res);
+  session_started_ = true;
+  stream_is_virtual_ = want_virtual;
+  stream_is_virtual_atomic_.store(want_virtual);
+  stream_connector_ = want_virtual ? "" : connector;
+
+  uint32_t node_id = 0;
+  {
+    std::unique_lock<std::mutex> lk(node_mu_);
+    if (!node_cv_.wait_for(lk, std::chrono::seconds(5), [this]() { return pw_node_ready_; }) || pw_node_id_ == 0) {
+      std::fprintf(stderr, "[wayland] timed out waiting for PipeWireStreamAdded signal\n");
+      std::fflush(stderr);
+      lk.unlock();
+      stop_sessions();
+      return false;
+    }
+    node_id = pw_node_id_;
+  }
+
+  if (!connect_pipewire(node_id, want_virtual, target_w, target_h, fps)) {
+    stop_sessions();
+    return false;
+  }
+
+  // Wait for PipeWire format negotiation so virtual monitor creation / monitor frame size is settled.
+  {
+    std::unique_lock<std::mutex> lk(fmt_mu_);
+    fmt_cv_.wait_for(lk, std::chrono::milliseconds(2500), [this]() { return negotiated_w_ > 0 && negotiated_h_ > 0; });
+  }
+  return negotiated_w_ > 0 && negotiated_h_ > 0;
+}
+
+void WaylandMutterBackend::stop_sessions() {
+  {
+    std::lock_guard<std::mutex> lk(disp_mu_);
+    enforce_vconfig_until_ms_ = 0;
+    enforce_vconfig_retries_ = 0;
+    desired_vconn_.clear();
+    desired_vmode_.clear();
+  }
+  pw_tearing_down_.store(true);
+  disconnect_pipewire();
+  if (bus_ && !rd_session_path_.empty() && session_started_) {
+    GError* err = nullptr;
+    GVariant* r = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface, "Stop",
+        nullptr, nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, &err);
+    if (err) g_error_free(err);
+    if (r) g_variant_unref(r);
+  }
+  session_started_ = false;
+  stream_is_virtual_ = false;
+  stream_is_virtual_atomic_.store(false);
+  stream_connector_.clear();
+  rd_session_path_.clear();
+  rd_session_id_.clear();
+  sc_session_path_.clear();
+  sc_stream_path_.clear();
+  clipboard_enabled_ = false;
+  {
+    std::lock_guard<std::mutex> lk(node_mu_);
+    pw_node_id_ = 0;
+    pw_node_ready_ = false;
+  }
+  pw_tearing_down_.store(false);
+}
+
+bool WaylandMutterBackend::connect_pipewire(
+    uint32_t node_id, bool fixed_size, uint32_t target_w, uint32_t target_h, uint32_t fps) {
+  disconnect_pipewire();
+
+  pw_fps_ = std::clamp<uint32_t>(fps, 15, 120);
+  {
+    std::lock_guard<std::mutex> lk(fmt_mu_);
+    negotiated_w_ = 0;
+    negotiated_h_ = 0;
+    negotiated_fmt_ = 0;
+  }
+
+  pw_loop_ = pw_thread_loop_new("ldq-pw", nullptr);
+  if (!pw_loop_) return false;
+
+  if (pw_thread_loop_start(pw_loop_) != 0) {
+    pw_thread_loop_destroy(pw_loop_);
+    pw_loop_ = nullptr;
+    return false;
+  }
+
+  pw_thread_loop_lock(pw_loop_);
+  pw_stream_ = pw_stream_new_simple(
+      pw_thread_loop_get_loop(pw_loop_),
+      "ldq-remote-streamer",
+      pw_properties_new(
+          PW_KEY_MEDIA_TYPE, "Video",
+          PW_KEY_MEDIA_CATEGORY, "Capture",
+          PW_KEY_MEDIA_ROLE, "Screen",
+          nullptr),
+      &kPwEvents,
+      this);
+  if (!pw_stream_) {
+    pw_thread_loop_unlock(pw_loop_);
+    disconnect_pipewire();
+    return false;
+  }
+
+  uint8_t pod_buf[1024];
+  spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+  const spa_pod* params[1] = {build_pw_enum_format(&b, fixed_size, target_w, target_h, pw_fps_)};
+
+  int rc = pw_stream_connect(
+      pw_stream_,
+      PW_DIRECTION_INPUT,
+      node_id,
+      static_cast<pw_stream_flags>(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
+      params,
+      1);
+  pw_thread_loop_unlock(pw_loop_);
+
+  if (rc != 0) {
+    std::fprintf(stderr, "[wayland] pw_stream_connect(node=%u) failed: %d\n", node_id, rc);
+    std::fflush(stderr);
+    disconnect_pipewire();
+    return false;
+  }
+  return true;
+}
+
+bool WaylandMutterBackend::resize_pipewire_virtual(uint32_t target_w, uint32_t target_h, uint32_t fps) {
+  if (!pw_loop_ || !pw_stream_) return false;
+  pw_fps_ = std::clamp<uint32_t>(fps, 15, 120);
+
+  uint64_t before_gen = 0;
+  {
+    std::lock_guard<std::mutex> lk(fmt_mu_);
+    if (negotiated_w_ == target_w && negotiated_h_ == target_h) {
+      return true;
+    }
+    before_gen = format_gen_;
+  }
+
+  pw_thread_loop_lock(pw_loop_);
+  uint8_t pod_buf[1024];
+  spa_pod_builder b = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
+  const spa_pod* params[1] = {build_pw_enum_format(&b, true, target_w, target_h, pw_fps_)};
+  int rc = pw_stream_update_params(pw_stream_, params, 1);
+  pw_thread_loop_unlock(pw_loop_);
+  if (rc != 0) {
+    std::fprintf(stderr, "[wayland] pw_stream_update_params(%ux%u) failed: %d\n", target_w, target_h, rc);
+    std::fflush(stderr);
+    return false;
+  }
+
+  std::unique_lock<std::mutex> lk(fmt_mu_);
+  fmt_cv_.wait_for(lk, std::chrono::milliseconds(2000), [this, before_gen, target_w, target_h]() {
+    return format_gen_ > before_gen && negotiated_w_ == target_w && negotiated_h_ == target_h;
+  });
+  return negotiated_w_ == target_w && negotiated_h_ == target_h;
+}
+
+bool WaylandMutterBackend::is_alive() const {
+  if (shutting_down_.load() || session_lost_.load()) return false;
+  if (!bus_ || g_dbus_connection_is_closed(bus_)) return false;
+  return true;
+}
+
+void WaylandMutterBackend::disconnect_pipewire() {
+  const bool prev = pw_tearing_down_.exchange(true);
+  if (pw_loop_) {
+    pw_thread_loop_lock(pw_loop_);
+    if (pw_stream_) {
+      pw_stream_destroy(pw_stream_);
+      pw_stream_ = nullptr;
+    }
+    pw_thread_loop_unlock(pw_loop_);
+    pw_thread_loop_stop(pw_loop_);
+    pw_thread_loop_destroy(pw_loop_);
+    pw_loop_ = nullptr;
+  }
+  pw_tearing_down_.store(prev);
+  {
+    std::lock_guard<std::mutex> lk(frame_mu_);
+    latest_frame_.clear();
+    out_frame_.clear();
+    frame_w_ = frame_h_ = 0;
+    frame_stride_ = 0;
+    frame_dirty_ = false;
+  }
+}
+
+void WaylandMutterBackend::handle_pw_param_changed(uint32_t id, const spa_pod* param) {
+  if (!param || id != SPA_PARAM_Format || !pw_stream_) return;
+  spa_video_info_raw info{};
+  if (spa_format_video_raw_parse(param, &info) < 0) return;
+  if (info.size.width == 0 || info.size.height == 0) return;
+
+  {
+    std::lock_guard<std::mutex> lk(fmt_mu_);
+    negotiated_w_ = info.size.width;
+    negotiated_h_ = info.size.height;
+    negotiated_fmt_ = info.format;
+    ++format_gen_;
+  }
+  fmt_cv_.notify_all();
+
+  std::printf("[wayland] PipeWire negotiated format=%u size=%ux%u\n",
+              info.format, info.size.width, info.size.height);
+  std::fflush(stdout);
+
+  uint8_t buf[1024];
+  spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+  const spa_pod* params[2];
+  params[0] = reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
+      &b,
+      SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
+      SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(4, 2, 8),
+      SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int((1 << SPA_DATA_MemPtr) | (1 << SPA_DATA_MemFd))));
+  params[1] = reinterpret_cast<const spa_pod*>(spa_pod_builder_add_object(
+      &b,
+      SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta,
+      SPA_PARAM_META_type, SPA_POD_Id(SPA_META_Cursor),
+      SPA_PARAM_META_size, SPA_POD_CHOICE_RANGE_Int(
+          static_cast<int32_t>(sizeof(spa_meta_cursor) + sizeof(spa_meta_bitmap) + 128 * 128 * 4),
+          static_cast<int32_t>(sizeof(spa_meta_cursor)),
+          1024 * 1024)));
+  pw_stream_update_params(pw_stream_, params, 2);
+}
+
+void WaylandMutterBackend::handle_pw_process() {
+  if (!pw_stream_) return;
+  // Drain to the latest queued buffer to minimize capture latency while still extracting cursor updates.
+  pw_buffer* latest_vid_buf = nullptr;
+  while (pw_buffer* b = pw_stream_dequeue_buffer(pw_stream_)) {
+    spa_buffer* sb = b->buffer;
+    if (sb) {
+      auto* mc = static_cast<spa_meta_cursor*>(
+          spa_buffer_find_meta_data(sb, SPA_META_Cursor, sizeof(spa_meta_cursor)));
+      if (mc && spa_meta_cursor_is_valid(mc)) {
+        std::lock_guard<std::mutex> clk(cur_mu_);
+        cur_has_data_ = true;
+        if (mc->position.x != cur_x_ || mc->position.y != cur_y_) {
+          cur_x_ = mc->position.x;
+          cur_y_ = mc->position.y;
+          cur_pos_dirty_ = true;
+        }
+        if (mc->bitmap_offset != 0) {
+          auto* mb = SPA_MEMBER(mc, mc->bitmap_offset, spa_meta_bitmap);
+          if (mb->size.width > 0 && mb->size.height > 0 &&
+              mb->size.width <= 256 && mb->size.height <= 256 && mb->stride > 0) {
+            const uint8_t* src_base = SPA_MEMBER(mb, mb->offset, uint8_t);
+            const uint32_t cw = mb->size.width;
+            const uint32_t ch = mb->size.height;
+            std::vector<uint8_t> rgba(static_cast<size_t>(cw) * ch * 4);
+            const bool is_bgra = (mb->format == SPA_VIDEO_FORMAT_BGRA || mb->format == SPA_VIDEO_FORMAT_BGRx);
+            for (uint32_t y = 0; y < ch; ++y) {
+              const uint8_t* row = src_base + static_cast<size_t>(y) * static_cast<size_t>(mb->stride);
+              uint8_t* dst = rgba.data() + static_cast<size_t>(y) * cw * 4;
+              for (uint32_t x = 0; x < cw; ++x) {
+                uint8_t c0 = row[x * 4 + 0];
+                uint8_t c1 = row[x * 4 + 1];
+                uint8_t c2 = row[x * 4 + 2];
+                uint8_t a = row[x * 4 + 3];
+                uint8_t r = is_bgra ? c2 : c0;
+                uint8_t g = c1;
+                uint8_t bl = is_bgra ? c0 : c2;
+                // Unpremultiply straight RGBA to match viewer expectations.
+                if (a > 0 && a < 255) {
+                  r = static_cast<uint8_t>(std::min<unsigned>(255, (static_cast<unsigned>(r) * 255U) / a));
+                  g = static_cast<uint8_t>(std::min<unsigned>(255, (static_cast<unsigned>(g) * 255U) / a));
+                  bl = static_cast<uint8_t>(std::min<unsigned>(255, (static_cast<unsigned>(bl) * 255U) / a));
+                }
+                dst[x * 4 + 0] = r;
+                dst[x * 4 + 1] = g;
+                dst[x * 4 + 2] = bl;
+                dst[x * 4 + 3] = a;
+              }
+            }
+            uint16_t hx = static_cast<uint16_t>(std::clamp<int>(mc->hotspot.x, 0, static_cast<int>(cw - 1)));
+            uint16_t hy = static_cast<uint16_t>(std::clamp<int>(mc->hotspot.y, 0, static_cast<int>(ch - 1)));
+            uint32_t h = fnv1a_cursor_hash(static_cast<uint16_t>(cw), static_cast<uint16_t>(ch), hx, hy, rgba.data(), rgba.size());
+            cur_empty_since_ms_ = 0;
+            if (!cur_visible_ || h != cur_hash_ || cw != cur_w_ || ch != cur_h_ || hx != cur_hot_x_ || hy != cur_hot_y_) {
+              cur_rgba_ = std::move(rgba);
+              cur_w_ = static_cast<uint16_t>(cw);
+              cur_h_ = static_cast<uint16_t>(ch);
+              cur_hot_x_ = hx;
+              cur_hot_y_ = hy;
+              cur_hash_ = h;
+              cur_visible_ = true;
+              cur_shape_dirty_ = true;
+            }
+          } else if (cur_visible_) {
+            // Mutter 46 transiently emits a 0x0 bitmap (~15-35ms) during surface cursor switches.
+            // Debounce hiding in poll_cursor() instead of immediately blanking the remote cursor.
+            if (cur_empty_since_ms_ == 0) {
+              cur_empty_since_ms_ = steady_now_ms();
+            }
+          }
+        }
+      }
+    }
+
+    bool has_video = sb && sb->n_datas > 0 && sb->datas[0].data != nullptr &&
+                     sb->datas[0].chunk != nullptr && sb->datas[0].chunk->size > 0;
+    if (has_video) {
+      if (latest_vid_buf) {
+        pw_stream_queue_buffer(pw_stream_, latest_vid_buf);
+      }
+      latest_vid_buf = b;
+    } else {
+      pw_stream_queue_buffer(pw_stream_, b);
+    }
+  }
+
+  if (!latest_vid_buf) return;
+
+  spa_buffer* sb = latest_vid_buf->buffer;
+  uint32_t w = 0, h = 0, fmt = 0;
+  {
+    std::lock_guard<std::mutex> lk(fmt_mu_);
+    w = negotiated_w_;
+    h = negotiated_h_;
+    fmt = negotiated_fmt_;
+  }
+  if (w > 0 && h > 0 && sb && sb->n_datas > 0 && sb->datas[0].data && sb->datas[0].chunk) {
+    const uint32_t offset = sb->datas[0].chunk->offset;
+    const uint32_t maxsz = sb->datas[0].maxsize;
+    int32_t src_stride = sb->datas[0].chunk->stride;
+    if (src_stride <= 0) src_stride = static_cast<int32_t>(w * 4);
+    const size_t dst_stride = static_cast<size_t>(w) * 4;
+    const size_t needed = static_cast<size_t>(offset) + static_cast<size_t>(src_stride) * h;
+    if (static_cast<size_t>(src_stride) >= dst_stride && needed <= static_cast<size_t>(maxsz)) {
+      const uint8_t* src = static_cast<const uint8_t*>(sb->datas[0].data) + offset;
+      const bool swap_rb = (fmt == SPA_VIDEO_FORMAT_RGBA || fmt == SPA_VIDEO_FORMAT_RGBx);
+      std::lock_guard<std::mutex> flk(frame_mu_);
+      latest_frame_.resize(dst_stride * h);
+      if (!swap_rb && static_cast<size_t>(src_stride) == dst_stride) {
+        std::memcpy(latest_frame_.data(), src, dst_stride * h);
+      } else if (!swap_rb) {
+        for (uint32_t y = 0; y < h; ++y) {
+          std::memcpy(latest_frame_.data() + y * dst_stride, src + static_cast<size_t>(y) * src_stride, dst_stride);
+        }
+      } else {
+        for (uint32_t y = 0; y < h; ++y) {
+          const uint8_t* srow = src + static_cast<size_t>(y) * src_stride;
+          uint8_t* drow = latest_frame_.data() + y * dst_stride;
+          for (uint32_t x = 0; x < w; ++x) {
+            drow[x * 4 + 0] = srow[x * 4 + 2];
+            drow[x * 4 + 1] = srow[x * 4 + 1];
+            drow[x * 4 + 2] = srow[x * 4 + 0];
+            drow[x * 4 + 3] = 255;
+          }
+        }
+      }
+      frame_w_ = w;
+      frame_h_ = h;
+      frame_stride_ = static_cast<int>(dst_stride);
+      frame_dirty_ = true;
+    }
+  }
+  pw_stream_queue_buffer(pw_stream_, latest_vid_buf);
+}
+
+bool WaylandMutterBackend::configure_stream(
+    const std::string& display_id,
+    bool use_vdd,
+    bool has_display_override,
+    uint32_t override_w,
+    uint32_t override_h,
+    uint32_t req_w,
+    uint32_t req_h,
+    int target_scale_percent,
+    uint32_t fps,
+    uint32_t& out_target_w,
+    uint32_t& out_target_h,
+    bool& out_virtual_active) {
+  DisplayState st;
+  if (!query_display_state(st) || st.monitors.empty()) {
+    return false;
+  }
+  save_initial_display_config_once(st);
+
+  // Determine desired resolution and scale.
+  uint32_t desired_w = 0;
+  uint32_t desired_h = 0;
+  if (use_vdd) {
+    desired_w = req_w;
+    desired_h = req_h;
+  } else if (has_display_override && override_w > 0 && override_h > 0) {
+    desired_w = override_w;
+    desired_h = override_h;
+  }
+
+  // Decide whether to use RecordVirtual (arbitrary resolution + exact fractional scale alignment)
+  // or RecordMonitor (capture an existing physical or matching baseline monitor).
+  bool want_virtual = use_vdd;
+  std::string chosen_connector;
+  const MonitorInfo* chosen_mon = nullptr;
+
+  if (!want_virtual) {
+    for (const auto& m : st.monitors) {
+      if (!display_id.empty() && m.connector == display_id) {
+        chosen_mon = &m;
+        break;
+      }
+    }
+    if (!chosen_mon) {
+      // Prefer active primary logical monitor.
+      for (const auto& lm : st.logical_monitors) {
+        if (lm.primary && !lm.connectors.empty()) {
+          for (const auto& m : st.monitors) {
+            if (m.connector == lm.connectors[0]) {
+              chosen_mon = &m;
+              break;
+            }
+          }
+          break;
+        }
+      }
+    }
+    if (!chosen_mon) chosen_mon = &st.monitors[0];
+    chosen_connector = chosen_mon->connector;
+
+    if (is_virtual_monitor_info(*chosen_mon)) {
+      // On a headless virtual-only host, whenever the requested resolution or exact fractional scale
+      // isn't natively offered by the single boot virtual monitor mode, use RecordVirtual so any
+      // resolution + 125%/150%/175%/200% scale works seamlessly!
+      bool mode_matches = (desired_w == 0 || desired_h == 0);
+      bool scale_exact = (target_scale_percent <= 0);
+      if (!chosen_mon->modes.empty()) {
+        const auto& m0 = chosen_mon->modes[0];
+        if (desired_w > 0 && desired_h > 0) {
+          mode_matches = (m0.width == desired_w && m0.height == desired_h);
+        }
+        if (target_scale_percent > 0) {
+          double t = std::clamp(target_scale_percent, 100, 300) / 100.0;
+          double best = pick_closest_scale(m0.supported_scales, t);
+          scale_exact = std::fabs(best - t) < 0.015;
+        }
+      }
+      if (!mode_matches || !scale_exact || stream_is_virtual_) {
+        want_virtual = true;
+        if (desired_w == 0 || desired_h == 0) {
+          desired_w = req_w > 0 ? req_w : (chosen_mon->modes.empty() ? 1920 : chosen_mon->modes[0].width);
+          desired_h = req_h > 0 ? req_h : (chosen_mon->modes.empty() ? 1080 : chosen_mon->modes[0].height);
+        }
+      }
+    }
+  }
+
+  if (want_virtual) {
+    {
+      std::lock_guard<std::mutex> lk(disp_mu_);
+      enforce_vconfig_until_ms_ = 0;
+      enforce_vconfig_retries_ = 0;
+    }
+    uint32_t base_w = desired_w > 0 ? desired_w : (req_w > 0 ? req_w : 1920);
+    uint32_t base_h = desired_h > 0 ? desired_h : (req_h > 0 ? req_h : 1080);
+    int scale_for_align = target_scale_percent > 0 ? target_scale_percent : 100;
+    uint32_t aligned_w = 0, aligned_h = 0;
+    align_virtual_dimensions_for_scale(base_w, base_h, scale_for_align, aligned_w, aligned_h);
+
+    if (!ensure_sessions_started(true, "", aligned_w, aligned_h, fps)) {
+      return false;
+    }
+
+    // Wait briefly for Mutter DisplayConfig to expose the remote virtual monitor at aligned_w x aligned_h.
+    std::string vconn;
+    std::string vmode_id;
+    std::vector<double> vscales;
+    for (int attempt = 0; attempt < 25; ++attempt) {
+      DisplayState cur;
+      if (query_display_state(cur)) {
+        for (const auto& m : cur.monitors) {
+          if (is_remote_virtual_monitor_info(m) && !m.modes.empty() &&
+              m.modes[0].width == aligned_w && m.modes[0].height == aligned_h) {
+            vconn = m.connector;
+            vmode_id = m.modes[0].id;
+            vscales = m.modes[0].supported_scales;
+            break;
+          }
+        }
+      }
+      if (!vconn.empty()) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+
+    double applied_scale = 1.0;
+    if (!vconn.empty() && !vmode_id.empty()) {
+      double target_sc = target_scale_percent > 0 ? (std::clamp(target_scale_percent, 100, 300) / 100.0) : 1.0;
+      double chosen_sc = pick_closest_scale(vscales, target_sc);
+
+      // Let Mutter finish its initial async virtual-monitor reconfiguration burst before applying scale.
+      const auto quiet_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(240);
+      uint64_t last_gen = monitors_changed_gen_.load();
+      auto last_gen_at = std::chrono::steady_clock::now();
+      while (std::chrono::steady_clock::now() < quiet_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        uint64_t cur_gen = monitors_changed_gen_.load();
+        if (cur_gen != last_gen) {
+          last_gen = cur_gen;
+          last_gen_at = std::chrono::steady_clock::now();
+        } else if (std::chrono::steady_clock::now() - last_gen_at >= std::chrono::milliseconds(80)) {
+          break;
+        }
+      }
+
+      // Apply single-monitor fractional scale and verify Mutter didn't overwrite it back to 1.0x + Meta-0.
+      bool verified = false;
+      for (int round = 0; round < 3; ++round) {
+        (void)apply_single_monitor_config(vconn, vmode_id, chosen_sc);
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        DisplayState check;
+        double actual_sc = 1.0;
+        uint32_t actual_w = 0, actual_h = 0;
+        bool sole = false;
+        if (query_display_state(check) &&
+            extract_monitor_layout_state(check, vconn, actual_sc, actual_w, actual_h, sole)) {
+          applied_scale = actual_sc;
+          if (sole && std::fabs(actual_sc - chosen_sc) <= 0.015) {
+            verified = true;
+            break;
+          }
+        }
+      }
+
+      {
+        std::lock_guard<std::mutex> lk(disp_mu_);
+        desired_vconn_ = vconn;
+        desired_vmode_ = vmode_id;
+        desired_vscale_ = chosen_sc;
+        enforce_vconfig_until_ms_ = steady_now_ms() + 5000;
+        enforce_vconfig_retries_ = 0;
+      }
+
+      std::printf("[wayland] virtual monitor active: %s %ux%u scale=%.4f (target=%.4f verified=%d requested=%ux%u @ %d%%)\n",
+                  vconn.c_str(), aligned_w, aligned_h, applied_scale, chosen_sc, verified ? 1 : 0,
+                  base_w, base_h, scale_for_align);
+      std::fflush(stdout);
+    }
+
+    active_scale_.store(applied_scale);
+    active_phys_w_.store(aligned_w);
+    active_phys_h_.store(aligned_h);
+    {
+      std::lock_guard<std::mutex> lk(disp_mu_);
+      active_disp_ = DisplayDescriptor{};
+      active_disp_.id = vconn.empty() ? "Meta-virtual" : vconn;
+      active_disp_.name = "Wayland 虚拟显示器 (" + active_disp_.id + ")";
+      active_disp_.is_primary = true;
+      active_disp_.width = aligned_w;
+      active_disp_.height = aligned_h;
+      active_disp_.native_width = aligned_w;
+      active_disp_.native_height = aligned_h;
+      active_disp_.refresh_hz = static_cast<int>(std::clamp<uint32_t>(fps, 15, 120));
+      active_disp_.scale_percent = std::clamp<int>(static_cast<int>(std::llround(applied_scale * 100.0)), 100, 300);
+      active_disp_.native_scale_percent = 100;
+      active_disp_.modes = default_virtual_mode_presets();
+    }
+
+    out_target_w = aligned_w;
+    out_target_h = aligned_h;
+    out_virtual_active = use_vdd || headless_virtual_host_;
+  } else {
+    // Physical monitor (or exact-match baseline virtual monitor): apply mode + fractional scale first,
+    // then bind RecordMonitor.
+    if (stream_is_virtual_) {
+      stop_sessions();
+      restore_saved_display_config();
+      (void)query_display_state(st);
+    }
+    const MonitorInfo* m = nullptr;
+    for (const auto& cand : st.monitors) {
+      if (cand.connector == chosen_connector) {
+        m = &cand;
+        break;
+      }
+    }
+    if (!m && !st.monitors.empty()) m = &st.monitors[0];
+    if (!m || m->modes.empty()) return false;
+
+    const ModeInfo* target_mode = &m->modes[0];
+    for (const auto& md : m->modes) {
+      if (md.is_current) target_mode = &md;
+    }
+    if (desired_w > 0 && desired_h > 0) {
+      for (const auto& md : m->modes) {
+        if (md.width == desired_w && md.height == desired_h) {
+          target_mode = &md;
+          break;
+        }
+      }
+    }
+
+    double cur_scale = 1.0;
+    for (const auto& lm : st.logical_monitors) {
+      if (std::find(lm.connectors.begin(), lm.connectors.end(), m->connector) != lm.connectors.end()) {
+        cur_scale = lm.scale;
+        break;
+      }
+    }
+    double desired_sc = target_scale_percent > 0
+                            ? pick_closest_scale(target_mode->supported_scales,
+                                                 std::clamp(target_scale_percent, 100, 300) / 100.0)
+                            : pick_closest_scale(target_mode->supported_scales, cur_scale);
+
+    if (!target_mode->is_current || std::fabs(desired_sc - cur_scale) > 0.005) {
+      if (apply_single_monitor_config(m->connector, target_mode->id, desired_sc)) {
+        cur_scale = desired_sc;
+      }
+    }
+
+    if (!ensure_sessions_started(false, m->connector, target_mode->width, target_mode->height, fps)) {
+      return false;
+    }
+
+    (void)select_display(m->connector);
+    {
+      DisplayState verify;
+      double real_sc = cur_scale;
+      uint32_t rw = 0, rh = 0;
+      bool sole = false;
+      if (query_display_state(verify) &&
+          extract_monitor_layout_state(verify, m->connector, real_sc, rw, rh, sole)) {
+        cur_scale = real_sc;
+      }
+    }
+    active_scale_.store(cur_scale);
+    {
+      std::lock_guard<std::mutex> lk(disp_mu_);
+      active_disp_.scale_percent = std::clamp<int>(static_cast<int>(std::llround(cur_scale * 100.0)), 100, 300);
+      if (negotiated_w_ > 0 && negotiated_h_ > 0) {
+        active_disp_.width = negotiated_w_;
+        active_disp_.height = negotiated_h_;
+      }
+      active_phys_w_.store(active_disp_.width);
+      active_phys_h_.store(active_disp_.height);
+    }
+
+    out_target_w = (req_w > 0 && req_h > 0) ? req_w : active_disp_.width;
+    out_target_h = (req_w > 0 && req_h > 0) ? req_h : active_disp_.height;
+    out_virtual_active = headless_virtual_host_;
+  }
+
+  // Wait briefly for the first PipeWire frame so VideoEncoder starts with real screen pixels.
+  const auto wait_end = std::chrono::steady_clock::now() + std::chrono::milliseconds(1200);
+  while (std::chrono::steady_clock::now() < wait_end) {
+    {
+      std::lock_guard<std::mutex> flk(frame_mu_);
+      if (!latest_frame_.empty() && frame_w_ == active_disp_.width && frame_h_ == active_disp_.height) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  }
+
+  reset_cursor_tracking();
+  return true;
+}
+
+CursorMetrics WaylandMutterBackend::query_cursor_metrics() const {
+  CursorMetrics cm{};
+  const double sc = active_scale_.load();
+  int pct = std::clamp<int>(static_cast<int>(std::llround(sc * 100.0)), 100, 300);
+  cm.scale_percent = static_cast<uint16_t>(pct);
+  cm.ref_height_px = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(std::llround(24.0 * sc)), 16, 128));
+  return cm;
+}
+
+bool WaylandMutterBackend::capture_frame(CapturedFrame& out) {
+  out = CapturedFrame{};
+  std::lock_guard<std::mutex> lk(frame_mu_);
+  if (latest_frame_.empty() || frame_w_ == 0 || frame_h_ == 0) {
+    return false;
+  }
+  const bool dirty = frame_dirty_;
+  if (dirty || out_frame_.size() != latest_frame_.size()) {
+    out_frame_ = latest_frame_;
+    frame_dirty_ = false;
+  }
+  out.data = out_frame_.data();
+  out.stride = frame_stride_;
+  out.width = frame_w_;
+  out.height = frame_h_;
+  out.dirty = dirty;
+  return true;
+}
+
+bool WaylandMutterBackend::poll_cursor(uint32_t stream_w, uint32_t stream_h, CursorUpdate& out) {
+  out = CursorUpdate{};
+  const uint32_t phys_w = active_phys_w_.load();
+  const uint32_t phys_h = active_phys_h_.load();
+  if (phys_w == 0 || phys_h == 0 || stream_w == 0 || stream_h == 0) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lk(cur_mu_);
+  if (!cur_has_data_) return false;
+
+  if (cur_visible_ && cur_empty_since_ms_ != 0 && steady_now_ms() - cur_empty_since_ms_ >= 120) {
+    cur_visible_ = false;
+    cur_shape_dirty_ = true;
+    cur_empty_since_ms_ = 0;
+  }
+
+  int sx = std::clamp(static_cast<int>(std::llround(
+                          static_cast<double>(cur_x_) * static_cast<double>(stream_w) /
+                          static_cast<double>(phys_w))),
+                      0, static_cast<int>(stream_w - 1));
+  int sy = std::clamp(static_cast<int>(std::llround(
+                          static_cast<double>(cur_y_) * static_cast<double>(stream_h) /
+                          static_cast<double>(phys_h))),
+                      0, static_cast<int>(stream_h - 1));
+
+  bool pos_changed = cur_pos_dirty_ || sx != last_sent_cur_x_ || sy != last_sent_cur_y_;
+  bool vis_changed = cur_visible_ != last_sent_cur_visible_;
+  bool shape_changed = cur_shape_dirty_ || (cur_visible_ && cur_hash_ != 0 && cur_hash_ != last_sent_cur_hash_);
+  if (!pos_changed && !vis_changed && !shape_changed) {
+    return false;
+  }
+
+  cur_pos_dirty_ = false;
+  cur_shape_dirty_ = false;
+  last_sent_cur_x_ = sx;
+  last_sent_cur_y_ = sy;
+  last_sent_cur_visible_ = cur_visible_;
+
+  out.visible = cur_visible_;
+  out.position_changed = pos_changed;
+  out.x = static_cast<uint16_t>(sx);
+  out.y = static_cast<uint16_t>(sy);
+  out.shape_w = cur_w_;
+  out.shape_h = cur_h_;
+  out.hot_x = cur_hot_x_;
+  out.hot_y = cur_hot_y_;
+  out.shape_hash = cur_hash_;
+  if (shape_changed && cur_visible_ && !cur_rgba_.empty()) {
+    out.shape_changed = true;
+    out.rgba = cur_rgba_;
+    last_sent_cur_hash_ = cur_hash_;
+  }
+  return true;
+}
+
+void WaylandMutterBackend::reset_cursor_tracking() {
+  std::lock_guard<std::mutex> lk(cur_mu_);
+  last_sent_cur_x_ = -1;
+  last_sent_cur_y_ = -1;
+  last_sent_cur_hash_ = 0;
+  last_sent_cur_visible_ = false;
+  cur_empty_since_ms_ = 0;
+  cur_pos_dirty_ = true;
+  cur_shape_dirty_ = true;
+}
+
+bool WaylandMutterBackend::map_stream_to_pointer(
+    uint16_t sx, uint16_t sy, uint32_t sw, uint32_t sh, double& px, double& py) const {
+  const uint32_t phys_w = active_phys_w_.load();
+  const uint32_t phys_h = active_phys_h_.load();
+  if (phys_w == 0 || phys_h == 0 || sw == 0 || sh == 0) return false;
+  // Verified on Mutter 46.2:
+  // - RecordVirtual expects LOGICAL stream coordinates [0 .. phys_w/scale, 0 .. phys_h/scale)
+  // - RecordMonitor expects PHYSICAL monitor coordinates [0 .. phys_w, 0 .. phys_h)
+  const double raw_scale = active_scale_.load();
+  const double div = stream_is_virtual_atomic_.load() ? (raw_scale > 0.1 ? raw_scale : 1.0) : 1.0;
+  const double target_w = static_cast<double>(phys_w) / div;
+  const double target_h = static_cast<double>(phys_h) / div;
+  px = std::clamp(static_cast<double>(sx) * target_w / static_cast<double>(sw), 0.0, std::max(0.0, target_w - 0.001));
+  py = std::clamp(static_cast<double>(sy) * target_h / static_cast<double>(sh), 0.0, std::max(0.0, target_h - 0.001));
+  return true;
+}
+
+bool WaylandMutterBackend::is_numlock_on() const {
+  if (numlock_known_.load()) {
+    return numlock_state_.load();
+  }
+  if (!bus_ || rd_session_path_.empty()) return false;
+  GVariant* r = g_dbus_connection_call_sync(
+      bus_, kRemoteDesktopBus, rd_session_path_.c_str(),
+      "org.freedesktop.DBus.Properties", "Get",
+      g_variant_new("(ss)", kRemoteDesktopSessionIface, "NumLockState"),
+      G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+  if (!r) return false;
+  bool val = false;
+  GVariant* inner = nullptr;
+  g_variant_get(r, "(v)", &inner);
+  if (inner && g_variant_is_of_type(inner, G_VARIANT_TYPE_BOOLEAN)) {
+    val = g_variant_get_boolean(inner) != FALSE;
+  }
+  if (inner) g_variant_unref(inner);
+  g_variant_unref(r);
+  return val;
+}
+
+void WaylandMutterBackend::inject_key_scancode(
+    uint16_t scancode,
+    bool is_down,
+    bool extended,
+    bool has_numlock,
+    bool desired_numlock_on) {
+  if (!bus_ || !session_started_ || rd_session_path_.empty()) return;
+  uint16_t evdev = ldq::keymap::win_scancode_to_evdev(scancode, extended);
+  if (evdev == 0) return;
+
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  if (is_down && has_numlock && is_numpad_data_scancode(scancode, extended)) {
+    if (is_numlock_on() != desired_numlock_on) {
+      GVariant* r1 = g_dbus_connection_call_sync(
+          bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+          "NotifyKeyboardKeycode", g_variant_new("(ub)", static_cast<guint32>(KEY_NUMLOCK), TRUE),
+          nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+      if (r1) g_variant_unref(r1);
+      GVariant* r2 = g_dbus_connection_call_sync(
+          bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+          "NotifyKeyboardKeycode", g_variant_new("(ub)", static_cast<guint32>(KEY_NUMLOCK), FALSE),
+          nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+      if (r2) g_variant_unref(r2);
+      numlock_state_.store(desired_numlock_on);
+      numlock_known_.store(true);
+    }
+  }
+
+  GVariant* r = g_dbus_connection_call_sync(
+      bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+      "NotifyKeyboardKeycode", g_variant_new("(ub)", static_cast<guint32>(evdev), is_down ? TRUE : FALSE),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+  if (r) g_variant_unref(r);
+
+  if (is_down) {
+    held_keys_.insert(evdev);
+  } else {
+    held_keys_.erase(evdev);
+  }
+}
+
+void WaylandMutterBackend::inject_mouse_move(
+    uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h) {
+  if (!bus_ || !session_started_ || rd_session_path_.empty() || sc_stream_path_.empty()) return;
+  double px = 0.0, py = 0.0;
+  if (!map_stream_to_pointer(stream_x, stream_y, stream_w, stream_h, px, py)) return;
+
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  GVariant* r = g_dbus_connection_call_sync(
+      bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+      "NotifyPointerMotionAbsolute",
+      g_variant_new("(sdd)", sc_stream_path_.c_str(), px, py),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+  if (r) g_variant_unref(r);
+}
+
+void WaylandMutterBackend::inject_mouse_button(
+    uint8_t button, bool is_down, uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h) {
+  if (!bus_ || !session_started_ || rd_session_path_.empty()) return;
+  int32_t evbtn = wire_button_to_evdev(button);
+  if (evbtn == 0) return;
+
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  double px = 0.0, py = 0.0;
+  if (!sc_stream_path_.empty() && map_stream_to_pointer(stream_x, stream_y, stream_w, stream_h, px, py)) {
+    GVariant* rm = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "NotifyPointerMotionAbsolute",
+        g_variant_new("(sdd)", sc_stream_path_.c_str(), px, py),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+    if (rm) g_variant_unref(rm);
+  }
+  GVariant* rb = g_dbus_connection_call_sync(
+      bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+      "NotifyPointerButton",
+      g_variant_new("(ib)", static_cast<gint32>(evbtn), is_down ? TRUE : FALSE),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+  if (rb) g_variant_unref(rb);
+
+  if (is_down) {
+    held_buttons_.insert(evbtn);
+  } else {
+    held_buttons_.erase(evbtn);
+  }
+}
+
+void WaylandMutterBackend::inject_mouse_scroll(int16_t dx, int16_t dy) {
+  if (!bus_ || !session_started_ || rd_session_path_.empty()) return;
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  scroll_accum_y_ += dy;
+  scroll_accum_x_ += dx;
+  constexpr int kStep = 120;
+
+  auto emit_discrete = [&](uint32_t axis, int32_t steps) {
+    GVariant* r = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "NotifyPointerAxisDiscrete",
+        g_variant_new("(ui)", static_cast<guint32>(axis), static_cast<gint32>(steps)),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+    if (r) g_variant_unref(r);
+  };
+
+  int steps_y = 0;
+  while (scroll_accum_y_ >= kStep && steps_y > -16) {
+    --steps_y;  // dy > 0 = scroll UP = negative Wayland vertical axis
+    scroll_accum_y_ -= kStep;
+  }
+  while (scroll_accum_y_ <= -kStep && steps_y < 16) {
+    ++steps_y;  // dy < 0 = scroll DOWN = positive Wayland vertical axis
+    scroll_accum_y_ += kStep;
+  }
+  if (steps_y != 0) emit_discrete(0, steps_y);
+
+  int steps_x = 0;
+  while (scroll_accum_x_ <= -kStep && steps_x > -16) {
+    --steps_x;
+    scroll_accum_x_ += kStep;
+  }
+  while (scroll_accum_x_ >= kStep && steps_x < 16) {
+    ++steps_x;
+    scroll_accum_x_ -= kStep;
+  }
+  if (steps_x != 0) emit_discrete(1, steps_x);
+}
+
+void WaylandMutterBackend::inject_ascii_text(const std::string& utf8) {
+  if (!bus_ || !session_started_ || rd_session_path_.empty() || utf8.empty()) return;
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  for (unsigned char ch : utf8) {
+    uint32_t sym = 0;
+    if (ch == '\n' || ch == '\r') {
+      sym = 0xFF0DU;  // XK_Return
+    } else if (ch == '\t') {
+      sym = 0xFF09U;  // XK_Tab
+    } else if (ch >= 0x20 && ch <= 0x7E) {
+      sym = ch;
+    } else {
+      continue;
+    }
+    GVariant* r1 = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "NotifyKeyboardKeysym", g_variant_new("(ub)", static_cast<guint32>(sym), TRUE),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+    if (r1) g_variant_unref(r1);
+    GVariant* r2 = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "NotifyKeyboardKeysym", g_variant_new("(ub)", static_cast<guint32>(sym), FALSE),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+    if (r2) g_variant_unref(r2);
+  }
+}
+
+bool WaylandMutterBackend::inject_unicode_text(const std::string& utf8) {
+  if (!bus_ || !session_started_ || rd_session_path_.empty() || utf8.empty()) return false;
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  size_t pos = 0;
+  uint32_t cp = 0;
+  while (decode_next_utf8(utf8, pos, cp)) {
+    if (cp == 0) continue;
+    uint32_t sym = 0;
+    if (cp == '\n' || cp == '\r') {
+      sym = 0xFF0DU;
+    } else if (cp == '\t') {
+      sym = 0xFF09U;
+    } else if (cp >= 0x20 && cp <= 0x7E) {
+      sym = cp;
+    } else if (cp >= 0xA0 && cp <= 0x10FFFF) {
+      sym = 0x01000000U | cp;
+    } else {
+      continue;
+    }
+    GVariant* r1 = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "NotifyKeyboardKeysym", g_variant_new("(ub)", static_cast<guint32>(sym), TRUE),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+    if (r1) g_variant_unref(r1);
+    GVariant* r2 = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "NotifyKeyboardKeysym", g_variant_new("(ub)", static_cast<guint32>(sym), FALSE),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+    if (r2) g_variant_unref(r2);
+  }
+  return true;
+}
+
+void WaylandMutterBackend::inject_paste_shortcut() {
+  if (!bus_ || !session_started_ || rd_session_path_.empty()) return;
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  auto key = [&](uint32_t kc, bool down) {
+    GVariant* r = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "NotifyKeyboardKeycode", g_variant_new("(ub)", static_cast<guint32>(kc), down ? TRUE : FALSE),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+    if (r) g_variant_unref(r);
+  };
+  key(KEY_LEFTCTRL, true);
+  key(KEY_V, true);
+  key(KEY_V, false);
+  key(KEY_LEFTCTRL, false);
+}
+
+void WaylandMutterBackend::inject_special_action(uint8_t action) {
+  if (!bus_ || !session_started_ || rd_session_path_.empty()) return;
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  auto key = [&](uint32_t kc, bool down) {
+    GVariant* r = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "NotifyKeyboardKeycode", g_variant_new("(ub)", static_cast<guint32>(kc), down ? TRUE : FALSE),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+    if (r) g_variant_unref(r);
+  };
+  if (action == ldq::SPECIAL_WIN_TAP) {
+    key(KEY_LEFTMETA, true);
+    key(KEY_LEFTMETA, false);
+  } else if (action == ldq::SPECIAL_CTRL_ALT_DEL) {
+    key(KEY_LEFTCTRL, true);
+    key(KEY_LEFTALT, true);
+    key(KEY_DELETE, true);
+    key(KEY_DELETE, false);
+    key(KEY_LEFTALT, false);
+    key(KEY_LEFTCTRL, false);
+  }
+}
+
+void WaylandMutterBackend::release_all_held_inputs() {
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  if (bus_ && session_started_ && !rd_session_path_.empty()) {
+    for (uint32_t kc : held_keys_) {
+      GVariant* r = g_dbus_connection_call_sync(
+          bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+          "NotifyKeyboardKeycode", g_variant_new("(ub)", static_cast<guint32>(kc), FALSE),
+          nullptr, G_DBUS_CALL_FLAGS_NONE, 500, nullptr, nullptr);
+      if (r) g_variant_unref(r);
+    }
+    for (int32_t btn : held_buttons_) {
+      GVariant* r = g_dbus_connection_call_sync(
+          bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+          "NotifyPointerButton", g_variant_new("(ib)", static_cast<gint32>(btn), FALSE),
+          nullptr, G_DBUS_CALL_FLAGS_NONE, 500, nullptr, nullptr);
+      if (r) g_variant_unref(r);
+    }
+  }
+  held_keys_.clear();
+  held_buttons_.clear();
+}
+
+bool WaylandMutterBackend::start_native_clipboard(ClipboardChangeCallback on_local_change) {
+  std::lock_guard<std::mutex> lk(clip_mu_);
+  clip_cb_ = std::move(on_local_change);
+  return clipboard_enabled_;
+}
+
+void WaylandMutterBackend::stop_native_clipboard() {
+  std::lock_guard<std::mutex> lk(clip_mu_);
+  clip_cb_ = nullptr;
+}
+
+void WaylandMutterBackend::set_clipboard_internal(const std::string& utf8, bool suppress_echo) {
+  if (!bus_ || !session_started_ || !clipboard_enabled_ || rd_session_path_.empty()) return;
+  {
+    std::lock_guard<std::mutex> lk(clip_mu_);
+    owned_clip_text_ = utf8;
+    ++clip_gen_;
+    if (suppress_echo) {
+      last_sent_clip_text_ = utf8;
+      clip_suppress_until_ms_ = steady_now_ms() + 800;
+    }
+  }
+  GVariantBuilder mimes;
+  g_variant_builder_init(&mimes, G_VARIANT_TYPE("as"));
+  g_variant_builder_add(&mimes, "s", "text/plain;charset=utf-8");
+  g_variant_builder_add(&mimes, "s", "text/plain");
+  g_variant_builder_add(&mimes, "s", "UTF8_STRING");
+
+  GVariantBuilder opts;
+  g_variant_builder_init(&opts, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_add(&opts, "{sv}", "mime-types", g_variant_new("(as)", &mimes));
+
+  GError* err = nullptr;
+  GVariant* r = g_dbus_connection_call_sync(
+      bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+      "SetSelection", g_variant_new("(a{sv})", &opts),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, 1500, nullptr, &err);
+  if (err) {
+    std::fprintf(stderr, "[wayland] SetSelection failed: %s\n", err->message);
+    g_error_free(err);
+  }
+  if (r) g_variant_unref(r);
+}
+
+void WaylandMutterBackend::apply_remote_clipboard(const std::string& utf8) {
+  std::string clean = normalize_utf8(utf8);
+  if (clean.empty()) return;
+  set_clipboard_internal(clean, true);
+}
+
+void WaylandMutterBackend::paste_unicode_via_native_clipboard(const std::string& utf8) {
+  std::string clean = normalize_utf8(utf8);
+  if (clean.empty()) return;
+  set_clipboard_internal(clean, true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  inject_paste_shortcut();
+}
+
+}  // namespace ldq::linux_streamer

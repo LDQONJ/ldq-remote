@@ -1,8 +1,15 @@
 #include "audio_capture.hpp"
 #include "clipboard_sync.hpp"
+#include "display_backend.hpp"
 #include "protocol.hpp"
 #include "video_encoder.hpp"
 #include "x11_backend.hpp"
+#ifdef LDQ_ENABLE_WAYLAND_MUTTER
+#include "wayland_mutter_backend.hpp"
+#endif
+#ifdef LDQ_ENABLE_WAYLAND_PORTAL
+#include "wayland_portal_backend.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -12,11 +19,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -222,7 +232,7 @@ struct SessionConfig {
       display_override_w = 0;
       display_override_h = 0;
     }
-    if (!next_vdd && next_scale != stream_scale_percent) {
+    if (next_scale != stream_scale_percent) {
       display_override_scale = 0;
     }
     req_w = next_w;
@@ -257,7 +267,7 @@ struct SessionConfig {
     bool changed = !has_display_select || selected_display_id != id ||
                    display_override_w != nw || display_override_h != nh ||
                    display_override_scale != nsc;
-    if (nsc == 0 && nsc != display_override_scale) {
+    if (nsc == 0 && (nsc != display_override_scale || (!id.empty() && id != "vdd"))) {
       stream_scale_percent = 0;
     }
     has_display_select = true;
@@ -280,6 +290,35 @@ struct SessionConfig {
   }
 };
 
+struct CursorCacheFifo {
+  // Windows viewer (direct_stream_host.cpp) stores at most 32 shapes in FIFO order
+  // (SHAPE_REF cache hits do not promote entries in cursorLru_). Keep a strictly smaller
+  // 24-entry FIFO here with identical non-promoting hit semantics so the streamer never
+  // sends SHAPE_REF for a hash the viewer has already evicted.
+  static constexpr size_t kCapacity = 24;
+  std::deque<uint32_t> order;
+  std::unordered_set<uint32_t> hashes;
+
+  void clear() {
+    order.clear();
+    hashes.clear();
+  }
+
+  bool contains(uint32_t h) const {
+    return hashes.find(h) != hashes.end();
+  }
+
+  void insert(uint32_t h) {
+    if (hashes.find(h) != hashes.end()) return;
+    while (order.size() >= kCapacity) {
+      hashes.erase(order.back());
+      order.pop_back();
+    }
+    order.push_front(h);
+    hashes.insert(h);
+  }
+};
+
 struct SessionShared {
   int sock = -1;
   std::mutex send_mu;
@@ -293,6 +332,7 @@ struct SessionShared {
   std::atomic<bool> bitrate_dirty{false};
   std::atomic<bool> user_bitrate_dirty{false};
   std::atomic<bool> audio_dirty{false};
+  std::atomic<bool> audio_restart{false};
   std::atomic<int> pace_delay_ms{0};
   std::atomic<bool> lock_on_exit{false};
   std::atomic<bool> virtual_mode_active{false};
@@ -303,7 +343,7 @@ struct SessionShared {
   uint16_t last_host_scale_pct = 0;
   std::string last_display_list_json;
   std::string last_encoder_list_json;
-  std::unordered_map<uint32_t, uint8_t> cursor_cache;
+  CursorCacheFifo cursor_cache;
   uint8_t next_cursor_seq = 0;
 };
 
@@ -343,6 +383,10 @@ bool send_video_info(
   std::lock_guard<std::mutex> lk(s.send_mu);
   s.last_cursor_ref_px = cm.ref_height_px;
   s.last_host_scale_pct = cm.scale_percent;
+  // Viewer resets latestCursorShapeSeq_ on MSG_VIDEO_INFO; clear our cache and restart seq
+  // so the first cursor update after resize/reconfig sends a full reliable shape packet.
+  s.cursor_cache.clear();
+  s.next_cursor_seq = 0;
   return send_packet(s.sock, MSG_VIDEO_INFO, payload, sizeof(payload));
 }
 
@@ -472,8 +516,7 @@ bool send_cursor_update(SessionShared& s, const CursorUpdate& c) {
     // shapeSeq MUST advance monotonically on BOTH cache miss and cache hit;
     // the viewer drops SHAPE_REF updates whose seq is <= latestCursorShapeSeq_.
     const uint8_t seq = s.next_cursor_seq++;
-    auto it = s.cursor_cache.find(c.shape_hash);
-    if (it != s.cursor_cache.end()) {
+    if (s.cursor_cache.contains(c.shape_hash)) {
       uint8_t payload[18]{};
       payload[0] = static_cast<uint8_t>(base_flags | CURSOR_FLAG_SHAPE_REF);
       write_u16be(payload + 1, c.x);
@@ -486,8 +529,7 @@ bool send_cursor_update(SessionShared& s, const CursorUpdate& c) {
       payload[17] = seq;
       return send_packet(s.sock, MSG_CURSOR_STATE, payload, sizeof(payload));
     }
-    if (s.cursor_cache.size() >= 128) s.cursor_cache.clear();
-    s.cursor_cache[c.shape_hash] = seq;
+    s.cursor_cache.insert(c.shape_hash);
 
     std::vector<uint8_t> payload(18 + c.rgba.size());
     payload[0] = static_cast<uint8_t>(base_flags | CURSOR_FLAG_HAS_SHAPE | CURSOR_FLAG_CACHE_STORE);
@@ -546,7 +588,71 @@ bool is_pure_ascii_text(const std::string& s) {
   return true;
 }
 
-void recv_loop(SessionShared& s, X11Backend& x11, ClipboardSync& clipboard) {
+std::unique_ptr<IDisplayBackend> create_display_backend(const std::string& pref) {
+  std::string norm = pref;
+  std::transform(norm.begin(), norm.end(), norm.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+  const char* sess_type = std::getenv("XDG_SESSION_TYPE");
+  const char* wl_disp = std::getenv("WAYLAND_DISPLAY");
+  const bool env_prefers_wayland =
+      (sess_type && std::strcmp(sess_type, "wayland") == 0) || (wl_disp && wl_disp[0] != '\0');
+
+#ifdef LDQ_ENABLE_WAYLAND_MUTTER
+  if (norm == "wayland" || norm == "mutter" || norm == "auto") {
+    // In auto mode, try Mutter Wayland first for zero-prompt virtual displays & fractional scaling on GNOME.
+    if (norm == "wayland" || norm == "mutter" || env_prefers_wayland || std::getenv("DBUS_SESSION_BUS_ADDRESS") != nullptr) {
+      auto wl = std::make_unique<WaylandMutterBackend>();
+      if (wl->open()) {
+        return wl;
+      }
+      if (norm == "mutter") {
+        std::fprintf(stderr, "[session] explicit Mutter Wayland backend requested but failed to open\n");
+        std::fflush(stderr);
+        return nullptr;
+      }
+    }
+  }
+#else
+  if (norm == "mutter") {
+    std::fprintf(stderr, "[session] binary built without LDQ_ENABLE_WAYLAND_MUTTER\n");
+    std::fflush(stderr);
+    return nullptr;
+  }
+#endif
+
+#ifdef LDQ_ENABLE_WAYLAND_PORTAL
+  if (norm == "wayland" || norm == "portal" || norm == "auto") {
+    // Generic Wayland backend via XDG Desktop Portal (KDE Plasma, Hyprland, Sway/wlroots, COSMIC, etc.).
+    if (norm == "wayland" || norm == "portal" || env_prefers_wayland) {
+      auto portal = std::make_unique<WaylandPortalBackend>();
+      if (portal->open()) {
+        return portal;
+      }
+      if (norm == "wayland" || norm == "portal") {
+        std::fprintf(stderr, "[session] explicit Wayland/Portal backend requested but failed to open\n");
+        std::fflush(stderr);
+        return nullptr;
+      }
+    }
+  }
+#else
+  (void)env_prefers_wayland;
+  if (norm == "wayland" || norm == "portal") {
+    std::fprintf(stderr, "[session] binary built without LDQ_ENABLE_WAYLAND_PORTAL\n");
+    std::fflush(stderr);
+    return nullptr;
+  }
+#endif
+
+  auto x11 = std::make_unique<X11Backend>();
+  if (x11->open()) {
+    return x11;
+  }
+  return nullptr;
+}
+
+void recv_loop(SessionShared& s, IDisplayBackend& backend, ClipboardSync& clipboard) {
   std::vector<uint8_t> body;
   while (!s.stop.load() && !g_shutdown.load()) {
     if (!wait_fd_readable(s.sock, 100)) continue;
@@ -586,6 +692,7 @@ void recv_loop(SessionShared& s, X11Backend& x11, ClipboardSync& clipboard) {
         }
         if (au_dirty) {
           s.audio_dirty.store(true);
+          s.audio_restart.store(true);
         }
         break;
       }
@@ -631,7 +738,7 @@ void recv_loop(SessionShared& s, X11Backend& x11, ClipboardSync& clipboard) {
         if (body.size() >= 3) {
           uint16_t sc = read_u16be(body.data());
           uint8_t kf = body[2];
-          x11.inject_key_scancode(
+          backend.inject_key_scancode(
               sc,
               (kf & KEY_FLAG_DOWN) != 0,
               (kf & KEY_FLAG_EXTENDED) != 0,
@@ -642,22 +749,22 @@ void recv_loop(SessionShared& s, X11Backend& x11, ClipboardSync& clipboard) {
 
       case MSG_MOUSE_MOVE:
         if (body.size() >= 4) {
-          x11.inject_mouse_move(read_u16be(body.data()), read_u16be(body.data() + 2),
-                                s.stream_w.load(), s.stream_h.load());
+          backend.inject_mouse_move(read_u16be(body.data()), read_u16be(body.data() + 2),
+                                    s.stream_w.load(), s.stream_h.load());
         }
         break;
 
       case MSG_MOUSE_BUTTON:
         if (body.size() >= 6) {
-          x11.inject_mouse_button(body[0], body[1] != 0,
-                                  read_u16be(body.data() + 2), read_u16be(body.data() + 4),
-                                  s.stream_w.load(), s.stream_h.load());
+          backend.inject_mouse_button(body[0], body[1] != 0,
+                                      read_u16be(body.data() + 2), read_u16be(body.data() + 4),
+                                      s.stream_w.load(), s.stream_h.load());
         }
         break;
 
       case MSG_MOUSE_SCROLL:
         if (body.size() >= 4) {
-          x11.inject_mouse_scroll(read_i16be(body.data()), read_i16be(body.data() + 2));
+          backend.inject_mouse_scroll(read_i16be(body.data()), read_i16be(body.data() + 2));
         }
         break;
 
@@ -670,14 +777,19 @@ void recv_loop(SessionShared& s, X11Backend& x11, ClipboardSync& clipboard) {
           } else if (act == SPECIAL_EXTEND_DISCONNECT) {
             s.stop.store(true);
           } else {
-            x11.inject_special_action(act);
+            backend.inject_special_action(act);
           }
         }
         break;
 
       case MSG_CLIPBOARD_TEXT:
         if (!body.empty() && body.size() <= kMaxClipboardUtf8Bytes) {
-          clipboard.apply_remote_text(std::string(reinterpret_cast<const char*>(body.data()), body.size()));
+          std::string txt(reinterpret_cast<const char*>(body.data()), body.size());
+          if (backend.has_native_clipboard()) {
+            backend.apply_remote_clipboard(txt);
+          } else {
+            clipboard.apply_remote_text(txt);
+          }
         }
         break;
 
@@ -685,9 +797,13 @@ void recv_loop(SessionShared& s, X11Backend& x11, ClipboardSync& clipboard) {
         if (!body.empty() && body.size() <= kMaxTextInputUtf8Bytes) {
           std::string txt(reinterpret_cast<const char*>(body.data()), body.size());
           if (is_pure_ascii_text(txt)) {
-            x11.inject_ascii_text(txt);
-          } else {
-            clipboard.paste_unicode_text(txt, [&x11]() { x11.inject_paste_shortcut(); });
+            backend.inject_ascii_text(txt);
+          } else if (!backend.inject_unicode_text(txt)) {
+            if (backend.has_native_clipboard()) {
+              backend.paste_unicode_via_native_clipboard(txt);
+            } else {
+              clipboard.paste_unicode_text(txt, [&backend]() { backend.inject_paste_shortcut(); });
+            }
           }
         }
         break;
@@ -698,7 +814,7 @@ void recv_loop(SessionShared& s, X11Backend& x11, ClipboardSync& clipboard) {
   }
 }
 
-void handle_session(int client_fd, const std::string& auth_token) {
+void handle_session(int client_fd, const std::string& auth_token, const std::string& backend_pref) {
   int one = 1;
   ::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 
@@ -710,16 +826,59 @@ void handle_session(int client_fd, const std::string& auth_token) {
   std::printf("[main] client connected\n");
   std::fflush(stdout);
 
-  X11Backend x11;
-  if (!x11.open()) {
-    std::fprintf(stderr, "[session] failed to open X11 backend\n");
+  auto backend = create_display_backend(backend_pref);
+  if (!backend) {
+    std::fprintf(stderr, "[session] failed to open display backend (pref=%s)\n", backend_pref.c_str());
     std::fflush(stderr);
     return;
   }
+  std::printf("[session] active display backend: %s\n", backend->backend_name());
+  std::fflush(stdout);
 
   SessionShared shared;
   shared.sock = client_fd;
   const EncoderInventory enc_inv = enumerate_available_encoders();
+
+  backend->set_cancel_checker([&]() -> bool {
+    if (g_shutdown.load() || shared.stop.load()) return true;
+    pollfd pfd{};
+    pfd.fd = client_fd;
+    pfd.events = POLLHUP | POLLERR;
+#ifdef POLLRDHUP
+    pfd.events |= POLLRDHUP;
+#endif
+    int pr = ::poll(&pfd, 1, 0);
+    if (pr > 0 && (pfd.revents & (POLLHUP | POLLERR
+#ifdef POLLRDHUP
+                                  | POLLRDHUP
+#endif
+                                  )) != 0) {
+      return true;
+    }
+    return false;
+  });
+  backend->set_consent_wait_callback([&](int timeout_sec) {
+    char host_buf[128]{};
+    std::string host_name;
+    if (::gethostname(host_buf, sizeof(host_buf) - 1) == 0) {
+      host_name = host_buf;
+    }
+    std::string escaped;
+    escaped.reserve(host_name.size());
+    for (char c : host_name) {
+      if (c == '"' || c == '\\') escaped.push_back('\\');
+      if (static_cast<unsigned char>(c) >= 0x20) escaped.push_back(c);
+    }
+    std::string json = "{\"timeoutSec\":" + std::to_string(timeout_sec > 0 ? timeout_sec : 120);
+    if (!escaped.empty()) {
+      json += ",\"hostName\":\"" + escaped + "\"";
+    }
+    json += "}";
+    std::lock_guard<std::mutex> lk(shared.send_mu);
+    (void)send_packet(shared.sock, MSG_HOST_AWAITING_CONSENT,
+                      reinterpret_cast<const uint8_t*>(json.data()),
+                      json.size());
+  });
 
   // Drain initial HELLO / SET_VIDEO_CONFIG / SELECT_DISPLAY / SET_VIDEO_ENCODER before opening encoder.
   for (int i = 0; i < 8; ++i) {
@@ -750,56 +909,55 @@ void handle_session(int client_fd, const std::string& auth_token) {
       std::lock_guard<std::mutex> lk(shared.cfg_mu);
       cfg_copy = shared.cfg;
     }
-    if (!x11.select_display(cfg_copy.selected_display_id)) {
-      return false;
-    }
-    const std::string active_id = x11.active_display().id;
+    const int target_scale = (cfg_copy.display_override_scale > 0)
+                                 ? static_cast<int>(cfg_copy.display_override_scale)
+                                 : static_cast<int>(cfg_copy.stream_scale_percent);
     uint32_t target_w = 0;
     uint32_t target_h = 0;
     bool virtual_active = false;
-    if (cfg_copy.use_vdd) {
-      target_w = cfg_copy.req_w;
-      target_h = cfg_copy.req_h;
-      if (target_w > 0 && target_h > 0) {
-        (void)x11.try_set_display_mode(active_id, target_w, target_h);
-      }
-      virtual_active = x11.can_resize_display();
-    } else if (cfg_copy.has_display_select && cfg_copy.display_override_w > 0 && cfg_copy.display_override_h > 0) {
-      target_w = cfg_copy.display_override_w;
-      target_h = cfg_copy.display_override_h;
-      (void)x11.try_set_display_mode(active_id, target_w, target_h);
-    } else {
-      if (x11.has_saved_mode()) {
-        x11.restore_original_mode();
-        (void)x11.select_display(active_id);
-      }
-      target_w = cfg_copy.req_w;
-      target_h = cfg_copy.req_h;
+    if (!backend->configure_stream(
+            cfg_copy.selected_display_id,
+            cfg_copy.use_vdd,
+            cfg_copy.has_display_select,
+            cfg_copy.display_override_w,
+            cfg_copy.display_override_h,
+            cfg_copy.req_w,
+            cfg_copy.req_h,
+            target_scale,
+            cfg_copy.fps,
+            target_w,
+            target_h,
+            virtual_active)) {
+      return false;
     }
     shared.virtual_mode_active.store(virtual_active);
-    const int target_scale = cfg_copy.use_vdd
-                                 ? static_cast<int>(cfg_copy.stream_scale_percent)
-                                 : (cfg_copy.display_override_scale > 0
-                                        ? static_cast<int>(cfg_copy.display_override_scale)
-                                        : static_cast<int>(cfg_copy.stream_scale_percent));
-    if (target_scale > 0) {
-      (void)x11.try_set_display_scale(target_scale);
-    } else if (x11.has_saved_scale()) {
-      x11.restore_original_scale();
-    }
-    const auto& disp = x11.active_display();
+    const auto& disp = backend->active_display();
     uint32_t sw = 0, sh = 0;
     compute_stream_dimensions(disp.width, disp.height, target_w, target_h, sw, sh);
-    if (!enc.init(disp.width, disp.height, sw, sh, cfg_copy.fps,
-                  cfg_copy.effective_bitrate_bps(), cfg_copy.prefer_hevc, cfg_copy.encoder_pref)) {
-      return false;
+    const std::string norm_pref = normalize_encoder_preference(cfg_copy.encoder_pref);
+    const bool enc_matches =
+        enc.is_open() &&
+        enc.src_width() == disp.width &&
+        enc.src_height() == disp.height &&
+        enc.width() == sw &&
+        enc.height() == sh &&
+        enc.fps() == cfg_copy.fps &&
+        enc.prefer_hevc() == cfg_copy.prefer_hevc &&
+        enc.encoder_pref() == norm_pref;
+    if (!enc_matches) {
+      if (!enc.init(disp.width, disp.height, sw, sh, cfg_copy.fps,
+                    cfg_copy.effective_bitrate_bps(), cfg_copy.prefer_hevc, cfg_copy.encoder_pref)) {
+        return false;
+      }
+    } else if (enc.bitrate_bps() != cfg_copy.effective_bitrate_bps()) {
+      (void)enc.update_bitrate(cfg_copy.effective_bitrate_bps(), true);
     }
     shared.stream_w.store(sw);
     shared.stream_h.store(sh);
     shared.force_idr.store(true);
-    const CursorMetrics cm = x11.query_cursor_metrics();
+    const CursorMetrics cm = backend->query_cursor_metrics();
     if (!send_video_info(shared, disp, enc, cm, virtual_active)) return false;
-    auto displays = x11.enumerate_displays();
+    auto displays = backend->enumerate_displays();
     if (!send_display_list(shared, disp.id, displays, virtual_active, force_meta)) return false;
     if (!send_encoder_list(shared, enc_inv, cfg_copy.encoder_pref, enc, force_meta)) return false;
     return true;
@@ -812,12 +970,17 @@ void handle_session(int client_fd, const std::string& auth_token) {
   }
 
   ClipboardSync clipboard;
-  clipboard.start([&shared](const std::string& utf8) {
+  auto on_clip_local = [&shared](const std::string& utf8) {
     if (shared.stop.load() || g_shutdown.load() || utf8.empty()) return;
     std::lock_guard<std::mutex> lk(shared.send_mu);
     (void)send_packet(shared.sock, MSG_CLIPBOARD_TEXT,
                       reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size());
-  });
+  };
+  if (backend->has_native_clipboard()) {
+    backend->start_native_clipboard(on_clip_local);
+  } else {
+    clipboard.start(on_clip_local);
+  }
 
   AudioCapture audio;
   auto sync_audio = [&]() {
@@ -826,7 +989,8 @@ void handle_session(int client_fd, const std::string& auth_token) {
       std::lock_guard<std::mutex> lk(shared.cfg_mu);
       want_audio = shared.cfg.redirect_audio;
     }
-    if (want_audio && !audio.is_running()) {
+    const bool force_restart = shared.audio_restart.exchange(false);
+    if (want_audio && (!audio.is_running() || force_restart)) {
       audio.start([&shared](uint8_t msg_type, const uint8_t* payload, size_t len) {
         if (shared.stop.load() || g_shutdown.load()) return;
         std::lock_guard<std::mutex> lk(shared.send_mu);
@@ -838,7 +1002,7 @@ void handle_session(int client_fd, const std::string& auth_token) {
   };
   sync_audio();
 
-  std::thread rx_thread([&]() { recv_loop(shared, x11, clipboard); });
+  std::thread rx_thread([&]() { recv_loop(shared, *backend, clipboard); });
 
   const auto session_start = std::chrono::steady_clock::now();
   auto next_encode_at = session_start;
@@ -853,6 +1017,12 @@ void handle_session(int client_fd, const std::string& auth_token) {
   pkts.reserve(4);
 
   while (!shared.stop.load() && !g_shutdown.load()) {
+    if (!backend->is_alive()) {
+      std::fprintf(stderr, "[session] display backend disconnected; closing session cleanly\n");
+      std::fflush(stderr);
+      shared.stop.store(true);
+      break;
+    }
     if (shared.config_dirty.exchange(false)) {
       if (!init_pipeline(true)) {
         shared.stop.store(true);
@@ -865,8 +1035,8 @@ void handle_session(int client_fd, const std::string& auth_token) {
     if (shared.bitrate_dirty.load()) {
       auto br_now = std::chrono::steady_clock::now();
       bool user_br = shared.user_bitrate_dirty.load();
-      // Apply user slider changes immediately; debounce congestion cap churn to avoid IDR storms.
-      if (user_br || (br_now - last_bitrate_reconfig_at) >= std::chrono::milliseconds(1000)) {
+      // Apply user slider changes immediately; debounce congestion cap churn to avoid codec restarts/IDR storms.
+      if (user_br || (br_now - last_bitrate_reconfig_at) >= std::chrono::milliseconds(3000)) {
         shared.bitrate_dirty.store(false);
         shared.user_bitrate_dirty.store(false);
         uint32_t eff_bps = 0;
@@ -874,7 +1044,7 @@ void handle_session(int client_fd, const std::string& auth_token) {
           std::lock_guard<std::mutex> lk(shared.cfg_mu);
           eff_bps = shared.cfg.effective_bitrate_bps();
         }
-        if (enc.update_bitrate(eff_bps)) {
+        if (enc.update_bitrate(eff_bps, user_br)) {
           last_bitrate_reconfig_at = br_now;
           shared.force_idr.store(true);
         }
@@ -887,13 +1057,13 @@ void handle_session(int client_fd, const std::string& auth_token) {
     auto now = std::chrono::steady_clock::now();
     if (now - last_meta_check >= std::chrono::seconds(3)) {
       last_meta_check = now;
-      auto displays = x11.enumerate_displays();
-      (void)send_display_list(shared, x11.active_display().id, displays, shared.virtual_mode_active.load(), false);
-      (void)send_cursor_metrics_if_changed(shared, x11.query_cursor_metrics());
+      auto displays = backend->enumerate_displays();
+      (void)send_display_list(shared, backend->active_display().id, displays, shared.virtual_mode_active.load(), false);
+      (void)send_cursor_metrics_if_changed(shared, backend->query_cursor_metrics());
     }
 
     CursorUpdate cur{};
-    if (x11.poll_cursor(enc.width(), enc.height(), cur)) {
+    if (backend->poll_cursor(enc.width(), enc.height(), cur)) {
       if (!send_cursor_update(shared, cur)) {
         shared.stop.store(true);
         break;
@@ -910,8 +1080,8 @@ void handle_session(int client_fd, const std::string& auth_token) {
 
     if (want_idr || warmup_frames > 0 || keepalive || slot_due) {
       CapturedFrame frame{};
-      if (x11.capture_frame(frame) && frame.data) {
-        if (want_idr || warmup_frames > 0 || keepalive || frame.dirty || !x11.has_damage()) {
+      if (backend->capture_frame(frame) && frame.data) {
+        if (want_idr || warmup_frames > 0 || keepalive || frame.dirty || !backend->has_damage()) {
           bool do_idr = shared.force_idr.exchange(false);
           if (idr_req_ready) {
             shared.idr_requested.store(false);
@@ -972,8 +1142,10 @@ void handle_session(int client_fd, const std::string& auth_token) {
   if (rx_thread.joinable()) rx_thread.join();
   audio.stop();
   clipboard.stop();
+  backend->stop_native_clipboard();
 
-  x11.release_all_held_inputs();
+  backend->release_all_held_inputs();
+  backend->close();
   // Only lock on explicit disconnect-lock or genuine client disconnect; never lock during
   // daemon shutdown/upgrade/restart (g_shutdown).
   bool should_lock = shared.lock_on_exit.load();
@@ -991,10 +1163,11 @@ void handle_session(int client_fd, const std::string& auth_token) {
 
 void print_usage() {
   std::printf(
-      "LDQ Remote Linux Streamer (X11)\n"
+      "LDQ Remote Linux Streamer (Wayland Mutter + XDG Portal + X11)\n"
       "Usage: ldq-remote-streamer [options]\n\n"
       "Options:\n"
       "  --listen <addr>         Listen address (default: 127.0.0.1:34890)\n"
+      "  --backend <mode>        Display backend: auto | wayland | mutter | portal | x11 (default: auto)\n"
       "  --watch-stdin           Exit automatically when stdin closes\n"
       "  --require-auth-stdin    Read \"AUTH <token>\" from stdin before accepting sessions\n"
       "  --help, -h              Show this help\n");
@@ -1004,6 +1177,7 @@ void print_usage() {
 
 int main(int argc, char** argv) {
   std::string listen_addr = "127.0.0.1:34890";
+  std::string backend_pref = "auto";
   bool watch_stdin = false;
   bool require_auth = false;
 
@@ -1011,6 +1185,8 @@ int main(int argc, char** argv) {
     std::string arg(argv[i]);
     if (arg == "--listen" && i + 1 < argc) {
       listen_addr = argv[++i];
+    } else if (arg == "--backend" && i + 1 < argc) {
+      backend_pref = argv[++i];
     } else if (arg == "--watch-stdin") {
       watch_stdin = true;
     } else if (arg == "--require-auth-stdin") {
@@ -1066,7 +1242,7 @@ int main(int argc, char** argv) {
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
       break;
     }
-    handle_session(cfd, auth_token);
+    handle_session(cfd, auth_token, backend_pref);
     ::close(cfd);
   }
 

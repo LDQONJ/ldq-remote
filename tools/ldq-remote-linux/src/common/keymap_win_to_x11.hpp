@@ -71,4 +71,40 @@ inline unsigned int win_scancode_to_x11_keycode(uint16_t sc, bool extended) {
   return evdev == 0 ? 0U : static_cast<unsigned int>(evdev + 8);
 }
 
+// Returns the X11 KeySym (from <X11/keysym.h>) for keys whose X11 keycodes differ between
+// XKB "evdev" rules (physical desktops) and "base"/"xfree86" rules (dummy Xorg, XRDP, VNC).
+// Callers should prefer XKeysymToKeycode(dpy, sym) when non-zero, falling back to
+// win_scancode_to_x11_keycode(sc, extended).
+inline unsigned long win_scancode_to_x11_keysym(uint16_t sc, bool extended) {
+  if (!extended) {
+    switch (sc) {
+      case 0x45: return 0xFF13UL; // XK_Pause
+      case 0x59: return 0xFFBDUL; // XK_KP_Equal
+      default: return 0UL;
+    }
+  }
+  switch (sc) {
+    case 0x1C: return 0xFF8DUL; // XK_KP_Enter
+    case 0x1D: return 0xFFE4UL; // XK_Control_R
+    case 0x35: return 0xFFAFUL; // XK_KP_Divide
+    case 0x37: return 0xFF61UL; // XK_Print
+    case 0x38: return 0xFFEAUL; // XK_Alt_R
+    case 0x45: return 0xFF7FUL; // XK_Num_Lock
+    case 0x47: return 0xFF50UL; // XK_Home
+    case 0x48: return 0xFF52UL; // XK_Up
+    case 0x49: return 0xFF55UL; // XK_Prior (Page_Up)
+    case 0x4B: return 0xFF51UL; // XK_Left
+    case 0x4D: return 0xFF53UL; // XK_Right
+    case 0x4F: return 0xFF57UL; // XK_End
+    case 0x50: return 0xFF54UL; // XK_Down
+    case 0x51: return 0xFF56UL; // XK_Next (Page_Down)
+    case 0x52: return 0xFF63UL; // XK_Insert
+    case 0x53: return 0xFFFFUL; // XK_Delete
+    case 0x5B: return 0xFFEBUL; // XK_Super_L
+    case 0x5C: return 0xFFECUL; // XK_Super_R
+    case 0x5D: return 0xFF67UL; // XK_Menu
+    default: return 0UL;
+  }
+}
+
 }  // namespace ldq::keymap

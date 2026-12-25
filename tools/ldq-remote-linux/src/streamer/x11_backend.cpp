@@ -1334,6 +1334,17 @@ bool X11Backend::map_stream_to_root(
   return true;
 }
 
+unsigned int X11Backend::resolve_x11_keycode_locked(uint16_t scancode, bool extended) const {
+  if (inp_dpy_) {
+    unsigned long sym = keymap::win_scancode_to_x11_keysym(scancode, extended);
+    if (sym != 0UL) {
+      KeyCode kc = XKeysymToKeycode(inp_dpy_, static_cast<KeySym>(sym));
+      if (kc != 0) return static_cast<unsigned int>(kc);
+    }
+  }
+  return keymap::win_scancode_to_x11_keycode(scancode, extended);
+}
+
 void X11Backend::inject_key_scancode(
     uint16_t scancode,
     bool is_down,
@@ -1341,10 +1352,10 @@ void X11Backend::inject_key_scancode(
     bool has_numlock,
     bool desired_numlock_on) {
   if (!inp_dpy_ || !use_xtest_) return;
-  unsigned int kc = keymap::win_scancode_to_x11_keycode(scancode, extended);
-  if (kc == 0) return;
 
   std::lock_guard<std::mutex> lk(inp_mu_);
+  unsigned int kc = resolve_x11_keycode_locked(scancode, extended);
+  if (kc == 0) return;
   if (has_numlock && is_down) {
     unsigned int numlock_mod = XkbKeysymToModifiers(inp_dpy_, XK_Num_Lock);
     if (numlock_mod == 0) {
@@ -1526,19 +1537,19 @@ void X11Backend::inject_paste_shortcut() {
 void X11Backend::inject_special_action(uint8_t action) {
   if (!inp_dpy_ || !use_xtest_) return;
   if (action == 1) {
-    unsigned int kc = keymap::win_scancode_to_x11_keycode(0x5B, true);
+    std::lock_guard<std::mutex> lk(inp_mu_);
+    unsigned int kc = resolve_x11_keycode_locked(0x5B, true);
     if (kc) {
-      std::lock_guard<std::mutex> lk(inp_mu_);
       XTestFakeKeyEvent(inp_dpy_, kc, True, CurrentTime);
       XTestFakeKeyEvent(inp_dpy_, kc, False, CurrentTime);
       XFlush(inp_dpy_);
     }
   } else if (action == 2) {
-    unsigned int ctrl = keymap::win_scancode_to_x11_keycode(0x1D, false);
-    unsigned int alt = keymap::win_scancode_to_x11_keycode(0x38, false);
-    unsigned int del = keymap::win_scancode_to_x11_keycode(0x53, true);
+    std::lock_guard<std::mutex> lk(inp_mu_);
+    unsigned int ctrl = resolve_x11_keycode_locked(0x1D, false);
+    unsigned int alt = resolve_x11_keycode_locked(0x38, false);
+    unsigned int del = resolve_x11_keycode_locked(0x53, true);
     if (ctrl && alt && del) {
-      std::lock_guard<std::mutex> lk(inp_mu_);
       XTestFakeKeyEvent(inp_dpy_, ctrl, True, CurrentTime);
       XTestFakeKeyEvent(inp_dpy_, alt, True, CurrentTime);
       XTestFakeKeyEvent(inp_dpy_, del, True, CurrentTime);

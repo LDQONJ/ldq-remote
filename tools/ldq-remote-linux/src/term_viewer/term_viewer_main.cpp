@@ -1,0 +1,3983 @@
+#include "color_schemes.hpp"
+#include "mini_json.hpp"
+#include "term_ui_proto.hpp"
+#include "term_viewer_prefs.hpp"
+#include "terminal_buffer.hpp"
+#include "unix_socket_client.hpp"
+
+#include <cairo.h>
+#include <gtk/gtk.h>
+#include <pango/pangocairo.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <random>
+#include <sstream>
+#include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <thread>
+#include <tuple>
+#include <unistd.h>
+#include <vector>
+
+namespace ldq::termui {
+namespace {
+
+std::string codepointToUtf8(uint32_t cp) {
+  std::string out;
+  if (cp == 0) return out;
+  if (cp < 0x80) {
+    out.push_back(static_cast<char>(cp));
+  } else if (cp < 0x800) {
+    out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp < 0x10000) {
+    out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  } else if (cp <= 0x10FFFF) {
+    out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+    out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+  }
+  return out;
+}
+
+std::string hexColor(uint32_t rgb) {
+  char buf[16]{};
+  std::snprintf(buf, sizeof(buf), "#%06x", rgb & 0xFFFFFFu);
+  return std::string(buf);
+}
+
+void cairoSetRgb(cairo_t* cr, uint32_t rgb, double alpha = 1.0) {
+  cairo_set_source_rgba(
+      cr,
+      static_cast<double>((rgb >> 16) & 0xFFu) / 255.0,
+      static_cast<double>((rgb >> 8) & 0xFFu) / 255.0,
+      static_cast<double>(rgb & 0xFFu) / 255.0,
+      alpha);
+}
+
+std::string selfExeDir() {
+  char buf[4096]{};
+  ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return {};
+  std::string path(buf, static_cast<size_t>(n));
+  size_t slash = path.find_last_of('/');
+  return slash == std::string::npos ? std::string() : path.substr(0, slash);
+}
+
+std::string findSiblingBinary(const std::string& name) {
+  std::vector<std::string> cands;
+  std::string dir = selfExeDir();
+  if (!dir.empty()) cands.push_back(dir + "/" + name);
+  cands.push_back("/opt/ldq-remote/bin/" + name);
+  cands.push_back("/opt/ldq-remote/" + name);
+  cands.push_back("/usr/local/bin/" + name);
+  cands.push_back("/usr/bin/" + name);
+  for (const auto& p : cands) {
+    if (::access(p.c_str(), X_OK) == 0) return p;
+  }
+  return {};
+}
+
+std::string localControlSockPath() {
+  return "/tmp/ldq-term-ui-local-" + std::to_string(geteuid()) + ".sock";
+}
+
+bool tryFocusExistingLocalWindow(const std::string& focus_sid) {
+  std::string path = localControlSockPath();
+  if (path.size() >= sizeof(sockaddr_un::sun_path)) return false;
+  int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  sockaddr_un addr{};
+  addr.sun_family = AF_UNIX;
+  std::memcpy(addr.sun_path, path.data(), path.size() + 1);
+  if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+    ::close(fd);
+    return false;
+  }
+  std::string msg = focus_sid + "\n";
+  (void)::send(fd, msg.data(), msg.size(), MSG_NOSIGNAL);
+  ::close(fd);
+  return true;
+}
+
+std::string randomHex8() {
+  std::random_device rd;
+  char buf[16]{};
+  std::snprintf(buf, sizeof(buf), "%08x", rd());
+  return std::string(buf);
+}
+
+int gdkKeyToVtermKey(guint keyval) {
+  switch (keyval) {
+    case GDK_KEY_Return: case GDK_KEY_KP_Enter: return VTERM_KEY_ENTER;
+    case GDK_KEY_Tab: case GDK_KEY_ISO_Left_Tab: case GDK_KEY_KP_Tab: return VTERM_KEY_TAB;
+    case GDK_KEY_BackSpace: return VTERM_KEY_BACKSPACE;
+    case GDK_KEY_Escape: return VTERM_KEY_ESCAPE;
+    case GDK_KEY_Up: case GDK_KEY_KP_Up: return VTERM_KEY_UP;
+    case GDK_KEY_Down: case GDK_KEY_KP_Down: return VTERM_KEY_DOWN;
+    case GDK_KEY_Left: case GDK_KEY_KP_Left: return VTERM_KEY_LEFT;
+    case GDK_KEY_Right: case GDK_KEY_KP_Right: return VTERM_KEY_RIGHT;
+    case GDK_KEY_Insert: case GDK_KEY_KP_Insert: return VTERM_KEY_INS;
+    case GDK_KEY_Delete: case GDK_KEY_KP_Delete: return VTERM_KEY_DEL;
+    case GDK_KEY_Home: case GDK_KEY_KP_Home: return VTERM_KEY_HOME;
+    case GDK_KEY_End: case GDK_KEY_KP_End: return VTERM_KEY_END;
+    case GDK_KEY_Page_Up: case GDK_KEY_KP_Page_Up: return VTERM_KEY_PAGEUP;
+    case GDK_KEY_Page_Down: case GDK_KEY_KP_Page_Down: return VTERM_KEY_PAGEDOWN;
+    case GDK_KEY_F1: return VTERM_KEY_FUNCTION(1);
+    case GDK_KEY_F2: return VTERM_KEY_FUNCTION(2);
+    case GDK_KEY_F3: return VTERM_KEY_FUNCTION(3);
+    case GDK_KEY_F4: return VTERM_KEY_FUNCTION(4);
+    case GDK_KEY_F5: return VTERM_KEY_FUNCTION(5);
+    case GDK_KEY_F6: return VTERM_KEY_FUNCTION(6);
+    case GDK_KEY_F7: return VTERM_KEY_FUNCTION(7);
+    case GDK_KEY_F8: return VTERM_KEY_FUNCTION(8);
+    case GDK_KEY_F9: return VTERM_KEY_FUNCTION(9);
+    case GDK_KEY_F10: return VTERM_KEY_FUNCTION(10);
+    case GDK_KEY_F11: return VTERM_KEY_FUNCTION(11);
+    case GDK_KEY_F12: return VTERM_KEY_FUNCTION(12);
+    default: return VTERM_KEY_NONE;
+  }
+}
+
+int gdkStateToVtermMod(guint state) {
+  int mod = VTERM_MOD_NONE;
+  if (state & GDK_SHIFT_MASK) mod |= VTERM_MOD_SHIFT;
+  if (state & GDK_MOD1_MASK) mod |= VTERM_MOD_ALT;
+  if (state & GDK_CONTROL_MASK) mod |= VTERM_MOD_CTRL;
+  return mod;
+}
+
+bool drawBoxOrBlockGlyph(cairo_t* cr, uint32_t cp,
+                         double x0, double y0, double x1, double y1,
+                         uint32_t fg) {
+  if (cp < 0x2500u || cp > 0x259Fu) return false;
+  double w = x1 - x0;
+  double h = y1 - y0;
+  if (w <= 0.0 || h <= 0.0) return false;
+  double xm = std::round(0.5 * (x0 + x1));
+  double ym = std::round(0.5 * (y0 + y1));
+
+  // Block elements U+2580..U+259F: pixel-snapped rects with antialiasing off so adjacent cells
+  // (e.g. half-block logos like Antigravity CLI, progress bars, shades) have zero seams.
+  if (cp >= 0x2580u && cp <= 0x259Fu) {
+    auto fillSnap = [&](double rx0, double ry0, double rx1, double ry1, double alpha = 1.0) {
+      cairoSetRgb(cr, fg, alpha);
+      cairo_rectangle(cr, rx0, ry0, std::max(0.0, rx1 - rx0), std::max(0.0, ry1 - ry0));
+      cairo_fill(cr);
+    };
+    cairo_save(cr);
+    cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+    bool handled = true;
+    switch (cp) {
+      case 0x2580: fillSnap(x0, y0, x1, ym); break; // ▀ upper half
+      case 0x2581: case 0x2582: case 0x2583: case 0x2584:
+      case 0x2585: case 0x2586: case 0x2587: case 0x2588: {
+        double frac = static_cast<double>(cp - 0x2580u) / 8.0;
+        double top = (cp == 0x2584) ? ym : std::round(y1 - h * frac);
+        fillSnap(x0, top, x1, y1);
+        break;
+      }
+      case 0x2589: case 0x258A: case 0x258B: case 0x258C:
+      case 0x258D: case 0x258E: case 0x258F: {
+        double frac = static_cast<double>(0x2590u - cp) / 8.0;
+        double right = (cp == 0x258C) ? xm : std::round(x0 + w * frac);
+        fillSnap(x0, y0, right, y1);
+        break;
+      }
+      case 0x2590: fillSnap(xm, y0, x1, y1); break; // ▐ right half
+      case 0x2591: fillSnap(x0, y0, x1, y1, 0.25); break; // ░
+      case 0x2592: fillSnap(x0, y0, x1, y1, 0.50); break; // ▒
+      case 0x2593: fillSnap(x0, y0, x1, y1, 0.75); break; // ▓
+      case 0x2594: fillSnap(x0, y0, x1, std::round(y0 + h / 8.0)); break; // ▔
+      case 0x2595: fillSnap(std::round(x1 - w / 8.0), y0, x1, y1); break; // ▕
+      // Quadrants U+2596..U+259F
+      case 0x2596: fillSnap(x0, ym, xm, y1); break; // ▖
+      case 0x2597: fillSnap(xm, ym, x1, y1); break; // ▗
+      case 0x2598: fillSnap(x0, y0, xm, ym); break; // ▘
+      case 0x2599: fillSnap(x0, y0, xm, y1); fillSnap(xm, ym, x1, y1); break; // ▙
+      case 0x259A: fillSnap(x0, y0, xm, ym); fillSnap(xm, ym, x1, y1); break; // ▚
+      case 0x259B: fillSnap(x0, y0, x1, ym); fillSnap(x0, ym, xm, y1); break; // ▛
+      case 0x259C: fillSnap(x0, y0, x1, ym); fillSnap(xm, ym, x1, y1); break; // ▜
+      case 0x259D: fillSnap(xm, y0, x1, ym); break; // ▝
+      case 0x259E: fillSnap(xm, y0, x1, ym); fillSnap(x0, ym, xm, y1); break; // ▞
+      case 0x259F: fillSnap(xm, y0, x1, y1); fillSnap(x0, ym, xm, y1); break; // ▟
+      default: handled = false; break;
+    }
+    cairo_restore(cr);
+    return handled;
+  }
+
+  // Common box-drawing arms (light=1, heavy=2, double=3), mirroring term_renderer.cpp.
+  int l = 0, r = 0, u = 0, d = 0;
+  switch (cp) {
+    case 0x2500: l = r = 1; break;
+    case 0x2501: l = r = 2; break;
+    case 0x2502: u = d = 1; break;
+    case 0x2503: u = d = 2; break;
+    case 0x250C: case 0x256D: r = d = 1; break;
+    case 0x250F: r = d = 2; break;
+    case 0x2510: case 0x256E: l = d = 1; break;
+    case 0x2513: l = d = 2; break;
+    case 0x2514: case 0x2570: r = u = 1; break;
+    case 0x2517: r = u = 2; break;
+    case 0x2518: case 0x256F: l = u = 1; break;
+    case 0x251B: l = u = 2; break;
+    case 0x251C: u = d = r = 1; break;
+    case 0x2523: u = d = r = 2; break;
+    case 0x2524: u = d = l = 1; break;
+    case 0x252B: u = d = l = 2; break;
+    case 0x252C: l = r = d = 1; break;
+    case 0x2533: l = r = d = 2; break;
+    case 0x2534: l = r = u = 1; break;
+    case 0x253B: l = r = u = 2; break;
+    case 0x253C: l = r = u = d = 1; break;
+    case 0x254B: l = r = u = d = 2; break;
+    case 0x2550: l = r = 3; break;
+    case 0x2551: u = d = 3; break;
+    case 0x2554: r = d = 3; break;
+    case 0x2557: l = d = 3; break;
+    case 0x255A: r = u = 3; break;
+    case 0x255D: l = u = 3; break;
+    case 0x2560: u = d = r = 3; break;
+    case 0x2563: u = d = l = 3; break;
+    case 0x2566: l = r = d = 3; break;
+    case 0x2569: l = r = u = 3; break;
+    case 0x256C: l = r = u = d = 3; break;
+    case 0x2574: l = 1; break;
+    case 0x2575: u = 1; break;
+    case 0x2576: r = 1; break;
+    case 0x2577: d = 1; break;
+    case 0x2578: l = 2; break;
+    case 0x2579: u = 2; break;
+    case 0x257A: r = 2; break;
+    case 0x257B: d = 2; break;
+    default: return false;
+  }
+  double stroke = std::max(1.0, std::round(w * 0.13));
+  double heavy = std::max(2.0, std::round(stroke * 1.9));
+  double gap = std::max(1.5, stroke * 1.4);
+  auto seg = [&](double sx1, double sy1, double sx2, double sy2, double t) {
+    cairo_set_line_width(cr, t);
+    cairo_move_to(cr, sx1, sy1);
+    cairo_line_to(cr, sx2, sy2);
+    cairo_stroke(cr);
+  };
+  cairo_save(cr);
+  cairoSetRgb(cr, fg);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_SQUARE);
+  if (l == 1) seg(x0, ym, xm, ym, stroke);
+  else if (l == 2) seg(x0, ym, xm, ym, heavy);
+  else if (l == 3) { seg(x0, ym - gap, xm, ym - gap, stroke); seg(x0, ym + gap, xm, ym + gap, stroke); }
+  if (r == 1) seg(xm, ym, x1, ym, stroke);
+  else if (r == 2) seg(xm, ym, x1, ym, heavy);
+  else if (r == 3) { seg(xm, ym - gap, x1, ym - gap, stroke); seg(xm, ym + gap, x1, ym + gap, stroke); }
+  if (u == 1) seg(xm, y0, xm, ym, stroke);
+  else if (u == 2) seg(xm, y0, xm, ym, heavy);
+  else if (u == 3) { seg(xm - gap, y0, xm - gap, ym, stroke); seg(xm + gap, y0, xm + gap, ym, stroke); }
+  if (d == 1) seg(xm, ym, xm, y1, stroke);
+  else if (d == 2) seg(xm, ym, xm, y1, heavy);
+  else if (d == 3) { seg(xm - gap, ym, xm - gap, y1, stroke); seg(xm + gap, ym, xm + gap, y1, stroke); }
+  cairo_restore(cr);
+  return true;
+}
+
+void drawRoundedRect(cairo_t* cr, double x, double y, double w, double h, double r) {
+  double rad = std::min({r, w * 0.5, h * 0.5});
+  cairo_new_sub_path(cr);
+  cairo_arc(cr, x + w - rad, y + rad, rad, -M_PI * 0.5, 0.0);
+  cairo_arc(cr, x + w - rad, y + h - rad, rad, 0.0, M_PI * 0.5);
+  cairo_arc(cr, x + rad, y + h - rad, rad, M_PI * 0.5, M_PI);
+  cairo_arc(cr, x + rad, y + rad, rad, M_PI, M_PI * 1.5);
+  cairo_close_path(cr);
+}
+
+void drawBottomRoundedRect(cairo_t* cr, double x, double y, double w, double h, double r) {
+  double rad = std::min({r, w * 0.5, h * 0.5});
+  if (rad <= 0.1) {
+    cairo_rectangle(cr, x, y, w, h);
+    return;
+  }
+  cairo_new_sub_path(cr);
+  cairo_move_to(cr, x, y);
+  cairo_line_to(cr, x + w, y);
+  cairo_line_to(cr, x + w, y + h - rad);
+  cairo_arc(cr, x + w - rad, y + h - rad, rad, 0.0, M_PI * 0.5);
+  cairo_line_to(cr, x + rad, y + h);
+  cairo_arc(cr, x + rad, y + h - rad, rad, M_PI * 0.5, M_PI);
+  cairo_close_path(cr);
+}
+
+void drawTopRightRoundedRect(cairo_t* cr, double x, double y, double w, double h, double r) {
+  double rad = std::min({r, w * 0.5, h * 0.5});
+  if (rad <= 0.1) {
+    cairo_rectangle(cr, x, y, w, h);
+    return;
+  }
+  cairo_new_sub_path(cr);
+  cairo_move_to(cr, x, y);
+  cairo_line_to(cr, x + w - rad, y);
+  cairo_arc(cr, x + w - rad, y + rad, rad, -M_PI * 0.5, 0.0);
+  cairo_line_to(cr, x + w, y + h);
+  cairo_line_to(cr, x, y + h);
+  cairo_close_path(cr);
+}
+
+// Vector icons matching Windows/macOS HUD design identically.
+void drawIconTerminalPrompt(cairo_t* cr, double w, double h, uint32_t fg) {
+  cairo_set_line_width(cr, 1.35);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+  cairoSetRgb(cr, fg, 0.9);
+  drawRoundedRect(cr, 1.5, 2.0, w - 3.0, h - 4.0, 2.2);
+  cairo_stroke(cr);
+  cairo_move_to(cr, 4.2, h * 0.36);
+  cairo_line_to(cr, 6.6, h * 0.52);
+  cairo_line_to(cr, 4.2, h * 0.68);
+  cairo_stroke(cr);
+  cairo_move_to(cr, 8.0, h * 0.68);
+  cairo_line_to(cr, 10.6, h * 0.68);
+  cairo_stroke(cr);
+}
+
+void drawIconHudSlidersMonitor(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5, cy = h * 0.5;
+  double rw = 16.0, rh = 12.2;
+  double x = cx - rw * 0.5, y = cy - rh * 0.5 - 1.2;
+  cairo_set_line_width(cr, 1.45);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+  cairoSetRgb(cr, fg, 0.95);
+  drawRoundedRect(cr, x, y, rw, rh, 2.6);
+  cairo_stroke(cr);
+  // Stand base
+  cairo_move_to(cr, cx - 3.6, y + rh + 2.6);
+  cairo_line_to(cr, cx + 3.6, y + rh + 2.6);
+  cairo_stroke(cr);
+  // 2 horizontal slider tracks + knobs inside monitor
+  double sy1 = y + rh * 0.36, sy2 = y + rh * 0.68;
+  cairo_move_to(cr, x + 3.0, sy1); cairo_line_to(cr, x + rw - 3.0, sy1); cairo_stroke(cr);
+  cairo_move_to(cr, x + 3.0, sy2); cairo_line_to(cr, x + rw - 3.0, sy2); cairo_stroke(cr);
+  cairo_arc(cr, x + rw * 0.36, sy1, 1.5, 0, M_PI * 2); cairo_fill(cr);
+  cairo_arc(cr, x + rw * 0.66, sy2, 1.5, 0, M_PI * 2); cairo_fill(cr);
+}
+
+void drawIconPower(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5, cy = h * 0.5 + 0.5, r = 6.6;
+  cairo_set_line_width(cr, 1.65);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairoSetRgb(cr, fg);
+  cairo_arc(cr, cx, cy, r, -M_PI * 0.28, M_PI * 1.28);
+  cairo_stroke(cr);
+  cairo_move_to(cr, cx, cy - r - 1.4);
+  cairo_line_to(cr, cx, cy - 0.5);
+  cairo_stroke(cr);
+}
+
+void drawIconPlus(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5, cy = h * 0.5, r = 6.2;
+  cairo_set_line_width(cr, 1.6);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairoSetRgb(cr, fg);
+  cairo_move_to(cr, cx - r, cy); cairo_line_to(cr, cx + r, cy);
+  cairo_move_to(cr, cx, cy - r); cairo_line_to(cr, cx, cy + r);
+  cairo_stroke(cr);
+}
+
+void drawIconRefresh(cairo_t* cr, double w, double h, uint32_t fg) {
+  // Exact geometry from tools/ldq-remote-viewer/svg_icons_data.hpp (kSvgIconRefresh on 1024x1024 grid).
+  double s = std::min(w, h) / 1024.0;
+  double ox = (w - 1024.0 * s) * 0.5;
+  double oy = (h - 1024.0 * s) * 0.5;
+  cairo_save(cr);
+  cairo_translate(cr, ox, oy);
+  cairo_scale(cr, s, s);
+  cairo_set_line_width(cr, 74.67);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+  cairoSetRgb(cr, fg);
+  const double a0 = std::atan2(588.8 - 512.0, 836.3 - 512.0);
+  const double a1 = 2.0 * M_PI + std::atan2(298.7 - 512.0, 759.5 - 512.0);
+  cairo_new_path(cr);
+  cairo_arc(cr, 512.0, 512.0, 332.8, a0, a1);
+  cairo_stroke(cr);
+  cairo_new_path(cr);
+  cairo_move_to(cr, 759.5, 123.7);
+  cairo_line_to(cr, 759.5, 298.7);
+  cairo_line_to(cr, 584.5, 298.7);
+  cairo_stroke(cr);
+  cairo_restore(cr);
+}
+
+void drawIconChevron(cairo_t* cr, double w, double h, uint32_t fg, bool left) {
+  double cx = w * 0.5, cy = h * 0.5;
+  double dir = left ? -1.0 : 1.0;
+  cairo_set_line_width(cr, 1.45);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+  cairoSetRgb(cr, fg);
+  cairo_move_to(cr, cx - 2.0 * dir, cy - 4.2);
+  cairo_line_to(cr, cx + 2.2 * dir, cy);
+  cairo_line_to(cr, cx - 2.0 * dir, cy + 4.2);
+  cairo_stroke(cr);
+}
+
+void drawIconMonitor(cairo_t* cr, double w, double h, uint32_t fg) {
+  cairo_set_line_width(cr, 1.35);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairoSetRgb(cr, fg);
+  drawRoundedRect(cr, 2.0, 2.5, w - 4.0, h - 7.5, 2.0);
+  cairo_stroke(cr);
+  cairo_move_to(cr, w * 0.5, h - 5.0); cairo_line_to(cr, w * 0.5, h - 2.4);
+  cairo_move_to(cr, w * 0.30, h - 2.4); cairo_line_to(cr, w * 0.70, h - 2.4);
+  cairo_stroke(cr);
+}
+
+void drawIconShield(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5;
+  cairo_set_line_width(cr, 1.35);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairoSetRgb(cr, fg);
+  cairo_move_to(cr, cx, 2.0);
+  cairo_line_to(cr, w - 2.8, 4.3);
+  cairo_line_to(cr, w - 2.8, h * 0.52);
+  cairo_curve_to(cr, w - 2.8, h * 0.76, cx, h - 1.8, cx, h - 1.8);
+  cairo_curve_to(cr, cx, h - 1.8, 2.8, h * 0.76, 2.8, h * 0.52);
+  cairo_line_to(cr, 2.8, 4.3);
+  cairo_close_path(cr);
+  cairo_stroke(cr);
+  cairo_move_to(cr, cx - 2.6, h * 0.50);
+  cairo_line_to(cr, cx - 0.6, h * 0.64);
+  cairo_line_to(cr, cx + 3.0, h * 0.38);
+  cairo_stroke(cr);
+}
+
+struct IconDrawCtx {
+  void (*fn)(cairo_t*, double, double, uint32_t);
+  uint32_t color;
+};
+
+GtkWidget* makeIconWidget(int w, int h, void (*fn)(cairo_t*, double, double, uint32_t), const uint32_t* color_ptr) {
+  GtkWidget* da = gtk_drawing_area_new();
+  gtk_widget_set_size_request(da, w, h);
+  gtk_widget_set_halign(da, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign(da, GTK_ALIGN_CENTER);
+  auto* ctx = new IconDrawCtx{fn, *color_ptr};
+  g_object_set_data_full(G_OBJECT(da), "ldq-ico", ctx, +[](gpointer p) { delete static_cast<IconDrawCtx*>(p); });
+  auto drawCb = +[](GtkWidget* widget, cairo_t* cr, gpointer) -> gboolean {
+    auto* c = static_cast<IconDrawCtx*>(g_object_get_data(G_OBJECT(widget), "ldq-ico"));
+    if (c && c->fn) {
+      c->fn(cr, gtk_widget_get_allocated_width(widget), gtk_widget_get_allocated_height(widget), c->color);
+    }
+    return FALSE;
+  };
+  g_signal_connect(da, "draw", G_CALLBACK(drawCb), nullptr);
+  return da;
+}
+
+GtkWidget* makeSchemeSwatchDots(const ColorScheme& sc) {
+  struct SwatchCtx {
+    uint32_t bg;
+    uint32_t d1, d2, d3;
+  };
+  GtkWidget* da = gtk_drawing_area_new();
+  gtk_widget_set_size_request(da, 24, 14);
+  gtk_widget_set_valign(da, GTK_ALIGN_CENTER);
+  auto* ctx = new SwatchCtx{sc.bg, sc.fg, sc.ansi[4], sc.ansi[2]};
+  g_object_set_data_full(G_OBJECT(da), "ldq-sw", ctx, +[](gpointer p) { delete static_cast<SwatchCtx*>(p); });
+  auto drawCb = +[](GtkWidget* widget, cairo_t* cr, gpointer) -> gboolean {
+    auto* c = static_cast<SwatchCtx*>(g_object_get_data(G_OBJECT(widget), "ldq-sw"));
+    if (!c) return FALSE;
+    double w = gtk_widget_get_allocated_width(widget);
+    double h = gtk_widget_get_allocated_height(widget);
+    cairoSetRgb(cr, c->bg);
+    drawRoundedRect(cr, 0.5, 0.5, w - 1.0, h - 1.0, 4.0);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 0.55, 0.55, 0.62, 0.42);
+    cairo_set_line_width(cr, 0.8);
+    cairo_stroke(cr);
+    double cy = h * 0.5;
+    double r = 2.1;
+    cairoSetRgb(cr, c->d1); cairo_arc(cr, 6.0, cy, r, 0, M_PI * 2); cairo_fill(cr);
+    cairoSetRgb(cr, c->d2); cairo_arc(cr, 12.0, cy, r, 0, M_PI * 2); cairo_fill(cr);
+    cairoSetRgb(cr, c->d3); cairo_arc(cr, 18.0, cy, r, 0, M_PI * 2); cairo_fill(cr);
+    return FALSE;
+  };
+  g_signal_connect(da, "draw", G_CALLBACK(drawCb), nullptr);
+  return da;
+}
+
+struct ShellOption {
+  std::string id;
+  std::string label;
+  std::string path;
+};
+
+struct RemoteSessionInfo {
+  std::string session_id;
+  std::string title;
+  std::string shell_label;
+  std::string state;
+  bool elevated = false;
+  bool custom_title = false;
+  int attached_count = 0;
+};
+
+enum class TabStatus { Connecting, Connected, Reconnecting, Exited, Error };
+
+struct TabState {
+  uint32_t local_id = 0;
+  std::string session_id;
+  std::string shell;
+  std::string shell_label;
+  std::string title = "新终端";
+  bool custom_title = false;
+  bool elevated = false;
+  TabStatus status = TabStatus::Connecting;
+  uint64_t last_seq = 0;
+  int reconnect_attempt = 0;
+  std::string last_error;
+  std::unique_ptr<TerminalBuffer> buffer;
+};
+
+struct InboundMsg {
+  bool disconnected = false;
+  uint8_t msg_type = 0;
+  std::vector<uint8_t> payload;
+  std::string reason;
+};
+
+class TermViewerApp {
+ public:
+  bool local_mode = false;
+  std::string sock_path;
+  std::string profile_id;
+  std::string app_theme = "dark";
+  std::string focus_session_id;
+
+  bool init() {
+    has_jetbrains_font_ = registerBundledJetBrainsFonts(selfExeDir());
+    prefs_ = loadTermPrefs();
+    latin_fonts_ = listMonospaceFonts();
+    cjk_fonts_ = listCjkFonts();
+    resolveEffectiveTheme();
+
+    if (local_mode) {
+      if (tryFocusExistingLocalWindow(focus_session_id)) {
+        return false;
+      }
+      startLocalControlListener();
+      if (!spawnLocalHostBridge()) {
+        std::fprintf(stderr, "[term-viewer] failed to launch ldq-term-host serve-ui\n");
+        return false;
+      }
+    } else if (sock_path.empty()) {
+      std::fprintf(stderr, "[term-viewer] missing --socket or --local\n");
+      return false;
+    }
+
+    buildUI();
+    applyCss();
+    updateFontMetrics();
+    rebuildHudPanel();
+
+    client_.start(
+        sock_path,
+        [this](uint8_t mt, std::vector<uint8_t> payload) {
+          InboundMsg m;
+          m.msg_type = mt;
+          m.payload = std::move(payload);
+          enqueueInbound(std::move(m));
+        },
+        [this](std::string reason) {
+          InboundMsg m;
+          m.disconnected = true;
+          m.reason = std::move(reason);
+          enqueueInbound(std::move(m));
+        });
+
+    blink_timer_id_ = g_timeout_add(520, &TermViewerApp::onBlinkTimer, this);
+    reconnect_timer_id_ = g_timeout_add(1200, &TermViewerApp::onReconnectTimer, this);
+    return true;
+  }
+
+  void shutdown() {
+    if (shutting_down_) return;
+    shutting_down_ = true;
+    saveTermPrefs(prefs_);
+    if (blink_timer_id_ != 0) { g_source_remove(blink_timer_id_); blink_timer_id_ = 0; }
+    if (reconnect_timer_id_ != 0) { g_source_remove(reconnect_timer_id_); reconnect_timer_id_ = 0; }
+    if (resize_timer_id_ != 0) { g_source_remove(resize_timer_id_); resize_timer_id_ = 0; }
+    client_.stop();
+    stopLocalControlListener();
+    if (local_bridge_pid_ > 0) {
+      kill(local_bridge_pid_, SIGTERM);
+      int status = 0;
+      for (int i = 0; i < 10; ++i) {
+        if (waitpid(local_bridge_pid_, &status, WNOHANG) == local_bridge_pid_) {
+          local_bridge_pid_ = -1;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      }
+      if (local_bridge_pid_ > 0) {
+        kill(local_bridge_pid_, SIGKILL);
+        waitpid(local_bridge_pid_, &status, 0);
+        local_bridge_pid_ = -1;
+      }
+    }
+    if (!local_bridge_sock_.empty()) {
+      unlink(local_bridge_sock_.c_str());
+      local_bridge_sock_.clear();
+    }
+    if (im_ctx_) { g_object_unref(im_ctx_); im_ctx_ = nullptr; }
+    if (css_provider_) { g_object_unref(css_provider_); css_provider_ = nullptr; }
+  }
+
+ private:
+  static constexpr double kPadX = 10.0;
+  static constexpr double kPadY = 6.0;
+  static constexpr int kFabSize = 40;
+  static constexpr int kHudWidth = 344;
+
+  TermPrefs prefs_{};
+  bool has_jetbrains_font_ = false;
+  std::vector<std::string> latin_fonts_;
+  std::vector<std::string> cjk_fonts_;
+  const ColorScheme* scheme_ = nullptr;
+  HudPalette hud_{};
+  bool is_light_ = false;
+
+  double cell_w_ = 8.0;
+  double cell_h_ = 18.0;
+  double baseline_ = 13.0;
+  double glyph_y_offset_ = 0.0;
+  int grid_cols_ = 100;
+  int grid_rows_ = 30;
+
+  std::string device_name_ = "远程设备";
+  std::string host_os_;
+  bool route_connected_ = false;
+  std::string route_label_ = "连接中";
+  double rtt_ms_ = 0.0;
+  bool has_saved_creds_ = false;
+  std::string saved_username_;
+  std::string saved_domain_;
+  std::string default_username_;
+
+  std::vector<ShellOption> available_shells_;
+  std::vector<RemoteSessionInfo> remote_sessions_;
+  bool initial_sync_done_ = false;
+  bool cred_dialog_open_ = false;
+  bool shutting_down_ = false;
+  bool hud_open_ = false;
+  std::string hud_page_ = "main"; // "main" | "display" | "account"
+  bool win_maximized_ = false;
+  bool close_hover_ = false;
+  bool min_hover_ = false;
+  bool max_hover_ = false;
+  bool fab_dragging_ = false;
+  bool fab_moved_ = false;
+  double fab_press_root_x_ = 0.0;
+  double fab_press_root_y_ = 0.0;
+  double fab_start_y_frac_ = 0.46;
+
+  uint32_t next_local_id_ = 1;
+  std::vector<std::unique_ptr<TabState>> tabs_;
+  uint32_t active_local_id_ = 0;
+
+  struct TabPillWidgets {
+    uint32_t local_id = 0;
+    GtkWidget* pill = nullptr;
+    GtkWidget* icon = nullptr;
+  };
+  std::vector<TabPillWidgets> tab_widgets_;
+  uint32_t editing_tab_id_ = 0;
+  GtkWidget* rename_entry_ = nullptr;
+  bool committing_rename_ = false;
+  uint32_t last_tab_click_id_ = 0;
+  guint32 last_tab_click_time_ = 0;
+  double last_tab_click_root_x_ = 0.0;
+  double last_tab_click_root_y_ = 0.0;
+  uint32_t drag_candidate_id_ = 0;
+  bool drag_active_ = false;
+  bool drag_reordered_ = false;
+  double drag_start_root_x_ = 0.0;
+  double drag_anchor_root_x_ = 0.0;
+  GtkWidget* drag_pill_ = nullptr;
+  GtkWidget* drag_ev_widget_ = nullptr;
+  std::vector<int> drag_widths_;
+
+  bool canvas_focused_ = true;
+  bool cursor_blink_on_ = true;
+  bool mouse_dragging_sel_ = false;
+  bool updating_scroll_adj_ = false;
+  std::string preedit_text_;
+
+  UnixSocketClient client_;
+  pid_t local_bridge_pid_ = -1;
+  std::string local_bridge_sock_;
+  int local_ctl_fd_ = -1;
+  std::string local_ctl_sock_;
+  std::thread local_ctl_thread_;
+  std::atomic<bool> local_ctl_stop_{false};
+
+  std::mutex inbox_mu_;
+  std::queue<InboundMsg> inbox_;
+  std::atomic<bool> drain_scheduled_{false};
+
+  GtkWidget* window_ = nullptr;
+  GtkWidget* title_bar_ = nullptr;
+  GtkWidget* tabs_box_ = nullptr;
+  GtkWidget* status_pill_ = nullptr;
+  GtkWidget* status_dot_ = nullptr;
+  GtkWidget* status_label_ = nullptr;
+  GtkWidget* btn_min_ = nullptr;
+  GtkWidget* btn_max_ = nullptr;
+  GtkWidget* btn_close_ = nullptr;
+  GtkWidget* banner_box_ = nullptr;
+  GtkWidget* banner_label_ = nullptr;
+  GtkWidget* banner_retry_btn_ = nullptr;
+  GtkWidget* overlay_ = nullptr;
+  GtkWidget* canvas_ = nullptr;
+  GtkWidget* scrollbar_ = nullptr;
+  GtkAdjustment* scroll_adj_ = nullptr;
+  GtkWidget* fab_box_ = nullptr;
+  GtkWidget* hud_card_ = nullptr;
+  GtkWidget* hud_body_ = nullptr;
+  GtkWidget* hud_scroll_ = nullptr;
+  double hud_scroll_y_ = 0.0;
+  std::string hud_last_built_page_;
+  bool hud_scroll_pending_restore_ = false;
+  GtkWidget* hud_summary_lbl_ = nullptr;
+  GtkIMContext* im_ctx_ = nullptr;
+  GtkCssProvider* css_provider_ = nullptr;
+  bool updating_font_slider_ = false;
+
+  guint blink_timer_id_ = 0;
+  guint reconnect_timer_id_ = 0;
+  guint resize_timer_id_ = 0;
+  int pending_grid_cols_ = 0;
+  int pending_grid_rows_ = 0;
+
+  void resolveEffectiveTheme() {
+    scheme_ = &resolveColorScheme(prefs_.colorSchemeId, prefs_.themeOverride, app_theme);
+    is_light_ = (prefs_.themeOverride == "light")
+                    ? true
+                    : (prefs_.themeOverride == "dark" ? false : (prefs_.colorSchemeId != "auto" ? scheme_->isLight : (app_theme == "light")));
+    hud_ = hudPaletteForTheme(is_light_);
+  }
+
+  std::string resolvedLatinFontName() const {
+    if (!prefs_.termFontLatin.empty()) return prefs_.termFontLatin;
+    return has_jetbrains_font_ ? "JetBrains Mono" : "DejaVu Sans Mono";
+  }
+
+  std::string resolvedCjkFontName() const {
+    if (!prefs_.termFontCjk.empty()) return prefs_.termFontCjk;
+    for (const auto& f : cjk_fonts_) {
+      if (f == "Noto Sans Mono CJK SC") return f;
+    }
+    return cjk_fonts_.empty() ? "Noto Sans Mono CJK SC" : cjk_fonts_.front();
+  }
+
+  std::string combinedFontFamilies() const {
+    std::string out = resolvedLatinFontName();
+    out += ", DejaVu Sans Mono, Ubuntu Mono, Liberation Mono, Monospace, ";
+    out += resolvedCjkFontName();
+    return out;
+  }
+
+  PangoFontDescription* createLatinOnlyFontDesc(bool bold = false, bool italic = false) const {
+    PangoFontDescription* desc = pango_font_description_new();
+    std::string fam = resolvedLatinFontName();
+    pango_font_description_set_family(desc, fam.c_str());
+    pango_font_description_set_size(desc, static_cast<int>(std::llround(prefs_.fontSizePt * PANGO_SCALE)));
+    pango_font_description_set_weight(desc, bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+    pango_font_description_set_style(desc, italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
+    return desc;
+  }
+
+  PangoFontDescription* createFontDesc(bool bold = false, bool italic = false) const {
+    PangoFontDescription* desc = pango_font_description_new();
+    std::string fam = combinedFontFamilies();
+    pango_font_description_set_family(desc, fam.c_str());
+    pango_font_description_set_size(desc, static_cast<int>(std::llround(prefs_.fontSizePt * PANGO_SCALE)));
+    pango_font_description_set_weight(desc, bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
+    pango_font_description_set_style(desc, italic ? PANGO_STYLE_ITALIC : PANGO_STYLE_NORMAL);
+    return desc;
+  }
+
+  bool spawnLocalHostBridge() {
+    std::string host_exe = findSiblingBinary("ldq-term-host");
+    if (host_exe.empty()) return false;
+    local_bridge_sock_ = "/tmp/ldq-tu-l-" + std::to_string(getpid()) + "-" + randomHex8() + ".sock";
+    unlink(local_bridge_sock_.c_str());
+    std::vector<std::string> args = {
+        host_exe, "serve-ui",
+        "--socket", local_bridge_sock_,
+        "--theme", is_light_ ? "light" : "dark",
+    };
+    if (!focus_session_id.empty()) {
+      args.push_back("--focus-session");
+      args.push_back(focus_session_id);
+    }
+    pid_t pid = fork();
+    if (pid < 0) return false;
+    if (pid == 0) {
+      std::vector<char*> argv;
+      argv.reserve(args.size() + 1);
+      for (auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+      argv.push_back(nullptr);
+      execv(host_exe.c_str(), argv.data());
+      _exit(127);
+    }
+    local_bridge_pid_ = pid;
+    sock_path = local_bridge_sock_;
+    return true;
+  }
+
+  void startLocalControlListener() {
+    std::string path = localControlSockPath();
+    if (path.size() >= sizeof(sockaddr_un::sun_path)) return;
+    unlink(path.c_str());
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.data(), path.size() + 1);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(fd);
+      return;
+    }
+    chmod(path.c_str(), 0600);
+    if (::listen(fd, 8) != 0) {
+      ::close(fd);
+      unlink(path.c_str());
+      return;
+    }
+    local_ctl_fd_ = fd;
+    local_ctl_sock_ = path;
+    local_ctl_stop_.store(false);
+    local_ctl_thread_ = std::thread([this]() {
+      while (!local_ctl_stop_.load()) {
+        int cfd = ::accept(local_ctl_fd_, nullptr, nullptr);
+        if (cfd < 0) {
+          if (errno == EINTR) continue;
+          break;
+        }
+        char buf[256]{};
+        ssize_t n = ::read(cfd, buf, sizeof(buf) - 1);
+        ::close(cfd);
+        std::string sid;
+        if (n > 0) {
+          sid.assign(buf, static_cast<size_t>(n));
+          while (!sid.empty() && (sid.back() == '\n' || sid.back() == '\r' || sid.back() == ' ')) {
+            sid.pop_back();
+          }
+        }
+        auto* pair = new std::pair<TermViewerApp*, std::string>(this, std::move(sid));
+        g_idle_add(+[](gpointer data) -> gboolean {
+          std::unique_ptr<std::pair<TermViewerApp*, std::string>> p(
+              static_cast<std::pair<TermViewerApp*, std::string>*>(data));
+          if (!p->first->shutting_down_) {
+            if (p->first->window_) gtk_window_present(GTK_WINDOW(p->first->window_));
+            if (!p->second.empty()) p->first->focusOrAttachSession(p->second);
+          }
+          return G_SOURCE_REMOVE;
+        }, pair);
+      }
+    });
+  }
+
+  void stopLocalControlListener() {
+    local_ctl_stop_.store(true);
+    if (local_ctl_fd_ >= 0) {
+      ::shutdown(local_ctl_fd_, SHUT_RDWR);
+      ::close(local_ctl_fd_);
+      local_ctl_fd_ = -1;
+    }
+    if (local_ctl_thread_.joinable()) local_ctl_thread_.join();
+    if (!local_ctl_sock_.empty()) {
+      unlink(local_ctl_sock_.c_str());
+      local_ctl_sock_.clear();
+    }
+  }
+
+  void enqueueInbound(InboundMsg msg) {
+    {
+      std::lock_guard<std::mutex> lk(inbox_mu_);
+      inbox_.push(std::move(msg));
+    }
+    bool expected = false;
+    if (drain_scheduled_.compare_exchange_strong(expected, true)) {
+      g_idle_add(+[](gpointer data) -> gboolean {
+        static_cast<TermViewerApp*>(data)->drainInbox();
+        return G_SOURCE_REMOVE;
+      }, this);
+    }
+  }
+
+  void drainInbox() {
+    drain_scheduled_.store(false);
+    std::queue<InboundMsg> local;
+    {
+      std::lock_guard<std::mutex> lk(inbox_mu_);
+      std::swap(local, inbox_);
+    }
+    if (shutting_down_) return;
+    while (!local.empty()) {
+      InboundMsg m = std::move(local.front());
+      local.pop();
+      if (m.disconnected) handleBackendDisconnected(m.reason);
+      else handleMessage(m.msg_type, m.payload);
+    }
+    bool has_more = false;
+    {
+      std::lock_guard<std::mutex> lk(inbox_mu_);
+      has_more = !inbox_.empty();
+    }
+    if (has_more) {
+      bool expected = false;
+      if (drain_scheduled_.compare_exchange_strong(expected, true)) {
+        g_idle_add(+[](gpointer data) -> gboolean {
+          static_cast<TermViewerApp*>(data)->drainInbox();
+          return G_SOURCE_REMOVE;
+        }, this);
+      }
+    }
+  }
+
+  GtkWidget* makeWinCtrlButton(int kind) {
+    GtkWidget* da = gtk_drawing_area_new();
+    gtk_widget_set_size_request(da, 42, 34);
+    gtk_widget_add_events(da, GDK_BUTTON_PRESS_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+    auto* ctx = new std::pair<TermViewerApp*, int>(this, kind);
+    g_object_set_data_full(G_OBJECT(da), "ldq-wc", ctx, +[](gpointer p) {
+      delete static_cast<std::pair<TermViewerApp*, int>*>(p);
+    });
+    auto drawCb = +[](GtkWidget* w, cairo_t* cr, gpointer) -> gboolean {
+      auto* p = static_cast<std::pair<TermViewerApp*, int>*>(g_object_get_data(G_OBJECT(w), "ldq-wc"));
+      if (!p) return FALSE;
+      auto* self = p->first;
+      int kind = p->second;
+      double bw = gtk_widget_get_allocated_width(w);
+      double bh = gtk_widget_get_allocated_height(w);
+      bool hover = (kind == 0 ? self->min_hover_ : kind == 1 ? self->max_hover_ : self->close_hover_);
+      if (hover) {
+        if (kind == 2) {
+          cairoSetRgb(cr, 0xE81123, 0.92);
+          drawTopRightRoundedRect(cr, 0, 0, bw, bh, self->win_maximized_ ? 0.0 : 10.0);
+        } else {
+          cairoSetRgb(cr, self->scheme_->tabHoverBg, 0.95);
+          cairo_rectangle(cr, 0, 0, bw, bh);
+        }
+        cairo_fill(cr);
+      }
+      uint32_t fg = (hover && kind == 2) ? 0xFFFFFFu : self->scheme_->textMuted;
+      if (hover && kind != 2) fg = self->scheme_->textPrimary;
+      cairoSetRgb(cr, fg);
+      cairo_set_line_width(cr, 1.15);
+      double cx = bw * 0.5, cy = bh * 0.5;
+      if (kind == 0) {
+        cairo_move_to(cr, cx - 5.0, cy + 0.5);
+        cairo_line_to(cr, cx + 5.0, cy + 0.5);
+        cairo_stroke(cr);
+      } else if (kind == 1) {
+        if (self->win_maximized_) {
+          cairo_rectangle(cr, cx - 3.0, cy - 5.0, 8.0, 8.0);
+          cairo_stroke(cr);
+          cairoSetRgb(cr, hover ? self->scheme_->tabHoverBg : self->scheme_->stripBg);
+          cairo_rectangle(cr, cx - 5.0, cy - 3.0, 8.0, 8.0);
+          cairo_fill(cr);
+          cairoSetRgb(cr, fg);
+          cairo_rectangle(cr, cx - 5.0, cy - 3.0, 8.0, 8.0);
+          cairo_stroke(cr);
+        } else {
+          cairo_rectangle(cr, cx - 4.5, cy - 4.5, 9.0, 9.0);
+          cairo_stroke(cr);
+        }
+      } else {
+        cairo_move_to(cr, cx - 4.5, cy - 4.5); cairo_line_to(cr, cx + 4.5, cy + 4.5);
+        cairo_move_to(cr, cx + 4.5, cy - 4.5); cairo_line_to(cr, cx - 4.5, cy + 4.5);
+        cairo_stroke(cr);
+      }
+      return TRUE;
+    };
+    auto enterCb = +[](GtkWidget* w, GdkEventCrossing*, gpointer) -> gboolean {
+      auto* p = static_cast<std::pair<TermViewerApp*, int>*>(g_object_get_data(G_OBJECT(w), "ldq-wc"));
+      if (p) {
+        if (p->second == 0) p->first->min_hover_ = true;
+        else if (p->second == 1) p->first->max_hover_ = true;
+        else p->first->close_hover_ = true;
+        gtk_widget_queue_draw(w);
+      }
+      return FALSE;
+    };
+    auto leaveCb = +[](GtkWidget* w, GdkEventCrossing*, gpointer) -> gboolean {
+      auto* p = static_cast<std::pair<TermViewerApp*, int>*>(g_object_get_data(G_OBJECT(w), "ldq-wc"));
+      if (p) {
+        if (p->second == 0) p->first->min_hover_ = false;
+        else if (p->second == 1) p->first->max_hover_ = false;
+        else p->first->close_hover_ = false;
+        gtk_widget_queue_draw(w);
+      }
+      return FALSE;
+    };
+    auto clickCb = +[](GtkWidget* w, GdkEventButton* ev, gpointer) -> gboolean {
+      if (ev->button != 1) return FALSE;
+      auto* p = static_cast<std::pair<TermViewerApp*, int>*>(g_object_get_data(G_OBJECT(w), "ldq-wc"));
+      if (!p) return FALSE;
+      if (p->second == 0) gtk_window_iconify(GTK_WINDOW(p->first->window_));
+      else if (p->second == 1) {
+        if (p->first->win_maximized_) gtk_window_unmaximize(GTK_WINDOW(p->first->window_));
+        else gtk_window_maximize(GTK_WINDOW(p->first->window_));
+      } else {
+        gtk_widget_destroy(p->first->window_);
+      }
+      return TRUE;
+    };
+    g_signal_connect(da, "draw", G_CALLBACK(drawCb), nullptr);
+    g_signal_connect(da, "enter-notify-event", G_CALLBACK(enterCb), nullptr);
+    g_signal_connect(da, "leave-notify-event", G_CALLBACK(leaveCb), nullptr);
+    g_signal_connect(da, "button-press-event", G_CALLBACK(clickCb), nullptr);
+    return da;
+  }
+
+  void buildUI() {
+    gtk_window_set_default_icon_name("ldq-term-viewer");
+    // Fallback to bundled PNG when the hicolor icon theme entry is not installed (portable mode).
+    if (GtkIconTheme* theme = gtk_icon_theme_get_default();
+        !theme || !gtk_icon_theme_has_icon(theme, "ldq-term-viewer")) {
+      std::string dir = selfExeDir();
+      if (!dir.empty()) {
+        for (const char* name : {"ldq-term-viewer.png", "icon.png"}) {
+          std::string icon_path = dir + "/" + name;
+          if (::access(icon_path.c_str(), R_OK) == 0) {
+            gtk_window_set_default_icon_from_file(icon_path.c_str(), nullptr);
+            break;
+          }
+        }
+      }
+    }
+
+    window_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    if (GdkScreen* scr = gdk_screen_get_default()) {
+      if (GdkVisual* rgba = gdk_screen_get_rgba_visual(scr)) {
+        gtk_widget_set_visual(window_, rgba);
+      }
+    }
+    gtk_widget_set_app_paintable(window_, TRUE);
+    gtk_window_set_title(GTK_WINDOW(window_), local_mode ? "LDQ 本机终端" : "LDQ 远程终端");
+    gtk_window_set_default_size(GTK_WINDOW(window_), prefs_.winWidth, prefs_.winHeight);
+    gtk_widget_set_size_request(window_, 520, 320);
+    if (prefs_.winMaximized) gtk_window_maximize(GTK_WINDOW(window_));
+
+    // Integrated single-strip CSD titlebar packed inside root (NOT passed to gtk_window_set_titlebar)
+    // so GTK3's internal titlebar GtkGestureDrag can NEVER steal a tab drag on Wayland.
+    // Swallow stray mouse events on title_ev; only spacer_ev initiates window move / maximize.
+    GtkWidget* title_ev = gtk_event_box_new();
+    gtk_widget_set_name(title_ev, "ldq-title-strip");
+    gtk_widget_set_vexpand(title_ev, FALSE);
+    gtk_widget_set_hexpand(title_ev, TRUE);
+    gtk_widget_add_events(title_ev, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                                    GDK_POINTER_MOTION_MASK | GDK_BUTTON1_MOTION_MASK);
+    g_signal_connect(title_ev, "button-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventButton* ev, gpointer) -> gboolean {
+      return (ev->button == 1 || ev->button == 2) ? TRUE : FALSE;
+    }), nullptr);
+    g_signal_connect(title_ev, "button-release-event", G_CALLBACK(+[](GtkWidget*, GdkEventButton* ev, gpointer) -> gboolean {
+      return (ev->button == 1 || ev->button == 2) ? TRUE : FALSE;
+    }), nullptr);
+    g_signal_connect(title_ev, "motion-notify-event", G_CALLBACK(+[](GtkWidget*, GdkEventMotion* ev, gpointer) -> gboolean {
+      return (ev->state & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK)) ? TRUE : FALSE;
+    }), nullptr);
+
+    title_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_size_request(title_bar_, -1, 34);
+    gtk_container_add(GTK_CONTAINER(title_ev), title_bar_);
+
+    // Left: tabs + split "+ | v" button
+    tabs_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_margin_start(tabs_box_, 6);
+    gtk_widget_set_valign(tabs_box_, GTK_ALIGN_FILL);
+    gtk_box_pack_start(GTK_BOX(title_bar_), tabs_box_, FALSE, FALSE, 0);
+
+    GtkWidget* split_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_name(split_box, "ldq-newtab-split");
+    gtk_widget_set_margin_start(split_box, 4);
+    gtk_widget_set_valign(split_box, GTK_ALIGN_CENTER);
+    GtkWidget* add_btn = gtk_button_new_with_label("+");
+    gtk_widget_set_name(add_btn, "ldq-split-plus");
+    gtk_widget_set_tooltip_text(add_btn, "新建终端 (Ctrl+Shift+T)");
+    g_signal_connect(add_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+      static_cast<TermViewerApp*>(data)->openNewTab("");
+    }), this);
+    GtkWidget* sep = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
+    gtk_widget_set_name(sep, "ldq-split-sep");
+    gtk_widget_set_margin_top(sep, 4);
+    gtk_widget_set_margin_bottom(sep, 4);
+    GtkWidget* shell_btn = gtk_button_new_with_label("⌄");
+    gtk_widget_set_name(shell_btn, "ldq-split-drop");
+    gtk_widget_set_tooltip_text(shell_btn, "选择 Shell 新建");
+    g_signal_connect(shell_btn, "clicked", G_CALLBACK(&TermViewerApp::onShellMenuClicked), this);
+    gtk_box_pack_start(GTK_BOX(split_box), add_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(split_box), sep, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(split_box), shell_btn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(title_bar_), split_box, FALSE, FALSE, 0);
+
+    // Center draggable spacer (only empty titlebar area moves or maximizes the window)
+    GtkWidget* spacer_ev = gtk_event_box_new();
+    gtk_style_context_add_class(gtk_widget_get_style_context(spacer_ev), "ldq-tab-ev");
+    gtk_event_box_set_visible_window(GTK_EVENT_BOX(spacer_ev), TRUE);
+    gtk_event_box_set_above_child(GTK_EVENT_BOX(spacer_ev), TRUE);
+    gtk_widget_set_hexpand(spacer_ev, TRUE);
+    gtk_widget_set_vexpand(spacer_ev, FALSE);
+    gtk_widget_add_events(spacer_ev, GDK_BUTTON_PRESS_MASK);
+    auto dragCb = +[](GtkWidget*, GdkEventButton* ev, gpointer data) -> gboolean {
+      auto* self = static_cast<TermViewerApp*>(data);
+      if (ev->button == 1 && ev->type == GDK_2BUTTON_PRESS) {
+        if (self->win_maximized_) gtk_window_unmaximize(GTK_WINDOW(self->window_));
+        else gtk_window_maximize(GTK_WINDOW(self->window_));
+        return TRUE;
+      }
+      if (ev->button == 1 && ev->type == GDK_BUTTON_PRESS) {
+        gtk_window_begin_move_drag(
+            GTK_WINDOW(self->window_), static_cast<gint>(ev->button),
+            static_cast<gint>(ev->x_root), static_cast<gint>(ev->y_root), ev->time);
+        return TRUE;
+      }
+      return FALSE;
+    };
+    g_signal_connect(spacer_ev, "button-press-event", G_CALLBACK(dragCb), this);
+    GtkWidget* spacer = gtk_label_new("");
+    gtk_widget_set_hexpand(spacer, TRUE);
+    gtk_container_add(GTK_CONTAINER(spacer_ev), spacer);
+    gtk_box_pack_start(GTK_BOX(title_bar_), spacer_ev, TRUE, TRUE, 0);
+
+    // Right: status pill + window controls (- □ ×)
+    status_pill_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    gtk_widget_set_name(status_pill_, "ldq-status-pill");
+    gtk_widget_set_valign(status_pill_, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_end(status_pill_, 8);
+    status_dot_ = gtk_label_new("●");
+    gtk_widget_set_name(status_dot_, "ldq-status-dot");
+    status_label_ = gtk_label_new("连接中");
+    gtk_widget_set_name(status_label_, "ldq-status-label");
+    gtk_box_pack_start(GTK_BOX(status_pill_), status_dot_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(status_pill_), status_label_, FALSE, FALSE, 0);
+
+    GtkWidget* pill_ev = gtk_event_box_new();
+    gtk_container_add(GTK_CONTAINER(pill_ev), status_pill_);
+    gtk_widget_add_events(pill_ev, GDK_BUTTON_PRESS_MASK);
+    auto pillClick = +[](GtkWidget*, GdkEventButton* ev, gpointer data) -> gboolean {
+      if (ev->button == 1) {
+        auto* self = static_cast<TermViewerApp*>(data);
+        self->setHudOpen(!self->hud_open_, "account");
+        return TRUE;
+      }
+      return FALSE;
+    };
+    g_signal_connect(pill_ev, "button-press-event", G_CALLBACK(pillClick), this);
+    gtk_box_pack_start(GTK_BOX(title_bar_), pill_ev, FALSE, FALSE, 0);
+
+    btn_min_ = makeWinCtrlButton(0);
+    btn_max_ = makeWinCtrlButton(1);
+    btn_close_ = makeWinCtrlButton(2);
+    gtk_box_pack_start(GTK_BOX(title_bar_), btn_min_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(title_bar_), btn_max_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(title_bar_), btn_close_, FALSE, FALSE, 0);
+
+    // Hidden zero-height titlebar keeps GTK3 CSD decoration (rounded corners, shadow, resize borders)
+    // while preventing GTK's built-in titlebar drag gesture from intercepting tab bar drags.
+    GtkWidget* empty_tb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_size_request(empty_tb, -1, 0);
+    gtk_widget_set_no_show_all(empty_tb, TRUE);
+    gtk_widget_hide(empty_tb);
+    gtk_window_set_titlebar(GTK_WINDOW(window_), empty_tb);
+
+    // Body: titlebar strip + optional reconnect banner + overlay(canvas + scrollbar + floating HUD button + HUD card)
+    GtkWidget* root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(window_), root);
+    gtk_box_pack_start(GTK_BOX(root), title_ev, FALSE, FALSE, 0);
+
+    banner_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_name(banner_box_, "ldq-banner");
+    gtk_widget_set_no_show_all(banner_box_, TRUE);
+    banner_label_ = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(banner_label_), 0.0f);
+    gtk_label_set_ellipsize(GTK_LABEL(banner_label_), PANGO_ELLIPSIZE_END);
+    banner_retry_btn_ = gtk_button_new_with_label("重试");
+    gtk_widget_set_name(banner_retry_btn_, "ldq-banner-btn");
+    g_signal_connect(banner_retry_btn_, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+      static_cast<TermViewerApp*>(data)->retryActiveTab();
+    }), this);
+    gtk_box_pack_start(GTK_BOX(banner_box_), banner_label_, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(banner_box_), banner_retry_btn_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(root), banner_box_, FALSE, FALSE, 0);
+
+    overlay_ = gtk_overlay_new();
+    gtk_box_pack_start(GTK_BOX(root), overlay_, TRUE, TRUE, 0);
+
+    GtkWidget* term_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_container_add(GTK_CONTAINER(overlay_), term_row);
+
+    canvas_ = gtk_drawing_area_new();
+    gtk_widget_set_name(canvas_, "ldq-canvas");
+    gtk_widget_set_can_focus(canvas_, TRUE);
+    gtk_widget_set_hexpand(canvas_, TRUE);
+    gtk_widget_set_vexpand(canvas_, TRUE);
+    gtk_widget_add_events(canvas_,
+                          GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK |
+                          GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                          GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK |
+                          GDK_SMOOTH_SCROLL_MASK | GDK_FOCUS_CHANGE_MASK);
+    gtk_box_pack_start(GTK_BOX(term_row), canvas_, TRUE, TRUE, 0);
+
+    scroll_adj_ = gtk_adjustment_new(0, 0, 24, 1, 10, 24);
+    scrollbar_ = gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, scroll_adj_);
+    gtk_widget_set_name(scrollbar_, "ldq-scrollbar");
+    gtk_widget_set_no_show_all(scrollbar_, TRUE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay_), scrollbar_);
+
+    // Floating circular HUD button (draggable vertically and left/right edge!)
+    fab_box_ = gtk_event_box_new();
+    gtk_widget_set_name(fab_box_, "ldq-fab");
+    gtk_widget_set_size_request(fab_box_, kFabSize, kFabSize);
+    gtk_widget_add_events(fab_box_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
+    GtkWidget* fab_icon = gtk_drawing_area_new();
+    gtk_widget_set_size_request(fab_icon, kFabSize, kFabSize);
+    g_signal_connect(fab_icon, "draw", G_CALLBACK(+[](GtkWidget* w, cairo_t* cr, gpointer data) -> gboolean {
+      auto* self = static_cast<TermViewerApp*>(data);
+      drawIconHudSlidersMonitor(cr, gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w), self->hud_.textPrimary);
+      return TRUE;
+    }), this);
+    gtk_container_add(GTK_CONTAINER(fab_box_), fab_icon);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay_), fab_box_);
+
+    g_signal_connect(fab_box_, "button-press-event", G_CALLBACK(&TermViewerApp::onFabPress), this);
+    g_signal_connect(fab_box_, "motion-notify-event", G_CALLBACK(&TermViewerApp::onFabMotion), this);
+    g_signal_connect(fab_box_, "button-release-event", G_CALLBACK(&TermViewerApp::onFabRelease), this);
+
+    // Floating HUD card
+    hud_card_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_name(hud_card_, "ldq-hud-card");
+    gtk_widget_set_size_request(hud_card_, kHudWidth, -1);
+    gtk_widget_set_no_show_all(hud_card_, TRUE);
+    hud_body_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_container_add(GTK_CONTAINER(hud_card_), hud_body_);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay_), hud_card_);
+
+    g_signal_connect(overlay_, "get-child-position", G_CALLBACK(&TermViewerApp::onOverlayPosition), this);
+
+    g_signal_connect(scroll_adj_, "value-changed", G_CALLBACK(&TermViewerApp::onScrollChanged), this);
+    g_signal_connect(canvas_, "draw", G_CALLBACK(&TermViewerApp::onCanvasDraw), this);
+    g_signal_connect(canvas_, "configure-event", G_CALLBACK(&TermViewerApp::onCanvasConfigure), this);
+    g_signal_connect(canvas_, "realize", G_CALLBACK(&TermViewerApp::onCanvasRealize), this);
+    g_signal_connect(canvas_, "key-press-event", G_CALLBACK(&TermViewerApp::onKeyPress), this);
+    g_signal_connect(canvas_, "key-release-event", G_CALLBACK(&TermViewerApp::onKeyRelease), this);
+    g_signal_connect(canvas_, "button-press-event", G_CALLBACK(&TermViewerApp::onButtonPress), this);
+    g_signal_connect(canvas_, "button-release-event", G_CALLBACK(&TermViewerApp::onButtonRelease), this);
+    g_signal_connect(canvas_, "motion-notify-event", G_CALLBACK(&TermViewerApp::onMotionNotify), this);
+    g_signal_connect(canvas_, "scroll-event", G_CALLBACK(&TermViewerApp::onScrollEvent), this);
+    g_signal_connect(canvas_, "focus-in-event", G_CALLBACK(&TermViewerApp::onFocusIn), this);
+    g_signal_connect(canvas_, "focus-out-event", G_CALLBACK(&TermViewerApp::onFocusOut), this);
+    g_signal_connect(window_, "window-state-event", G_CALLBACK(+[](GtkWidget*, GdkEventWindowState* ev, gpointer data) -> gboolean {
+      auto* self = static_cast<TermViewerApp*>(data);
+      bool next_max = (ev->new_window_state & GDK_WINDOW_STATE_MAXIMIZED) != 0;
+      if (next_max != self->win_maximized_) {
+        self->win_maximized_ = next_max;
+        self->prefs_.winMaximized = self->win_maximized_;
+        if (self->btn_max_) gtk_widget_queue_draw(self->btn_max_);
+        if (self->btn_close_) gtk_widget_queue_draw(self->btn_close_);
+        if (self->canvas_) gtk_widget_queue_draw(self->canvas_);
+      }
+      return FALSE;
+    }), this);
+    auto winCfgCb = +[](GtkWidget* w, GdkEventConfigure*, gpointer data) -> gboolean {
+      auto* self = static_cast<TermViewerApp*>(data);
+      if (!self->win_maximized_) {
+        int ww = 0, wh = 0;
+        gtk_window_get_size(GTK_WINDOW(w), &ww, &wh);
+        if (ww >= 520 && wh >= 320) {
+          self->prefs_.winWidth = ww;
+          self->prefs_.winHeight = wh;
+        }
+      }
+      return FALSE;
+    };
+    g_signal_connect(window_, "configure-event", G_CALLBACK(winCfgCb), this);
+    g_signal_connect(window_, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+      static_cast<TermViewerApp*>(data)->shutdown();
+      gtk_main_quit();
+    }), this);
+
+    im_ctx_ = gtk_im_multicontext_new();
+    g_signal_connect(im_ctx_, "commit", G_CALLBACK(&TermViewerApp::onImCommit), this);
+    g_signal_connect(im_ctx_, "preedit-changed", G_CALLBACK(&TermViewerApp::onImPreeditChanged), this);
+
+    css_provider_ = gtk_css_provider_new();
+    gtk_style_context_add_provider_for_screen(
+        gdk_screen_get_default(),
+        GTK_STYLE_PROVIDER(css_provider_),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+
+    gtk_widget_show_all(window_);
+    gtk_widget_hide(hud_card_);
+    gtk_widget_grab_focus(canvas_);
+  }
+
+  static gboolean onOverlayPosition(GtkOverlay* ov, GtkWidget* widget, GdkRectangle* alloc, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    int ow = gtk_widget_get_allocated_width(GTK_WIDGET(ov));
+    int oh = gtk_widget_get_allocated_height(GTK_WIDGET(ov));
+    if (ow <= 10 || oh <= 10) return FALSE;
+
+    if (widget == self->scrollbar_) {
+      alloc->x = std::max(0, ow - 8);
+      alloc->y = 0;
+      alloc->width = 8;
+      alloc->height = oh;
+      return TRUE;
+    }
+    if (widget == self->fab_box_) {
+      int x = self->prefs_.floatOnLeft ? 10 : std::max(10, ow - kFabSize - 10);
+      int y = std::clamp(static_cast<int>(std::llround(oh * self->prefs_.floatYFraction)) - kFabSize / 2,
+                         10, std::max(10, oh - kFabSize - 10));
+      alloc->x = x; alloc->y = y; alloc->width = kFabSize; alloc->height = kFabSize;
+      return TRUE;
+    }
+    if (widget == self->hud_card_) {
+      int nat_h = 260;
+      gtk_widget_get_preferred_height_for_width(widget, kHudWidth, nullptr, &nat_h);
+      int max_h = std::max(220, oh - 20);
+      int h = std::min(nat_h, max_h);
+      int fab_y = std::clamp(static_cast<int>(std::llround(oh * self->prefs_.floatYFraction)), 28, std::max(28, oh - 28));
+      int x = self->prefs_.floatOnLeft ? (kFabSize + 20) : std::max(8, ow - kFabSize - kHudWidth - 20);
+      int y = std::clamp(fab_y - h / 2, 10, std::max(10, oh - h - 10));
+      alloc->x = x; alloc->y = y; alloc->width = kHudWidth; alloc->height = h;
+      return TRUE;
+    }
+    return FALSE;
+  }
+
+  static gboolean onFabPress(GtkWidget*, GdkEventButton* ev, gpointer data) {
+    if (ev->button != 1) return FALSE;
+    auto* self = static_cast<TermViewerApp*>(data);
+    self->fab_dragging_ = true;
+    self->fab_moved_ = false;
+    self->fab_press_root_x_ = ev->x_root;
+    self->fab_press_root_y_ = ev->y_root;
+    self->fab_start_y_frac_ = self->prefs_.floatYFraction;
+    return TRUE;
+  }
+
+  static gboolean onFabMotion(GtkWidget*, GdkEventMotion* ev, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    if (!self->fab_dragging_) return FALSE;
+    double dy = ev->y_root - self->fab_press_root_y_;
+    double dx = ev->x_root - self->fab_press_root_x_;
+    if (std::hypot(dx, dy) > 4.0) self->fab_moved_ = true;
+    if (self->fab_moved_ && self->overlay_) {
+      int oh = std::max(100, gtk_widget_get_allocated_height(self->overlay_));
+      int ow = std::max(100, gtk_widget_get_allocated_width(self->overlay_));
+      self->prefs_.floatYFraction = std::clamp(self->fab_start_y_frac_ + dy / oh, 0.08, 0.90);
+      int ox = 0, oy = 0;
+      gdk_window_get_origin(gtk_widget_get_window(self->overlay_), &ox, &oy);
+      self->prefs_.floatOnLeft = (ev->x_root - ox) < (ow * 0.5);
+      gtk_widget_queue_resize(self->overlay_);
+    }
+    return TRUE;
+  }
+
+  static gboolean onFabRelease(GtkWidget*, GdkEventButton* ev, gpointer data) {
+    if (ev->button != 1) return FALSE;
+    auto* self = static_cast<TermViewerApp*>(data);
+    bool was_moved = self->fab_moved_;
+    self->fab_dragging_ = false;
+    self->fab_moved_ = false;
+    if (was_moved) {
+      saveTermPrefs(self->prefs_);
+    } else {
+      self->setHudOpen(!self->hud_open_, "main");
+    }
+    return TRUE;
+  }
+
+  void setHudOpen(bool open, const std::string& page = "") {
+    if (!page.empty()) hud_page_ = page;
+    hud_open_ = open;
+    if (!hud_card_) return;
+    if (hud_open_) {
+      rebuildHudPanel();
+      gtk_widget_show(hud_card_);
+      gtk_widget_queue_resize(overlay_);
+    } else {
+      hud_scroll_y_ = 0.0;
+      hud_scroll_pending_restore_ = false;
+      hud_last_built_page_.clear();
+      gtk_widget_hide(hud_card_);
+      if (canvas_) gtk_widget_grab_focus(canvas_);
+    }
+  }
+
+  void applyCss() {
+    if (!css_provider_ || !scheme_) return;
+    std::string active_bg = hexColor(scheme_->bg);
+    std::string strip_bg = hexColor(scheme_->stripBg);
+    std::string hover_bg = hexColor(scheme_->tabHoverBg);
+    std::string border = hexColor(hud_.hairlineBorder);
+    std::string border_strong = hexColor(hud_.borderStrong);
+    std::string text_fg = hexColor(hud_.textPrimary);
+    std::string sec_fg = hexColor(hud_.textSecondary);
+    std::string muted_fg = hexColor(hud_.textMuted);
+    std::string accent_bg = hexColor(hud_.accentPrimary);
+    std::string accent_fg = hexColor(hud_.accentOnPrimary);
+    std::string dot_col = route_connected_ ? hexColor(hud_.statusSuccess) : hexColor(hud_.statusWarning);
+    std::string danger_fg = hexColor(hud_.statusDanger);
+
+    std::ostringstream css;
+    css << "window { color: " << text_fg << "; }\n"
+        << "window.background.csd:not(.maximized) { background: transparent; border-radius: 10px; }\n"
+        << "window.background.csd.maximized { background: " << active_bg << "; border-radius: 0; }\n"
+        << "decoration { border-radius: 10px; }\n"
+        << "window.maximized decoration { border-radius: 0; }\n"
+        << "#ldq-canvas { background: transparent; }\n"
+        << "#ldq-title-strip { background: " << strip_bg << "; border: none; border-bottom: 1px solid " << border << "; border-radius: 10px 10px 0 0; min-height: 34px; padding: 0; margin: 0; }\n"
+        << "window.maximized #ldq-title-strip { border-radius: 0; }\n"
+        << "#ldq-title-strip button { min-height: 0; min-width: 0; outline: none; background-image: none; }\n"
+        << ".ldq-tab { background: transparent; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; padding: 0 4px 0 0; margin: 4px 0 0 0; }\n"
+        << ".ldq-tab:hover { background: " << hover_bg << "; }\n"
+        << ".ldq-tab-active { background: " << active_bg << "; border: 1px solid " << border << "; border-bottom: none; border-radius: 6px 6px 0 0; padding: 0 4px 0 0; margin: 4px 0 -1px 0; }\n"
+        << ".ldq-tab-dragging { background: " << active_bg << "; border: 1px solid " << border_strong << "; border-bottom: none; border-radius: 6px 6px 0 0; padding: 0 4px 0 0; margin: 4px 0 -1px 0; }\n"
+        << ".ldq-tab-ev { background: transparent; }\n"
+        << ".ldq-tab-label { background: transparent; padding: 0 3px; margin: 0; color: " << muted_fg << "; font-size: 11.5px; min-height: 26px; }\n"
+        << ".ldq-tab-active .ldq-tab-label { color: " << text_fg << "; font-weight: 500; }\n"
+        << ".ldq-tab-rename-entry { background: " << active_bg << "; color: " << text_fg << "; border: 1px solid " << accent_bg << "; border-radius: 4px; padding: 0 4px; margin: 2px 0; min-height: 22px; font-size: 11.5px; box-shadow: none; outline: none; }\n"
+        << ".ldq-tab-btn { background: transparent; border: none; box-shadow: none; padding: 0 3px; margin: 0; color: " << muted_fg << "; font-size: 11.5px; min-height: 26px; }\n"
+        << ".ldq-tab-active .ldq-tab-btn { color: " << text_fg << "; font-weight: 500; }\n"
+        << ".ldq-tab-close { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; color: " << muted_fg << "; font-size: 12px; min-height: 18px; min-width: 18px; border-radius: 4px; }\n"
+        << ".ldq-tab-close:hover { background: " << hover_bg << "; color: " << text_fg << "; }\n"
+        << "#ldq-newtab-split { background: transparent; border-radius: 5px; padding: 0; margin: 0; }\n"
+        << "#ldq-split-plus, #ldq-split-drop { background: transparent; border: none; box-shadow: none; color: " << text_fg << "; opacity: 0.78; padding: 0 6px; margin: 0; min-height: 22px; border-radius: 4px; font-size: 13px; }\n"
+        << "#ldq-split-plus:hover, #ldq-split-drop:hover { background: " << hover_bg << "; opacity: 1.0; }\n"
+        << "#ldq-split-sep { background: " << border_strong << "; min-width: 1px; margin: 5px 0; }\n"
+        << "#ldq-status-pill { background: " << hover_bg << "; border: 1px solid " << border << "; border-radius: 10px; padding: 1px 8px; margin: 0; }\n"
+        << "#ldq-status-dot { color: " << dot_col << "; font-size: 8px; }\n"
+        << "#ldq-status-label { color: " << sec_fg << "; font-size: 10.5px; }\n"
+        << "#ldq-banner { background: " << hud_.bannerBg << "; color: " << hud_.bannerFg << "; padding: 5px 10px; border-bottom: 1px solid " << border << "; }\n"
+        << "#ldq-banner label { color: " << hud_.bannerFg << "; font-size: 12px; }\n"
+        << "#ldq-banner-btn { background: " << hover_bg << "; color: " << text_fg << "; border: 1px solid " << border_strong << "; border-radius: 6px; padding: 2px 9px; font-size: 11px; min-height: 22px; }\n"
+        << "scrollbar#ldq-scrollbar, #ldq-scrollbar contents, #ldq-scrollbar trough { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; min-width: 6px; }\n"
+        << "#ldq-scrollbar slider { background: " << (is_light_ ? "rgba(0,0,0,0.22)" : "rgba(255,255,255,0.22)") << "; border: none; box-shadow: none; border-radius: 3px; min-width: 4px; min-height: 24px; margin: 2px 1px; }\n"
+        << "#ldq-scrollbar slider:hover { background: " << (is_light_ ? "rgba(0,0,0,0.38)" : "rgba(255,255,255,0.36)") << "; }\n"
+        << "#ldq-fab { background: " << (is_light_ ? "rgba(255,255,255,0.88)" : "rgba(58,58,66,0.68)") << "; border: 1px solid " << (route_connected_ ? (is_light_ ? "rgba(15,23,42,0.22)" : "rgba(255,255,255,0.28)") : "rgba(245,158,11,0.75)") << "; border-radius: 20px; }\n"
+        << "#ldq-fab:hover { background: " << (is_light_ ? "rgba(241,243,246,0.98)" : "rgba(76,76,86,0.88)") << "; }\n"
+        << "#ldq-hud-card { background: " << hud_.panelSurfaceRgba << "; border: 1px solid " << hud_.panelBorderRgba << "; border-radius: 16px; padding-bottom: 2px; color: " << text_fg << "; box-shadow: 0 14px 36px rgba(0,0,0," << (is_light_ ? "0.14" : "0.52") << "); }\n"
+        << "#ldq-hud-card button { background-image: none; outline: none; }\n"
+        << "#ldq-hud-scroll, #ldq-hud-scroll viewport { background: transparent; border: none; box-shadow: none; border-radius: 0 0 15px 15px; }\n"
+        << "#ldq-hud-scroll undershoot.top, #ldq-hud-scroll undershoot.bottom, #ldq-hud-scroll overshoot.top, #ldq-hud-scroll overshoot.bottom { background: none; background-image: none; border: none; box-shadow: none; }\n"
+        << "#ldq-hud-scroll scrollbar, #ldq-hud-scroll scrollbar trough { background: transparent; border: none; box-shadow: none; min-width: 5px; margin: 4px 2px; }\n"
+        << "#ldq-hud-scroll scrollbar slider { background: " << (is_light_ ? "rgba(0,0,0,0.18)" : "rgba(255,255,255,0.18)") << "; border: none; border-radius: 3px; min-width: 4px; }\n"
+        << ".hud-header { padding: 10px 12px 9px 12px; border-bottom: 1px solid " << border << "; }\n"
+        << ".hud-title { color: " << text_fg << "; font-size: 12.5px; font-weight: 700; }\n"
+        << ".hud-subtitle { color: " << sec_fg << "; font-size: 10.5px; }\n"
+        << ".hud-route-chip { background: " << hexColor(hud_.surfaceElevated) << "; border: 1px solid " << border << "; border-radius: 5px; padding: 1px 6px; color: " << sec_fg << "; font-size: 10px; }\n"
+        << ".hud-link-btn { background: transparent; border: 1px solid transparent; box-shadow: none; border-radius: 7px; color: " << sec_fg << "; font-size: 12px; padding: 2px 6px; min-height: 24px; min-width: 0; }\n"
+        << ".hud-link-btn:hover { background: " << hexColor(hud_.surfaceElevated) << "; border-color: " << border << "; color: " << text_fg << "; }\n"
+        << ".hud-dot { color: " << dot_col << "; font-size: 8.5px; }\n"
+        << ".hud-action-card { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 11px; padding: 10px 4px; color: " << text_fg << "; box-shadow: none; }\n"
+        << ".hud-action-card:hover { background: " << hud_.chipHover << "; border-color: " << border_strong << "; }\n"
+        << ".hud-action-card label { color: " << text_fg << "; font-size: 11px; }\n"
+        << ".hud-danger-card { background: " << hud_.dangerBgRgba << "; border: 1px solid " << hud_.dangerBorderRgba << "; border-radius: 11px; padding: 10px 4px; color: " << danger_fg << "; box-shadow: none; }\n"
+        << ".hud-danger-card:hover { background: " << hud_.dangerHoverRgba << "; }\n"
+        << ".hud-danger-card label { color: " << danger_fg << "; font-size: 11px; font-weight: 600; }\n"
+        << ".hud-group { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 12px; }\n"
+        << ".hud-group-pad { padding: 10px 12px; }\n"
+        << ".hud-pill-row { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 12px; padding: 6px; }\n"
+        << ".hud-quick-btn { background: " << hexColor(hud_.surfaceElevated) << "; border: 1px solid " << border << "; border-radius: 8px; color: " << text_fg << "; font-size: 11px; padding: 4px 2px; min-height: 26px; box-shadow: none; }\n"
+        << ".hud-quick-btn:hover { background: " << hud_.chipHover << "; border-color: " << border_strong << "; }\n"
+        << ".hud-nav-row { background: transparent; border: none; border-radius: 8px; padding: 9px 11px; color: " << text_fg << "; box-shadow: none; }\n"
+        << ".hud-nav-row:hover { background: " << hud_.rowHoverRgba << "; }\n"
+        << ".hud-inline-picker { background: transparent; border: none; border-radius: 7px; padding: 5px 4px; margin: 0 -4px; color: " << text_fg << "; box-shadow: none; min-height: 24px; }\n"
+        << ".hud-inline-picker:hover { background: " << hud_.rowHoverRgba << "; }\n"
+        << ".hud-row-title { color: " << text_fg << "; font-size: 12px; }\n"
+        << ".hud-row-val { color: " << sec_fg << "; font-size: 11px; }\n"
+        << ".hud-section-lbl { color: " << sec_fg << "; font-size: 11px; font-weight: 600; }\n"
+        << ".hud-hint-lbl { color: " << muted_fg << "; font-size: 10px; }\n"
+        << ".hud-divider { background: " << border << "; min-height: 1px; }\n"
+        << ".hud-step-btn { background: " << hexColor(hud_.surfaceElevated) << "; border: 1px solid " << border << "; border-radius: 7px; color: " << text_fg << "; font-size: 10.5px; min-width: 28px; min-height: 22px; padding: 0 5px; box-shadow: none; }\n"
+        << ".hud-step-btn:hover { background: " << hud_.chipHover << "; border-color: " << border_strong << "; }\n"
+        << ".hud-seg-box { background: " << hexColor(hud_.appBg) << "; border: 1px solid " << border << "; border-radius: 9px; padding: 2px; }\n"
+        << ".hud-seg-btn { background: transparent; border: none; border-radius: 7px; color: " << sec_fg << "; font-size: 11px; min-height: 24px; padding: 0 4px; box-shadow: none; }\n"
+        << ".hud-seg-btn:hover { background: " << hud_.segHoverRgba << "; color: " << text_fg << "; }\n"
+        << ".hud-seg-active { background: " << accent_bg << "; border: none; border-radius: 7px; color: " << accent_fg << "; font-size: 11px; font-weight: 600; min-height: 24px; padding: 0 4px; box-shadow: none; }\n"
+        << ".hud-scheme-btn { background: " << hexColor(hud_.appBg) << "; border: 1px solid " << border << "; border-radius: 8px; padding: 2px 6px; min-height: 24px; min-width: 0; color: " << text_fg << "; box-shadow: none; }\n"
+        << ".hud-scheme-btn:hover { background: " << hud_.segHoverRgba << "; }\n"
+        << ".hud-scheme-btn label { color: " << sec_fg << "; font-size: 10px; }\n"
+        << ".hud-scheme-active { background: " << accent_bg << "; border: 1px solid " << accent_bg << "; border-radius: 8px; padding: 2px 6px; min-height: 24px; min-width: 0; color: " << accent_fg << "; box-shadow: none; }\n"
+        << ".hud-scheme-active label { color: " << accent_fg << "; font-size: 10px; font-weight: 600; }\n"
+        << "#ldq-hud-scale { padding: 6px 7px; margin: 0; }\n"
+        << "#ldq-hud-scale contents { background: transparent; border: none; margin: 0; padding: 0; }\n"
+        << "#ldq-hud-scale trough { background: " << border_strong << "; border: none; box-shadow: none; min-height: 4px; border-radius: 2px; margin: 0; padding: 0; }\n"
+        << "#ldq-hud-scale highlight { background: " << accent_bg << "; border: none; box-shadow: none; min-height: 4px; border-radius: 2px; margin: 0; padding: 0; }\n"
+        << "#ldq-hud-scale slider { background: " << accent_bg << "; border: none; box-shadow: none; background-image: none; min-width: 14px; min-height: 14px; border-radius: 7px; margin: -5px -7px; }\n"
+        << "#ldq-hud-switch { background: " << hexColor(hud_.appBg) << "; border: 1px solid " << border_strong << "; border-radius: 12px; min-width: 40px; min-height: 22px; padding: 0; color: transparent; box-shadow: none; }\n"
+        << "#ldq-hud-switch:checked { background: " << accent_bg << "; border-color: " << accent_bg << "; }\n"
+        << "#ldq-hud-switch slider { background: " << sec_fg << "; border: none; border-radius: 8px; min-width: 16px; min-height: 16px; margin: 2px; padding: 0; box-shadow: none; background-image: none; }\n"
+        << "#ldq-hud-switch:checked slider { background: " << accent_fg << "; }\n";
+
+    std::string s = css.str();
+    gtk_css_provider_load_from_data(css_provider_, s.c_str(), static_cast<gssize>(s.size()), nullptr);
+  }
+
+  void clearContainer(GtkWidget* box) {
+    GList* children = gtk_container_get_children(GTK_CONTAINER(box));
+    for (GList* it = children; it; it = it->next) gtk_widget_destroy(GTK_WIDGET(it->data));
+    g_list_free(children);
+  }
+
+  GtkWidget* makeHudHeader(const std::string& title, bool show_back) {
+    GtkWidget* hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hdr), "hud-header");
+    if (show_back) {
+      GtkWidget* back = gtk_button_new();
+      gtk_style_context_add_class(gtk_widget_get_style_context(back), "hud-link-btn");
+      GtkWidget* bh = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+      auto chevCb = +[](GtkWidget* w, cairo_t* cr, gpointer d) -> gboolean {
+        drawIconChevron(cr, gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w),
+                        static_cast<TermViewerApp*>(d)->hud_.textSecondary, true);
+        return FALSE;
+      };
+      GtkWidget* ico = gtk_drawing_area_new();
+      gtk_widget_set_size_request(ico, 10, 14);
+      g_signal_connect(ico, "draw", G_CALLBACK(chevCb), this);
+      gtk_box_pack_start(GTK_BOX(bh), ico, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(bh), gtk_label_new("返回"), FALSE, FALSE, 0);
+      gtk_container_add(GTK_CONTAINER(back), bh);
+      g_signal_connect(back, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+        auto* s = static_cast<TermViewerApp*>(d);
+        s->hud_page_ = "main";
+        s->rebuildHudPanel();
+        gtk_widget_queue_resize(s->overlay_);
+      }), this);
+      gtk_box_pack_start(GTK_BOX(hdr), back, FALSE, FALSE, 0);
+    }
+    GtkWidget* lbl = gtk_label_new(title.c_str());
+    gtk_style_context_add_class(gtk_widget_get_style_context(lbl), "hud-title");
+    gtk_widget_set_hexpand(lbl, TRUE);
+    gtk_label_set_xalign(GTK_LABEL(lbl), show_back ? 0.5f : 0.0f);
+    gtk_box_pack_start(GTK_BOX(hdr), lbl, TRUE, TRUE, 0);
+
+    GtkWidget* collapse = gtk_button_new_with_label("收起");
+    gtk_style_context_add_class(gtk_widget_get_style_context(collapse), "hud-link-btn");
+    g_signal_connect(collapse, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+      static_cast<TermViewerApp*>(d)->setHudOpen(false);
+    }), this);
+    gtk_box_pack_start(GTK_BOX(hdr), collapse, FALSE, FALSE, 0);
+    return hdr;
+  }
+
+  void hookHudScroll(GtkWidget* scroll) {
+    hud_scroll_ = scroll;
+    GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
+    g_signal_connect(vadj, "value-changed", G_CALLBACK(+[](GtkAdjustment* adj, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      if (!s->hud_scroll_pending_restore_) {
+        s->hud_scroll_y_ = gtk_adjustment_get_value(adj);
+      }
+    }), this);
+    auto allocCb = +[](GtkWidget* w, GdkRectangle*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      if (!s->hud_scroll_pending_restore_ || s->hud_scroll_ != w) return;
+      GtkAdjustment* adj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(w));
+      double upper = gtk_adjustment_get_upper(adj);
+      double page = gtk_adjustment_get_page_size(adj);
+      if (upper > page + 1.0) {
+        double target = std::clamp(s->hud_scroll_y_, 0.0, std::max(0.0, upper - page));
+        gtk_adjustment_set_value(adj, target);
+        s->hud_scroll_y_ = target;
+        s->hud_scroll_pending_restore_ = false;
+      }
+    };
+    g_signal_connect(scroll, "size-allocate", G_CALLBACK(allocCb), this);
+  }
+
+  void rebuildHudPanel() {
+    if (!hud_body_) return;
+    if (hud_scroll_ && hud_last_built_page_ == hud_page_) {
+      GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(hud_scroll_));
+      hud_scroll_y_ = gtk_adjustment_get_value(vadj);
+      hud_scroll_pending_restore_ = (hud_scroll_y_ > 0.5);
+    } else {
+      hud_scroll_y_ = 0.0;
+      hud_scroll_pending_restore_ = false;
+    }
+    hud_scroll_ = nullptr;
+    hud_last_built_page_ = hud_page_;
+    clearContainer(hud_body_);
+    hud_summary_lbl_ = nullptr;
+
+    if (hud_page_ == "display") {
+      buildHudDisplayPage();
+    } else if (hud_page_ == "account") {
+      buildHudAccountPage();
+    } else {
+      buildHudMainPage();
+    }
+    gtk_widget_show_all(hud_body_);
+    if (overlay_ && hud_open_) gtk_widget_queue_resize(overlay_);
+  }
+
+  void buildHudMainPage() {
+    // Header with dot + device name + route chip + subtitle + collapse
+    GtkWidget* hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hdr), "hud-header");
+
+    GtkWidget* info_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_hexpand(info_col, TRUE);
+    GtkWidget* top_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* dot = gtk_label_new("●");
+    gtk_style_context_add_class(gtk_widget_get_style_context(dot), "hud-dot");
+    GtkWidget* name_lbl = gtk_label_new((local_mode ? "本机终端" : device_name_).c_str());
+    gtk_style_context_add_class(gtk_widget_get_style_context(name_lbl), "hud-title");
+    gtk_label_set_ellipsize(GTK_LABEL(name_lbl), PANGO_ELLIPSIZE_END);
+    gtk_box_pack_start(GTK_BOX(top_row), dot, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(top_row), name_lbl, FALSE, FALSE, 0);
+
+    std::string chip_txt = local_mode ? "本机" : route_label_;
+    if (!local_mode && rtt_ms_ > 0.0) {
+      char buf[32]{};
+      std::snprintf(buf, sizeof(buf), " · %.0fms", rtt_ms_);
+      chip_txt += buf;
+    }
+    GtkWidget* chip = gtk_label_new(chip_txt.c_str());
+    gtk_style_context_add_class(gtk_widget_get_style_context(chip), "hud-route-chip");
+    gtk_box_pack_start(GTK_BOX(top_row), chip, FALSE, FALSE, 2);
+    gtk_box_pack_start(GTK_BOX(info_col), top_row, FALSE, FALSE, 0);
+
+    char sub[96]{};
+    std::snprintf(sub, sizeof(sub), "%zu 个标签 · %d×%d", tabs_.size(), grid_cols_, grid_rows_);
+    hud_summary_lbl_ = gtk_label_new(sub);
+    gtk_label_set_xalign(GTK_LABEL(hud_summary_lbl_), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hud_summary_lbl_), "hud-subtitle");
+    gtk_box_pack_start(GTK_BOX(info_col), hud_summary_lbl_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hdr), info_col, TRUE, TRUE, 0);
+
+    GtkWidget* collapse = gtk_button_new_with_label("收起");
+    gtk_style_context_add_class(gtk_widget_get_style_context(collapse), "hud-link-btn");
+    gtk_widget_set_valign(collapse, GTK_ALIGN_CENTER);
+    g_signal_connect(collapse, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+      static_cast<TermViewerApp*>(d)->setHudOpen(false);
+    }), this);
+    gtk_box_pack_start(GTK_BOX(hdr), collapse, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hud_body_), hdr, FALSE, FALSE, 0);
+
+    GtkWidget* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(content), 12);
+    gtk_box_pack_start(GTK_BOX(hud_body_), content, TRUE, TRUE, 0);
+
+    // 3 primary action cards: 后台退出 | 新建标签 | 同步会话
+    GtkWidget* act_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_set_homogeneous(GTK_BOX(act_row), TRUE);
+
+    auto makeActionCard = [&](const char* label, void (*ico)(cairo_t*, double, double, uint32_t),
+                              uint32_t ico_col, bool danger, void (*onClick)(GtkWidget*, gpointer)) {
+      GtkWidget* btn = gtk_button_new();
+      gtk_style_context_add_class(gtk_widget_get_style_context(btn), danger ? "hud-danger-card" : "hud-action-card");
+      GtkWidget* vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+      gtk_box_pack_start(GTK_BOX(vbox), makeIconWidget(18, 18, ico, &ico_col), FALSE, FALSE, 0);
+      GtkWidget* l = gtk_label_new(label);
+      gtk_box_pack_start(GTK_BOX(vbox), l, FALSE, FALSE, 0);
+      gtk_container_add(GTK_CONTAINER(btn), vbox);
+      g_signal_connect(btn, "clicked", G_CALLBACK(onClick), this);
+      return btn;
+    };
+
+    gtk_box_pack_start(GTK_BOX(act_row),
+        makeActionCard("后台退出", drawIconPower, hud_.statusDanger, true, +[](GtkWidget*, gpointer d) {
+          gtk_widget_destroy(static_cast<TermViewerApp*>(d)->window_);
+        }), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(act_row),
+        makeActionCard("新建标签", drawIconPlus, hud_.textPrimary, false, +[](GtkWidget*, gpointer d) {
+          auto* s = static_cast<TermViewerApp*>(d);
+          s->setHudOpen(false);
+          s->openNewTab("");
+        }), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(act_row),
+        makeActionCard("同步会话", drawIconRefresh, hud_.textPrimary, false, +[](GtkWidget*, gpointer d) {
+          static_cast<TermViewerApp*>(d)->client_.send_json(kMsgSyncSessions, "{\"passive\":false}");
+        }), TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(content), act_row, FALSE, FALSE, 0);
+
+    // Quick row: Ctrl+C | 复制 | 粘贴 | 全选
+    GtkWidget* qbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_set_homogeneous(GTK_BOX(qbox), TRUE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(qbox), "hud-pill-row");
+    auto addQuick = [&](const char* lbl, void (*cb)(GtkWidget*, gpointer)) {
+      GtkWidget* b = gtk_button_new_with_label(lbl);
+      gtk_style_context_add_class(gtk_widget_get_style_context(b), "hud-quick-btn");
+      g_signal_connect(b, "clicked", G_CALLBACK(cb), this);
+      gtk_box_pack_start(GTK_BOX(qbox), b, TRUE, TRUE, 0);
+    };
+    addQuick("Ctrl+C", +[](GtkWidget*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      if (auto* t = s->activeTab()) s->sendTabInput(t->local_id, "\x03", 1);
+      s->setHudOpen(false);
+    });
+    addQuick("复制", +[](GtkWidget*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      s->copySelection();
+      s->setHudOpen(false);
+    });
+    addQuick("粘贴", +[](GtkWidget*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      s->pasteClipboard();
+      s->setHudOpen(false);
+    });
+    addQuick("全选", +[](GtkWidget*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      if (auto* t = s->activeTab(); t && t->buffer) {
+        t->buffer->selectAll();
+        gtk_widget_queue_draw(s->canvas_);
+      }
+      s->setHudOpen(false);
+    });
+    gtk_box_pack_start(GTK_BOX(content), qbox, FALSE, FALSE, 0);
+
+    // Navigation card: 显示与外观 | 账户与会话
+    GtkWidget* nav = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(nav), "hud-group");
+    auto makeNavRow = [&](const char* title, const std::string& val,
+                          void (*ico)(cairo_t*, double, double, uint32_t),
+                          void (*onClick)(GtkWidget*, gpointer)) {
+      GtkWidget* btn = gtk_button_new();
+      gtk_style_context_add_class(gtk_widget_get_style_context(btn), "hud-nav-row");
+      GtkWidget* hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+      gtk_box_pack_start(GTK_BOX(hbox), makeIconWidget(16, 16, ico, &hud_.textSecondary), FALSE, FALSE, 0);
+      GtkWidget* tl = gtk_label_new(title);
+      gtk_style_context_add_class(gtk_widget_get_style_context(tl), "hud-row-title");
+      gtk_label_set_xalign(GTK_LABEL(tl), 0.0f);
+      gtk_widget_set_hexpand(tl, TRUE);
+      gtk_box_pack_start(GTK_BOX(hbox), tl, TRUE, TRUE, 0);
+      GtkWidget* vl = gtk_label_new((val + "  ›").c_str());
+      gtk_style_context_add_class(gtk_widget_get_style_context(vl), "hud-row-val");
+      gtk_label_set_ellipsize(GTK_LABEL(vl), PANGO_ELLIPSIZE_END);
+      gtk_box_pack_start(GTK_BOX(hbox), vl, FALSE, FALSE, 0);
+      gtk_container_add(GTK_CONTAINER(btn), hbox);
+      g_signal_connect(btn, "clicked", G_CALLBACK(onClick), this);
+      return btn;
+    };
+
+    std::string disp_summary = formatFontSizePt(prefs_.fontSizePt) + " · " + (scheme_ ? scheme_->name : "Campbell");
+    std::string acct_summary;
+    if (local_mode) {
+      acct_summary = std::to_string(std::max<size_t>(1, remote_sessions_.size())) + " 个会话";
+    } else if (!saved_username_.empty()) {
+      acct_summary = saved_username_;
+    } else if (!default_username_.empty()) {
+      acct_summary = default_username_;
+    } else {
+      acct_summary = std::to_string(std::max<size_t>(1, remote_sessions_.size())) + " 个会话";
+    }
+    gtk_box_pack_start(GTK_BOX(nav), makeNavRow("显示与外观", disp_summary, drawIconMonitor, +[](GtkWidget*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      s->hud_page_ = "display";
+      s->rebuildHudPanel();
+    }), FALSE, FALSE, 0);
+    GtkWidget* div = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(div), "hud-divider");
+    gtk_widget_set_margin_start(div, 10);
+    gtk_widget_set_margin_end(div, 10);
+    gtk_box_pack_start(GTK_BOX(nav), div, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav), makeNavRow("账户与会话", acct_summary, drawIconShield, +[](GtkWidget*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      s->client_.send_json(kMsgSyncSessions, "{\"passive\":false}");
+      s->hud_page_ = "account";
+      s->rebuildHudPanel();
+    }), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(content), nav, FALSE, FALSE, 0);
+  }
+
+  void buildHudDisplayPage() {
+    gtk_box_pack_start(GTK_BOX(hud_body_), makeHudHeader("显示与外观", true), FALSE, FALSE, 0);
+
+    GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_widget_set_name(scroll, "ldq-hud-scroll");
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll), GTK_SHADOW_NONE);
+    int ov_h = overlay_ ? gtk_widget_get_allocated_height(overlay_) : 600;
+    int max_scroll_h = std::max(180, ov_h - 86);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), max_scroll_h);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    hookHudScroll(scroll);
+    gtk_box_pack_start(GTK_BOX(hud_body_), scroll, TRUE, TRUE, 0);
+
+    GtkWidget* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(outer), 10);
+    gtk_container_add(GTK_CONTAINER(scroll), outer);
+
+    auto addHairline = [&](GtkWidget* parent) {
+      GtkWidget* div = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+      gtk_style_context_add_class(gtk_widget_get_style_context(div), "hud-divider");
+      gtk_box_pack_start(GTK_BOX(parent), div, FALSE, FALSE, 0);
+    };
+
+    // Card 1: 字体与光标 (exact order matching Windows/macOS TermHudOverlay.swift)
+    // NOTE: In GTK3, gtk_container_set_border_width() adds OUTER margin outside CSS borders.
+    // Use .hud-group-pad CSS padding instead so children sit cleanly inside the rounded border.
+    GtkWidget* card1 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
+    gtk_style_context_add_class(gtk_widget_get_style_context(card1), "hud-group");
+    gtk_style_context_add_class(gtk_widget_get_style_context(card1), "hud-group-pad");
+    GtkWidget* lbl1 = gtk_label_new("字体与光标");
+    gtk_style_context_add_class(gtk_widget_get_style_context(lbl1), "hud-section-lbl");
+    gtk_label_set_xalign(GTK_LABEL(lbl1), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card1), lbl1, FALSE, FALSE, 0);
+
+    // Font size row + slider
+    GtkWidget* fs_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+    GtkWidget* fs_lbl = gtk_label_new("终端字号");
+    gtk_style_context_add_class(gtk_widget_get_style_context(fs_lbl), "hud-row-title");
+    gtk_label_set_xalign(GTK_LABEL(fs_lbl), 0.0f);
+    gtk_widget_set_hexpand(fs_lbl, TRUE);
+    GtkWidget* btn_am = gtk_button_new_with_label("A-");
+    gtk_style_context_add_class(gtk_widget_get_style_context(btn_am), "hud-step-btn");
+    GtkWidget* val_fs = gtk_label_new(formatFontSizePt(prefs_.fontSizePt).c_str());
+    gtk_style_context_add_class(gtk_widget_get_style_context(val_fs), "hud-row-val");
+    gtk_widget_set_size_request(val_fs, 44, -1);
+    GtkWidget* btn_ap = gtk_button_new_with_label("A+");
+    gtk_style_context_add_class(gtk_widget_get_style_context(btn_ap), "hud-step-btn");
+    g_signal_connect(btn_am, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) { static_cast<TermViewerApp*>(d)->adjustFontSize(-0.5); }), this);
+    g_signal_connect(btn_ap, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) { static_cast<TermViewerApp*>(d)->adjustFontSize(0.5); }), this);
+    gtk_box_pack_start(GTK_BOX(fs_row), fs_lbl, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(fs_row), btn_am, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fs_row), val_fs, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(fs_row), btn_ap, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card1), fs_row, FALSE, FALSE, 0);
+
+    GtkWidget* scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 5.0, 24.0, 0.5);
+    gtk_widget_set_name(scale, "ldq-hud-scale");
+    gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
+    updating_font_slider_ = true;
+    gtk_range_set_value(GTK_RANGE(scale), prefs_.fontSizePt);
+    updating_font_slider_ = false;
+    g_signal_connect(scale, "value-changed", G_CALLBACK(+[](GtkRange* r, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      if (s->updating_font_slider_) return;
+      double next = clampSnapFontSizePt(gtk_range_get_value(r));
+      if (std::abs(next - s->prefs_.fontSizePt) > 0.01) {
+        s->prefs_.fontSizePt = next;
+        saveTermPrefs(s->prefs_);
+        s->updateFontMetrics();
+        s->rebuildHudPanel();
+      }
+    }), this);
+    gtk_box_pack_start(GTK_BOX(card1), scale, FALSE, FALSE, 0);
+    addHairline(card1);
+
+    auto addStepperRow = [&](const char* title, const std::string& val,
+                             void (*onMinus)(GtkWidget*, gpointer),
+                             void (*onPlus)(GtkWidget*, gpointer)) {
+      GtkWidget* r = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+      GtkWidget* t = gtk_label_new(title);
+      gtk_style_context_add_class(gtk_widget_get_style_context(t), "hud-row-title");
+      gtk_label_set_xalign(GTK_LABEL(t), 0.0f);
+      gtk_widget_set_hexpand(t, TRUE);
+      GtkWidget* bm = gtk_button_new_with_label("−");
+      gtk_style_context_add_class(gtk_widget_get_style_context(bm), "hud-step-btn");
+      GtkWidget* vl = gtk_label_new(val.c_str());
+      gtk_style_context_add_class(gtk_widget_get_style_context(vl), "hud-row-val");
+      gtk_widget_set_size_request(vl, 44, -1);
+      GtkWidget* bp = gtk_button_new_with_label("+");
+      gtk_style_context_add_class(gtk_widget_get_style_context(bp), "hud-step-btn");
+      g_signal_connect(bm, "clicked", G_CALLBACK(onMinus), this);
+      g_signal_connect(bp, "clicked", G_CALLBACK(onPlus), this);
+      gtk_box_pack_start(GTK_BOX(r), t, TRUE, TRUE, 0);
+      gtk_box_pack_start(GTK_BOX(r), bm, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(r), vl, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(r), bp, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(card1), r, FALSE, FALSE, 0);
+    };
+    addStepperRow("行高", formatLineHeight(prefs_.lineHeight),
+        +[](GtkWidget*, gpointer d) {
+          auto* s = static_cast<TermViewerApp*>(d);
+          s->prefs_.lineHeight = (s->prefs_.lineHeight <= 0.01) ? 1.15 : ((s->prefs_.lineHeight <= 0.92) ? 0.0 : clampSnapLineHeight(s->prefs_.lineHeight - 0.05));
+          saveTermPrefs(s->prefs_); s->updateFontMetrics(); s->rebuildHudPanel();
+        },
+        +[](GtkWidget*, gpointer d) {
+          auto* s = static_cast<TermViewerApp*>(d);
+          s->prefs_.lineHeight = (s->prefs_.lineHeight <= 0.01) ? 1.20 : clampSnapLineHeight(s->prefs_.lineHeight + 0.05);
+          saveTermPrefs(s->prefs_); s->updateFontMetrics(); s->rebuildHudPanel();
+        });
+    addHairline(card1);
+    addStepperRow("单元格宽度", formatCellWidth(prefs_.cellWidth),
+        +[](GtkWidget*, gpointer d) {
+          auto* s = static_cast<TermViewerApp*>(d);
+          s->prefs_.cellWidth = (s->prefs_.cellWidth <= 0.01) ? 0.58 : ((s->prefs_.cellWidth <= 0.48) ? 0.0 : clampSnapCellWidth(s->prefs_.cellWidth - 0.02));
+          saveTermPrefs(s->prefs_); s->updateFontMetrics(); s->rebuildHudPanel();
+        },
+        +[](GtkWidget*, gpointer d) {
+          auto* s = static_cast<TermViewerApp*>(d);
+          s->prefs_.cellWidth = (s->prefs_.cellWidth <= 0.01) ? 0.60 : clampSnapCellWidth(s->prefs_.cellWidth + 0.02);
+          saveTermPrefs(s->prefs_); s->updateFontMetrics(); s->rebuildHudPanel();
+        });
+    addHairline(card1);
+
+    auto addPickerRow = [&](const char* title, const std::string& val, void (*onClick)(GtkWidget*, gpointer)) {
+      GtkWidget* btn = gtk_button_new();
+      gtk_style_context_add_class(gtk_widget_get_style_context(btn), "hud-inline-picker");
+      GtkWidget* h = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+      GtkWidget* tl = gtk_label_new(title);
+      gtk_style_context_add_class(gtk_widget_get_style_context(tl), "hud-row-title");
+      gtk_label_set_xalign(GTK_LABEL(tl), 0.0f);
+      gtk_box_pack_start(GTK_BOX(h), tl, FALSE, FALSE, 0);
+      GtkWidget* vl = gtk_label_new(val.c_str());
+      gtk_style_context_add_class(gtk_widget_get_style_context(vl), "hud-row-val");
+      gtk_label_set_xalign(GTK_LABEL(vl), 1.0f);
+      gtk_label_set_ellipsize(GTK_LABEL(vl), PANGO_ELLIPSIZE_END);
+      gtk_widget_set_hexpand(vl, TRUE);
+      gtk_box_pack_start(GTK_BOX(h), vl, TRUE, TRUE, 4);
+      auto chevCb = +[](GtkWidget* w, cairo_t* cr, gpointer d) -> gboolean {
+        drawIconChevron(cr, gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w),
+                        static_cast<TermViewerApp*>(d)->hud_.textMuted, false);
+        return FALSE;
+      };
+      GtkWidget* chev = gtk_drawing_area_new();
+      gtk_widget_set_size_request(chev, 10, 14);
+      g_signal_connect(chev, "draw", G_CALLBACK(chevCb), this);
+      gtk_box_pack_start(GTK_BOX(h), chev, FALSE, FALSE, 0);
+      gtk_container_add(GTK_CONTAINER(btn), h);
+      g_signal_connect(btn, "clicked", G_CALLBACK(onClick), this);
+      gtk_box_pack_start(GTK_BOX(card1), btn, FALSE, FALSE, 0);
+    };
+
+    std::string latin_disp = prefs_.termFontLatin.empty()
+                                 ? ("自动 (" + resolvedLatinFontName() + ")")
+                                 : prefs_.termFontLatin;
+    std::string cjk_disp = prefs_.termFontCjk.empty()
+                               ? "自动（默认）"
+                               : prefs_.termFontCjk;
+    addPickerRow("英文字体", latin_disp, &TermViewerApp::onLatinFontMenuClicked);
+    addHairline(card1);
+    addPickerRow("中文字体", cjk_disp, &TermViewerApp::onCjkFontMenuClicked);
+    addHairline(card1);
+
+    // Cursor style 3-segment toggle: 竖线 | 方块 | 下划线
+    GtkWidget* cs_lbl = gtk_label_new("光标样式");
+    gtk_style_context_add_class(gtk_widget_get_style_context(cs_lbl), "hud-section-lbl");
+    gtk_label_set_xalign(GTK_LABEL(cs_lbl), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card1), cs_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card1),
+        makeSegmentedControl({{"bar", "竖线"}, {"block", "方块"}, {"underline", "下划线"}}, prefs_.cursorStyle,
+            +[](TermViewerApp* s, const std::string& val) {
+              s->prefs_.cursorStyle = val;
+              saveTermPrefs(s->prefs_);
+              if (s->canvas_) gtk_widget_queue_draw(s->canvas_);
+              s->rebuildHudPanel();
+            }), FALSE, FALSE, 0);
+
+    // Auto-copy selection switch
+    GtkWidget* ac_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_top(ac_row, 2);
+    GtkWidget* ac_lbl = gtk_label_new("选中文本时复制");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ac_lbl), "hud-row-title");
+    gtk_label_set_xalign(GTK_LABEL(ac_lbl), 0.0f);
+    gtk_widget_set_hexpand(ac_lbl, TRUE);
+    GtkWidget* sw = gtk_switch_new();
+    gtk_widget_set_name(sw, "ldq-hud-switch");
+    gtk_widget_set_valign(sw, GTK_ALIGN_CENTER);
+    gtk_switch_set_active(GTK_SWITCH(sw), prefs_.autoCopySelection ? TRUE : FALSE);
+    g_signal_connect(sw, "notify::active", G_CALLBACK(+[](GtkSwitch* w, GParamSpec*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      s->prefs_.autoCopySelection = (gtk_switch_get_active(w) != FALSE);
+      saveTermPrefs(s->prefs_);
+    }), this);
+    gtk_box_pack_start(GTK_BOX(ac_row), ac_lbl, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(ac_row), sw, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card1), ac_row, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(outer), card1, FALSE, FALSE, 0);
+
+    // Card 2: 终端外观与配色 + 对比度增强 (exact order matching TermHudOverlay.swift)
+    GtkWidget* card2 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
+    gtk_style_context_add_class(gtk_widget_get_style_context(card2), "hud-group");
+    gtk_style_context_add_class(gtk_widget_get_style_context(card2), "hud-group-pad");
+    GtkWidget* lbl2 = gtk_label_new("终端外观与配色");
+    gtk_style_context_add_class(gtk_widget_get_style_context(lbl2), "hud-section-lbl");
+    gtk_label_set_xalign(GTK_LABEL(lbl2), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card2), lbl2, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(card2),
+        makeSegmentedControl({{"follow", "跟随应用"}, {"dark", "深色"}, {"light", "浅色"}}, prefs_.themeOverride,
+            +[](TermViewerApp* s, const std::string& val) {
+              s->prefs_.themeOverride = val;
+              s->prefs_.colorSchemeId = "auto";
+              s->applyThemeAndSchemeChange();
+              s->rebuildHudPanel();
+            }), FALSE, FALSE, 0);
+
+    GtkWidget* grid = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 5);
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
+    gtk_grid_set_column_homogeneous(GTK_GRID(grid), TRUE);
+    const auto& schemes = allColorSchemes();
+    for (size_t i = 0; i < schemes.size(); ++i) {
+      const auto& sc = schemes[i];
+      bool active = scheme_ && std::string(scheme_->id) == sc.id;
+      GtkWidget* b = gtk_button_new();
+      gtk_style_context_add_class(gtk_widget_get_style_context(b), active ? "hud-scheme-active" : "hud-scheme-btn");
+      GtkWidget* hb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+      gtk_box_pack_start(GTK_BOX(hb), makeSchemeSwatchDots(sc), FALSE, FALSE, 0);
+      GtkWidget* nl = gtk_label_new(sc.name);
+      gtk_label_set_xalign(GTK_LABEL(nl), 0.0f);
+      gtk_label_set_ellipsize(GTK_LABEL(nl), PANGO_ELLIPSIZE_END);
+      gtk_box_pack_start(GTK_BOX(hb), nl, TRUE, TRUE, 0);
+      gtk_container_add(GTK_CONTAINER(b), hb);
+
+      auto* ctx = new std::pair<TermViewerApp*, std::string>(this, sc.id);
+      g_object_set_data_full(G_OBJECT(b), "ldq-sc", ctx, +[](gpointer p) { delete static_cast<std::pair<TermViewerApp*, std::string>*>(p); });
+      auto scCb = +[](GtkWidget* w, gpointer) {
+        auto* p = static_cast<std::pair<TermViewerApp*, std::string>*>(g_object_get_data(G_OBJECT(w), "ldq-sc"));
+        if (!p) return;
+        p->first->prefs_.colorSchemeId = p->second;
+        p->first->applyThemeAndSchemeChange();
+        p->first->rebuildHudPanel();
+      };
+      g_signal_connect(b, "clicked", G_CALLBACK(scCb), nullptr);
+      gtk_grid_attach(GTK_GRID(grid), b, static_cast<gint>(i % 2), static_cast<gint>(i / 2), 1, 1);
+    }
+    gtk_box_pack_start(GTK_BOX(card2), grid, FALSE, FALSE, 0);
+
+    addHairline(card2);
+    GtkWidget* cb_lbl = gtk_label_new("对比度增强");
+    gtk_style_context_add_class(gtk_widget_get_style_context(cb_lbl), "hud-section-lbl");
+    gtk_label_set_xalign(GTK_LABEL(cb_lbl), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card2), cb_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card2),
+        makeSegmentedControl({{"off", "关闭"}, {"balanced", "适中"}, {"high", "强"}}, prefs_.contrastBoost,
+            +[](TermViewerApp* s, const std::string& val) {
+              s->prefs_.contrastBoost = val;
+              int m = contrastBoostToMode(val);
+              for (auto& t : s->tabs_) {
+                if (t->buffer) t->buffer->setContrastBoostMode(m);
+              }
+              saveTermPrefs(s->prefs_);
+              if (s->canvas_) gtk_widget_queue_draw(s->canvas_);
+              s->rebuildHudPanel();
+            }), FALSE, FALSE, 0);
+    GtkWidget* cb_hint = gtk_label_new("适中 3.0:1，强 4.5:1");
+    gtk_style_context_add_class(gtk_widget_get_style_context(cb_hint), "hud-hint-lbl");
+    gtk_label_set_xalign(GTK_LABEL(cb_hint), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card2), cb_hint, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(outer), card2, FALSE, FALSE, 0);
+  }
+
+  void buildHudAccountPage() {
+    gtk_box_pack_start(GTK_BOX(hud_body_), makeHudHeader("账户与会话", true), FALSE, FALSE, 0);
+    GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_widget_set_name(scroll, "ldq-hud-scroll");
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll), GTK_SHADOW_NONE);
+    int ov_h = overlay_ ? gtk_widget_get_allocated_height(overlay_) : 600;
+    int max_scroll_h = std::max(160, ov_h - 86);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), max_scroll_h);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    hookHudScroll(scroll);
+    gtk_box_pack_start(GTK_BOX(hud_body_), scroll, TRUE, TRUE, 0);
+
+    GtkWidget* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(outer), 11);
+    gtk_container_add(GTK_CONTAINER(scroll), outer);
+
+    // Credentials / Identity card
+    GtkWidget* cred_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
+    gtk_style_context_add_class(gtk_widget_get_style_context(cred_card), "hud-group");
+    gtk_style_context_add_class(gtk_widget_get_style_context(cred_card), "hud-group-pad");
+    GtkWidget* clbl = gtk_label_new("登录身份");
+    gtk_style_context_add_class(gtk_widget_get_style_context(clbl), "hud-section-lbl");
+    gtk_label_set_xalign(GTK_LABEL(clbl), 0.0f);
+    gtk_box_pack_start(GTK_BOX(cred_card), clbl, FALSE, FALSE, 0);
+
+    if (local_mode) {
+      const char* usr = std::getenv("USER");
+      std::string txt = std::string("本机用户：") + (usr && usr[0] ? usr : "current") + "（ldq-term-host 持久托管）";
+      GtkWidget* l = gtk_label_new(txt.c_str());
+      gtk_style_context_add_class(gtk_widget_get_style_context(l), "hud-row-title");
+      gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
+      gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
+      gtk_box_pack_start(GTK_BOX(cred_card), l, FALSE, FALSE, 0);
+    } else {
+      std::string info = has_saved_creds_
+                             ? ("已保存凭据：" + (saved_domain_.empty() ? "" : (saved_domain_ + "\\")) + saved_username_)
+                             : ("默认用户名：" + (default_username_.empty() ? "未指定" : default_username_));
+      GtkWidget* l = gtk_label_new(info.c_str());
+      gtk_style_context_add_class(gtk_widget_get_style_context(l), "hud-row-title");
+      gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
+      gtk_box_pack_start(GTK_BOX(cred_card), l, FALSE, FALSE, 0);
+
+      GtkWidget* brow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+      GtkWidget* mod_btn = gtk_button_new_with_label("切换/修改凭据");
+      gtk_style_context_add_class(gtk_widget_get_style_context(mod_btn), "hud-quick-btn");
+      g_signal_connect(mod_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+        auto* s = static_cast<TermViewerApp*>(d);
+        if (auto* t = s->activeTab()) s->promptLogonCredentials(t->local_id, "create", s->default_username_, "");
+      }), this);
+      gtk_box_pack_start(GTK_BOX(brow), mod_btn, TRUE, TRUE, 0);
+      if (has_saved_creds_) {
+        GtkWidget* clr_btn = gtk_button_new_with_label("清除凭据");
+        gtk_style_context_add_class(gtk_widget_get_style_context(clr_btn), "hud-quick-btn");
+        g_signal_connect(clr_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+          auto* s = static_cast<TermViewerApp*>(d);
+          s->client_.send_json(kMsgSaveCreds, "{\"username\":\"\",\"password\":\"\",\"domain\":\"\",\"clear\":true}");
+          s->has_saved_creds_ = false;
+          s->saved_username_.clear();
+          s->rebuildHudPanel();
+        }), this);
+        gtk_box_pack_start(GTK_BOX(brow), clr_btn, FALSE, FALSE, 0);
+      }
+      gtk_box_pack_start(GTK_BOX(cred_card), brow, FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(outer), cred_card, FALSE, FALSE, 0);
+
+    // Running sessions card
+    GtkWidget* sess_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(sess_card), "hud-group");
+    gtk_style_context_add_class(gtk_widget_get_style_context(sess_card), "hud-group-pad");
+    GtkWidget* shdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* slbl = gtk_label_new("主机上的终端会话");
+    gtk_style_context_add_class(gtk_widget_get_style_context(slbl), "hud-section-lbl");
+    gtk_label_set_xalign(GTK_LABEL(slbl), 0.0f);
+    gtk_widget_set_hexpand(slbl, TRUE);
+    GtkWidget* rbtn = gtk_button_new_with_label("刷新");
+    gtk_style_context_add_class(gtk_widget_get_style_context(rbtn), "hud-link-btn");
+    g_signal_connect(rbtn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+      static_cast<TermViewerApp*>(d)->client_.send_json(kMsgSyncSessions, "{\"passive\":false}");
+    }), this);
+    gtk_box_pack_start(GTK_BOX(shdr), slbl, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(shdr), rbtn, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(sess_card), shdr, FALSE, FALSE, 0);
+
+    if (remote_sessions_.empty()) {
+      GtkWidget* empty = gtk_label_new("暂无其他运行中的会话");
+      gtk_style_context_add_class(gtk_widget_get_style_context(empty), "hud-subtitle");
+      gtk_label_set_xalign(GTK_LABEL(empty), 0.0f);
+      gtk_box_pack_start(GTK_BOX(sess_card), empty, FALSE, FALSE, 2);
+    } else {
+      for (const auto& s : remote_sessions_) {
+        GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget* info = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+        gtk_widget_set_hexpand(info, TRUE);
+        GtkWidget* tl = gtk_label_new(s.title.c_str());
+        gtk_style_context_add_class(gtk_widget_get_style_context(tl), "hud-row-title");
+        gtk_label_set_xalign(GTK_LABEL(tl), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(tl), PANGO_ELLIPSIZE_END);
+        std::string meta = s.shell_label + (s.elevated ? " · root" : "");
+        GtkWidget* ml = gtk_label_new(meta.c_str());
+        gtk_style_context_add_class(gtk_widget_get_style_context(ml), "hud-subtitle");
+        gtk_label_set_xalign(GTK_LABEL(ml), 0.0f);
+        gtk_box_pack_start(GTK_BOX(info), tl, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(info), ml, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(row), info, TRUE, TRUE, 0);
+
+        GtkWidget* open_b = gtk_button_new_with_label("切换");
+        gtk_style_context_add_class(gtk_widget_get_style_context(open_b), "hud-step-btn");
+        auto* octx = new std::pair<TermViewerApp*, RemoteSessionInfo>(this, s);
+        g_object_set_data_full(G_OBJECT(open_b), "ldq-os", octx, +[](gpointer p) { delete static_cast<std::pair<TermViewerApp*, RemoteSessionInfo>*>(p); });
+        auto openCb = +[](GtkWidget* w, gpointer) {
+          auto* p = static_cast<std::pair<TermViewerApp*, RemoteSessionInfo>*>(g_object_get_data(G_OBJECT(w), "ldq-os"));
+          if (p) { p->first->attachSessionTab(p->second, true); p->first->setHudOpen(false); }
+        };
+        g_signal_connect(open_b, "clicked", G_CALLBACK(openCb), nullptr);
+
+        GtkWidget* kill_b = gtk_button_new_with_label("结束");
+        gtk_style_context_add_class(gtk_widget_get_style_context(kill_b), "hud-step-btn");
+        auto* kctx = new std::pair<TermViewerApp*, std::string>(this, s.session_id);
+        g_object_set_data_full(G_OBJECT(kill_b), "ldq-ks", kctx, +[](gpointer p) { delete static_cast<std::pair<TermViewerApp*, std::string>*>(p); });
+        auto killCb = +[](GtkWidget* w, gpointer) {
+          auto* p = static_cast<std::pair<TermViewerApp*, std::string>*>(g_object_get_data(G_OBJECT(w), "ldq-ks"));
+          if (!p) return;
+          uint32_t lid = 0;
+          if (auto* t = p->first->findTabBySession(p->second)) {
+            lid = t->local_id;
+            p->first->killTab(lid);
+          } else {
+            p->first->sendTabKill(0, p->second);
+          }
+          p->first->client_.send_json(kMsgSyncSessions, "{\"passive\":false}");
+        };
+        g_signal_connect(kill_b, "clicked", G_CALLBACK(killCb), nullptr);
+
+        gtk_box_pack_start(GTK_BOX(row), open_b, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(row), kill_b, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(sess_card), row, FALSE, FALSE, 0);
+      }
+    }
+    gtk_box_pack_start(GTK_BOX(outer), sess_card, FALSE, FALSE, 0);
+  }
+
+  GtkWidget* makeSegmentedControl(
+      std::vector<std::pair<std::string, std::string>> items,
+      const std::string& active_val,
+      void (*onSelect)(TermViewerApp*, const std::string&)) {
+    struct SegCtx {
+      TermViewerApp* app;
+      std::string val;
+      void (*cb)(TermViewerApp*, const std::string&);
+    };
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_box_set_homogeneous(GTK_BOX(box), TRUE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(box), "hud-seg-box");
+    for (const auto& [val, label] : items) {
+      GtkWidget* b = gtk_button_new_with_label(label.c_str());
+      gtk_style_context_add_class(gtk_widget_get_style_context(b),
+                                  val == active_val ? "hud-seg-active" : "hud-seg-btn");
+      auto* ctx = new SegCtx{this, val, onSelect};
+      g_object_set_data_full(G_OBJECT(b), "ldq-seg", ctx, +[](gpointer p) { delete static_cast<SegCtx*>(p); });
+      auto cb = +[](GtkWidget* w, gpointer) {
+        auto* c = static_cast<SegCtx*>(g_object_get_data(G_OBJECT(w), "ldq-seg"));
+        if (c && c->cb) c->cb(c->app, c->val);
+      };
+      g_signal_connect(b, "clicked", G_CALLBACK(cb), nullptr);
+      gtk_box_pack_start(GTK_BOX(box), b, TRUE, TRUE, 0);
+    }
+    return box;
+  }
+
+  static void onLatinFontMenuClicked(GtkWidget* btn, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    GtkWidget* menu = gtk_menu_new();
+    auto addOpt = [&](const std::string& label, const std::string& val) {
+      GtkWidget* mi = gtk_check_menu_item_new_with_label(label.c_str());
+      gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(mi), self->prefs_.termFontLatin == val);
+      auto* ctx = new std::pair<TermViewerApp*, std::string>(self, val);
+      g_object_set_data_full(G_OBJECT(mi), "ldq-lf", ctx, +[](gpointer p) { delete static_cast<std::pair<TermViewerApp*, std::string>*>(p); });
+      auto cb = +[](GtkMenuItem* w, gpointer) {
+        auto* p = static_cast<std::pair<TermViewerApp*, std::string>*>(g_object_get_data(G_OBJECT(w), "ldq-lf"));
+        if (!p) return;
+        p->first->prefs_.termFontLatin = p->second;
+        saveTermPrefs(p->first->prefs_);
+        p->first->updateFontMetrics();
+        p->first->rebuildHudPanel();
+      };
+      g_signal_connect(mi, "activate", G_CALLBACK(cb), nullptr);
+      gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    };
+    addOpt(std::string("自动 (") + (self->has_jetbrains_font_ ? "JetBrains Mono" : "DejaVu Sans Mono") + ")", "");
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    for (const auto& f : self->latin_fonts_) addOpt(f, f);
+    gtk_widget_show_all(menu);
+    gtk_menu_popup_at_widget(GTK_MENU(menu), btn, GDK_GRAVITY_SOUTH_EAST, GDK_GRAVITY_NORTH_EAST, nullptr);
+  }
+
+  static void onCjkFontMenuClicked(GtkWidget* btn, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    GtkWidget* menu = gtk_menu_new();
+    auto addOpt = [&](const std::string& label, const std::string& val) {
+      GtkWidget* mi = gtk_check_menu_item_new_with_label(label.c_str());
+      gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(mi), self->prefs_.termFontCjk == val);
+      auto* ctx = new std::pair<TermViewerApp*, std::string>(self, val);
+      g_object_set_data_full(G_OBJECT(mi), "ldq-cf", ctx, +[](gpointer p) { delete static_cast<std::pair<TermViewerApp*, std::string>*>(p); });
+      auto cb = +[](GtkMenuItem* w, gpointer) {
+        auto* p = static_cast<std::pair<TermViewerApp*, std::string>*>(g_object_get_data(G_OBJECT(w), "ldq-cf"));
+        if (!p) return;
+        p->first->prefs_.termFontCjk = p->second;
+        saveTermPrefs(p->first->prefs_);
+        p->first->updateFontMetrics();
+        p->first->rebuildHudPanel();
+      };
+      g_signal_connect(mi, "activate", G_CALLBACK(cb), nullptr);
+      gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    };
+    addOpt("自动 (系统回退)", "");
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    for (const auto& f : self->cjk_fonts_) addOpt(f, f);
+    gtk_widget_show_all(menu);
+    gtk_menu_popup_at_widget(GTK_MENU(menu), btn, GDK_GRAVITY_SOUTH_EAST, GDK_GRAVITY_NORTH_EAST, nullptr);
+  }
+
+  void applyThemeAndSchemeChange() {
+    resolveEffectiveTheme();
+    saveTermPrefs(prefs_);
+    applyCss();
+    for (auto& t : tabs_) {
+      if (t->buffer) t->buffer->applyColorScheme(*scheme_);
+    }
+    rebuildTabBar();
+    if (btn_min_) gtk_widget_queue_draw(btn_min_);
+    if (btn_max_) gtk_widget_queue_draw(btn_max_);
+    if (btn_close_) gtk_widget_queue_draw(btn_close_);
+    if (fab_box_) gtk_widget_queue_draw(fab_box_);
+    if (canvas_) gtk_widget_queue_draw(canvas_);
+  }
+
+  void updateFontMetrics() {
+    if (!canvas_) return;
+    PangoContext* pctx = gtk_widget_get_pango_context(canvas_);
+    PangoLayout* layout = pango_layout_new(pctx);
+    // Measure strictly from the primary Latin monospace font so CJK fallback metrics
+    // (e.g. Noto Sans Mono CJK SC) do not inflate cell_h and halve terminal row count.
+    PangoFontDescription* latin_desc = createLatinOnlyFontDesc(false, false);
+    pango_layout_set_font_description(layout, latin_desc);
+    pango_layout_set_text(layout, "MMMMMMMMMM", 10);
+    PangoRectangle ink{}, logical{};
+    pango_layout_get_extents(layout, &ink, &logical);
+    PangoFontMetrics* metrics = pango_context_get_metrics(pctx, latin_desc, nullptr);
+    double measured_w = static_cast<double>(logical.width) / (10.0 * PANGO_SCALE);
+    double asc = static_cast<double>(pango_font_metrics_get_ascent(metrics)) / PANGO_SCALE;
+    double des = static_cast<double>(pango_font_metrics_get_descent(metrics)) / PANGO_SCALE;
+    double natural_h = std::max(10.0, std::ceil(asc + des) + 1.0);
+    double dpi = pango_cairo_context_get_resolution(pctx);
+    if (dpi <= 0.0) dpi = 96.0;
+    double font_px = prefs_.fontSizePt * (dpi / 72.0);
+
+    cell_w_ = (prefs_.cellWidth > 0.01) ? std::max(4.5, font_px * prefs_.cellWidth) : std::max(5.0, measured_w);
+    cell_h_ = (prefs_.lineHeight > 0.01) ? std::max(10.0, std::round(font_px * prefs_.lineHeight)) : natural_h;
+    glyph_y_offset_ = std::max(0.0, (cell_h_ - (asc + des)) * 0.5);
+    baseline_ = asc + glyph_y_offset_;
+
+    pango_font_metrics_unref(metrics);
+    pango_font_description_free(latin_desc);
+    g_object_unref(layout);
+    recomputeGridSize(true);
+    if (canvas_) gtk_widget_queue_draw(canvas_);
+  }
+
+  void applyGridResize(int nc, int nr) {
+    if (nc == grid_cols_ && nr == grid_rows_) return;
+    grid_cols_ = nc;
+    grid_rows_ = nr;
+    for (auto& t : tabs_) {
+      if (t->buffer) t->buffer->resize(grid_cols_, grid_rows_);
+      if (t->status == TabStatus::Connected) {
+        sendTabResize(t->local_id, static_cast<uint16_t>(grid_cols_), static_cast<uint16_t>(grid_rows_));
+      }
+    }
+    if (hud_summary_lbl_) {
+      char sub[96]{};
+      std::snprintf(sub, sizeof(sub), "%zu 个标签 · %d×%d", tabs_.size(), grid_cols_, grid_rows_);
+      gtk_label_set_text(GTK_LABEL(hud_summary_lbl_), sub);
+    }
+    syncScrollbar();
+    if (canvas_) gtk_widget_queue_draw(canvas_);
+  }
+
+  static gboolean onResizeDebounceTimer(gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    self->resize_timer_id_ = 0;
+    if (self->shutting_down_) return G_SOURCE_REMOVE;
+    if (self->pending_grid_cols_ > 0 && self->pending_grid_rows_ > 0) {
+      self->applyGridResize(self->pending_grid_cols_, self->pending_grid_rows_);
+    }
+    return G_SOURCE_REMOVE;
+  }
+
+  void recomputeGridSize(bool immediate = false) {
+    if (!canvas_) return;
+    int aw = gtk_widget_get_allocated_width(canvas_);
+    int ah = gtk_widget_get_allocated_height(canvas_);
+    if (aw <= 1 || ah <= 1) return;
+    int nc = std::clamp(static_cast<int>(std::floor((aw - kPadX * 2.0) / cell_w_)), 20, 400);
+    int nr = std::clamp(static_cast<int>(std::floor((ah - kPadY * 2.0) / cell_h_)), 5, 180);
+    if (immediate) {
+      if (resize_timer_id_ != 0) { g_source_remove(resize_timer_id_); resize_timer_id_ = 0; }
+      pending_grid_cols_ = nc;
+      pending_grid_rows_ = nr;
+      applyGridResize(nc, nr);
+      return;
+    }
+    if (nc == grid_cols_ && nr == grid_rows_) {
+      if (resize_timer_id_ != 0) { g_source_remove(resize_timer_id_); resize_timer_id_ = 0; }
+      pending_grid_cols_ = nc;
+      pending_grid_rows_ = nr;
+      return;
+    }
+    // Debounce interactive window drags (aligned with macOS TermAppController.swift) so bash/readline
+    // doesn't get hit with dozens of SIGWINCH redraw storms racing libvterm reflow mid-drag.
+    pending_grid_cols_ = nc;
+    pending_grid_rows_ = nr;
+    if (resize_timer_id_ != 0) g_source_remove(resize_timer_id_);
+    resize_timer_id_ = g_timeout_add(60, &TermViewerApp::onResizeDebounceTimer, this);
+  }
+
+  TabState* findTab(uint32_t local_id) {
+    for (auto& t : tabs_) if (t->local_id == local_id) return t.get();
+    return nullptr;
+  }
+
+  TabState* findTabBySession(const std::string& sid) {
+    if (sid.empty()) return nullptr;
+    for (auto& t : tabs_) if (t->session_id == sid) return t.get();
+    return nullptr;
+  }
+
+  TabState* activeTab() { return findTab(active_local_id_); }
+
+  void sendTabInput(uint32_t local_id, const char* data, size_t len) {
+    if (!data || len == 0) return;
+    std::vector<uint8_t> pkt(4 + len);
+    write_u32le(pkt.data(), local_id);
+    std::memcpy(pkt.data() + 4, data, len);
+    client_.send_frame(kMsgTabInput, pkt);
+    if (auto* t = findTab(local_id); t && t->buffer) {
+      t->buffer->scrollToBottom();
+      if (local_id == active_local_id_) syncScrollbar();
+    }
+  }
+
+  void sendTabResize(uint32_t local_id, uint16_t cols, uint16_t rows) {
+    uint8_t pkt[8]{};
+    write_u32le(pkt, local_id);
+    write_u16le(pkt + 4, cols);
+    write_u16le(pkt + 6, rows);
+    client_.send_frame(kMsgTabResize, pkt, sizeof(pkt));
+  }
+
+  void sendTabDetach(uint32_t local_id) {
+    uint8_t pkt[4]{};
+    write_u32le(pkt, local_id);
+    client_.send_frame(kMsgTabDetach, pkt, sizeof(pkt));
+  }
+
+  void sendTabKill(uint32_t local_id, const std::string& sid) {
+    std::ostringstream oss;
+    oss << "{\"localId\":" << local_id << ",\"sessionId\":\"" << jsonEscape(sid) << "\"}";
+    client_.send_json(kMsgTabKill, oss.str());
+  }
+
+  void sendOpenTabReq(
+      TabState* t,
+      const std::string& action,
+      bool use_saved_creds = true,
+      const std::string& username = "",
+      const std::string& password = "",
+      const std::string& domain = "",
+      bool force_logon = false) {
+    if (!t) return;
+    std::ostringstream oss;
+    oss << "{\"localId\":" << t->local_id
+        << ",\"action\":\"" << jsonEscape(action) << "\""
+        << ",\"sessionId\":\"" << jsonEscape(t->session_id) << "\""
+        << ",\"shell\":\"" << jsonEscape(t->shell) << "\""
+        << ",\"title\":\"" << jsonEscape(t->custom_title ? t->title : "") << "\""
+        << ",\"cols\":" << grid_cols_
+        << ",\"rows\":" << grid_rows_
+        << ",\"lastSeq\":" << t->last_seq
+        << ",\"useSavedCreds\":" << (use_saved_creds ? "true" : "false");
+    if (force_logon) {
+      oss << ",\"forceLogon\":true"
+          << ",\"username\":\"" << jsonEscape(username) << "\""
+          << ",\"password\":\"" << jsonEscape(password) << "\""
+          << ",\"domain\":\"" << jsonEscape(domain) << "\"";
+    }
+    oss << "}";
+    client_.send_json(kMsgOpenTab, oss.str());
+  }
+
+  TabState* createTabObject(const std::string& shell, const std::string& session_id, const std::string& title) {
+    auto tab = std::make_unique<TabState>();
+    tab->local_id = next_local_id_++;
+    tab->shell = shell;
+    tab->session_id = session_id;
+    tab->title = title.empty() ? "新终端" : title;
+    tab->status = TabStatus::Connecting;
+    tab->buffer = std::make_unique<TerminalBuffer>(grid_cols_, grid_rows_, *scheme_);
+    tab->buffer->setContrastBoostMode(contrastBoostToMode(prefs_.contrastBoost));
+
+    uint32_t lid = tab->local_id;
+    tab->buffer->setOutputCallback([this, lid](const char* s, size_t len) { sendTabInput(lid, s, len); });
+    tab->buffer->setTitleCallback([this, lid](const std::string& nt) {
+      if (auto* t = findTab(lid); t && !t->custom_title && !nt.empty()) {
+        t->title = nt;
+        rebuildTabBar();
+        updateWindowTitle();
+      }
+    });
+    TabState* raw = tab.get();
+    tabs_.push_back(std::move(tab));
+    if (active_local_id_ == 0) active_local_id_ = raw->local_id;
+    return raw;
+  }
+
+  void openNewTab(const std::string& shell) {
+    auto* t = createTabObject(shell, "", "新终端");
+    switchToTab(t->local_id);
+    sendOpenTabReq(t, "create");
+  }
+
+  void attachSessionTab(const RemoteSessionInfo& info, bool focus) {
+    if (auto* existing = findTabBySession(info.session_id)) {
+      if (focus) switchToTab(existing->local_id);
+      if (existing->status != TabStatus::Connected) {
+        existing->status = TabStatus::Connecting;
+        sendOpenTabReq(existing, "attach");
+      }
+      return;
+    }
+    auto* t = createTabObject("", info.session_id, info.title);
+    t->shell_label = info.shell_label;
+    t->elevated = info.elevated;
+    t->custom_title = info.custom_title;
+    if (focus || active_local_id_ == 0) switchToTab(t->local_id);
+    else rebuildTabBar();
+    sendOpenTabReq(t, "attach");
+  }
+
+  void focusOrAttachSession(const std::string& sid) {
+    if (auto* existing = findTabBySession(sid)) {
+      switchToTab(existing->local_id);
+      return;
+    }
+    for (const auto& s : remote_sessions_) {
+      if (s.session_id == sid) {
+        attachSessionTab(s, true);
+        return;
+      }
+    }
+    RemoteSessionInfo tmp;
+    tmp.session_id = sid;
+    tmp.title = "终端";
+    attachSessionTab(tmp, true);
+  }
+
+  void switchToTab(uint32_t local_id) {
+    if (!findTab(local_id)) return;
+    if (editing_tab_id_ != 0 && editing_tab_id_ != local_id) {
+      commitInlineRenameTab(true);
+    }
+    bool changed = (active_local_id_ != local_id);
+    active_local_id_ = local_id;
+    if (changed) {
+      updateTabBarActiveStyles();
+      updateWindowTitle();
+      updateBanner();
+      syncScrollbar();
+      if (canvas_) gtk_widget_queue_draw(canvas_);
+    }
+    if (editing_tab_id_ != local_id && canvas_) {
+      gtk_widget_grab_focus(canvas_);
+    }
+  }
+
+  void detachAndCloseTab(uint32_t local_id) {
+    if (editing_tab_id_ == local_id) {
+      editing_tab_id_ = 0;
+      rename_entry_ = nullptr;
+    }
+    if (drag_candidate_id_ == local_id) {
+      resetTabDragState();
+    }
+    size_t idx = tabs_.size();
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+      if (tabs_[i]->local_id == local_id) { idx = i; break; }
+    }
+    if (idx >= tabs_.size()) return;
+    sendTabDetach(local_id);
+    tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(idx));
+    if (tabs_.empty()) {
+      gtk_widget_destroy(window_);
+      return;
+    }
+    if (active_local_id_ == local_id) {
+      active_local_id_ = tabs_[std::min(idx, tabs_.size() - 1)]->local_id;
+    }
+    rebuildTabBar();
+    updateWindowTitle();
+    updateBanner();
+    syncScrollbar();
+    if (canvas_) gtk_widget_queue_draw(canvas_);
+  }
+
+  void killTab(uint32_t local_id) {
+    auto* t = findTab(local_id);
+    if (!t) return;
+    sendTabKill(local_id, t->session_id);
+    detachAndCloseTab(local_id);
+  }
+
+  void retryActiveTab() {
+    auto* t = activeTab();
+    if (!t) return;
+    t->status = TabStatus::Connecting;
+    t->reconnect_attempt = 0;
+    t->last_error.clear();
+    updateBanner();
+    sendOpenTabReq(t, t->session_id.empty() ? "create" : "attach");
+  }
+
+  void updateWindowTitle() {
+    if (!window_) return;
+    std::string prefix = local_mode ? "本机终端" : ("LDQ远程终端 · " + device_name_);
+    if (auto* t = activeTab(); t && !t->title.empty()) {
+      gtk_window_set_title(GTK_WINDOW(window_), (t->title + " — " + prefix).c_str());
+    } else {
+      gtk_window_set_title(GTK_WINDOW(window_), prefix.c_str());
+    }
+  }
+
+  void updateStatusPill() {
+    if (!status_label_) return;
+    std::string text;
+    if (local_mode) {
+      text = route_connected_ ? "本机" : "已断开";
+    } else if (!route_connected_) {
+      text = route_label_.empty() ? "离线" : route_label_;
+    } else {
+      text = device_name_ + " " + (route_label_.empty() ? "已连接" : route_label_);
+      if (rtt_ms_ > 0.0) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), " · %.0fms", rtt_ms_);
+        text += buf;
+      }
+    }
+    gtk_label_set_text(GTK_LABEL(status_label_), text.c_str());
+    applyCss();
+  }
+
+  void updateBanner() {
+    if (!banner_box_ || !banner_label_) return;
+    auto* t = activeTab();
+    if (!t) { gtk_widget_hide(banner_box_); return; }
+    if (t->status == TabStatus::Reconnecting) {
+      std::string msg = "连接已断开，正在自动重连";
+      if (!t->last_error.empty()) msg += "（" + t->last_error + "）";
+      gtk_label_set_text(GTK_LABEL(banner_label_), msg.c_str());
+      gtk_widget_show(banner_retry_btn_);
+      gtk_widget_show(banner_box_);
+    } else if (t->status == TabStatus::Error) {
+      gtk_label_set_text(GTK_LABEL(banner_label_), t->last_error.empty() ? "打开终端失败" : t->last_error.c_str());
+      gtk_widget_show(banner_retry_btn_);
+      gtk_widget_show(banner_box_);
+    } else {
+      gtk_widget_hide(banner_box_);
+    }
+  }
+
+  void resetTabDragState() {
+    if (drag_pill_) {
+      gtk_style_context_remove_class(gtk_widget_get_style_context(drag_pill_), "ldq-tab-dragging");
+    }
+    if (drag_ev_widget_) {
+      if (GdkWindow* gw = gtk_widget_get_window(drag_ev_widget_)) {
+        gdk_window_set_cursor(gw, nullptr);
+      }
+    }
+    drag_candidate_id_ = 0;
+    drag_active_ = false;
+    drag_reordered_ = false;
+    drag_pill_ = nullptr;
+    drag_ev_widget_ = nullptr;
+    drag_widths_.clear();
+  }
+
+  void sendTabReorder() {
+    std::vector<std::string> sids;
+    sids.reserve(tabs_.size());
+    for (const auto& t : tabs_) {
+      if (!t->session_id.empty()) sids.push_back(t->session_id);
+    }
+    if (sids.size() < 2) return;
+    std::ostringstream oss;
+    oss << "{\"sessionIds\":[";
+    for (size_t i = 0; i < sids.size(); ++i) {
+      if (i > 0) oss << ",";
+      oss << "\"" << jsonEscape(sids[i]) << "\"";
+    }
+    oss << "]}";
+    client_.send_json(kMsgTabReorder, oss.str());
+  }
+
+  void updateTabBarActiveStyles() {
+    for (const auto& tw : tab_widgets_) {
+      bool is_active = (tw.local_id == active_local_id_);
+      if (tw.pill) {
+        GtkStyleContext* sc = gtk_widget_get_style_context(tw.pill);
+        if (is_active) {
+          gtk_style_context_add_class(sc, "ldq-tab-active");
+          gtk_style_context_remove_class(sc, "ldq-tab");
+        } else {
+          gtk_style_context_add_class(sc, "ldq-tab");
+          gtk_style_context_remove_class(sc, "ldq-tab-active");
+        }
+      }
+      if (tw.icon) {
+        auto* c = static_cast<IconDrawCtx*>(g_object_get_data(G_OBJECT(tw.icon), "ldq-ico"));
+        if (c) {
+          c->color = is_active ? hud_.textPrimary : hud_.textMuted;
+          gtk_widget_queue_draw(tw.icon);
+        }
+      }
+    }
+  }
+
+  void beginInlineRenameTab(uint32_t local_id) {
+    if (!findTab(local_id)) return;
+    if (editing_tab_id_ == local_id && rename_entry_) {
+      gtk_widget_grab_focus(rename_entry_);
+      gtk_editable_select_region(GTK_EDITABLE(rename_entry_), 0, -1);
+      return;
+    }
+    if (editing_tab_id_ != 0) {
+      commitInlineRenameTab(true);
+    }
+    resetTabDragState();
+    active_local_id_ = local_id;
+    editing_tab_id_ = local_id;
+    committing_rename_ = false;
+    rebuildTabBar();
+    updateWindowTitle();
+    updateBanner();
+    syncScrollbar();
+    if (canvas_) gtk_widget_queue_draw(canvas_);
+  }
+
+  void commitInlineRenameTab(bool commit) {
+    if (committing_rename_ || editing_tab_id_ == 0) return;
+    committing_rename_ = true;
+    uint32_t lid = editing_tab_id_;
+    std::string next_title;
+    if (commit && rename_entry_) {
+      const char* raw = gtk_entry_get_text(GTK_ENTRY(rename_entry_));
+      next_title = raw ? std::string(raw) : std::string();
+      while (!next_title.empty() && static_cast<unsigned char>(next_title.front()) <= 0x20) {
+        next_title.erase(next_title.begin());
+      }
+      while (!next_title.empty() && static_cast<unsigned char>(next_title.back()) <= 0x20) {
+        next_title.pop_back();
+      }
+    }
+    editing_tab_id_ = 0;
+    rename_entry_ = nullptr;
+    if (commit && !next_title.empty()) {
+      if (auto* t = findTab(lid); t && next_title != t->title) {
+        t->title = next_title;
+        t->custom_title = true;
+        if (!t->session_id.empty()) {
+          std::ostringstream oss;
+          oss << "{\"localId\":" << lid
+              << ",\"sessionId\":\"" << jsonEscape(t->session_id)
+              << "\",\"title\":\"" << jsonEscape(next_title) << "\"}";
+          client_.send_json(kMsgTabRename, oss.str());
+        }
+      }
+    }
+    rebuildTabBar();
+    updateWindowTitle();
+    committing_rename_ = false;
+    if (canvas_) gtk_widget_grab_focus(canvas_);
+  }
+
+  void rebuildTabBar() {
+    if (!tabs_box_) return;
+    resetTabDragState();
+    rename_entry_ = nullptr;
+    tab_widgets_.clear();
+    clearContainer(tabs_box_);
+    for (auto& t : tabs_) {
+      uint32_t lid = t->local_id;
+      bool is_active = (lid == active_local_id_);
+      bool is_editing = (lid == editing_tab_id_);
+      GtkWidget* pill = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+      gtk_style_context_add_class(gtk_widget_get_style_context(pill), is_active ? "ldq-tab-active" : "ldq-tab");
+
+      uint32_t ico_col = is_active ? hud_.textPrimary : hud_.textMuted;
+      GtkWidget* icon = makeIconWidget(15, 15, drawIconTerminalPrompt, &ico_col);
+
+      if (is_editing) {
+        gtk_widget_set_margin_start(icon, 6);
+        gtk_box_pack_start(GTK_BOX(pill), icon, FALSE, FALSE, 1);
+        GtkWidget* entry = gtk_entry_new();
+        rename_entry_ = entry;
+        gtk_style_context_add_class(gtk_widget_get_style_context(entry), "ldq-tab-rename-entry");
+        gtk_entry_set_has_frame(GTK_ENTRY(entry), FALSE);
+        gtk_entry_set_text(GTK_ENTRY(entry), t->title.c_str());
+        int wchars = std::clamp(static_cast<int>(t->title.size()) + 2, 10, 24);
+        gtk_entry_set_width_chars(GTK_ENTRY(entry), wchars);
+        gtk_entry_set_max_length(GTK_ENTRY(entry), 120);
+        gtk_widget_set_valign(entry, GTK_ALIGN_CENTER);
+
+        g_signal_connect(entry, "activate", G_CALLBACK(+[](GtkEntry*, gpointer data) {
+          static_cast<TermViewerApp*>(data)->commitInlineRenameTab(true);
+        }), this);
+        g_signal_connect(entry, "key-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventKey* ev, gpointer data) -> gboolean {
+          if (ev->keyval == GDK_KEY_Escape) {
+            static_cast<TermViewerApp*>(data)->commitInlineRenameTab(false);
+            return TRUE;
+          }
+          return FALSE;
+        }), this);
+        auto* fctx = new std::tuple<TermViewerApp*, uint32_t, GtkWidget*>(this, lid, entry);
+        g_object_set_data_full(G_OBJECT(entry), "ldq-rfctx", fctx, +[](gpointer d) {
+          delete static_cast<std::tuple<TermViewerApp*, uint32_t, GtkWidget*>*>(d);
+        });
+        auto focusOutCb = +[](GtkWidget* w, GdkEventFocus*, gpointer) -> gboolean {
+          auto* tp = static_cast<std::tuple<TermViewerApp*, uint32_t, GtkWidget*>*>(g_object_get_data(G_OBJECT(w), "ldq-rfctx"));
+          if (!tp) return FALSE;
+          auto* self = std::get<0>(*tp);
+          uint32_t elid = std::get<1>(*tp);
+          GtkWidget* ew = std::get<2>(*tp);
+          if (self->committing_rename_ || self->editing_tab_id_ != elid || self->rename_entry_ != ew) return FALSE;
+          auto* idCtx = new std::tuple<TermViewerApp*, uint32_t, GtkWidget*>(self, elid, ew);
+          g_idle_add(+[](gpointer d) -> gboolean {
+            auto* p = static_cast<std::tuple<TermViewerApp*, uint32_t, GtkWidget*>*>(d);
+            auto* s = std::get<0>(*p);
+            uint32_t id = std::get<1>(*p);
+            GtkWidget* e = std::get<2>(*p);
+            delete p;
+            if (!s->committing_rename_ && s->editing_tab_id_ == id && s->rename_entry_ == e) {
+              s->commitInlineRenameTab(true);
+            }
+            return G_SOURCE_REMOVE;
+          }, idCtx);
+          return FALSE;
+        };
+        g_signal_connect(entry, "focus-out-event", G_CALLBACK(focusOutCb), nullptr);
+
+        gtk_box_pack_start(GTK_BOX(pill), entry, FALSE, FALSE, 0);
+
+        auto* grabCtx = new std::tuple<TermViewerApp*, uint32_t, GtkWidget*>(this, lid, entry);
+        g_idle_add(+[](gpointer d) -> gboolean {
+          auto* p = static_cast<std::tuple<TermViewerApp*, uint32_t, GtkWidget*>*>(d);
+          auto* s = std::get<0>(*p);
+          uint32_t id = std::get<1>(*p);
+          GtkWidget* e = std::get<2>(*p);
+          delete p;
+          if (s->editing_tab_id_ == id && s->rename_entry_ == e) {
+            gtk_widget_grab_focus(e);
+            gtk_editable_select_region(GTK_EDITABLE(e), 0, -1);
+          }
+          return G_SOURCE_REMOVE;
+        }, grabCtx);
+      } else {
+        std::string label_txt = t->title;
+        if (t->status == TabStatus::Connecting || t->status == TabStatus::Reconnecting) label_txt += " …";
+        else if (t->status == TabStatus::Exited) label_txt += " [已退出]";
+        GtkWidget* lbl = gtk_label_new(label_txt.c_str());
+        gtk_style_context_add_class(gtk_widget_get_style_context(lbl), "ldq-tab-label");
+        gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+        gtk_label_set_max_width_chars(GTK_LABEL(lbl), 24);
+        gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
+
+        GtkWidget* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+        gtk_widget_set_margin_start(inner, 6);
+        gtk_widget_set_margin_end(inner, 2);
+        gtk_box_pack_start(GTK_BOX(inner), icon, FALSE, FALSE, 1);
+        gtk_box_pack_start(GTK_BOX(inner), lbl, FALSE, FALSE, 0);
+
+        GtkWidget* tab_ev = gtk_event_box_new();
+        gtk_style_context_add_class(gtk_widget_get_style_context(tab_ev), "ldq-tab-ev");
+        gtk_event_box_set_visible_window(GTK_EVENT_BOX(tab_ev), TRUE);
+        gtk_event_box_set_above_child(GTK_EVENT_BOX(tab_ev), TRUE);
+        gtk_widget_add_events(tab_ev, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                                          GDK_POINTER_MOTION_MASK | GDK_BUTTON1_MOTION_MASK);
+        gtk_widget_set_tooltip_text(tab_ev, "单击切换，双击重命名，拖动排序，中键分离");
+        gtk_container_add(GTK_CONTAINER(tab_ev), inner);
+
+        auto* ctx = new std::tuple<TermViewerApp*, uint32_t, GtkWidget*>(this, lid, pill);
+        g_object_set_data_full(G_OBJECT(tab_ev), "ldq-ctx", ctx, +[](gpointer d) {
+          delete static_cast<std::tuple<TermViewerApp*, uint32_t, GtkWidget*>*>(d);
+        });
+        auto tabPressCb = +[](GtkWidget* w, GdkEventButton* ev, gpointer) -> gboolean {
+          auto* p = static_cast<std::tuple<TermViewerApp*, uint32_t, GtkWidget*>*>(g_object_get_data(G_OBJECT(w), "ldq-ctx"));
+          if (!p) return FALSE;
+          auto* self = std::get<0>(*p);
+          uint32_t id = std::get<1>(*p);
+          GtkWidget* pill_w = std::get<2>(*p);
+          if (ev->button == 2 && ev->type == GDK_BUTTON_PRESS) {
+            self->detachAndCloseTab(id);
+            return TRUE;
+          }
+          if (ev->button == 1 && (ev->type == GDK_BUTTON_PRESS || ev->type == GDK_2BUTTON_PRESS)) {
+            gint dclick_ms = 400;
+            if (GtkSettings* st = gtk_settings_get_default()) {
+              g_object_get(st, "gtk-double-click-time", &dclick_ms, nullptr);
+            }
+            double dist = std::hypot(ev->x_root - self->last_tab_click_root_x_,
+                                     ev->y_root - self->last_tab_click_root_y_);
+            bool is_double = (ev->type == GDK_2BUTTON_PRESS) ||
+                             (self->last_tab_click_id_ == id &&
+                              (ev->time - self->last_tab_click_time_) <= static_cast<guint32>(std::max(150, dclick_ms)) &&
+                              dist <= 8.0);
+            if (is_double) {
+              self->last_tab_click_id_ = 0;
+              self->last_tab_click_time_ = 0;
+              self->resetTabDragState();
+              self->beginInlineRenameTab(id);
+              return TRUE;
+            }
+            bool was_editing_other = (self->editing_tab_id_ != 0 && self->editing_tab_id_ != id);
+            self->last_tab_click_id_ = id;
+            self->last_tab_click_time_ = ev->time;
+            self->last_tab_click_root_x_ = ev->x_root;
+            self->last_tab_click_root_y_ = ev->y_root;
+            self->switchToTab(id);
+            if (!was_editing_other && self->editing_tab_id_ == 0 && self->tabs_.size() > 1) {
+              self->drag_candidate_id_ = id;
+              self->drag_active_ = false;
+              self->drag_reordered_ = false;
+              self->drag_start_root_x_ = ev->x_root;
+              self->drag_anchor_root_x_ = ev->x_root;
+              self->drag_pill_ = pill_w;
+              self->drag_ev_widget_ = w;
+            }
+            return TRUE;
+          }
+          return FALSE;
+        };
+        auto tabMotionCb = +[](GtkWidget* w, GdkEventMotion* ev, gpointer) -> gboolean {
+          auto* p = static_cast<std::tuple<TermViewerApp*, uint32_t, GtkWidget*>*>(g_object_get_data(G_OBJECT(w), "ldq-ctx"));
+          if (!p) return FALSE;
+          auto* self = std::get<0>(*p);
+          uint32_t id = std::get<1>(*p);
+          if (self->drag_candidate_id_ != id || self->editing_tab_id_ != 0) return FALSE;
+          if ((ev->state & GDK_BUTTON1_MASK) == 0) {
+            bool did = self->drag_active_ && self->drag_reordered_;
+            self->resetTabDragState();
+            if (did) self->sendTabReorder();
+            return TRUE;
+          }
+          if (!self->drag_active_) {
+            if (self->tabs_.size() < 2 || std::abs(ev->x_root - self->drag_start_root_x_) < 6.0) {
+              return TRUE;
+            }
+            self->drag_active_ = true;
+            self->drag_reordered_ = false;
+            self->last_tab_click_id_ = 0;
+            self->last_tab_click_time_ = 0;
+            self->drag_widths_.clear();
+            for (const auto& tw : self->tab_widgets_) {
+              GtkAllocation a{};
+              if (tw.pill) gtk_widget_get_allocation(tw.pill, &a);
+              self->drag_widths_.push_back(std::max(40, a.width));
+            }
+            if (self->drag_pill_) {
+              gtk_style_context_add_class(gtk_widget_get_style_context(self->drag_pill_), "ldq-tab-dragging");
+            }
+            if (GdkWindow* gw = gtk_widget_get_window(w)) {
+              if (GdkDisplay* disp = gdk_window_get_display(gw)) {
+                if (GdkCursor* cur = gdk_cursor_new_from_name(disp, "grabbing")) {
+                  gdk_window_set_cursor(gw, cur);
+                  g_object_unref(cur);
+                }
+              }
+            }
+          }
+          size_t idx = self->tabs_.size();
+          for (size_t i = 0; i < self->tabs_.size(); ++i) {
+            if (self->tabs_[i]->local_id == id) { idx = i; break; }
+          }
+          if (idx >= self->tabs_.size() || idx >= self->drag_widths_.size()) return TRUE;
+          constexpr double kTabSpacing = 2.0;
+          double delta = ev->x_root - self->drag_anchor_root_x_;
+          while (idx > 0 && idx - 1 < self->drag_widths_.size()) {
+            double prev_w = static_cast<double>(self->drag_widths_[idx - 1]);
+            if (delta < -(prev_w * 0.5 + kTabSpacing)) {
+              std::swap(self->tabs_[idx], self->tabs_[idx - 1]);
+              std::swap(self->tab_widgets_[idx], self->tab_widgets_[idx - 1]);
+              std::swap(self->drag_widths_[idx], self->drag_widths_[idx - 1]);
+              if (self->drag_pill_) {
+                gtk_box_reorder_child(GTK_BOX(self->tabs_box_), self->drag_pill_, static_cast<gint>(idx - 1));
+              }
+              self->drag_anchor_root_x_ -= (prev_w + kTabSpacing);
+              delta = ev->x_root - self->drag_anchor_root_x_;
+              --idx;
+              self->drag_reordered_ = true;
+            } else {
+              break;
+            }
+          }
+          while (idx + 1 < self->tabs_.size() && idx + 1 < self->drag_widths_.size()) {
+            double next_w = static_cast<double>(self->drag_widths_[idx + 1]);
+            if (delta > (next_w * 0.5 + kTabSpacing)) {
+              std::swap(self->tabs_[idx], self->tabs_[idx + 1]);
+              std::swap(self->tab_widgets_[idx], self->tab_widgets_[idx + 1]);
+              std::swap(self->drag_widths_[idx], self->drag_widths_[idx + 1]);
+              if (self->drag_pill_) {
+                gtk_box_reorder_child(GTK_BOX(self->tabs_box_), self->drag_pill_, static_cast<gint>(idx + 1));
+              }
+              self->drag_anchor_root_x_ += (next_w + kTabSpacing);
+              delta = ev->x_root - self->drag_anchor_root_x_;
+              ++idx;
+              self->drag_reordered_ = true;
+            } else {
+              break;
+            }
+          }
+          return TRUE;
+        };
+        auto tabReleaseCb = +[](GtkWidget* w, GdkEventButton* ev, gpointer) -> gboolean {
+          if (ev->button != 1) return FALSE;
+          auto* p = static_cast<std::tuple<TermViewerApp*, uint32_t, GtkWidget*>*>(g_object_get_data(G_OBJECT(w), "ldq-ctx"));
+          if (!p) return FALSE;
+          auto* self = std::get<0>(*p);
+          uint32_t id = std::get<1>(*p);
+          if (self->drag_candidate_id_ != id) return FALSE;
+          bool did = self->drag_active_ && self->drag_reordered_;
+          self->resetTabDragState();
+          if (did) self->sendTabReorder();
+          return TRUE;
+        };
+        auto tabGrabBrokenCb = +[](GtkWidget* w, GdkEventGrabBroken*, gpointer) -> gboolean {
+          auto* p = static_cast<std::tuple<TermViewerApp*, uint32_t, GtkWidget*>*>(g_object_get_data(G_OBJECT(w), "ldq-ctx"));
+          if (!p) return FALSE;
+          auto* self = std::get<0>(*p);
+          uint32_t id = std::get<1>(*p);
+          if (self->drag_candidate_id_ == id) {
+            bool did = self->drag_active_ && self->drag_reordered_;
+            self->resetTabDragState();
+            if (did) self->sendTabReorder();
+          }
+          return FALSE;
+        };
+        g_signal_connect(tab_ev, "button-press-event", G_CALLBACK(tabPressCb), nullptr);
+        g_signal_connect(tab_ev, "motion-notify-event", G_CALLBACK(tabMotionCb), nullptr);
+        g_signal_connect(tab_ev, "button-release-event", G_CALLBACK(tabReleaseCb), nullptr);
+        g_signal_connect(tab_ev, "grab-broken-event", G_CALLBACK(tabGrabBrokenCb), nullptr);
+
+        gtk_box_pack_start(GTK_BOX(pill), tab_ev, FALSE, FALSE, 0);
+      }
+
+      GtkWidget* close_btn = gtk_button_new_with_label("×");
+      gtk_style_context_add_class(gtk_widget_get_style_context(close_btn), "ldq-tab-close");
+      gtk_widget_set_tooltip_text(close_btn, "分离标签页（后台会话保持运行）");
+      auto* cctx = new std::pair<TermViewerApp*, uint32_t>(this, lid);
+      g_object_set_data_full(G_OBJECT(close_btn), "ldq-cctx", cctx, +[](gpointer d) {
+        delete static_cast<std::pair<TermViewerApp*, uint32_t>*>(d);
+      });
+      auto closeClickCb = +[](GtkWidget* w, gpointer) {
+        auto* p = static_cast<std::pair<TermViewerApp*, uint32_t>*>(g_object_get_data(G_OBJECT(w), "ldq-cctx"));
+        if (p) p->first->detachAndCloseTab(p->second);
+      };
+      g_signal_connect(close_btn, "clicked", G_CALLBACK(closeClickCb), nullptr);
+
+      gtk_box_pack_start(GTK_BOX(pill), close_btn, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(tabs_box_), pill, FALSE, FALSE, 0);
+      tab_widgets_.push_back(TabPillWidgets{lid, pill, icon});
+    }
+    gtk_widget_show_all(tabs_box_);
+    if (hud_summary_lbl_) {
+      char sub[96]{};
+      std::snprintf(sub, sizeof(sub), "%zu 个标签 · %d×%d", tabs_.size(), grid_cols_, grid_rows_);
+      gtk_label_set_text(GTK_LABEL(hud_summary_lbl_), sub);
+    }
+  }
+
+  void syncScrollbar() {
+    if (!scroll_adj_) return;
+    auto* t = activeTab();
+    if (!t || !t->buffer) return;
+    updating_scroll_adj_ = true;
+    int sb = t->buffer->scrollbackSize();
+    int rows = t->buffer->rows();
+    int off = t->buffer->scrollOffset();
+    gtk_adjustment_set_lower(scroll_adj_, 0.0);
+    gtk_adjustment_set_upper(scroll_adj_, static_cast<double>(sb + rows));
+    gtk_adjustment_set_page_size(scroll_adj_, static_cast<double>(rows));
+    gtk_adjustment_set_page_increment(scroll_adj_, static_cast<double>(std::max(1, rows - 2)));
+    gtk_adjustment_set_step_increment(scroll_adj_, 1.0);
+    gtk_adjustment_set_value(scroll_adj_, static_cast<double>(std::clamp(sb - off, 0, sb)));
+    updating_scroll_adj_ = false;
+    if (scrollbar_) {
+      if (sb > 0) gtk_widget_show(scrollbar_);
+      else gtk_widget_hide(scrollbar_);
+    }
+  }
+
+  void handleBackendDisconnected(const std::string& reason) {
+    route_connected_ = false;
+    route_label_ = "已断开";
+    updateStatusPill();
+    for (auto& t : tabs_) {
+      if (t->status == TabStatus::Connected || t->status == TabStatus::Connecting) {
+        t->status = TabStatus::Error;
+        t->last_error = reason.empty() ? "终端后端已断开" : reason;
+      }
+    }
+    updateBanner();
+  }
+
+  void parseShellsArray(const ldq::json::Value* arr) {
+    if (!arr || !arr->isArray()) return;
+    available_shells_.clear();
+    for (const auto& it : arr->arrVal) {
+      if (!it.isObject()) continue;
+      ShellOption sh;
+      sh.id = it.getString("id");
+      sh.label = it.getString("label", sh.id);
+      sh.path = it.getString("path");
+      if (!sh.id.empty()) available_shells_.push_back(std::move(sh));
+    }
+  }
+
+  void parseSessionsArray(const ldq::json::Value* arr) {
+    if (!arr || !arr->isArray()) return;
+    remote_sessions_.clear();
+    for (const auto& it : arr->arrVal) {
+      if (!it.isObject()) continue;
+      RemoteSessionInfo info;
+      info.session_id = it.getString("sessionId");
+      info.title = it.getString("title", "终端");
+      info.shell_label = it.getString("shellLabel");
+      info.state = it.getString("state", "running");
+      info.elevated = it.getBool("elevated", false);
+      info.custom_title = it.getBool("customTitle", false);
+      info.attached_count = static_cast<int>(it.getNumber("attachedCount", 0));
+      if (!info.session_id.empty()) remote_sessions_.push_back(std::move(info));
+    }
+    if (hud_open_ && hud_page_ == "account") rebuildHudPanel();
+  }
+
+  void handleMessage(uint8_t msg_type, const std::vector<uint8_t>& payload) {
+    if (msg_type == kMsgTabData) {
+      if (payload.size() <= 12) return;
+      uint32_t lid = read_u32le(payload.data());
+      uint64_t seq = read_u64le(payload.data() + 4);
+      auto* t = findTab(lid);
+      if (!t || !t->buffer) return;
+      if (seq > t->last_seq) t->last_seq = seq;
+      t->buffer->writeBytes(payload.data() + 12, payload.size() - 12);
+      if (lid == active_local_id_) {
+        syncScrollbar();
+        cursor_blink_on_ = true;
+        if (canvas_) gtk_widget_queue_draw(canvas_);
+      }
+      return;
+    }
+    if (msg_type == kMsgFocus) {
+      if (window_) gtk_window_present(GTK_WINDOW(window_));
+      return;
+    }
+    if (msg_type == kMsgClose) {
+      if (window_) gtk_widget_destroy(window_);
+      return;
+    }
+
+    std::string text(reinterpret_cast<const char*>(payload.data()), payload.size());
+    ldq::json::Value root;
+    if (!ldq::json::parse(text, root) || !root.isObject()) return;
+
+    switch (msg_type) {
+      case kMsgInit: {
+        device_name_ = root.getString("deviceName", local_mode ? "本机" : "远程设备");
+        host_os_ = root.getString("hostOs");
+        route_connected_ = root.getBool("connected", local_mode);
+        route_label_ = root.getString("routeLabel", local_mode ? "本机" : "已连接");
+        rtt_ms_ = root.getNumber("rttMs", 0.0);
+        has_saved_creds_ = root.getBool("hasSavedCreds", false);
+        saved_username_ = root.getString("savedUsername");
+        saved_domain_ = root.getString("savedDomain");
+        default_username_ = root.getString("defaultUsername");
+        if (auto th = root.getString("theme"); !th.empty()) {
+          app_theme = th;
+          applyThemeAndSchemeChange();
+        }
+        updateWindowTitle();
+        updateStatusPill();
+        client_.send_json(kMsgSyncSessions, "{\"passive\":false}");
+        break;
+      }
+
+      case kMsgRouteStatus: {
+        route_connected_ = root.getBool("connected", route_connected_);
+        if (auto rl = root.getString("routeLabel"); !rl.empty()) route_label_ = rl;
+        rtt_ms_ = root.getNumber("rttMs", rtt_ms_);
+        if (auto th = root.getString("theme"); !th.empty() && th != app_theme) {
+          app_theme = th;
+          if (prefs_.themeOverride == "follow" && prefs_.colorSchemeId == "auto") {
+            applyThemeAndSchemeChange();
+          }
+        }
+        updateStatusPill();
+        break;
+      }
+
+      case kMsgSessions: {
+        if (root.getBool("ok", false)) {
+          route_connected_ = root.getBool("connected", route_connected_);
+          if (auto rl = root.getString("routeLabel"); !rl.empty()) route_label_ = rl;
+          rtt_ms_ = root.getNumber("rttMs", rtt_ms_);
+          if (auto hos = root.getString("hostOs"); !hos.empty()) host_os_ = hos;
+          parseShellsArray(root.get("shells"));
+          parseSessionsArray(root.get("sessions"));
+          updateStatusPill();
+        }
+        if (!initial_sync_done_) {
+          initial_sync_done_ = true;
+          if (!focus_session_id.empty()) {
+            std::string want = focus_session_id;
+            focus_session_id.clear();
+            focusOrAttachSession(want);
+          } else {
+            int opened = 0;
+            for (const auto& s : remote_sessions_) {
+              if (s.state == "running" && opened < 12) {
+                attachSessionTab(s, opened == 0);
+                opened++;
+              }
+            }
+            if (opened == 0) openNewTab("");
+          }
+        }
+        break;
+      }
+
+      case kMsgTabOpened: {
+        uint32_t lid = static_cast<uint32_t>(root.getNumber("localId", 0));
+        auto* t = findTab(lid);
+        if (!t) break;
+        parseShellsArray(root.get("availableShells"));
+        if (const auto* s = root.get("session"); s && s->isObject()) {
+          t->session_id = s->getString("sessionId", t->session_id);
+          t->shell_label = s->getString("shellLabel", t->shell_label);
+          t->elevated = s->getBool("elevated", t->elevated);
+          t->custom_title = s->getBool("customTitle", t->custom_title);
+          t->title = s->getString("title", t->title);
+        }
+        t->status = TabStatus::Connected;
+        t->reconnect_attempt = 0;
+        t->last_error.clear();
+        route_connected_ = root.getBool("connected", route_connected_);
+        if (auto rl = root.getString("routeLabel"); !rl.empty()) route_label_ = rl;
+        rtt_ms_ = root.getNumber("rttMs", rtt_ms_);
+        sendTabResize(lid, static_cast<uint16_t>(grid_cols_), static_cast<uint16_t>(grid_rows_));
+        rebuildTabBar();
+        updateWindowTitle();
+        updateStatusPill();
+        updateBanner();
+        if (canvas_) gtk_widget_queue_draw(canvas_);
+        break;
+      }
+
+      case kMsgTabTitle: {
+        uint32_t lid = static_cast<uint32_t>(root.getNumber("localId", 0));
+        auto* t = findTab(lid);
+        if (!t) break;
+        std::string nt = root.getString("title");
+        if (const auto* ct = root.get("customTitle"); ct && ct->isBool()) t->custom_title = ct->boolVal;
+        if (!nt.empty()) t->title = nt;
+        if (editing_tab_id_ == 0 && !drag_active_) {
+          rebuildTabBar();
+        }
+        updateWindowTitle();
+        break;
+      }
+
+      case kMsgTabExit: {
+        uint32_t lid = static_cast<uint32_t>(root.getNumber("localId", 0));
+        int code = static_cast<int>(root.getNumber("exitCode", 0));
+        auto* t = findTab(lid);
+        if (!t) break;
+        t->status = TabStatus::Exited;
+        if (t->buffer) {
+          char msg[96]{};
+          std::snprintf(msg, sizeof(msg), "\r\n\x1b[90m[进程已退出，exitCode=%d]\x1b[0m\r\n", code);
+          t->buffer->appendLocalText(msg);
+        }
+        rebuildTabBar();
+        if (lid == active_local_id_) {
+          updateBanner();
+          syncScrollbar();
+          if (canvas_) gtk_widget_queue_draw(canvas_);
+        }
+        break;
+      }
+
+      case kMsgTabClosed: {
+        uint32_t lid = static_cast<uint32_t>(root.getNumber("localId", 0));
+        auto* t = findTab(lid);
+        if (!t || t->status == TabStatus::Exited) break;
+        t->last_error = root.getString("error", "连接中断");
+        t->status = TabStatus::Reconnecting;
+        t->reconnect_attempt = std::min(t->reconnect_attempt + 1, 5);
+        rebuildTabBar();
+        if (lid == active_local_id_) updateBanner();
+        break;
+      }
+
+      case kMsgTabError: {
+        uint32_t lid = static_cast<uint32_t>(root.getNumber("localId", 0));
+        auto* t = findTab(lid);
+        if (!t) break;
+        std::string err = root.getString("error", "打开终端失败");
+        bool needs_logon = root.getBool("needsLogon", false);
+        std::string def_user = root.getString("defaultUser", default_username_);
+        if (needs_logon && !cred_dialog_open_) {
+          t->status = TabStatus::Error;
+          t->last_error = err;
+          promptLogonCredentials(lid, root.getString("action", "create"), def_user, err);
+        } else {
+          t->status = TabStatus::Error;
+          t->last_error = err;
+          if (t->buffer) {
+            std::string line = "\r\n\x1b[31m[错误] " + err + "\x1b[0m\r\n";
+            t->buffer->appendLocalText(line.c_str());
+          }
+        }
+        rebuildTabBar();
+        if (lid == active_local_id_) {
+          updateBanner();
+          if (canvas_) gtk_widget_queue_draw(canvas_);
+        }
+        break;
+      }
+
+      case kMsgCredsResult: {
+        if (root.getBool("ok", false)) {
+          has_saved_creds_ = root.getBool("hasSavedCreds", has_saved_creds_);
+          saved_username_ = root.getString("savedUsername", saved_username_);
+          saved_domain_ = root.getString("savedDomain", saved_domain_);
+          if (hud_open_ && hud_page_ == "account") rebuildHudPanel();
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  void promptRenameTab(uint32_t local_id) {
+    beginInlineRenameTab(local_id);
+  }
+
+  void promptLogonCredentials(uint32_t local_id, const std::string& action, const std::string& def_user, const std::string& err_msg) {
+    cred_dialog_open_ = true;
+    GtkWidget* dlg = gtk_dialog_new_with_buttons(
+        "需要系统登录凭据", GTK_WINDOW(window_),
+        static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+        "取消", GTK_RESPONSE_CANCEL, "登录并打开", GTK_RESPONSE_ACCEPT, nullptr);
+    GtkWidget* area = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    gtk_container_set_border_width(GTK_CONTAINER(area), 12);
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_box_pack_start(GTK_BOX(area), box, TRUE, TRUE, 0);
+
+    GtkWidget* tip = gtk_label_new(err_msg.empty() ? "请输入被控端登录用户名与密码：" : err_msg.c_str());
+    gtk_label_set_xalign(GTK_LABEL(tip), 0.0f);
+    gtk_label_set_line_wrap(GTK_LABEL(tip), TRUE);
+    gtk_box_pack_start(GTK_BOX(box), tip, FALSE, FALSE, 2);
+
+    GtkWidget* user_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(user_entry), "用户名");
+    if (!def_user.empty()) gtk_entry_set_text(GTK_ENTRY(user_entry), def_user.c_str());
+    gtk_box_pack_start(GTK_BOX(box), user_entry, FALSE, FALSE, 0);
+
+    GtkWidget* pass_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(pass_entry), "密码 / PIN");
+    gtk_entry_set_visibility(GTK_ENTRY(pass_entry), FALSE);
+    gtk_entry_set_activates_default(GTK_ENTRY(pass_entry), TRUE);
+    gtk_box_pack_start(GTK_BOX(box), pass_entry, FALSE, FALSE, 0);
+
+    GtkWidget* domain_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(domain_entry), "域（可选）");
+    if (!saved_domain_.empty()) gtk_entry_set_text(GTK_ENTRY(domain_entry), saved_domain_.c_str());
+    gtk_box_pack_start(GTK_BOX(box), domain_entry, FALSE, FALSE, 0);
+
+    GtkWidget* save_chk = gtk_check_button_new_with_label("保存凭据到此设备配置");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(save_chk), TRUE);
+    gtk_box_pack_start(GTK_BOX(box), save_chk, FALSE, FALSE, 2);
+
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
+    gtk_widget_show_all(dlg);
+    int rc = gtk_dialog_run(GTK_DIALOG(dlg));
+    std::string u = gtk_entry_get_text(GTK_ENTRY(user_entry));
+    std::string p = gtk_entry_get_text(GTK_ENTRY(pass_entry));
+    std::string d = gtk_entry_get_text(GTK_ENTRY(domain_entry));
+    bool save = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(save_chk)) != FALSE;
+    gtk_widget_destroy(dlg);
+    cred_dialog_open_ = false;
+
+    if (rc == GTK_RESPONSE_ACCEPT && !u.empty() && !p.empty()) {
+      if (save) {
+        std::ostringstream oss;
+        oss << "{\"username\":\"" << jsonEscape(u)
+            << "\",\"password\":\"" << jsonEscape(p)
+            << "\",\"domain\":\"" << jsonEscape(d) << "\",\"clear\":false}";
+        client_.send_json(kMsgSaveCreds, oss.str());
+      }
+      if (auto* t = findTab(local_id)) {
+        t->status = TabStatus::Connecting;
+        t->last_error.clear();
+        sendOpenTabReq(t, action, false, u, p, d, true);
+        updateBanner();
+      }
+    }
+  }
+
+  void copySelection() {
+    auto* t = activeTab();
+    if (!t || !t->buffer || !t->buffer->hasSelection()) return;
+    std::string text = t->buffer->getSelectedTextUtf8();
+    if (text.empty()) return;
+    GtkClipboard* cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    gtk_clipboard_set_text(cb, text.c_str(), static_cast<gint>(text.size()));
+    gtk_clipboard_store(cb);
+  }
+
+  void pasteClipboard(GdkAtom selection = GDK_SELECTION_CLIPBOARD) {
+    GtkClipboard* cb = gtk_clipboard_get(selection);
+    gchar* txt = gtk_clipboard_wait_for_text(cb);
+    if (!txt) return;
+    std::string utf8(txt);
+    g_free(txt);
+    if (utf8.empty()) return;
+    if (auto* t = activeTab(); t && t->buffer) t->buffer->sendPaste(utf8);
+  }
+
+  void drawCanvas(cairo_t* cr) {
+    auto* t = activeTab();
+    int w = gtk_widget_get_allocated_width(canvas_);
+    int h = gtk_widget_get_allocated_height(canvas_);
+    cairo_save(cr);
+    if (!win_maximized_) {
+      drawBottomRoundedRect(cr, 0.0, 0.0, w, h, 10.0);
+      cairo_clip(cr);
+    }
+    cairoSetRgb(cr, scheme_->bg);
+    cairo_rectangle(cr, 0, 0, w, h);
+    cairo_fill(cr);
+    if (!t || !t->buffer) {
+      cairo_restore(cr);
+      return;
+    }
+
+    TerminalBuffer& buf = *t->buffer;
+    int rows = buf.rows();
+    int cols = buf.cols();
+
+    PangoLayout* layout = gtk_widget_create_pango_layout(canvas_, nullptr);
+    pango_cairo_update_layout(cr, layout);
+    PangoFontDescription* desc_norm = createFontDesc(false, false);
+    PangoFontDescription* desc_bold = createFontDesc(true, false);
+    PangoFontDescription* desc_ital = createFontDesc(false, true);
+    PangoFontDescription* desc_bi = createFontDesc(true, true);
+
+    std::vector<RenderCell> row_cells(static_cast<size_t>(cols));
+    for (int r = 0; r < rows; ++r) {
+      double y = kPadY + r * cell_h_;
+      double y0 = std::round(y);
+      double y1 = std::round(kPadY + (r + 1) * cell_h_);
+      for (int c = 0; c < cols; ++c) buf.getViewportCell(r, c, row_cells[static_cast<size_t>(c)]);
+
+      int c = 0;
+      while (c < cols) {
+        const auto& cell = row_cells[static_cast<size_t>(c)];
+        uint32_t bg = cell.reverse ? cell.fg : cell.bg;
+        if (cell.selected) bg = is_light_ ? 0xBFDBFE : 0x2563EB;
+        int end = c + 1;
+        while (end < cols) {
+          const auto& nxt = row_cells[static_cast<size_t>(end)];
+          uint32_t nbg = nxt.reverse ? nxt.fg : nxt.bg;
+          if (nxt.selected) nbg = is_light_ ? 0xBFDBFE : 0x2563EB;
+          if (nbg != bg) break;
+          end++;
+        }
+        if (bg != scheme_->bg) {
+          double bx0 = std::round(kPadX + c * cell_w_);
+          double bx1 = std::round(kPadX + end * cell_w_);
+          cairo_save(cr);
+          cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+          cairoSetRgb(cr, bg);
+          cairo_rectangle(cr, bx0, y0, std::max(0.0, bx1 - bx0), std::max(0.0, y1 - y0));
+          cairo_fill(cr);
+          cairo_restore(cr);
+        }
+        c = end;
+      }
+
+      c = 0;
+      while (c < cols) {
+        const auto& cell = row_cells[static_cast<size_t>(c)];
+        if (cell.width == 0 || cell.charCount == 0 || cell.chars[0] == 0 || cell.chars[0] == ' ' || cell.conceal) {
+          c++;
+          continue;
+        }
+        uint32_t fg = cell.reverse ? cell.bg : cell.fg;
+        if (cell.selected) fg = is_light_ ? 0x0F172A : 0xFFFFFF;
+        if (cell.charCount == 1 && cell.chars[0] >= 0x2500u && cell.chars[0] <= 0x259Fu) {
+          double gx0 = std::round(kPadX + c * cell_w_);
+          double gx1 = std::round(kPadX + (c + std::max<int>(1, cell.width)) * cell_w_);
+          if (drawBoxOrBlockGlyph(cr, cell.chars[0], gx0, y0, gx1, y1, fg)) {
+            c += std::max<int>(1, cell.width);
+            continue;
+          }
+        }
+        bool is_narrow_ascii = (cell.width == 1 && cell.charCount == 1 && cell.chars[0] >= 0x21 && cell.chars[0] <= 0x7E);
+
+        int run_end = c + std::max<int>(1, cell.width);
+        std::string text;
+        if (is_narrow_ascii) {
+          text.push_back(static_cast<char>(cell.chars[0]));
+          while (run_end < cols) {
+            const auto& nxt = row_cells[static_cast<size_t>(run_end)];
+            if (nxt.width != 1 || nxt.charCount != 1 || nxt.chars[0] < 0x21 || nxt.chars[0] > 0x7E || nxt.conceal) break;
+            uint32_t nfg = nxt.reverse ? nxt.bg : nxt.fg;
+            if (nxt.selected) nfg = is_light_ ? 0x0F172A : 0xFFFFFF;
+            if (nfg != fg || nxt.bold != cell.bold || nxt.italic != cell.italic ||
+                nxt.underline != cell.underline || nxt.strike != cell.strike) break;
+            text.push_back(static_cast<char>(nxt.chars[0]));
+            run_end++;
+          }
+        } else {
+          for (uint8_t k = 0; k < cell.charCount; ++k) text += codepointToUtf8(cell.chars[k]);
+        }
+
+        double x = kPadX + c * cell_w_;
+        double run_w = (run_end - c) * cell_w_;
+        PangoFontDescription* d = (cell.bold && cell.italic) ? desc_bi
+                                : cell.bold ? desc_bold
+                                : cell.italic ? desc_ital : desc_norm;
+        pango_layout_set_font_description(layout, d);
+        pango_layout_set_text(layout, text.data(), static_cast<gint>(text.size()));
+
+        cairoSetRgb(cr, fg);
+        cairo_move_to(cr, x, y + glyph_y_offset_);
+        pango_cairo_show_layout(cr, layout);
+
+        if (cell.underline > 0) {
+          cairo_set_line_width(cr, 1.0);
+          double uy = y + std::min(cell_h_ - 1.5, baseline_ + 2.0);
+          cairo_move_to(cr, x, uy); cairo_line_to(cr, x + run_w, uy);
+          cairo_stroke(cr);
+        }
+        if (cell.strike) {
+          cairo_set_line_width(cr, 1.0);
+          double sy = y + cell_h_ * 0.52;
+          cairo_move_to(cr, x, sy); cairo_line_to(cr, x + run_w, sy);
+          cairo_stroke(cr);
+        }
+        c = run_end;
+      }
+    }
+
+    // Cursor ("bar" | "block" | "underline") + IME preedit
+    if (buf.scrollOffset() == 0 && buf.cursorVisible()) {
+      VTermPos cp = buf.cursorPos();
+      if (cp.row >= 0 && cp.row < rows && cp.col >= 0 && cp.col < cols) {
+        double cx = kPadX + cp.col * cell_w_;
+        double cy = kPadY + cp.row * cell_h_;
+        if (canvas_focused_) {
+          if (cursor_blink_on_) {
+            cairoSetRgb(cr, scheme_->cursor, 0.92);
+            if (prefs_.cursorStyle == "bar") {
+              cairo_rectangle(cr, cx, cy + 1.5, 2.0, std::max(4.0, cell_h_ - 3.0));
+              cairo_fill(cr);
+            } else if (prefs_.cursorStyle == "underline") {
+              cairo_rectangle(cr, cx, cy + cell_h_ - 2.5, cell_w_, 2.0);
+              cairo_fill(cr);
+            } else {
+              cairoSetRgb(cr, scheme_->cursor, 0.82);
+              cairo_rectangle(cr, cx, cy, cell_w_, cell_h_);
+              cairo_fill(cr);
+            }
+          }
+        } else {
+          cairoSetRgb(cr, scheme_->cursor, 0.65);
+          cairo_set_line_width(cr, 1.0);
+          cairo_rectangle(cr, cx + 0.5, cy + 0.5, cell_w_ - 1.0, cell_h_ - 1.0);
+          cairo_stroke(cr);
+        }
+        if (im_ctx_) {
+          GdkRectangle rect{static_cast<int>(cx), static_cast<int>(cy),
+                            static_cast<int>(cell_w_), static_cast<int>(cell_h_)};
+          gtk_im_context_set_cursor_location(im_ctx_, &rect);
+        }
+        if (!preedit_text_.empty()) {
+          pango_layout_set_font_description(layout, desc_norm);
+          pango_layout_set_text(layout, preedit_text_.data(), static_cast<gint>(preedit_text_.size()));
+          int pw = 0, ph = 0;
+          pango_layout_get_pixel_size(layout, &pw, &ph);
+          cairoSetRgb(cr, is_light_ ? 0xFFFFFF : 0x1E293B, 0.96);
+          cairo_rectangle(cr, cx, cy, std::max<double>(pw + 4, cell_w_), cell_h_);
+          cairo_fill(cr);
+          cairoSetRgb(cr, scheme_->fg);
+          cairo_move_to(cr, cx + 2, cy + glyph_y_offset_);
+          pango_cairo_show_layout(cr, layout);
+          cairo_set_line_width(cr, 1.2);
+          cairo_move_to(cr, cx + 2, cy + cell_h_ - 1.5);
+          cairo_line_to(cr, cx + pw + 2, cy + cell_h_ - 1.5);
+          cairo_stroke(cr);
+        }
+      }
+    }
+
+    pango_font_description_free(desc_norm);
+    pango_font_description_free(desc_bold);
+    pango_font_description_free(desc_ital);
+    pango_font_description_free(desc_bi);
+    g_object_unref(layout);
+    cairo_restore(cr);
+  }
+
+  void pointToCell(double x, double y, int& row, int& col) const {
+    row = std::clamp(static_cast<int>(std::floor((y - kPadY) / cell_h_)), 0, std::max(0, grid_rows_ - 1));
+    col = std::clamp(static_cast<int>(std::floor((x - kPadX) / cell_w_)), 0, std::max(0, grid_cols_ - 1));
+  }
+
+  void adjustFontSize(double delta, bool reset = false) {
+    prefs_.fontSizePt = reset ? 10.5 : clampSnapFontSizePt(prefs_.fontSizePt + delta);
+    saveTermPrefs(prefs_);
+    updateFontMetrics();
+    if (hud_open_ && hud_page_ == "display") rebuildHudPanel();
+  }
+
+  static void onShellMenuClicked(GtkWidget* btn, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    GtkWidget* menu = gtk_menu_new();
+    if (self->available_shells_.empty()) {
+      GtkWidget* mi = gtk_menu_item_new_with_label("默认 Shell");
+      g_signal_connect(mi, "activate", G_CALLBACK(+[](GtkMenuItem*, gpointer d) {
+        static_cast<TermViewerApp*>(d)->openNewTab("");
+      }), self);
+      gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    } else {
+      for (const auto& sh : self->available_shells_) {
+        GtkWidget* mi = gtk_menu_item_new_with_label(sh.label.c_str());
+        auto* ctx = new std::pair<TermViewerApp*, std::string>(self, sh.id);
+        g_object_set_data_full(G_OBJECT(mi), "ldq-sh", ctx, +[](gpointer p) {
+          delete static_cast<std::pair<TermViewerApp*, std::string>*>(p);
+        });
+        auto shCb = +[](GtkMenuItem* w, gpointer) {
+          auto* p = static_cast<std::pair<TermViewerApp*, std::string>*>(g_object_get_data(G_OBJECT(w), "ldq-sh"));
+          if (p) p->first->openNewTab(p->second);
+        };
+        g_signal_connect(mi, "activate", G_CALLBACK(shCb), nullptr);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+      }
+    }
+    gtk_widget_show_all(menu);
+    gtk_menu_popup_at_widget(GTK_MENU(menu), btn, GDK_GRAVITY_SOUTH_WEST, GDK_GRAVITY_NORTH_WEST, nullptr);
+  }
+
+  void showContextMenu(GdkEventButton* ev) {
+    GtkWidget* menu = gtk_menu_new();
+    auto addItem = [&](const char* label, void (*cb)(GtkMenuItem*, gpointer)) {
+      GtkWidget* mi = gtk_menu_item_new_with_label(label);
+      g_signal_connect(mi, "activate", G_CALLBACK(cb), this);
+      gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+    };
+    addItem("复制 (Ctrl+Shift+C)", +[](GtkMenuItem*, gpointer d) { static_cast<TermViewerApp*>(d)->copySelection(); });
+    addItem("粘贴 (Ctrl+Shift+V)", +[](GtkMenuItem*, gpointer d) { static_cast<TermViewerApp*>(d)->pasteClipboard(); });
+    addItem("全选 (Ctrl+Shift+A)", +[](GtkMenuItem*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      if (auto* t = s->activeTab(); t && t->buffer) { t->buffer->selectAll(); gtk_widget_queue_draw(s->canvas_); }
+    });
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    addItem("新建终端 (Ctrl+Shift+T)", +[](GtkMenuItem*, gpointer d) { static_cast<TermViewerApp*>(d)->openNewTab(""); });
+    addItem("重命名当前标签", +[](GtkMenuItem*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      if (auto* t = s->activeTab()) s->promptRenameTab(t->local_id);
+    });
+    addItem("显示与外观…", +[](GtkMenuItem*, gpointer d) { static_cast<TermViewerApp*>(d)->setHudOpen(true, "display"); });
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+    addItem("结束当前会话 (Kill)", +[](GtkMenuItem*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      if (auto* t = s->activeTab()) s->killTab(t->local_id);
+    });
+    gtk_widget_show_all(menu);
+    gtk_menu_popup_at_pointer(GTK_MENU(menu), reinterpret_cast<GdkEvent*>(ev));
+  }
+
+  static gboolean onBlinkTimer(gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    if (self->shutting_down_) return G_SOURCE_REMOVE;
+    if (self->canvas_focused_ && self->canvas_) {
+      self->cursor_blink_on_ = !self->cursor_blink_on_;
+      gtk_widget_queue_draw(self->canvas_);
+    }
+    return G_SOURCE_CONTINUE;
+  }
+
+  static gboolean onReconnectTimer(gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    if (self->shutting_down_) return G_SOURCE_REMOVE;
+    if (self->client_.is_connected()) {
+      for (auto& t : self->tabs_) {
+        if (t->status == TabStatus::Reconnecting) {
+          t->status = TabStatus::Connecting;
+          self->sendOpenTabReq(t.get(), t->session_id.empty() ? "create" : "attach");
+        }
+      }
+    }
+    return G_SOURCE_CONTINUE;
+  }
+
+  static void onScrollChanged(GtkAdjustment* adj, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    if (self->updating_scroll_adj_) return;
+    auto* t = self->activeTab();
+    if (!t || !t->buffer) return;
+    int sb = t->buffer->scrollbackSize();
+    int val = static_cast<int>(std::llround(gtk_adjustment_get_value(adj)));
+    t->buffer->scrollToOffset(std::clamp(sb - val, 0, sb));
+    if (self->canvas_) gtk_widget_queue_draw(self->canvas_);
+  }
+
+  static gboolean onCanvasDraw(GtkWidget*, cairo_t* cr, gpointer data) {
+    static_cast<TermViewerApp*>(data)->drawCanvas(cr);
+    return TRUE;
+  }
+
+  static gboolean onCanvasConfigure(GtkWidget*, GdkEventConfigure*, gpointer data) {
+    static_cast<TermViewerApp*>(data)->recomputeGridSize();
+    return FALSE;
+  }
+
+  static void onCanvasRealize(GtkWidget* w, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    if (self->im_ctx_) gtk_im_context_set_client_window(self->im_ctx_, gtk_widget_get_window(w));
+  }
+
+  static gboolean onFocusIn(GtkWidget*, GdkEventFocus*, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    self->canvas_focused_ = true;
+    self->cursor_blink_on_ = true;
+    if (self->im_ctx_) gtk_im_context_focus_in(self->im_ctx_);
+    if (auto* t = self->activeTab(); t && t->buffer) t->buffer->setFocus(true);
+    if (self->canvas_) gtk_widget_queue_draw(self->canvas_);
+    return FALSE;
+  }
+
+  static gboolean onFocusOut(GtkWidget*, GdkEventFocus*, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    self->canvas_focused_ = false;
+    if (self->im_ctx_) gtk_im_context_focus_out(self->im_ctx_);
+    if (auto* t = self->activeTab(); t && t->buffer) t->buffer->setFocus(false);
+    if (self->canvas_) gtk_widget_queue_draw(self->canvas_);
+    return FALSE;
+  }
+
+  static void onImCommit(GtkIMContext*, gchar* str, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    if (!str || str[0] == '\0') return;
+    if (auto* t = self->activeTab()) {
+      self->sendTabInput(t->local_id, str, std::strlen(str));
+      self->cursor_blink_on_ = true;
+    }
+  }
+
+  static void onImPreeditChanged(GtkIMContext* ctx, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    gchar* pre = nullptr;
+    gint pos = 0;
+    gtk_im_context_get_preedit_string(ctx, &pre, nullptr, &pos);
+    self->preedit_text_ = pre ? std::string(pre) : std::string();
+    g_free(pre);
+    if (self->canvas_) gtk_widget_queue_draw(self->canvas_);
+  }
+
+  static gboolean onKeyPress(GtkWidget*, GdkEventKey* ev, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
+    bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    bool alt = (ev->state & GDK_MOD1_MASK) != 0;
+    guint kv = ev->keyval;
+
+    if (self->hud_open_ && kv == GDK_KEY_Escape && !ctrl && !alt) {
+      self->setHudOpen(false);
+      return TRUE;
+    }
+    if (ctrl && shift) {
+      if (kv == GDK_KEY_C || kv == GDK_KEY_c) { self->copySelection(); return TRUE; }
+      if (kv == GDK_KEY_V || kv == GDK_KEY_v) { self->pasteClipboard(); return TRUE; }
+      if (kv == GDK_KEY_T || kv == GDK_KEY_t) { self->openNewTab(""); return TRUE; }
+      if (kv == GDK_KEY_W || kv == GDK_KEY_w) {
+        if (auto* t = self->activeTab()) self->detachAndCloseTab(t->local_id);
+        return TRUE;
+      }
+      if (kv == GDK_KEY_A || kv == GDK_KEY_a) {
+        if (auto* t = self->activeTab(); t && t->buffer) { t->buffer->selectAll(); gtk_widget_queue_draw(self->canvas_); }
+        return TRUE;
+      }
+      if (kv == GDK_KEY_ISO_Left_Tab || kv == GDK_KEY_Tab) { self->cycleTab(-1); return TRUE; }
+    }
+    if (ctrl && !shift && !alt && kv == GDK_KEY_Tab) { self->cycleTab(1); return TRUE; }
+    if (ctrl && !alt && (kv == GDK_KEY_equal || kv == GDK_KEY_plus || kv == GDK_KEY_KP_Add)) {
+      self->adjustFontSize(0.5);
+      return TRUE;
+    }
+    if (ctrl && !alt && (kv == GDK_KEY_minus || kv == GDK_KEY_underscore || kv == GDK_KEY_KP_Subtract)) {
+      self->adjustFontSize(-0.5);
+      return TRUE;
+    }
+    if (ctrl && !alt && (kv == GDK_KEY_0 || kv == GDK_KEY_KP_0)) {
+      self->adjustFontSize(0.0, true);
+      return TRUE;
+    }
+
+    auto* t = self->activeTab();
+    if (!t || !t->buffer) return TRUE;
+    self->cursor_blink_on_ = true;
+
+    bool is_ime_toggle = ctrl && !alt && (kv == GDK_KEY_space);
+    if ((!ctrl && !alt) || is_ime_toggle) {
+      if (self->im_ctx_ && gtk_im_context_filter_keypress(self->im_ctx_, ev)) return TRUE;
+    }
+    if (t->buffer->hasSelection() && !shift && !ctrl && !alt) t->buffer->clearSelection();
+
+    int vmod = gdkStateToVtermMod(ev->state);
+    int vkey = gdkKeyToVtermKey(kv);
+    if (vkey != VTERM_KEY_NONE) {
+      t->buffer->sendKey(vkey, vmod);
+      gtk_widget_queue_draw(self->canvas_);
+      return TRUE;
+    }
+    guint32 uc = gdk_keyval_to_unicode(kv);
+    if (uc != 0) {
+      t->buffer->sendUnichar(uc, vmod);
+      gtk_widget_queue_draw(self->canvas_);
+      return TRUE;
+    }
+    return FALSE;
+  }
+
+  static gboolean onKeyRelease(GtkWidget*, GdkEventKey* ev, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    return self->im_ctx_ ? gtk_im_context_filter_keypress(self->im_ctx_, ev) : FALSE;
+  }
+
+  void cycleTab(int dir) {
+    if (tabs_.size() < 2) return;
+    size_t cur = 0;
+    for (size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i]->local_id == active_local_id_) { cur = i; break; }
+    switchToTab(tabs_[(cur + tabs_.size() + static_cast<size_t>(dir)) % tabs_.size()]->local_id);
+  }
+
+  static gboolean onButtonPress(GtkWidget* w, GdkEventButton* ev, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    if (self->hud_open_) self->setHudOpen(false);
+    gtk_widget_grab_focus(w);
+    if (ev->button == 3 && ev->type == GDK_BUTTON_PRESS) { self->showContextMenu(ev); return TRUE; }
+    if (ev->button == 2 && ev->type == GDK_BUTTON_PRESS) { self->pasteClipboard(GDK_SELECTION_PRIMARY); return TRUE; }
+    auto* t = self->activeTab();
+    if (!t || !t->buffer) return TRUE;
+    int r = 0, c = 0;
+    self->pointToCell(ev->x, ev->y, r, c);
+    bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    if (t->buffer->mouseMode() != VTERM_PROP_MOUSE_NONE && !shift) {
+      t->buffer->sendMouseMove(r, c, gdkStateToVtermMod(ev->state));
+      t->buffer->sendMouseButton(static_cast<int>(ev->button), true, gdkStateToVtermMod(ev->state));
+      return TRUE;
+    }
+    if (ev->button == 1) {
+      TermPos pos = t->buffer->viewportToAbs(r, c);
+      if (ev->type == GDK_2BUTTON_PRESS) { t->buffer->selectWordAt(pos); self->mouse_dragging_sel_ = false; }
+      else if (ev->type == GDK_3BUTTON_PRESS) { t->buffer->selectLineAt(pos.line); self->mouse_dragging_sel_ = false; }
+      else if (ev->type == GDK_BUTTON_PRESS) { t->buffer->startSelection(pos); self->mouse_dragging_sel_ = true; }
+      gtk_widget_queue_draw(self->canvas_);
+    }
+    return TRUE;
+  }
+
+  static gboolean onButtonRelease(GtkWidget*, GdkEventButton* ev, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    auto* t = self->activeTab();
+    if (!t || !t->buffer) return TRUE;
+    int r = 0, c = 0;
+    self->pointToCell(ev->x, ev->y, r, c);
+    bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    if (t->buffer->mouseMode() != VTERM_PROP_MOUSE_NONE && !shift && !self->mouse_dragging_sel_) {
+      t->buffer->sendMouseMove(r, c, gdkStateToVtermMod(ev->state));
+      t->buffer->sendMouseButton(static_cast<int>(ev->button), false, gdkStateToVtermMod(ev->state));
+      return TRUE;
+    }
+    if (ev->button == 1) {
+      self->mouse_dragging_sel_ = false;
+      if (t->buffer->hasSelection()) {
+        std::string txt = t->buffer->getSelectedTextUtf8();
+        if (!txt.empty()) {
+          gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_PRIMARY), txt.c_str(), static_cast<gint>(txt.size()));
+          if (self->prefs_.autoCopySelection) {
+            GtkClipboard* cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+            gtk_clipboard_set_text(cb, txt.c_str(), static_cast<gint>(txt.size()));
+            gtk_clipboard_store(cb);
+          }
+        }
+      }
+    }
+    return TRUE;
+  }
+
+  static gboolean onMotionNotify(GtkWidget*, GdkEventMotion* ev, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    auto* t = self->activeTab();
+    if (!t || !t->buffer) return TRUE;
+    int r = 0, c = 0;
+    self->pointToCell(ev->x, ev->y, r, c);
+    bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    if (self->mouse_dragging_sel_) {
+      t->buffer->updateSelection(t->buffer->viewportToAbs(r, c));
+      gtk_widget_queue_draw(self->canvas_);
+    } else if (t->buffer->mouseMode() != VTERM_PROP_MOUSE_NONE && !shift) {
+      t->buffer->sendMouseMove(r, c, gdkStateToVtermMod(ev->state));
+    }
+    return TRUE;
+  }
+
+  static gboolean onScrollEvent(GtkWidget*, GdkEventScroll* ev, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    auto* t = self->activeTab();
+    if (!t || !t->buffer) return TRUE;
+    int delta_lines = 0;
+    if (ev->direction == GDK_SCROLL_UP) delta_lines = 3;
+    else if (ev->direction == GDK_SCROLL_DOWN) delta_lines = -3;
+    else if (ev->direction == GDK_SCROLL_SMOOTH) {
+      if (ev->delta_y < -0.05) delta_lines = 3;
+      else if (ev->delta_y > 0.05) delta_lines = -3;
+    }
+    if (delta_lines == 0) return TRUE;
+    bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    if (t->buffer->mouseMode() != VTERM_PROP_MOUSE_NONE && !shift) {
+      int r = 0, c = 0;
+      self->pointToCell(ev->x, ev->y, r, c);
+      t->buffer->sendMouseMove(r, c, gdkStateToVtermMod(ev->state));
+      t->buffer->sendMouseButton(delta_lines > 0 ? 4 : 5, true, gdkStateToVtermMod(ev->state));
+      return TRUE;
+    }
+    t->buffer->scrollBy(delta_lines);
+    self->syncScrollbar();
+    gtk_widget_queue_draw(self->canvas_);
+    return TRUE;
+  }
+};
+
+}  // namespace
+}  // namespace ldq::termui
+
+int main(int argc, char** argv) {
+  std::signal(SIGPIPE, SIG_IGN);
+  g_set_prgname("ldq-term-viewer");
+  g_set_application_name("LDQ远程终端");
+  gtk_init(&argc, &argv);
+
+  ldq::termui::TermViewerApp app;
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--local") app.local_mode = true;
+    else if (arg == "--socket" && i + 1 < argc) app.sock_path = argv[++i];
+    else if (arg == "--profile" && i + 1 < argc) app.profile_id = argv[++i];
+    else if (arg == "--theme" && i + 1 < argc) app.app_theme = argv[++i];
+    else if (arg == "--focus-session" && i + 1 < argc) app.focus_session_id = argv[++i];
+    else if (arg == "--version" || arg == "-v") { std::puts("ldq-term-viewer linux"); return 0; }
+  }
+
+  if (!app.init()) { app.shutdown(); return 0; }
+  gtk_main();
+  app.shutdown();
+  return 0;
+}

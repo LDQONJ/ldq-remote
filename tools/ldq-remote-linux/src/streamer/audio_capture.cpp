@@ -10,6 +10,7 @@
 #include <cstring>
 #include <pulse/error.h>
 #include <pulse/simple.h>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -109,23 +110,6 @@ void AudioCapture::run_loop() {
   attr.maxlength = static_cast<uint32_t>(-1);
   attr.fragsize = frame_bytes;
 
-  int pa_err = 0;
-  pa_simple* pa = pa_simple_new(
-      nullptr,
-      "ldq-remote-streamer",
-      PA_STREAM_RECORD,
-      "@DEFAULT_MONITOR@",
-      "desktop-audio",
-      &ss,
-      nullptr,
-      &attr,
-      &pa_err);
-  if (!pa) {
-    std::fprintf(stderr, "[audio] pa_simple_new(@DEFAULT_MONITOR@) failed: %s\n", pa_strerror(pa_err));
-    running_.store(false);
-    return;
-  }
-
   // Try FFmpeg AAC-LC encoder (raw AU payload matching Windows MF / Android MediaCodec).
   const AVCodec* aac_codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
   AVCodecContext* ctx = nullptr;
@@ -146,7 +130,16 @@ void AudioCapture::run_loop() {
       av_opt_set(ctx->priv_data, "aac_coder", "twoloop", 0);
       if (avcodec_open2(ctx, aac_codec, nullptr) == 0 && ctx->frame_size == kFrameSamples) {
         if (ctx->extradata && ctx->extradata_size >= 2) {
-          asc.assign(ctx->extradata, ctx->extradata + ctx->extradata_size);
+          // FFmpeg 7.x appends a 3-byte explicit no-SBR sync extension (56 e5 00) to AAC-LC
+          // extradata; keep the canonical 2-byte AAC-LC AudioSpecificConfig (e.g. 11 90) so
+          // Windows MF, Android MediaCodec, and Apple AudioConverter decode identically.
+          const size_t asc_len = (ctx->extradata_size == 5 &&
+                                  ctx->extradata[2] == 0x56 &&
+                                  ctx->extradata[3] == 0xe5 &&
+                                  ctx->extradata[4] == 0x00)
+                                     ? 2U
+                                     : static_cast<size_t>(ctx->extradata_size);
+          asc.assign(ctx->extradata, ctx->extradata + asc_len);
         }
         aframe = av_frame_alloc();
         apkt = av_packet_alloc();
@@ -167,74 +160,119 @@ void AudioCapture::run_loop() {
     }
   }
 
-  std::printf("[audio] PulseAudio/PipeWire monitor started: codec=%s 48kHz stereo\n",
-              use_aac ? "AAC-LC" : "PCM_S16");
-  std::fflush(stdout);
-
-  emit_audio_info(cb_, use_aac ? kAudioCodecAAC : kAudioCodecPcmS16, use_aac ? asc : std::vector<uint8_t>{});
-
   std::vector<int16_t> pcm(kFrameSamples * kChannels);
   const auto start_at = std::chrono::steady_clock::now();
   uint32_t seq = 0;
   int64_t next_pts = 0;
-  int silent_hang = 0;
-  bool was_silent = true;
+  bool info_emitted = false;
+  bool logged_open_fail = false;
 
   while (!stop_.load()) {
-    int read_err = 0;
-    if (pa_simple_read(pa, pcm.data(), frame_bytes, &read_err) < 0) {
-      std::fprintf(stderr, "[audio] pa_simple_read failed: %s\n", pa_strerror(read_err));
-      break;
-    }
-
-    const bool silent = is_frame_silent(pcm.data(), static_cast<int>(pcm.size()));
-    if (silent) {
-      if (silent_hang <= 0) {
-        was_silent = true;
-        continue;
+    int pa_err = 0;
+    pa_simple* pa = pa_simple_new(
+        nullptr,
+        "ldq-remote-streamer",
+        PA_STREAM_RECORD,
+        "@DEFAULT_MONITOR@",
+        "desktop-audio",
+        &ss,
+        nullptr,
+        &attr,
+        &pa_err);
+    if (!pa) {
+      if (!logged_open_fail) {
+        std::fprintf(stderr, "[audio] pa_simple_new(@DEFAULT_MONITOR@) failed: %s (retrying...)\n",
+                     pa_strerror(pa_err));
+        std::fflush(stderr);
+        logged_open_fail = true;
       }
-      --silent_hang;
-    } else {
-      silent_hang = kSilenceHangFrames;
-    }
-    const bool discontinuity = (!silent && was_silent);
-    if (!silent) {
-      was_silent = false;
-    }
-
-    const uint64_t pts_us = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start_at).count());
-
-    if (use_aac) {
-      if (av_frame_make_writable(aframe) < 0) continue;
-      float* ch_l = reinterpret_cast<float*>(aframe->data[0]);
-      float* ch_r = reinterpret_cast<float*>(aframe->data[1]);
-      constexpr float kInv = 1.0f / 32768.0f;
-      for (int i = 0; i < kFrameSamples; ++i) {
-        ch_l[i] = static_cast<float>(pcm[i * 2 + 0]) * kInv;
-        ch_r[i] = static_cast<float>(pcm[i * 2 + 1]) * kInv;
+      for (int i = 0; i < 10 && !stop_.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
       }
-      aframe->pts = next_pts;
-      next_pts += kFrameSamples;
+      continue;
+    }
+    logged_open_fail = false;
 
-      if (avcodec_send_frame(ctx, aframe) == 0) {
-        while (avcodec_receive_packet(ctx, apkt) == 0) {
-          if (apkt->size > 0) {
-            emit_audio_frame(cb_, pts_us, ++seq, discontinuity, apkt->data, static_cast<size_t>(apkt->size));
-          }
-          av_packet_unref(apkt);
+    std::printf("[audio] PulseAudio/PipeWire monitor started: codec=%s 48kHz stereo asc=%zuB\n",
+                use_aac ? "AAC-LC" : "PCM_S16", use_aac ? asc.size() : 0U);
+    std::fflush(stdout);
+
+    if (!info_emitted) {
+      emit_audio_info(cb_, use_aac ? kAudioCodecAAC : kAudioCodecPcmS16, use_aac ? asc : std::vector<uint8_t>{});
+      info_emitted = true;
+    }
+
+    int silent_hang = 0;
+    bool was_silent = true;
+    bool pending_discontinuity = false;
+
+    while (!stop_.load()) {
+      int read_err = 0;
+      if (pa_simple_read(pa, pcm.data(), frame_bytes, &read_err) < 0) {
+        if (!stop_.load()) {
+          std::fprintf(stderr, "[audio] pa_simple_read failed: %s (reconnecting...)\n", pa_strerror(read_err));
+          std::fflush(stderr);
         }
+        break;
       }
-    } else {
-      emit_audio_frame(cb_, pts_us, ++seq, discontinuity,
-                       reinterpret_cast<const uint8_t*>(pcm.data()), frame_bytes);
+
+      const bool silent = is_frame_silent(pcm.data(), static_cast<int>(pcm.size()));
+      if (silent) {
+        if (silent_hang <= 0) {
+          was_silent = true;
+          continue;
+        }
+        --silent_hang;
+      } else {
+        if (was_silent) {
+          pending_discontinuity = true;
+        }
+        silent_hang = kSilenceHangFrames;
+        was_silent = false;
+      }
+
+      const uint64_t pts_us = static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start_at).count());
+
+      if (use_aac) {
+        if (av_frame_make_writable(aframe) < 0) continue;
+        float* ch_l = reinterpret_cast<float*>(aframe->data[0]);
+        float* ch_r = reinterpret_cast<float*>(aframe->data[1]);
+        constexpr float kInv = 1.0f / 32768.0f;
+        for (int i = 0; i < kFrameSamples; ++i) {
+          ch_l[i] = static_cast<float>(pcm[i * 2 + 0]) * kInv;
+          ch_r[i] = static_cast<float>(pcm[i * 2 + 1]) * kInv;
+        }
+        aframe->pts = next_pts;
+        next_pts += kFrameSamples;
+
+        if (avcodec_send_frame(ctx, aframe) == 0) {
+          while (avcodec_receive_packet(ctx, apkt) == 0) {
+            if (apkt->size > 0) {
+              emit_audio_frame(cb_, pts_us, ++seq, pending_discontinuity, apkt->data, static_cast<size_t>(apkt->size));
+              pending_discontinuity = false;
+            }
+            av_packet_unref(apkt);
+          }
+        }
+      } else {
+        emit_audio_frame(cb_, pts_us, ++seq, pending_discontinuity,
+                         reinterpret_cast<const uint8_t*>(pcm.data()), frame_bytes);
+        pending_discontinuity = false;
+      }
+    }
+
+    pa_simple_free(pa);
+    if (!stop_.load()) {
+      for (int i = 0; i < 6 && !stop_.load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
     }
   }
 
   if (apkt) av_packet_free(&apkt);
   if (aframe) av_frame_free(&aframe);
   if (ctx) avcodec_free_context(&ctx);
-  pa_simple_free(pa);
   running_.store(false);
 }
 

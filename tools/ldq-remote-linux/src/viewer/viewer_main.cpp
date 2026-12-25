@@ -1,0 +1,3079 @@
+#include "direct_stream_client.hpp"
+#include "hud_format.hpp"
+#include "hud_panel.hpp"
+#include "keymap_linux_to_win.hpp"
+#include "remote_cursor.hpp"
+#include "stream_protocol.hpp"
+#include "svg_icons_cairo.hpp"
+#include "viewer_protocol.hpp"
+#include "window_prefs.hpp"
+
+#include <cairo.h>
+#include <gtk/gtk.h>
+#include <pango/pangocairo.h>
+
+#ifdef LDQ_HAVE_WAYLAND_SHORTCUTS_INHIBIT
+#include <gdk/gdkwayland.h>
+#include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
+#endif
+
+#include <dirent.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace ldq_viewer {
+namespace {
+
+int64_t nowMs() {
+  using namespace std::chrono;
+  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::string selfExeDir() {
+  char buf[4096]{};
+  ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return {};
+  std::string path(buf, static_cast<size_t>(n));
+  size_t slash = path.find_last_of('/');
+  return slash == std::string::npos ? std::string() : path.substr(0, slash);
+}
+
+std::string detectLocalNetworkLabel() {
+  DIR* dir = ::opendir("/sys/class/net");
+  if (!dir) return "Network";
+  bool hasWifi = false;
+  bool hasEth = false;
+  bool hasAny = false;
+  while (dirent* ent = ::readdir(dir)) {
+    std::string name = ent->d_name;
+    if (name == "." || name == ".." || name == "lo") continue;
+    std::string statePath = "/sys/class/net/" + name + "/operstate";
+    std::ifstream ifs(statePath);
+    std::string st;
+    if (!ifs || !(ifs >> st) || st != "up") continue;
+    hasAny = true;
+    struct stat sb{};
+    std::string wifiDir = "/sys/class/net/" + name + "/wireless";
+    if (::stat(wifiDir.c_str(), &sb) == 0) {
+      hasWifi = true;
+    } else if (name.rfind("en", 0) == 0 || name.rfind("eth", 0) == 0) {
+      hasEth = true;
+    }
+  }
+  ::closedir(dir);
+  if (hasEth) return "Ethernet";
+  if (hasWifi) return "Wi-Fi";
+  return hasAny ? "Network" : "Offline";
+}
+
+constexpr double kViewerCornerRadius = 10.0;
+
+void drawRoundedRectPath(cairo_t* cr, double x, double y, double w, double h, double r) {
+  const double rad = std::min(r, std::min(w, h) * 0.5);
+  constexpr double kPi = 3.14159265358979323846;
+  cairo_new_sub_path(cr);
+  cairo_arc(cr, x + w - rad, y + rad, rad, -kPi * 0.5, 0.0);
+  cairo_arc(cr, x + w - rad, y + h - rad, rad, 0.0, kPi * 0.5);
+  cairo_arc(cr, x + rad, y + h - rad, rad, kPi * 0.5, kPi);
+  cairo_arc(cr, x + rad, y + rad, rad, kPi, kPi * 1.5);
+  cairo_close_path(cr);
+}
+
+void drawBottomRoundedRectPath(cairo_t* cr, double x, double y, double w, double h, double r) {
+  const double rad = std::min(r, std::min(w, h) * 0.5);
+  if (rad <= 0.1) {
+    cairo_rectangle(cr, x, y, w, h);
+    return;
+  }
+  constexpr double kPi = 3.14159265358979323846;
+  cairo_new_path(cr);
+  cairo_move_to(cr, x, y);
+  cairo_line_to(cr, x + w, y);
+  cairo_line_to(cr, x + w, y + h - rad);
+  cairo_arc(cr, x + w - rad, y + h - rad, rad, 0.0, kPi * 0.5);
+  cairo_line_to(cr, x + rad, y + h);
+  cairo_arc(cr, x + rad, y + h - rad, rad, kPi * 0.5, kPi);
+  cairo_close_path(cr);
+}
+
+struct RectD {
+  double x = 0, y = 0, w = 0, h = 0;
+  bool contains(double px, double py) const {
+    return w > 0 && h > 0 && px >= x && px <= x + w && py >= y && py <= y + h;
+  }
+};
+
+// Marshal arbitrary callable safely onto GTK main thread.
+void runOnMainThread(std::function<void()> fn) {
+  auto* box = new std::function<void()>(std::move(fn));
+  g_idle_add(+[](gpointer data) -> gboolean {
+    auto* f = static_cast<std::function<void()>*>(data);
+    if (f && *f) (*f)();
+    delete f;
+    return G_SOURCE_REMOVE;
+  }, box);
+}
+
+#ifdef LDQ_HAVE_WAYLAND_SHORTCUTS_INHIBIT
+class WaylandShortcutsInhibitor {
+ public:
+  ~WaylandShortcutsInhibitor() { release(); }
+
+  void setActive(GtkWidget* window, bool active) {
+    if (active) {
+      acquire(window);
+    } else {
+      release();
+    }
+  }
+
+ private:
+  static void registryGlobal(void* data, wl_registry* reg, uint32_t name, const char* iface, uint32_t ver) {
+    auto* self = static_cast<WaylandShortcutsInhibitor*>(data);
+    if (std::strcmp(iface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name) == 0) {
+      self->mgr_ = static_cast<zwp_keyboard_shortcuts_inhibit_manager_v1*>(
+          wl_registry_bind(reg, name, &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, std::min<uint32_t>(ver, 1)));
+    }
+  }
+  static void registryGlobalRemove(void*, wl_registry*, uint32_t) {}
+
+  void ensureManager(GdkDisplay* disp) {
+    if (mgr_ || probed_ || !disp || !GDK_IS_WAYLAND_DISPLAY(disp)) return;
+    probed_ = true;
+    wl_display* wlDisp = gdk_wayland_display_get_wl_display(disp);
+    if (!wlDisp) return;
+    wl_registry* reg = wl_display_get_registry(wlDisp);
+    if (!reg) return;
+    static const wl_registry_listener listener = {registryGlobal, registryGlobalRemove};
+    wl_registry_add_listener(reg, &listener, this);
+    wl_display_roundtrip(wlDisp);
+    wl_registry_destroy(reg);
+  }
+
+  void acquire(GtkWidget* window) {
+    if (inhibitor_ || !window) return;
+    GdkWindow* gwin = gtk_widget_get_window(window);
+    if (!gwin) return;
+    GdkDisplay* disp = gdk_window_get_display(gwin);
+    if (!disp || !GDK_IS_WAYLAND_DISPLAY(disp)) return;
+    ensureManager(disp);
+    if (!mgr_) return;
+    wl_surface* surf = gdk_wayland_window_get_wl_surface(gwin);
+    GdkSeat* seat = gdk_display_get_default_seat(disp);
+    GdkDevice* kbd = seat ? gdk_seat_get_keyboard(seat) : nullptr;
+    wl_seat* wlSeat = kbd ? gdk_wayland_device_get_wl_seat(kbd) : nullptr;
+    if (!surf || !wlSeat) return;
+    inhibitor_ = zwp_keyboard_shortcuts_inhibit_manager_v1_inhibit_shortcuts(mgr_, surf, wlSeat);
+  }
+
+  void release() {
+    if (inhibitor_) {
+      zwp_keyboard_shortcuts_inhibitor_v1_destroy(inhibitor_);
+      inhibitor_ = nullptr;
+    }
+  }
+
+  bool probed_ = false;
+  zwp_keyboard_shortcuts_inhibit_manager_v1* mgr_ = nullptr;
+  zwp_keyboard_shortcuts_inhibitor_v1* inhibitor_ = nullptr;
+};
+#endif
+
+}  // namespace
+
+class RemoteViewerApp {
+ public:
+  explicit RemoteViewerApp(ViewerConfig cfg, bool testOpenPanel = false)
+      : cfg_(std::move(cfg)), testOpenPanelOnReady_(testOpenPanel) {
+    if (cfg_.sessionProtocol.empty()) cfg_.sessionProtocol = "DIRECT_STREAM";
+    if (cfg_.port <= 0) cfg_.port = 34890;
+    if (cfg_.streamFps < 15 || cfg_.streamFps > 120) cfg_.streamFps = 60;
+    sessionStartMs_ = nowMs();
+    waitStartMs_ = sessionStartMs_;
+    networkLabel_ = detectLocalNetworkLabel();
+  }
+
+  ~RemoteViewerApp() {
+    shutdownInternal(false);
+  }
+
+  void run() {
+    createMainWindow();
+    connectControlBridge();
+    startStreamConnection();
+    tickTimerId_ = g_timeout_add(500, onTickTimer, this);
+    gtk_main();
+  }
+
+ private:
+  // ---------- Geometry, Display & Scaling Helpers ----------
+
+  bool isActiveDisplayPhysical() const {
+    if (cfg_.isAndroidHost()) return false;
+    std::string curId = !cfg_.selectedDisplayId.empty() ? cfg_.selectedDisplayId : displays_.activeDisplayId;
+    if (curId == "vdd") return false;
+    if (!curId.empty()) {
+      for (const auto& d : displays_.displays) {
+        if (d.id == curId) return !d.isVirtual;
+      }
+      return true;
+    }
+    return !cfg_.useVirtualDisplay;
+  }
+
+  bool isActivePhysicalDisplayFollowWindow() const {
+    if (!isActiveDisplayPhysical()) return false;
+    std::string curId = !cfg_.selectedDisplayId.empty() ? cfg_.selectedDisplayId : displays_.activeDisplayId;
+    if (curId.empty() || curId == "vdd") return false;
+    return cfg_.overrideForDisplay(curId).followWindow;
+  }
+
+  bool isDynamicViewportSyncEnabled() const {
+    if (isFloating_) return false;
+    if (cfg_.isAndroidHost()) {
+      return stream::normalizeAndroidResolutionMode(cfg_.androidResolutionMode) == "auto";
+    }
+    if (isActivePhysicalDisplayFollowWindow()) {
+      return true;
+    }
+    return cfg_.width == 0 && cfg_.height == 0 && cfg_.dynamicResolution && !isActiveDisplayPhysical();
+  }
+
+  int androidBottomNavHeightPx() const {
+    if (cfg_.isAndroidHost() && cfg_.androidBottomNav && !isFloating_ && !hudPanel_.isWaitModalVisible()) {
+      return 40;
+    }
+    return 0;
+  }
+
+  void queryMonitorWorkArea(int& outW, int& outH) const {
+    outW = 1920;
+    outH = 1080;
+    GdkDisplay* disp = gdk_display_get_default();
+    if (!disp) return;
+    GdkMonitor* mon = nullptr;
+    if (mainWin_ && gtk_widget_get_window(mainWin_)) {
+      mon = gdk_display_get_monitor_at_window(disp, gtk_widget_get_window(mainWin_));
+    }
+    if (!mon) mon = gdk_display_get_primary_monitor(disp);
+    if (!mon && gdk_display_get_n_monitors(disp) > 0) mon = gdk_display_get_monitor(disp, 0);
+    if (mon) {
+      GdkRectangle work{};
+      gdk_monitor_get_workarea(mon, &work);
+      if (work.width > 0 && work.height > 0) {
+        outW = work.width;
+        outH = work.height;
+      }
+    }
+  }
+
+  void computeDesiredStreamDims(uint32_t& outW, uint32_t& outH) const {
+    int cw = canvasW_ > 0 ? canvasW_ : normalW_;
+    int ch = std::max(1, (canvasH_ > 0 ? canvasH_ : normalH_) - androidBottomNavHeightPx());
+    int monW = 1920, monH = 1080;
+    queryMonitorWorkArea(monW, monH);
+    const int scale = mainWin_ ? std::max(1, gtk_widget_get_scale_factor(mainWin_)) : 1;
+
+    if (cfg_.isAndroidHost()) {
+      const std::string mode = stream::normalizeAndroidResolutionMode(cfg_.androidResolutionMode);
+      if (mode != "auto") {
+        auto dims = stream::computeAndroidTierDimensions(cfg_.hostScreenWidth, cfg_.hostScreenHeight, mode);
+        outW = static_cast<uint32_t>(dims.first);
+        outH = static_cast<uint32_t>(dims.second);
+        return;
+      }
+      int pxW = std::clamp((cw * scale) & ~1, 256, 3840);
+      int pxH = std::clamp((ch * scale) & ~1, 256, 3840);
+      outW = static_cast<uint32_t>(pxW);
+      outH = static_cast<uint32_t>(pxH);
+      return;
+    }
+
+    int fbW = 1920, fbH = 1080;
+    stream::resolveWindowFallbackDimensions(fullscreen_, monW * scale, monH * scale, cw * scale, ch * scale, fbW, fbH);
+    stream::resolveStreamDimensions(cfg_.width, cfg_.height, fbW, fbH, outW, outH);
+  }
+
+  void computeCurrentViewportDims(uint32_t& outW, uint32_t& outH) const {
+    int cw = canvasW_ > 0 ? canvasW_ : normalW_;
+    int ch = std::max(1, (canvasH_ > 0 ? canvasH_ : normalH_) - androidBottomNavHeightPx());
+    int monW = 1920, monH = 1080;
+    queryMonitorWorkArea(monW, monH);
+    const int scale = mainWin_ ? std::max(1, gtk_widget_get_scale_factor(mainWin_)) : 1;
+    int fbW = 1920, fbH = 1080;
+    stream::resolveWindowFallbackDimensions(fullscreen_, monW * scale, monH * scale, cw * scale, ch * scale, fbW, fbH);
+    stream::resolveStreamDimensions(0, 0, fbW, fbH, outW, outH);
+  }
+
+  stream::AspectFitRect computeVideoFitRect(int areaW, int areaH) const {
+    const int navH = androidBottomNavHeightPx();
+    const int availH = std::max(1, areaH - navH);
+    const int sw = lastVideoW_ > 0 ? lastVideoW_ : static_cast<int>(videoInfo_.streamWidth);
+    const int sh = lastVideoH_ > 0 ? lastVideoH_ : static_cast<int>(videoInfo_.streamHeight);
+    return stream::computeAspectFitRect(areaW, availH, sw, sh);
+  }
+
+  // ---------- Window Construction & Lifecycle ----------
+
+  void createMainWindow() {
+    gtk_window_set_default_icon_name("ldq-remote-viewer");
+    // Fallback to bundled PNG when the hicolor icon theme entry is not installed (portable mode).
+    if (GtkIconTheme* theme = gtk_icon_theme_get_default();
+        !theme || !gtk_icon_theme_has_icon(theme, "ldq-remote-viewer")) {
+      std::string dir = selfExeDir();
+      if (!dir.empty()) {
+        for (const char* name : {"ldq-remote-viewer.png", "icon.png"}) {
+          std::string iconPath = dir + "/" + name;
+          if (::access(iconPath.c_str(), R_OK) == 0) {
+            gtk_window_set_default_icon_from_file(iconPath.c_str(), nullptr);
+            break;
+          }
+        }
+      }
+    }
+
+    mainWin_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    if (GdkScreen* scr = gtk_widget_get_screen(mainWin_)) {
+      if (GdkVisual* rgba = gdk_screen_get_rgba_visual(scr)) {
+        gtk_widget_set_visual(mainWin_, rgba);
+      }
+      installWindowRoundedCss(scr);
+    }
+    std::string title = (!cfg_.profileName.empty() ? cfg_.profileName : (!cfg_.host.empty() ? cfg_.host : "远端设备")) +
+                        " · LDQ远程串流";
+    gtk_window_set_title(GTK_WINDOW(mainWin_), title.c_str());
+
+    headerBar_ = gtk_header_bar_new();
+    gtk_header_bar_set_title(GTK_HEADER_BAR(headerBar_), title.c_str());
+    gtk_header_bar_set_has_subtitle(GTK_HEADER_BAR(headerBar_), FALSE);
+    gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(headerBar_), TRUE);
+    gtk_header_bar_set_decoration_layout(GTK_HEADER_BAR(headerBar_), ":minimize,maximize,close");
+    gtk_style_context_add_class(gtk_widget_get_style_context(headerBar_), "default-decoration");
+    gtk_window_set_titlebar(GTK_WINDOW(mainWin_), headerBar_);
+    syncGtkWindowTheme();
+
+    int workW = 1920, workH = 1080;
+    queryMonitorWorkArea(workW, workH);
+    const int maxClientW = std::max(320, workW - 40);
+    const int maxClientH = std::max(240, workH - 80);
+
+    SavedWindowGeom saved{};
+    const std::string prefKey = makeWindowPrefsKey(cfg_.profileId, cfg_.isAndroidHost());
+    if (loadViewerWindowGeom(prefKey, saved)) {
+      normalW_ = std::clamp(saved.widthDip, cfg_.isAndroidHost() ? 180 : 320, maxClientW);
+      normalH_ = std::clamp(saved.heightDip, 240, maxClientH);
+      initialMaximized_ = saved.maximized;
+    } else {
+      stream::computeInitialViewerClientSize(
+          cfg_.width, cfg_.height,
+          cfg_.hostScreenWidth, cfg_.hostScreenHeight,
+          cfg_.isAndroidHost(),
+          maxClientW, maxClientH - androidBottomNavHeightPx(), workH,
+          normalW_, normalH_);
+      normalH_ += androidBottomNavHeightPx();
+    }
+
+    gtk_window_set_default_size(GTK_WINDOW(mainWin_), normalW_, normalH_);
+    gtk_window_set_position(GTK_WINDOW(mainWin_), GTK_WIN_POS_CENTER);
+    gtk_widget_set_size_request(mainWin_, cfg_.isAndroidHost() ? 220 : 320, 240);
+
+    overlay_ = gtk_overlay_new();
+    gtk_container_add(GTK_CONTAINER(mainWin_), overlay_);
+
+    canvasArea_ = gtk_drawing_area_new();
+    gtk_widget_set_can_focus(canvasArea_, TRUE);
+    gtk_widget_add_events(canvasArea_,
+                          GDK_EXPOSURE_MASK |
+                          GDK_POINTER_MOTION_MASK |
+                          GDK_BUTTON_PRESS_MASK |
+                          GDK_BUTTON_RELEASE_MASK |
+                          GDK_SCROLL_MASK |
+                          GDK_SMOOTH_SCROLL_MASK |
+                          GDK_ENTER_NOTIFY_MASK |
+                          GDK_LEAVE_NOTIFY_MASK |
+                          GDK_KEY_PRESS_MASK |
+                          GDK_KEY_RELEASE_MASK |
+                          GDK_FOCUS_CHANGE_MASK);
+    gtk_container_add(GTK_CONTAINER(overlay_), canvasArea_);
+
+    // Setup Drag-and-Drop for local file upload when not DIRECT_TCP
+    if (cfg_.transportMode != "DIRECT_TCP") {
+      static GtkTargetEntry dndTargets[] = {
+          {const_cast<gchar*>("text/uri-list"), 0, 1},
+      };
+      gtk_drag_dest_set(canvasArea_, GTK_DEST_DEFAULT_ALL, dndTargets, 1, GDK_ACTION_COPY);
+      g_signal_connect(canvasArea_, "drag-data-received", G_CALLBACK(onDragDataReceived), this);
+    }
+
+    // Attach HUD Control Panel & Wait Modal onto overlay
+    hudPanel_.attachToOverlay(GTK_OVERLAY(overlay_), GTK_WINDOW(mainWin_), buildHudCallbacks());
+    hudPanel_.applyTheme(cfg_.lightTheme, cfg_.uiFont);
+
+    // Local GTK IMContext (active when controlling Android hosts)
+    imCtx_ = gtk_im_multicontext_new();
+    g_signal_connect(imCtx_, "commit", G_CALLBACK(onImCommit), this);
+    g_signal_connect(imCtx_, "preedit-start", G_CALLBACK(onImPreeditStart), this);
+    g_signal_connect(imCtx_, "preedit-changed", G_CALLBACK(onImPreeditChanged), this);
+    g_signal_connect(imCtx_, "preedit-end", G_CALLBACK(onImPreeditEnd), this);
+
+    // Clipboard sync monitor
+    clipboard_ = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (clipboard_) {
+      // Seed baseline so initial connect doesn't overwrite remote clipboard
+      if (gchar* initTxt = gtk_clipboard_wait_for_text(clipboard_)) {
+        lastSyncedLocalClipKey_ = stream::normalizeClipboardLf(initTxt);
+        g_free(initTxt);
+      }
+      clipSignalId_ = g_signal_connect(clipboard_, "owner-change", G_CALLBACK(onLocalClipboardOwnerChange), this);
+    }
+
+    // Window & canvas signals
+    g_signal_connect(mainWin_, "delete-event", G_CALLBACK(onMainDeleteEvent), this);
+    g_signal_connect(mainWin_, "window-state-event", G_CALLBACK(onWindowStateEvent), this);
+    g_signal_connect(mainWin_, "composited-changed", G_CALLBACK(onCompositedChanged), this);
+    g_signal_connect(mainWin_, "focus-in-event", G_CALLBACK(onFocusIn), this);
+    g_signal_connect(mainWin_, "focus-out-event", G_CALLBACK(onFocusOut), this);
+    g_signal_connect(mainWin_, "configure-event", G_CALLBACK(onMainConfigure), this);
+    g_signal_connect(mainWin_, "key-press-event", G_CALLBACK(onKeyPress), this);
+    g_signal_connect(mainWin_, "key-release-event", G_CALLBACK(onKeyRelease), this);
+
+    g_signal_connect(canvasArea_, "draw", G_CALLBACK(onCanvasDraw), this);
+    g_signal_connect(canvasArea_, "size-allocate", G_CALLBACK(onCanvasSizeAllocate), this);
+    g_signal_connect(canvasArea_, "motion-notify-event", G_CALLBACK(onCanvasMotion), this);
+    g_signal_connect(canvasArea_, "button-press-event", G_CALLBACK(onCanvasButtonPress), this);
+    g_signal_connect(canvasArea_, "button-release-event", G_CALLBACK(onCanvasButtonRelease), this);
+    g_signal_connect(canvasArea_, "scroll-event", G_CALLBACK(onCanvasScroll), this);
+    g_signal_connect(canvasArea_, "leave-notify-event", G_CALLBACK(onCanvasLeave), this);
+
+    syncWindowRoundedState();
+    gtk_widget_show_all(mainWin_);
+    hudPanel_.close();
+    hudPanel_.hideWaitModal();
+    gtk_widget_grab_focus(canvasArea_);
+
+    if (imCtx_ && gtk_widget_get_window(canvasArea_)) {
+      gtk_im_context_set_client_window(imCtx_, gtk_widget_get_window(canvasArea_));
+    }
+
+    if (cfg_.fullscreen) {
+      applyFullscreen(true, false);
+    } else if (initialMaximized_) {
+      isMaximized_ = true;
+      gtk_window_maximize(GTK_WINDOW(mainWin_));
+    }
+    syncWindowRoundedState();
+
+    showConnectingModal();
+  }
+
+  void persistWindowGeometry() {
+    if (normalW_ < 200 || normalH_ < 200) return;
+    SavedWindowGeom g{};
+    g.widthDip = normalW_;
+    g.heightDip = normalH_;
+    g.maximized = isMaximized_;
+    saveViewerWindowGeom(makeWindowPrefsKey(cfg_.profileId, cfg_.isAndroidHost()), g);
+  }
+
+  void installWindowRoundedCss(GdkScreen* screen) {
+    if (!screen || windowRoundedCss_) return;
+    static const char* kRoundedCss =
+        "window.csd.ldq-rounded decoration,"
+        "window.csd.ldq-rounded decoration:backdrop {"
+        "  border-top-left-radius: 10px;"
+        "  border-top-right-radius: 10px;"
+        "  border-bottom-left-radius: 10px;"
+        "  border-bottom-right-radius: 10px;"
+        "}"
+        "window.csd.ldq-rounded > headerbar.titlebar,"
+        "window.csd.ldq-rounded > headerbar.titlebar:backdrop,"
+        "window.csd.ldq-rounded > .titlebar,"
+        "window.csd.ldq-rounded > .titlebar:backdrop {"
+        "  border-top-left-radius: 10px;"
+        "  border-top-right-radius: 10px;"
+        "}"
+        "window.background.csd.ldq-rounded,"
+        "window.background.csd.ldq-rounded:backdrop,"
+        "window.background.csd.ldq-rounded > overlay,"
+        "window.background.csd.ldq-rounded > overlay:backdrop {"
+        "  background-color: transparent;"
+        "  background-image: none;"
+        "  border-radius: 10px;"
+        "}"
+        "window.csd.ldq-rounded .ldq-wait-scrim {"
+        "  border-bottom-left-radius: 10px;"
+        "  border-bottom-right-radius: 10px;"
+        "}";
+    windowRoundedCss_ = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(windowRoundedCss_, kRoundedCss, -1, nullptr);
+    gtk_style_context_add_provider_for_screen(
+        screen,
+        GTK_STYLE_PROVIDER(windowRoundedCss_),
+        GTK_STYLE_PROVIDER_PRIORITY_USER + 1);
+  }
+
+  bool isWindowRoundedState() const {
+    if (!mainWin_) return false;
+    if (fullscreen_ || isMaximized_ || isTiled_) return false;
+    GdkScreen* screen = gtk_widget_get_screen(mainWin_);
+    if (!screen || !gdk_screen_is_composited(screen)) return false;
+    GdkVisual* visual = gtk_widget_get_visual(mainWin_);
+    GdkVisual* rgba = gdk_screen_get_rgba_visual(screen);
+    if (!visual || !rgba || visual != rgba) return false;
+    if (GdkWindow* gw = gtk_widget_get_window(mainWin_)) {
+      const GdkWindowState st = gdk_window_get_state(gw);
+      const GdkWindowState flatMask = static_cast<GdkWindowState>(
+          GDK_WINDOW_STATE_MAXIMIZED |
+          GDK_WINDOW_STATE_FULLSCREEN |
+          GDK_WINDOW_STATE_TILED |
+          GDK_WINDOW_STATE_TOP_TILED |
+          GDK_WINDOW_STATE_BOTTOM_TILED |
+          GDK_WINDOW_STATE_LEFT_TILED |
+          GDK_WINDOW_STATE_RIGHT_TILED);
+      if ((st & flatMask) != 0) return false;
+    }
+    return true;
+  }
+
+  void syncWindowRoundedState() {
+    if (!mainWin_) return;
+    const bool rounded = isWindowRoundedState();
+    const bool changed = (rounded != roundedCorners_);
+    roundedCorners_ = rounded;
+    GtkStyleContext* ctx = gtk_widget_get_style_context(mainWin_);
+    if (rounded) {
+      gtk_style_context_add_class(ctx, "ldq-rounded");
+    } else {
+      gtk_style_context_remove_class(ctx, "ldq-rounded");
+    }
+    if (changed) {
+      gtk_widget_queue_draw(mainWin_);
+      if (canvasArea_) gtk_widget_queue_draw(canvasArea_);
+    }
+  }
+
+  void syncGtkWindowTheme() {
+    if (GtkSettings* settings = gtk_settings_get_default()) {
+      g_object_set(settings, "gtk-application-prefer-dark-theme", cfg_.lightTheme ? FALSE : TRUE, nullptr);
+    }
+  }
+
+  void applyFullscreen(bool fs, bool persist) {
+    if (isFloating_) exitFloatingMode();
+    fullscreen_ = fs;
+    cfg_.fullscreen = fs;
+    if (mainWin_) {
+      if (headerBar_) {
+        gtk_widget_set_visible(headerBar_, !fs);
+      }
+      if (fs) {
+        gtk_window_fullscreen(GTK_WINDOW(mainWin_));
+      } else {
+        gtk_window_unfullscreen(GTK_WINDOW(mainWin_));
+      }
+      syncWindowRoundedState();
+    }
+    if (persist) {
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+    }
+    scheduleDynamicResize(true);
+    refreshHudSnapshot();
+  }
+
+  // ---------- Floating PiP Window ----------
+
+  void enterFloatingMode() {
+    if (isFloating_) return;
+    releaseAllHeldKeys();
+    updateShortcutInterceptState();
+    hudPanel_.close();
+    if (fullscreen_) {
+      gtk_window_unfullscreen(GTK_WINDOW(mainWin_));
+      fullscreen_ = false;
+    }
+
+    isFloating_ = true;
+    int workW = 1920, workH = 1080;
+    queryMonitorWorkArea(workW, workH);
+    int rw = lastVideoW_ > 0 ? lastVideoW_ : (cfg_.hostScreenWidth > 0 ? cfg_.hostScreenWidth : 1920);
+    int rh = lastVideoH_ > 0 ? lastVideoH_ : (cfg_.hostScreenHeight > 0 ? cfg_.hostScreenHeight : 1080);
+    int pipW = 480, pipH = 270;
+    stream::computeFloatingWindowSize(workW, workH, 1.0, rw, rh, pipLarge_, pipW, pipH);
+
+    pipWin_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_decorated(GTK_WINDOW(pipWin_), FALSE);
+    gtk_window_set_keep_above(GTK_WINDOW(pipWin_), TRUE);
+    gtk_window_set_skip_taskbar_hint(GTK_WINDOW(pipWin_), TRUE);
+    gtk_window_set_resizable(GTK_WINDOW(pipWin_), TRUE);
+    gtk_window_set_default_size(GTK_WINDOW(pipWin_), pipW, pipH);
+    gtk_widget_set_size_request(pipWin_, 200, 120);
+
+    GdkScreen* scr = gtk_widget_get_screen(pipWin_);
+    GdkVisual* rgbaVis = scr ? gdk_screen_get_rgba_visual(scr) : nullptr;
+    if (rgbaVis) gtk_widget_set_visual(pipWin_, rgbaVis);
+    gtk_widget_set_app_paintable(pipWin_, TRUE);
+
+    pipCanvas_ = gtk_drawing_area_new();
+    gtk_widget_add_events(pipCanvas_,
+                          GDK_EXPOSURE_MASK | GDK_POINTER_MOTION_MASK |
+                          GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                          GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+    gtk_container_add(GTK_CONTAINER(pipWin_), pipCanvas_);
+
+    g_signal_connect(pipWin_, "delete-event", G_CALLBACK(+[](GtkWidget*, GdkEvent*, gpointer d) -> gboolean {
+      static_cast<RemoteViewerApp*>(d)->exitFloatingMode();
+      return TRUE;
+    }), this);
+    g_signal_connect(pipCanvas_, "draw", G_CALLBACK(onPipDraw), this);
+    g_signal_connect(pipCanvas_, "motion-notify-event", G_CALLBACK(onPipMotion), this);
+    g_signal_connect(pipCanvas_, "leave-notify-event", G_CALLBACK(onPipLeave), this);
+    g_signal_connect(pipCanvas_, "button-press-event", G_CALLBACK(onPipButtonPress), this);
+
+    gtk_widget_show_all(pipWin_);
+    gtk_widget_hide(mainWin_);
+  }
+
+  void exitFloatingMode() {
+    if (!isFloating_) return;
+    isFloating_ = false;
+    pipHover_ = false;
+    if (pipWin_) {
+      gtk_widget_destroy(pipWin_);
+      pipWin_ = nullptr;
+      pipCanvas_ = nullptr;
+    }
+    if (mainWin_) {
+      gtk_widget_show(mainWin_);
+      gtk_window_present(GTK_WINDOW(mainWin_));
+      gtk_widget_grab_focus(canvasArea_);
+    }
+    scheduleDynamicResize(true);
+    refreshHudSnapshot();
+    updateShortcutInterceptState();
+  }
+
+  // ---------- Control Channel & DirectStream Wiring ----------
+
+  void connectControlBridge() {
+    if (cfg_.ctrlAddr.empty()) return;
+    ctrlClient_.start(cfg_.ctrlAddr, cfg_.ctrlToken, +[](const ControlMessage& msg, void* user) {
+      auto* self = static_cast<RemoteViewerApp*>(user);
+      ControlMessage copy = msg;
+      runOnMainThread([self, copy = std::move(copy)]() {
+        self->handleControlMessage(copy);
+      });
+    }, this);
+  }
+
+  void startStreamConnection() {
+    const uint64_t gen = ++streamGen_;
+    hasVideoInfo_ = false;
+    uint32_t initW = 1920, initH = 1080;
+    if (isActivePhysicalDisplayFollowWindow()) {
+      computeCurrentViewportDims(initW, initH);
+    } else {
+      computeDesiredStreamDims(initW, initH);
+    }
+    lastRequestedDynW_ = initW;
+    lastRequestedDynH_ = initH;
+
+    StreamClientCallbacks cb{};
+    cb.onFrameReady = [this, gen]() {
+      if (!redrawQueued_.exchange(true)) {
+        runOnMainThread([this, gen]() {
+          redrawQueued_.store(false);
+          if (gen != streamGen_) return;
+          onNewFrameOnMain();
+        });
+      }
+    };
+    cb.onVideoInfo = [this, gen](const stream::VideoInfo& info) {
+      runOnMainThread([this, gen, info]() {
+        if (gen != streamGen_) return;
+        onVideoInfoOnMain(info);
+      });
+    };
+    cb.onCursorState = [this, gen](const stream::CursorPacket& cp, std::vector<uint8_t>&& rgba) {
+      auto rgbaPtr = std::make_shared<std::vector<uint8_t>>(std::move(rgba));
+      runOnMainThread([this, gen, cp, rgbaPtr]() {
+        if (gen != streamGen_) return;
+        onCursorStateOnMain(cp, *rgbaPtr);
+      });
+    };
+    cb.onCursorMetrics = [this, gen](const stream::CursorMetricsPacket& cm) {
+      runOnMainThread([this, gen, cm]() {
+        if (gen != streamGen_) return;
+        remoteCursorRefHeightPx_ = cm.cursorRefHeightPx;
+        remoteHostScalePercent_ = cm.hostScalePercent;
+        cursorCache_.clear();
+        reapplyCurrentCursor();
+      });
+    };
+    cb.onClipboardText = [this, gen](const std::string& utf8) {
+      runOnMainThread([this, gen, utf8]() {
+        if (gen != streamGen_) return;
+        onRemoteClipboardOnMain(utf8);
+      });
+    };
+    cb.onCaretPos = [this, gen](const stream::CaretPosPacket& caret) {
+      runOnMainThread([this, gen, caret]() {
+        if (gen != streamGen_) return;
+        onRemoteCaretOnMain(caret);
+      });
+    };
+    cb.onDisplayList = [this, gen](const stream::HostDisplayList& dl) {
+      runOnMainThread([this, gen, dl]() {
+        if (gen != streamGen_) return;
+        displays_ = dl;
+        if (!dl.activeDisplayId.empty() && cfg_.selectedDisplayId.empty()) {
+          cfg_.selectedDisplayId = dl.activeDisplayId;
+        }
+        refreshHudSnapshot();
+      });
+    };
+    cb.onEncoderList = [this, gen](const stream::HostEncoderList& el) {
+      runOnMainThread([this, gen, el]() {
+        if (gen != streamGen_) return;
+        encoders_ = el;
+        if (el.detected) {
+          cfg_.hostVideoEncoders.supported = true;
+          cfg_.hostVideoEncoders.detected = true;
+          cfg_.hostVideoEncoders.cpuAvailable = el.cpuAvailable;
+          cfg_.hostVideoEncoders.hardwareEncoders.clear();
+          for (const auto& hw : el.hardwareEncoders) {
+            cfg_.hostVideoEncoders.hardwareEncoders.push_back(
+                {hw.id, hw.vendor, hw.adapterName, hw.encoderName, hw.supportsHevc, hw.supportsH264});
+          }
+        }
+        refreshHudSnapshot();
+      });
+    };
+    cb.onTunnelMetrics = [this, gen](const stream::TunnelMetrics& tm) {
+      runOnMainThread([this, gen, tm]() {
+        if (gen != streamGen_) return;
+        if (tm.hostRetransTotal >= 0) streamRetransTotal_ = tm.hostRetransTotal;
+        if (tm.rttMs > 0) streamClient_.setRttMs(static_cast<double>(tm.rttMs));
+      });
+    };
+    cb.onAwaitingConsent = [this, gen](const stream::HostAwaitingConsentInfo& ci) {
+      runOnMainThread([this, gen, ci]() {
+        if (gen != streamGen_) return;
+        awaitingConsent_ = true;
+        reconnecting_ = false;
+        autoRetryPaused_ = true;
+        if (waitStartMs_ == 0) waitStartMs_ = nowMs();
+        std::string hostName = !ci.hostName.empty() ? ci.hostName : (!cfg_.profileName.empty() ? cfg_.profileName : "对方设备");
+        hudPanel_.showWaitModal(
+            WaitModalMode::AwaitingConsent,
+            "等待确认",
+            "等待被控端确认授权",
+            "等待 " + hostName + " 确认屏幕共享…",
+            "立即重试",
+            "已等待 " + hud_fmt::formatElapsedHms((nowMs() - waitStartMs_) / 1000),
+            false, true);
+        queueCanvasRedraw();
+      });
+    };
+    cb.onHostUpdating = [this, gen]() {
+      runOnMainThread([this, gen]() {
+        if (gen != streamGen_) return;
+        enterHostUpdatingState("更新完成后将自动重连");
+      });
+    };
+    cb.onSessionEnded = [this, gen](const stream::SessionEndedInfo& sei) {
+      runOnMainThread([this, gen, sei]() {
+        if (gen != streamGen_) return;
+        enterSessionEndedState(sei.reason, sei.by, stream::formatSessionEndedMessage(sei.reason, sei.by));
+      });
+    };
+    cb.onImeToggle = [this, gen](uint8_t reqMode) {
+      runOnMainThread([this, gen, reqMode]() {
+        if (gen != streamGen_) return;
+        showToast(reqMode == stream::IME_MODE_CHINESE ? "远端请求切换中文输入"
+                 : (reqMode == stream::IME_MODE_ENGLISH ? "远端请求切换英文输入" : "远端请求切换输入法"));
+      });
+    };
+    cb.onStreamStats = [this, gen](double fps, double rxMbps, const std::string& codecTag) {
+      runOnMainThread([this, gen, fps, rxMbps, codecTag]() {
+        if (gen != streamGen_) return;
+        streamFpsNow_ = fps;
+        streamRxMbps_ = rxMbps;
+        streamCodecTag_ = codecTag;
+        hudPanel_.updateLiveTelemetryOnly(buildHudSnapshot());
+        queueCanvasRedraw();
+      });
+    };
+    cb.onHevcFallbackToH264 = [this, gen]() {
+      runOnMainThread([this, gen]() {
+        if (gen != streamGen_) return;
+        if (!cfg_.preferHevc) return;
+        cfg_.preferHevc = false;
+        pushVideoConfigToRemote(true);
+        showToast("HEVC 解码异常，已自动回退至 H.264");
+      });
+    };
+    cb.onDisconnected = [this, gen](const std::string& reason) {
+      runOnMainThread([this, gen, reason]() {
+        if (gen != streamGen_) return;
+        if (shuttingDown_ || sessionEnded_ || hostUpdating_) return;
+        releaseAllHeldKeys();
+        enterReconnectingState(reason.empty() ? "网络波动导致连接中断，正在尝试恢复…" : reason);
+      });
+    };
+
+    streamClient_.setCallbacks(std::move(cb));
+    streamClient_.start(cfg_, initW, initH);
+    syncLocalAudioMuteState();
+  }
+
+  void handleControlMessage(const ControlMessage& msg) {
+    if (msg.cmd == "stats") {
+      telemetry_ = msg.telemetry;
+      if (telemetry_.rttMs > 0.0) streamClient_.setRttMs(telemetry_.rttMs);
+      if (telemetry_.hasTheme) {
+        cfg_.lightTheme = telemetry_.lightTheme;
+        if (!telemetry_.themeMode.empty()) cfg_.themeMode = telemetry_.themeMode;
+        syncGtkWindowTheme();
+        hudPanel_.applyTheme(cfg_.lightTheme, cfg_.uiFont);
+      }
+      if (telemetry_.hasUiFont) {
+        cfg_.uiFont = telemetry_.uiFont;
+        hudPanel_.applyTheme(cfg_.lightTheme, cfg_.uiFont);
+      }
+      if (telemetry_.hasNetworkConfig) {
+        if (!telemetry_.transportMode.empty()) cfg_.transportMode = telemetry_.transportMode;
+        if (telemetry_.hasAutoSwitchRelay) cfg_.autoSwitchRelay = telemetry_.autoSwitchRelay;
+        if (telemetry_.hasAggressivePunch) cfg_.aggressivePunch = telemetry_.aggressivePunch;
+        if (telemetry_.hasIdlePrewarmMode) cfg_.idlePrewarmMode = telemetry_.idlePrewarmMode;
+        if (telemetry_.hasPunchStrength) cfg_.punchStrength = telemetry_.punchStrength;
+        if (telemetry_.hasRelayPool) cfg_.relayPool = telemetry_.relayPool;
+        if (telemetry_.hasRelayPoolIds) cfg_.relayPoolIds = telemetry_.relayPoolIds;
+      }
+      if (telemetry_.hasPortForwards) {
+        cfg_.portForwards = telemetry_.portForwards;
+      }
+      if (!telemetry_.notice.empty()) statusNotice_ = telemetry_.notice;
+      if (hudPanel_.isOpen() && (hudPanel_.currentPage() == HudPage::Network || hudPanel_.currentPage() == HudPage::Home)) {
+        hudPanel_.updateLiveTelemetryOnly(buildHudSnapshot());
+      }
+      queueCanvasRedraw();
+    } else if (msg.cmd == "reconnect") {
+      const bool wasDisrupted = !hasVideoInfo_ || hostUpdating_ || reconnecting_ || sessionEnded_ || hudPanel_.isWaitModalVisible();
+      if (!msg.reconnectHost.empty()) cfg_.host = msg.reconnectHost;
+      if (msg.reconnectPort > 0) cfg_.port = msg.reconnectPort;
+      sessionEnded_ = false;
+      hostUpdating_ = false;
+      awaitingConsent_ = false;
+      autoRetryPaused_ = false;
+      const int64_t now = nowMs();
+      lastAutoRetryMs_ = now;
+      // Match Windows viewer's 8-10s grace window after tunnel reconnect so host VDD + encoder
+      // initialization (~4-9s) completes cleanly without triggering premature tunnel rebuild loops.
+      autoRetryIntervalMs_ = 10000;
+      if (wasDisrupted) {
+        reconnecting_ = true;
+        if (waitStartMs_ == 0) waitStartMs_ = now;
+        hudPanel_.showWaitModal(WaitModalMode::Reconnecting, "自动重连中", "被控端已重新上线，正在恢复画面",
+                                "正在连接 " + cfg_.host + ":" + std::to_string(cfg_.port) + "…",
+                                "立即重试", "已等待 " + hud_fmt::formatElapsedHms((now - waitStartMs_) / 1000), false, true);
+      } else {
+        reconnecting_ = false;
+        showToast("线路已切换，正在恢复画面");
+      }
+      startStreamConnection();
+    } else if (msg.cmd == "host_updating") {
+      enterHostUpdatingState(!msg.message.empty() ? msg.message : "被控端正在更新，完成后将自动重连");
+    } else if (msg.cmd == "session_ended") {
+      std::string text = !msg.message.empty() ? msg.message : stream::formatSessionEndedMessage(msg.sessionEndedReason, msg.sessionEndedBy);
+      enterSessionEndedState(msg.sessionEndedReason, msg.sessionEndedBy, text);
+    } else if (msg.cmd == "stream_config") {
+      cfg_.width = msg.width;
+      cfg_.height = msg.height;
+      if (msg.hostScreenWidth > 0) cfg_.hostScreenWidth = msg.hostScreenWidth;
+      if (msg.hostScreenHeight > 0) cfg_.hostScreenHeight = msg.hostScreenHeight;
+      if (!msg.androidResolutionMode.empty()) cfg_.androidResolutionMode = msg.androidResolutionMode;
+      cfg_.scalePercent = msg.scalePercent;
+      if (msg.streamFps >= 15 && msg.streamFps <= 120) cfg_.streamFps = msg.streamFps;
+      cfg_.targetBitrateMbps = msg.targetBitrateMbps;
+      cfg_.preferHevc = msg.preferHevc;
+      if (msg.hasVideoEncoder) cfg_.videoEncoder = msg.videoEncoder;
+      if (msg.hasHostVideoEncoders) cfg_.hostVideoEncoders = msg.hostVideoEncoders;
+      cfg_.useVirtualDisplay = msg.useVirtualDisplay;
+      cfg_.privacyScreen = msg.privacyScreen;
+      cfg_.redirectAudio = msg.redirectAudio;
+      if (msg.hasMuteWhenUnfocused) cfg_.muteWhenUnfocused = msg.muteWhenUnfocused;
+      cfg_.redirectClipboard = msg.redirectClipboard;
+      cfg_.lockOnDisconnect = msg.lockOnDisconnect;
+      if (msg.hasRequireAuthBeforeConnect) cfg_.requireAuthBeforeConnect = msg.requireAuthBeforeConnect;
+      cfg_.blockHostInput = msg.blockHostInput;
+      if (msg.hasAndroidKeepUnlocked) cfg_.androidKeepUnlocked = msg.androidKeepUnlocked;
+      if (msg.hasAndroidDimScreen) cfg_.androidDimScreen = msg.androidDimScreen;
+      if (msg.hasAndroidBottomNav) cfg_.androidBottomNav = msg.androidBottomNav;
+      if (msg.hasSelectedDisplayId) cfg_.selectedDisplayId = msg.selectedDisplayId;
+      if (msg.hasDisplayOverrides) cfg_.displayOverrides = msg.displayOverrides;
+      syncLocalAudioMuteState();
+      pushVideoConfigToRemote(false);
+      refreshHudSnapshot();
+      queueCanvasRedraw();
+    } else if (msg.cmd == "set_intercept" && msg.hasInterceptEnabled) {
+      cfg_.interceptSystemKeys = msg.interceptEnabled;
+      interceptPaused_ = false;
+      updateShortcutInterceptState();
+      refreshHudSnapshot();
+    } else if (msg.cmd == "set_theme" && msg.hasTheme) {
+      cfg_.lightTheme = msg.lightTheme;
+      if (!msg.themeMode.empty()) cfg_.themeMode = msg.themeMode;
+      syncGtkWindowTheme();
+      hudPanel_.applyTheme(cfg_.lightTheme, cfg_.uiFont);
+    } else if (msg.cmd == "set_font" && msg.hasUiFont) {
+      cfg_.uiFont = msg.uiFont;
+      hudPanel_.applyTheme(cfg_.lightTheme, cfg_.uiFont);
+    } else if (msg.cmd == "route_switch_failed" || msg.cmd == "port_forwards_failed" || msg.cmd == "file_transfer_notice") {
+      if (!msg.message.empty()) {
+        statusNotice_ = msg.message;
+        showToast(msg.message);
+        refreshHudSnapshot();
+      }
+    } else if (msg.cmd == "focus") {
+      if (isFloating_ && pipWin_) {
+        gtk_window_present(GTK_WINDOW(pipWin_));
+      } else if (mainWin_) {
+        gtk_window_deiconify(GTK_WINDOW(mainWin_));
+        gtk_window_present(GTK_WINDOW(mainWin_));
+        gtk_widget_grab_focus(canvasArea_);
+      }
+    } else if (msg.cmd == "close") {
+      shutdownInternal(false);
+    }
+  }
+
+  // ---------- Modal States ----------
+
+  void showConnectingModal() {
+    waitStartMs_ = nowMs();
+    sessionEnded_ = false;
+    hostUpdating_ = false;
+    awaitingConsent_ = false;
+    autoRetryPaused_ = false;
+    hudPanel_.showWaitModal(
+        WaitModalMode::Connecting, "连接中",
+        "正在连接 " + (!cfg_.profileName.empty() ? cfg_.profileName : cfg_.host),
+        "正在建立加密串流通道并等待首帧画面…",
+        "立即重试", "已等待 00:00", false, false);
+  }
+
+  void enterHostUpdatingState(const std::string& subtitle) {
+    releaseAllHeldKeys();
+    hostUpdating_ = true;
+    reconnecting_ = false;
+    autoRetryPaused_ = true;
+    const int64_t now = nowMs();
+    if (waitStartMs_ == 0) waitStartMs_ = now;
+    hudPanel_.showWaitModal(
+        WaitModalMode::HostUpdating, "更新维护中",
+        "被控端更新中", subtitle,
+        "立即重试", "已等待 " + hud_fmt::formatElapsedHms((now - waitStartMs_) / 1000), false, true);
+    queueCanvasRedraw();
+  }
+
+  void enterReconnectingState(const std::string& subtitle) {
+    reconnecting_ = true;
+    autoRetryPaused_ = false;
+    const int64_t now = nowMs();
+    if (waitStartMs_ == 0) waitStartMs_ = now;
+    lastAutoRetryMs_ = now;
+    autoRetryIntervalMs_ = 2500;
+    hudPanel_.showWaitModal(
+        WaitModalMode::Reconnecting, "自动重连中",
+        "连接中断，正在重连", subtitle,
+        "立即重试", "已等待 " + hud_fmt::formatElapsedHms((now - waitStartMs_) / 1000), false, true);
+    queueCanvasRedraw();
+  }
+
+  void enterSessionEndedState(const std::string& reason, const std::string& by, const std::string& msg) {
+    releaseAllHeldKeys();
+    sessionEnded_ = true;
+    autoRetryPaused_ = true;
+    const std::string norm = stream::normalizeSessionEndedReason(reason);
+    std::string badge = "已被断开";
+    std::string title = "远控连接已断开";
+    std::string btn = "重新接管";
+    bool isDanger = true;
+    if (norm == "taken_over") { badge = "已被接管"; title = "当前远控已被接管"; }
+    else if (norm == "consent_rejected") { badge = "未获授权"; title = "未开启屏幕共享"; btn = "重试连接"; }
+    else if (norm == "consent_timeout") { badge = "请求超时"; title = "等待确认超时"; btn = "重试连接"; isDanger = false; }
+    else if (norm == "host_locked") { badge = "设备锁屏"; title = "被控端已锁屏"; btn = "重试连接"; isDanger = false; }
+    else if (norm == "control_denied") { badge = "未允许控制"; title = "对方未允许控制"; btn = "重试连接"; }
+    else if (norm == "peer_unpaired") { badge = "配对已解除"; title = "对方已解除配对"; btn = ""; }
+    (void)by;
+    hudPanel_.showWaitModal(WaitModalMode::SessionEnded, badge, title, msg, btn, "", isDanger, !isDanger);
+    queueCanvasRedraw();
+  }
+
+  // ---------- Stream Events on Main Thread ----------
+
+  void onVideoInfoOnMain(const stream::VideoInfo& info) {
+    videoInfo_ = info;
+    hasVideoInfo_ = true;
+    reconnecting_ = false;
+    hostUpdating_ = false;
+    awaitingConsent_ = false;
+    isAdaptingResolution_ = false;
+    lastVideoW_ = static_cast<int>(info.streamWidth);
+    lastVideoH_ = static_cast<int>(info.streamHeight);
+    if (info.cursorRefHeightPx > 0) remoteCursorRefHeightPx_ = info.cursorRefHeightPx;
+    if (info.hostScalePercent > 0) remoteHostScalePercent_ = info.hostScalePercent;
+    cursorCache_.resetSeq();
+
+    // Aspect snap for discrete resolutions / physical display / Android when windowed
+    if (!fullscreen_ && !isMaximized_ && !isFloating_ && mainWin_ &&
+        (info.discreteResolution || cfg_.isAndroidHost() || isActiveDisplayPhysical() || (cfg_.width > 0 && cfg_.height > 0))) {
+      const int aw = static_cast<int>(info.captureWidth > 0 ? info.captureWidth : info.streamWidth);
+      const int ah = static_cast<int>(info.captureHeight > 0 ? info.captureHeight : info.streamHeight);
+      const int availH = std::max(1, canvasH_ - androidBottomNavHeightPx());
+      if (canvasW_ > 0 && availH > 0 && stream::shouldSnapWindowToHostAspect(canvasW_, availH, aw, ah)) {
+        int workW = 1920, workH = 1080;
+        queryMonitorWorkArea(workW, workH);
+        int snapW = canvasW_, snapH = availH;
+        stream::computeSnapClientSizeForHostStream(
+            canvasW_, availH,
+            static_cast<int>(info.streamWidth), static_cast<int>(info.streamHeight),
+            aw, ah,
+            std::max(320, workW - 40), std::max(240, workH - 80 - androidBottomNavHeightPx()),
+            snapW, snapH);
+        const int scale = std::max(1, gtk_widget_get_scale_factor(mainWin_));
+        lastRequestedDynW_ = static_cast<uint32_t>(snapW * scale);
+        lastRequestedDynH_ = static_cast<uint32_t>(snapH * scale);
+        gtk_window_resize(GTK_WINDOW(mainWin_), snapW, snapH + androidBottomNavHeightPx());
+      }
+    }
+
+    refreshHudSnapshot();
+    queueCanvasRedraw();
+  }
+
+  void onNewFrameOnMain() {
+    if (streamClient_.copyLatestFrame(uiFrame_, uiFrameSerial_)) {
+      lastVideoW_ = uiFrame_.width;
+      lastVideoH_ = uiFrame_.height;
+      if (hudPanel_.isWaitModalVisible() && !sessionEnded_) {
+        reconnecting_ = false;
+        hostUpdating_ = false;
+        awaitingConsent_ = false;
+        waitStartMs_ = 0;
+        hudPanel_.hideWaitModal();
+        updateShortcutInterceptState();
+        if (testOpenPanelOnReady_) {
+          testOpenPanelOnReady_ = false;
+          hudPanel_.open(HudPage::Home, buildHudSnapshot(), canvasW_, canvasH_);
+          reapplyCurrentCursor();
+        }
+      }
+      queueCanvasRedraw();
+    }
+  }
+
+  void onCursorStateOnMain(const stream::CursorPacket& pkt, const std::vector<uint8_t>& rgba) {
+    if (stream::shouldIgnoreIdleOriginCursor(pkt, hadCursorUpdate_, !curCursorRgba_.empty(), curCursorX_, curCursorY_)) {
+      return;
+    }
+    hadCursorUpdate_ = true;
+    if (pkt.hasPosition) {
+      curCursorX_ = pkt.x;
+      curCursorY_ = pkt.y;
+    }
+    curCursorVisible_ = pkt.visible;
+
+    if (pkt.cacheStore && pkt.hasShape && !rgba.empty()) {
+      cursorCache_.storeShape(pkt.shapeHash, pkt.shapeWidth, pkt.shapeHeight, pkt.hotX, pkt.hotY, rgba.data(), rgba.size());
+    }
+
+    bool shapeChanged = false;
+    if (pkt.hasShape && !rgba.empty()) {
+      if (!pkt.cacheStore || stream::seqDiffU8(pkt.shapeSeq, cursorCache_.latestSeq()) >= 0) {
+        if (pkt.cacheStore) cursorCache_.setLatestSeq(pkt.shapeSeq);
+        curCursorRgba_ = rgba;
+        curCursorW_ = pkt.shapeWidth;
+        curCursorH_ = pkt.shapeHeight;
+        curCursorHotX_ = pkt.hotX;
+        curCursorHotY_ = pkt.hotY;
+        shapeChanged = true;
+      }
+    } else if (pkt.shapeRef) {
+      if (stream::seqDiffU8(pkt.shapeSeq, cursorCache_.latestSeq()) >= 0) {
+        if (const auto* s = cursorCache_.lookupShape(pkt.shapeHash)) {
+          cursorCache_.setLatestSeq(pkt.shapeSeq);
+          curCursorRgba_ = s->rgba;
+          curCursorW_ = s->width;
+          curCursorH_ = s->height;
+          curCursorHotX_ = s->hotX;
+          curCursorHotY_ = s->hotY;
+          shapeChanged = true;
+        }
+      }
+    }
+
+    if (shapeChanged || curCursorVisible_ != lastAppliedCursorVisible_) {
+      reapplyCurrentCursor();
+    }
+    if (!nativeCursorApplied_) {
+      queueCanvasRedraw();
+    }
+  }
+
+  void reapplyCurrentCursor() {
+    if (!canvasArea_ || !gtk_widget_get_window(canvasArea_)) return;
+    GdkWindow* gwin = gtk_widget_get_window(canvasArea_);
+    GdkDisplay* disp = gdk_window_get_display(gwin);
+    if (!disp) return;
+
+    if (hoveringHudChrome_ || hudPanel_.isOpen() || hudPanel_.isWaitModalVisible() || cfg_.isAndroidHost()) {
+      gdk_window_set_cursor(gwin, nullptr);
+      nativeCursorApplied_ = true;
+      return;
+    }
+
+    lastAppliedCursorVisible_ = curCursorVisible_;
+    if (!curCursorVisible_) {
+      if (!blankCursor_) blankCursor_ = gdk_cursor_new_for_display(disp, GDK_BLANK_CURSOR);
+      gdk_window_set_cursor(gwin, blankCursor_);
+      nativeCursorApplied_ = true;
+      return;
+    }
+
+    if (curCursorRgba_.empty() || curCursorW_ == 0 || curCursorH_ == 0) {
+      gdk_window_set_cursor(gwin, nullptr);
+      nativeCursorApplied_ = true;
+      return;
+    }
+
+    const int intScale = std::max(1, gtk_widget_get_scale_factor(canvasArea_));
+    const double scale = static_cast<double>(intScale);
+    if (localArrowRefHeightPx_ == 0 || localArrowRefScale_ != intScale) {
+      localArrowRefHeightPx_ = measureLocalDefaultArrowHeightPx(disp, scale);
+      localArrowRefScale_ = intScale;
+    }
+    GdkCursor* cur = cursorCache_.getOrCreateGdkCursor(
+        disp, curCursorRgba_, curCursorW_, curCursorH_, curCursorHotX_, curCursorHotY_,
+        remoteHostScalePercent_, scale, remoteCursorRefHeightPx_, localArrowRefHeightPx_);
+    if (cur) {
+      gdk_window_set_cursor(gwin, cur);
+      nativeCursorApplied_ = true;
+    } else {
+      nativeCursorApplied_ = false;
+    }
+  }
+
+  // ---------- Clipboard Sync (Loop-Safe) ----------
+
+  void onRemoteClipboardOnMain(const std::string& utf8) {
+    if (!cfg_.redirectClipboard || !clipboard_) return;
+    std::string key = stream::normalizeClipboardLf(utf8);
+    if (key == lastRemoteClipKey_) return;
+    lastRemoteClipKey_ = key;
+    lastSyncedLocalClipKey_ = key;
+    suppressLocalClipUntilMs_ = nowMs() + 450;
+    gtk_clipboard_set_text(clipboard_, utf8.c_str(), static_cast<gint>(utf8.size()));
+  }
+
+  void pushLocalClipboard(bool force) {
+    if (!clipboard_ || !streamClient_.isConnected()) return;
+    if (!force && (!cfg_.redirectClipboard || nowMs() < suppressLocalClipUntilMs_)) return;
+    gchar* txt = gtk_clipboard_wait_for_text(clipboard_);
+    if (!txt) return;
+    std::string raw(txt);
+    g_free(txt);
+    if (raw.size() > stream::kMaxClipboardUtf8Bytes) raw.resize(stream::kMaxClipboardUtf8Bytes);
+    std::string key = stream::normalizeClipboardLf(raw);
+    if (!force && (key == lastRemoteClipKey_ || key == lastSyncedLocalClipKey_)) return;
+    lastSyncedLocalClipKey_ = key;
+    streamClient_.sendClipboardText(raw);
+    if (force) showToast("已同步本地剪贴板到远端");
+  }
+
+  static void onLocalClipboardOwnerChange(GtkClipboard*, GdkEvent*, gpointer data) {
+    static_cast<RemoteViewerApp*>(data)->pushLocalClipboard(false);
+  }
+
+  // ---------- Remote Caret & Android Local IME ----------
+
+  void onRemoteCaretOnMain(const stream::CaretPosPacket& caret) {
+    remoteCaret_ = caret;
+    if (cfg_.isAndroidHost() && imCtx_ && caret.valid && lastVideoW_ > 0 && lastVideoH_ > 0) {
+      auto fit = computeVideoFitRect(canvasW_, canvasH_);
+      int cx = 0, topY = 0, botY = 0;
+      stream::mapStreamCaretToClient(caret.x, caret.y, caret.height, fit,
+                                     static_cast<uint32_t>(lastVideoW_), static_cast<uint32_t>(lastVideoH_),
+                                     cx, topY, botY);
+      GdkRectangle loc{cx, topY, 2, std::max(16, botY - topY)};
+      gtk_im_context_set_cursor_location(imCtx_, &loc);
+    }
+    queueCanvasRedraw();
+  }
+
+  static void onImCommit(GtkIMContext*, const gchar* str, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (!self || !str || !*str) return;
+    if (!self->viewOnly_ && self->streamClient_.isConnected()) {
+      self->streamClient_.sendTextInput(str);
+    }
+    self->imePreedit_.clear();
+    self->imePreeditCursor_ = 0;
+    self->queueCanvasRedraw();
+  }
+
+  static void onImPreeditStart(GtkIMContext*, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (self) self->imeComposing_ = true;
+  }
+
+  static void onImPreeditChanged(GtkIMContext* ctx, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (!self) return;
+    gchar* str = nullptr;
+    PangoAttrList* attrs = nullptr;
+    gint curPos = 0;
+    gtk_im_context_get_preedit_string(ctx, &str, &attrs, &curPos);
+    self->imePreedit_ = str ? str : "";
+    self->imePreeditCursor_ = curPos;
+    self->imeComposing_ = !self->imePreedit_.empty();
+    if (str) g_free(str);
+    if (attrs) pango_attr_list_unref(attrs);
+    self->queueCanvasRedraw();
+  }
+
+  static void onImPreeditEnd(GtkIMContext*, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (!self) return;
+    self->imeComposing_ = false;
+    self->imePreedit_.clear();
+    self->imePreeditCursor_ = 0;
+    self->queueCanvasRedraw();
+  }
+
+  // ---------- Dynamic Resize & Video Config Sync ----------
+
+  void scheduleDynamicResize(bool immediate) {
+    if (!isDynamicViewportSyncEnabled()) return;
+    if (resizeTimerId_ != 0) {
+      g_source_remove(resizeTimerId_);
+      resizeTimerId_ = 0;
+    }
+    if (immediate) {
+      applyDynamicResizeNow();
+    } else {
+      resizeTimerId_ = g_timeout_add(250, +[](gpointer data) -> gboolean {
+        auto* self = static_cast<RemoteViewerApp*>(data);
+        self->resizeTimerId_ = 0;
+        self->applyDynamicResizeNow();
+        return G_SOURCE_REMOVE;
+      }, this);
+    }
+  }
+
+  void applyDynamicResizeNow() {
+    if (!isDynamicViewportSyncEnabled() || !hasVideoInfo_) return;
+    if (isActivePhysicalDisplayFollowWindow()) {
+      std::string did = !cfg_.selectedDisplayId.empty() ? cfg_.selectedDisplayId : displays_.activeDisplayId;
+      if (did.empty() || did == "vdd") return;
+      auto ov = cfg_.overrideForDisplay(did);
+      if (!ov.followWindow) return;
+      uint32_t wantW = 1920, wantH = 1080;
+      computeCurrentViewportDims(wantW, wantH);
+      if (lastRequestedDynW_ > 0 && lastRequestedDynH_ > 0 &&
+          std::abs(static_cast<int>(wantW) - static_cast<int>(lastRequestedDynW_)) < 24 &&
+          std::abs(static_cast<int>(wantH) - static_cast<int>(lastRequestedDynH_)) < 24) {
+        return;
+      }
+      lastRequestedDynW_ = wantW;
+      lastRequestedDynH_ = wantH;
+      streamClient_.sendSelectDisplay(did, static_cast<int>(wantW), static_cast<int>(wantH), ov.scalePercent, true);
+      return;
+    }
+    uint32_t wantW = 0, wantH = 0;
+    computeDesiredStreamDims(wantW, wantH);
+    if (cfg_.isAndroidHost()) {
+      int dw = std::abs(static_cast<int>(wantW) - static_cast<int>(lastRequestedDynW_));
+      int dh = std::abs(static_cast<int>(wantH) - static_cast<int>(lastRequestedDynH_));
+      if (dw < 16 && dh < 16) return;
+    } else if (!stream::shouldSyncDynamicStreamResize(
+                   true, hasVideoInfo_, wantW, wantH,
+                   videoInfo_.streamWidth, videoInfo_.streamHeight,
+                   videoInfo_.captureWidth, videoInfo_.captureHeight,
+                   lastRequestedDynW_, lastRequestedDynH_)) {
+      return;
+    }
+    lastRequestedDynW_ = wantW;
+    lastRequestedDynH_ = wantH;
+    isAdaptingResolution_ = true;
+    pushVideoConfigToRemote(false);
+    queueCanvasRedraw();
+  }
+
+  void pushVideoConfigToRemote(bool persist) {
+    uint32_t wantW = 0, wantH = 0;
+    computeDesiredStreamDims(wantW, wantH);
+    int androidCode = cfg_.isAndroidHost()
+                          ? stream::wireCodeForAndroidResolutionMode(cfg_.androidResolutionMode)
+                          : stream::ANDROID_RES_MODE_NONE;
+    streamClient_.sendVideoConfig(
+        wantW, wantH, cfg_.streamFps, cfg_.targetBitrateMbps,
+        cfg_.preferHevc, cfg_.useVirtualDisplay, cfg_.privacyScreen,
+        cfg_.redirectAudio, cfg_.lockOnDisconnect, cfg_.scalePercent,
+        cfg_.blockHostInput, androidCode);
+    if (persist) {
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+    }
+  }
+
+  // ---------- Audio Focus Mute & Shortcut Intercept ----------
+
+  void syncLocalAudioMuteState() {
+    bool mutedByFocus = cfg_.muteWhenUnfocused && (!hasFocus_ || isMinimized_);
+    streamClient_.setAudioPlaybackEnabled(cfg_.redirectAudio && !mutedByFocus);
+  }
+
+  void updateShortcutInterceptState() {
+    bool wantGrab = cfg_.interceptSystemKeys &&
+                    !interceptPaused_ &&
+                    !hudPanel_.isOpen() &&
+                    !hudPanel_.isWaitModalVisible() &&
+                    !isFloating_ &&
+                    !viewOnly_ &&
+                    !cfg_.isAndroidHost() &&
+                    hasFocus_ &&
+                    !isMinimized_ &&
+                    streamClient_.isConnected();
+
+#ifdef LDQ_HAVE_WAYLAND_SHORTCUTS_INHIBIT
+    wlInhibitor_.setActive(mainWin_, wantGrab);
+#endif
+
+    // X11 keyboard grab fallback (on Wayland gdk_seat_grab is a no-op/unneeded due to wlInhibitor)
+    if (mainWin_ && gtk_widget_get_window(mainWin_)) {
+      GdkWindow* gwin = gtk_widget_get_window(mainWin_);
+      GdkDisplay* disp = gdk_window_get_display(gwin);
+      bool isWayland = false;
+#ifdef GDK_WINDOWING_WAYLAND
+      isWayland = GDK_IS_WAYLAND_DISPLAY(disp);
+#endif
+      if (!isWayland && disp) {
+        GdkSeat* seat = gdk_display_get_default_seat(disp);
+        if (seat) {
+          if (wantGrab && !x11KbdGrabbed_) {
+            if (gdk_seat_grab(seat, gwin, GDK_SEAT_CAPABILITY_KEYBOARD, FALSE, nullptr, nullptr, nullptr, nullptr) == GDK_GRAB_SUCCESS) {
+              x11KbdGrabbed_ = true;
+            }
+          } else if (!wantGrab && x11KbdGrabbed_) {
+            gdk_seat_ungrab(seat);
+            x11KbdGrabbed_ = false;
+          }
+        }
+      }
+    }
+  }
+
+  void releaseAllHeldKeys() {
+    if (!streamClient_.isConnected()) {
+      heldKeys_.clear();
+      return;
+    }
+    for (uint32_t packed : heldKeys_) {
+      uint16_t sc = static_cast<uint16_t>(packed >> 1);
+      bool ext = (packed & 1U) != 0;
+      streamClient_.sendKeyEvent(sc, false, ext);
+    }
+    heldKeys_.clear();
+  }
+
+  // ---------- HUD Snapshot & Callbacks ----------
+
+  HudSnapshot buildHudSnapshot() const {
+    HudSnapshot s{};
+    s.cfg = cfg_;
+    s.telemetry = telemetry_;
+    s.displays = displays_;
+    s.encoders = encoders_;
+    s.connected = streamClient_.isConnected() && hasVideoInfo_;
+    s.hasVideoInfo = hasVideoInfo_;
+    s.fullscreen = fullscreen_;
+    s.viewOnly = viewOnly_;
+    s.isFloating = isFloating_;
+    s.showStatsHud = showStatsHud_;
+    s.interceptPaused = interceptPaused_;
+    s.isAdaptingResolution = isAdaptingResolution_;
+    s.actualW = lastVideoW_ > 0 ? lastVideoW_ : static_cast<int>(videoInfo_.streamWidth);
+    s.actualH = lastVideoH_ > 0 ? lastVideoH_ : static_cast<int>(videoInfo_.streamHeight);
+    s.elapsedSeconds = std::max<int64_t>(0, (nowMs() - sessionStartMs_) / 1000);
+    s.streamFpsNow = streamFpsNow_;
+    s.streamRxMbps = streamRxMbps_;
+    s.streamCodecTag = streamCodecTag_;
+    s.networkLabel = networkLabel_;
+    s.streamRetransTotal = streamRetransTotal_;
+    s.statusNotice = statusNotice_;
+    s.isLightTheme = cfg_.lightTheme;
+    s.uiFont = cfg_.uiFont;
+    return s;
+  }
+
+  void refreshHudSnapshot() {
+    if (hudPanel_.isOpen()) {
+      hudPanel_.updateSnapshot(buildHudSnapshot(), canvasW_, canvasH_);
+    }
+  }
+
+  void showToast(const std::string& msg) {
+    toastText_ = msg;
+    toastExpireMs_ = nowMs() + 4500;
+    queueCanvasRedraw();
+  }
+
+  HudCallbacks buildHudCallbacks() {
+    HudCallbacks cb{};
+    cb.onClosePanel = [this]() {
+      gtk_widget_grab_focus(canvasArea_);
+      reapplyCurrentCursor();
+      updateShortcutInterceptState();
+      queueCanvasRedraw();
+    };
+    cb.onDisconnect = [this]() { shutdownInternal(true); };
+    cb.onToggleFullscreen = [this]() { applyFullscreen(!fullscreen_, true); };
+    cb.onToggleAudio = [this](bool en) {
+      cfg_.redirectAudio = en;
+      syncLocalAudioMuteState();
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+    };
+    cb.onToggleViewOnly = [this](bool en) {
+      viewOnly_ = en;
+      if (viewOnly_) releaseAllHeldKeys();
+      updateShortcutInterceptState();
+      refreshHudSnapshot();
+      queueCanvasRedraw();
+    };
+    cb.onToggleFloating = [this]() {
+      if (isFloating_) exitFloatingMode();
+      else enterFloatingMode();
+    };
+    cb.onRotateScreen = [this]() {
+      if (cfg_.isAndroidHost()) {
+        showToast("Android 设备请在手机端旋转屏幕方向");
+        return;
+      }
+      if (isActiveDisplayPhysical()) {
+        if (!cfg_.isLinuxHost()) {
+          showToast("当前显示模式不支持旋转屏幕");
+          return;
+        }
+        std::string did = !cfg_.selectedDisplayId.empty() ? cfg_.selectedDisplayId : displays_.activeDisplayId;
+        if (did.empty() || did == "vdd") {
+          showToast("当前显示器暂不支持旋转方向");
+          return;
+        }
+        auto ov = cfg_.overrideForDisplay(did);
+        int curW = lastVideoW_ > 0 ? lastVideoW_ : (ov.width > 0 ? ov.width : 1920);
+        int curH = lastVideoH_ > 0 ? lastVideoH_ : (ov.height > 0 ? ov.height : 1080);
+        bool wantPortrait = (curW >= curH);
+        int nw = 0, nh = 0;
+        stream::computeRotatedStreamDimensions(curW, curH, wantPortrait, nw, nh);
+        if (ov.followWindow && !fullscreen_ && !isFloating_ && mainWin_) {
+          if (isMaximized_) gtk_window_unmaximize(GTK_WINDOW(mainWin_));
+          int workW = 1920, workH = 1080;
+          queryMonitorWorkArea(workW, workH);
+          int snapW = canvasW_ > 0 ? canvasW_ : normalW_;
+          int snapH = canvasH_ > 0 ? canvasH_ : normalH_;
+          stream::computeSnapClientSizeForHostStream(
+              snapW, snapH, nw, nh, nw, nh,
+              std::max(320, workW - 40), std::max(240, workH - 80), snapW, snapH);
+          gtk_window_resize(GTK_WINDOW(mainWin_), snapW, snapH);
+          const int scale = std::max(1, gtk_widget_get_scale_factor(mainWin_));
+          uint32_t reqW = static_cast<uint32_t>(std::clamp((snapW * scale) & ~1, 320, 7680));
+          uint32_t reqH = static_cast<uint32_t>(std::clamp((snapH * scale) & ~1, 240, 4320));
+          lastRequestedDynW_ = reqW;
+          lastRequestedDynH_ = reqH;
+          streamClient_.sendSelectDisplay(did, static_cast<int>(reqW), static_cast<int>(reqH), ov.scalePercent, true);
+        } else {
+          cfg_.setDisplayOverride(did, nw, nh, ov.scalePercent, false);
+          streamClient_.sendSelectDisplay(did, nw, nh, ov.scalePercent, false);
+          ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+        }
+        refreshHudSnapshot();
+        return;
+      }
+      int curW = cfg_.width > 0 ? cfg_.width : lastVideoW_;
+      int curH = cfg_.height > 0 ? cfg_.height : lastVideoH_;
+      bool wantPortrait = (curW >= curH);
+      int nw = 0, nh = 0;
+      stream::computeRotatedStreamDimensions(curW, curH, wantPortrait, nw, nh);
+      cfg_.width = nw;
+      cfg_.height = nh;
+      isAdaptingResolution_ = true;
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+      queueCanvasRedraw();
+    };
+    cb.onSendSpecialAction = [this](uint8_t act) {
+      if (!viewOnly_) streamClient_.sendSpecialAction(act);
+    };
+    cb.onSendMacShortcut = [this](const std::string& which) {
+      if (viewOnly_) return;
+      if (which == "cmd") {
+        streamClient_.sendSpecialAction(stream::SPECIAL_WIN_TAP);
+      } else if (which == "cmd_tab") {
+        streamClient_.sendKeyEvent(0x5B, true, true);
+        streamClient_.sendKeyEvent(0x0F, true, false);
+        streamClient_.sendKeyEvent(0x0F, false, false);
+        streamClient_.sendKeyEvent(0x5B, false, true);
+      } else if (which == "spotlight") {
+        streamClient_.sendKeyEvent(0x5B, true, true);
+        streamClient_.sendKeyEvent(0x39, true, false);
+        streamClient_.sendKeyEvent(0x39, false, false);
+        streamClient_.sendKeyEvent(0x5B, false, true);
+      }
+    };
+    cb.onSyncClipboardNow = [this]() { pushLocalClipboard(true); };
+    cb.onToggleAndroidKeepUnlocked = [this](bool en) {
+      cfg_.androidKeepUnlocked = en;
+      streamClient_.sendSpecialAction(en ? stream::SPECIAL_ANDROID_KEEP_UNLOCKED_ON : stream::SPECIAL_ANDROID_KEEP_UNLOCKED_OFF);
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      refreshHudSnapshot();
+    };
+    cb.onToggleAndroidDimScreen = [this](bool en) {
+      cfg_.androidDimScreen = en;
+      streamClient_.sendSpecialAction(en ? stream::SPECIAL_ANDROID_DIM_SCREEN_ON : stream::SPECIAL_ANDROID_DIM_SCREEN_OFF);
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      refreshHudSnapshot();
+    };
+    cb.onToggleAndroidBottomNav = [this](bool en) {
+      cfg_.androidBottomNav = en;
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      refreshHudSnapshot();
+      queueCanvasRedraw();
+    };
+    cb.onOpenFileTransfer = [this]() { ctrlClient_.sendOpenFileTransfer(); };
+    cb.onSetVirtualDisplay = [this](bool en) {
+      cfg_.useVirtualDisplay = en;
+      if (en) {
+        cfg_.selectedDisplayId = "vdd";
+      } else {
+        cfg_.privacyScreen = false;
+        if (cfg_.selectedDisplayId == "vdd") cfg_.selectedDisplayId.clear();
+      }
+      isAdaptingResolution_ = true;
+      pushVideoConfigToRemote(true);
+      if (!cfg_.selectedDisplayId.empty()) {
+        auto ov = cfg_.overrideForDisplay(cfg_.selectedDisplayId);
+        if (ov.followWindow) {
+          uint32_t vw = 1920, vh = 1080;
+          computeCurrentViewportDims(vw, vh);
+          lastRequestedDynW_ = vw;
+          lastRequestedDynH_ = vh;
+          streamClient_.sendSelectDisplay(cfg_.selectedDisplayId, static_cast<int>(vw), static_cast<int>(vh), ov.scalePercent, true);
+        } else {
+          streamClient_.sendSelectDisplay(cfg_.selectedDisplayId, ov.width, ov.height, ov.scalePercent, false);
+        }
+      }
+      refreshHudSnapshot();
+    };
+    cb.onSelectDisplay = [this](const std::string& did) {
+      cfg_.selectedDisplayId = did;
+      cfg_.useVirtualDisplay = (did == "vdd");
+      if (!cfg_.useVirtualDisplay) cfg_.privacyScreen = false;
+      auto ov = cfg_.overrideForDisplay(did);
+      isAdaptingResolution_ = true;
+      if (ov.followWindow) {
+        uint32_t vw = 1920, vh = 1080;
+        computeCurrentViewportDims(vw, vh);
+        lastRequestedDynW_ = vw;
+        lastRequestedDynH_ = vh;
+        streamClient_.sendSelectDisplay(did, static_cast<int>(vw), static_cast<int>(vh), ov.scalePercent, true);
+      } else {
+        streamClient_.sendSelectDisplay(did, ov.width, ov.height, ov.scalePercent, false);
+      }
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+    };
+    cb.onSetResolution = [this](int w, int h) {
+      std::string did = !cfg_.selectedDisplayId.empty() ? cfg_.selectedDisplayId : displays_.activeDisplayId;
+      if (isActiveDisplayPhysical() && !did.empty()) {
+        auto ov = cfg_.overrideForDisplay(did);
+        const bool follow = (w < 0 || h < 0);
+        cfg_.setDisplayOverride(did, follow ? 0 : w, follow ? 0 : h, ov.scalePercent, follow);
+        if (follow) {
+          uint32_t vw = 1920, vh = 1080;
+          computeCurrentViewportDims(vw, vh);
+          lastRequestedDynW_ = vw;
+          lastRequestedDynH_ = vh;
+          streamClient_.sendSelectDisplay(did, static_cast<int>(vw), static_cast<int>(vh), ov.scalePercent, true);
+        } else {
+          lastRequestedDynW_ = 0;
+          lastRequestedDynH_ = 0;
+          streamClient_.sendSelectDisplay(did, w, h, ov.scalePercent, false);
+        }
+        ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      } else {
+        cfg_.width = w;
+        cfg_.height = h;
+        isAdaptingResolution_ = true;
+        pushVideoConfigToRemote(true);
+      }
+      refreshHudSnapshot();
+    };
+    cb.onSetAndroidResolutionMode = [this](const std::string& mode) {
+      cfg_.androidResolutionMode = stream::normalizeAndroidResolutionMode(mode);
+      isAdaptingResolution_ = true;
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+    };
+    cb.onSetScalePercent = [this](int sc) {
+      std::string did = !cfg_.selectedDisplayId.empty() ? cfg_.selectedDisplayId : displays_.activeDisplayId;
+      if (isActiveDisplayPhysical() && !did.empty()) {
+        auto ov = cfg_.overrideForDisplay(did);
+        cfg_.setDisplayOverride(did, ov.width, ov.height, sc, ov.followWindow);
+        if (ov.followWindow) {
+          uint32_t vw = 1920, vh = 1080;
+          computeCurrentViewportDims(vw, vh);
+          lastRequestedDynW_ = vw;
+          lastRequestedDynH_ = vh;
+          streamClient_.sendSelectDisplay(did, static_cast<int>(vw), static_cast<int>(vh), sc, true);
+        } else {
+          streamClient_.sendSelectDisplay(did, ov.width, ov.height, sc, false);
+        }
+        ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      } else {
+        cfg_.scalePercent = sc;
+        pushVideoConfigToRemote(true);
+      }
+      refreshHudSnapshot();
+    };
+    cb.onSetStreamFps = [this](int fps) {
+      cfg_.streamFps = std::clamp(fps, 15, 120);
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+    };
+    cb.onSetTargetBitrateMbps = [this](int mbps) {
+      cfg_.targetBitrateMbps = std::clamp(mbps, 0, 200);
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+    };
+    cb.onSetPreferHevc = [this](bool hevc) {
+      cfg_.preferHevc = hevc;
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+    };
+    cb.onSetVideoEncoder = [this](const std::string& enc) {
+      cfg_.videoEncoder = normalizeViewerVideoEncoder(enc);
+      streamClient_.sendSetVideoEncoder(cfg_.videoEncoder);
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      refreshHudSnapshot();
+    };
+    cb.onSetRequireAuth = [this](bool en) {
+      ctrlClient_.sendSetRequireAuth(en);
+    };
+    cb.onSetPrivacyScreen = [this](bool en) {
+      if (!cfg_.useVirtualDisplay) return;
+      cfg_.privacyScreen = en;
+      if (en) cfg_.selectedDisplayId = "vdd";
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+    };
+    cb.onSetLockOnDisconnect = [this](bool en) {
+      cfg_.lockOnDisconnect = en;
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+    };
+    cb.onQuickSwitchTransport = [this](const std::string& kind, const std::string& addr, bool relayDisabled) {
+      if (relayDisabled || hud_fmt::isTargetRouteRelayDisabled(telemetry_, kind, addr)) {
+        showToast("当前节点仅提供 P2P 协助，暂不提供中继服务");
+        return;
+      }
+      ctrlClient_.sendSwitchRoute(kind, addr);
+      showToast("正在切换传输线路…");
+    };
+    cb.onReconnectSession = [this]() {
+      hudPanel_.close();
+      ctrlClient_.sendReconnectSession();
+      showToast("正在重新连接会话…");
+    };
+    cb.onSwitchRoute = [this](const std::string& kind, const std::string& addr) {
+      ctrlClient_.sendSwitchRoute(kind, addr);
+      showToast("正在切换线路…");
+    };
+    cb.onApplyNetworkConfig = [this](const DesktopControlClient::NetworkConfigUpdate& u) {
+      if (u.hasAutoSwitchRelay) cfg_.autoSwitchRelay = u.autoSwitchRelay;
+      if (u.hasIdlePrewarmMode) cfg_.idlePrewarmMode = u.idlePrewarmMode;
+      if (u.hasPunchStrength) cfg_.punchStrength = u.punchStrength;
+      if (u.hasTransportMode) cfg_.transportMode = u.transportMode;
+      if (u.hasRelayPoolIds) cfg_.relayPoolIds = u.relayPoolIds;
+      ctrlClient_.sendApplyNetworkConfig(u);
+      if (u.reconnectNow) {
+        hudPanel_.close();
+        showToast("已应用网络配置，正在重连…");
+      } else {
+        refreshHudSnapshot();
+      }
+    };
+    cb.onSetPortForwards = [this](const std::vector<PortForwardRule>& rules) {
+      cfg_.portForwards = rules;
+      telemetry_.portForwards = rules;
+      telemetry_.hasPortForwards = true;
+      ctrlClient_.sendSetPortForwards(rules);
+      refreshHudSnapshot();
+    };
+    cb.onSetInterceptSystemKeys = [this](bool en) {
+      cfg_.interceptSystemKeys = en;
+      interceptPaused_ = false;
+      updateShortcutInterceptState();
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      refreshHudSnapshot();
+      queueCanvasRedraw();
+    };
+    cb.onResumeIntercept = [this]() {
+      interceptPaused_ = false;
+      updateShortcutInterceptState();
+      refreshHudSnapshot();
+      queueCanvasRedraw();
+    };
+    cb.onSetShowStatsHud = [this](bool en) {
+      showStatsHud_ = en;
+      refreshHudSnapshot();
+      queueCanvasRedraw();
+    };
+    cb.onSetMuteWhenUnfocused = [this](bool en) {
+      cfg_.muteWhenUnfocused = en;
+      syncLocalAudioMuteState();
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      refreshHudSnapshot();
+    };
+    cb.onSetBlockHostInput = [this](bool en) {
+      cfg_.blockHostInput = en;
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+    };
+    cb.onWaitModalCancel = [this]() { shutdownInternal(true); };
+    cb.onWaitModalRetry = [this]() {
+      sessionEnded_ = false;
+      hostUpdating_ = false;
+      awaitingConsent_ = false;
+      autoRetryPaused_ = false;
+      reconnecting_ = true;
+      const int64_t now = nowMs();
+      if (waitStartMs_ == 0) waitStartMs_ = now;
+      lastAutoRetryMs_ = now;
+      autoRetryIntervalMs_ = 10000;
+      hudPanel_.showWaitModal(
+          WaitModalMode::Reconnecting, "自动重连中",
+          "正在重新建立连接",
+          "正在尝试恢复与 " + (!cfg_.profileName.empty() ? cfg_.profileName : cfg_.host) + " 的串流通道…",
+          "立即重试", "已等待 " + hud_fmt::formatElapsedHms((now - waitStartMs_) / 1000), false, true);
+      if (cfg_.transportMode == "DIRECT_TCP") {
+        startStreamConnection();
+      } else {
+        ctrlClient_.sendRetryReconnect();
+      }
+      queueCanvasRedraw();
+    };
+    return cb;
+  }
+
+  // ---------- Canvas Overlay Geometry (Floating Orb / Capsule / Android IME Orb / Bottom Nav) ----------
+
+  bool isExpandedCapsuleMode() const {
+    return !streamClient_.isConnected() || !hasVideoInfo_ || isAdaptingResolution_ || interceptPaused_ || hostUpdating_ || sessionEnded_;
+  }
+
+  std::string capsuleLabelText() const {
+    if (sessionEnded_) return "连接已结束";
+    if (hostUpdating_) return "被控端更新中...";
+    if (!streamClient_.isConnected() || !hasVideoInfo_) return reconnecting_ ? "正在自动重连..." : "正在连接...";
+    if (isAdaptingResolution_) return "正在适配分辨率...";
+    if (interceptPaused_) return "控制 · 已暂停";
+    return "";
+  }
+
+  RectD computeCapsuleRect(int w, int h) const {
+    const double marginR = 8.0, marginV = 8.0;
+    const bool expanded = isExpandedCapsuleMode();
+    const double capW = expanded ? 132.0 : 40.0;
+    const double capH = expanded ? 31.0 : 40.0;
+    const double x = std::max(marginR, static_cast<double>(w) - capW - marginR);
+    const double minY = marginV;
+    const double maxY = std::max(minY, static_cast<double>(h) - capH - marginV - androidBottomNavHeightPx());
+    const double y = minY + (maxY - minY) * std::clamp(capsuleFraction_, 0.0, 1.0);
+    return {x, y, capW, capH};
+  }
+
+  bool shouldShowAndroidImeOrb() const {
+    return cfg_.isAndroidHost() && remoteCaret_.imeShown &&
+           streamClient_.isConnected() && hasVideoInfo_ &&
+           !viewOnly_ && !hudPanel_.isOpen() && !hudPanel_.isWaitModalVisible() && !isFloating_;
+  }
+
+  RectD computeAndroidImeOrbRect(int w, int h, const RectD& cap) const {
+    const double sz = 40.0, gap = 8.0, marginR = 8.0, marginV = 8.0;
+    const double x = std::max(marginR, static_cast<double>(w) - sz - marginR);
+    const double minY = marginV;
+    const double maxY = std::max(minY, static_cast<double>(h) - sz - marginV - androidBottomNavHeightPx());
+    double y = cap.y + cap.h + gap;
+    if (y > maxY) y = std::clamp(cap.y - gap - sz, minY, maxY);
+    return {x, y, sz, sz};
+  }
+
+  RectD computeAndroidNavRect(int w, int h) const {
+    const int navH = androidBottomNavHeightPx();
+    if (navH <= 0) return {};
+    auto fit = computeVideoFitRect(w, h);
+    return {static_cast<double>(fit.x), static_cast<double>(fit.y + fit.h), static_cast<double>(fit.w), static_cast<double>(navH)};
+  }
+
+  void queueCanvasRedraw() {
+    if (isFloating_ && pipCanvas_) {
+      gtk_widget_queue_draw(pipCanvas_);
+    } else if (canvasArea_) {
+      gtk_widget_queue_draw(canvasArea_);
+    }
+  }
+
+  // ---------- Main Canvas Rendering ----------
+
+  static gboolean onCanvasDraw(GtkWidget* w, cairo_t* cr, gpointer data) {
+    static_cast<RemoteViewerApp*>(data)->drawMainCanvas(w, cr);
+    return FALSE;
+  }
+
+  void drawMainCanvas(GtkWidget* w, cairo_t* cr) {
+    const int cw = gtk_widget_get_allocated_width(w);
+    const int ch = gtk_widget_get_allocated_height(w);
+    canvasW_ = cw;
+    canvasH_ = ch;
+
+    const bool clipRounded = roundedCorners_ && cw > 24 && ch > 24;
+    if (clipRounded) {
+      cairo_save(cr);
+      drawBottomRoundedRectPath(cr, 0.0, 0.0, static_cast<double>(cw), static_cast<double>(ch), kViewerCornerRadius);
+      cairo_clip(cr);
+    }
+
+    // 1. Black letterbox background + 2. Decoded video frame (Aspect-Fit)
+    auto fit = computeVideoFitRect(cw, ch);
+    const bool hasVideo = !uiFrame_.bgr0.empty() && uiFrame_.width > 0 && uiFrame_.height > 0 && fit.w > 0 && fit.h > 0;
+    if (!hasVideo) {
+      cairo_set_source_rgb(cr, 0.04, 0.04, 0.05);
+      cairo_paint(cr);
+    } else {
+      // Paint only uncovered letterbox strips outside fit (and Android nav bar) so
+      // bottom rounded corners are never double-painted with dark anti-aliased fringe.
+      const int navH = androidBottomNavHeightPx();
+      const int centerBottom = fit.y + fit.h + navH;
+      cairo_set_source_rgb(cr, 0.04, 0.04, 0.05);
+      if (fit.y > 0) {
+        cairo_rectangle(cr, 0, 0, cw, fit.y);
+        cairo_fill(cr);
+      }
+      if (fit.x > 0) {
+        cairo_rectangle(cr, 0, fit.y, fit.x, std::max(0, ch - fit.y));
+        cairo_fill(cr);
+      }
+      if (fit.x + fit.w < cw) {
+        cairo_rectangle(cr, fit.x + fit.w, fit.y, cw - (fit.x + fit.w), std::max(0, ch - fit.y));
+        cairo_fill(cr);
+      }
+      if (centerBottom < ch) {
+        cairo_rectangle(cr, fit.x, centerBottom, fit.w, ch - centerBottom);
+        cairo_fill(cr);
+      }
+
+      cairo_surface_t* img = cairo_image_surface_create_for_data(
+          uiFrame_.bgr0.data(), CAIRO_FORMAT_RGB24, uiFrame_.width, uiFrame_.height, uiFrame_.stride);
+      if (cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) {
+        const int devScale = std::max(1, gtk_widget_get_scale_factor(w));
+        const bool is1to1 = (fit.w * devScale == uiFrame_.width && fit.h * devScale == uiFrame_.height);
+        cairo_save(cr);
+        cairo_rectangle(cr, fit.x, fit.y, fit.w, fit.h);
+        cairo_clip(cr);
+        cairo_translate(cr, fit.x, fit.y);
+        cairo_scale(cr, static_cast<double>(fit.w) / uiFrame_.width, static_cast<double>(fit.h) / uiFrame_.height);
+        cairo_set_source_surface(cr, img, 0.0, 0.0);
+        cairo_pattern_set_filter(cairo_get_source(cr), is1to1 ? CAIRO_FILTER_NEAREST : CAIRO_FILTER_FAST);
+        cairo_paint(cr);
+        cairo_restore(cr);
+      }
+      cairo_surface_destroy(img);
+    }
+
+    // 3. Software cursor fallback (only if native GdkCursor creation failed)
+    if (!nativeCursorApplied_ && curCursorVisible_ && !curCursorRgba_.empty() &&
+        curCursorW_ > 0 && curCursorH_ > 0 && lastVideoW_ > 0 && lastVideoH_ > 0) {
+      std::vector<uint8_t> argb;
+      convertOrScaleRgbaToCairoArgb32(curCursorRgba_.data(), curCursorW_, curCursorH_, curCursorW_, curCursorH_, argb);
+      cairo_surface_t* csurf = cairo_image_surface_create_for_data(
+          argb.data(), CAIRO_FORMAT_ARGB32, curCursorW_, curCursorH_, curCursorW_ * 4);
+      const double sx = static_cast<double>(fit.w) / static_cast<double>(lastVideoW_);
+      const double sy = static_cast<double>(fit.h) / static_cast<double>(lastVideoH_);
+      const double cx = fit.x + curCursorX_ * sx - curCursorHotX_ * sx;
+      const double cy = fit.y + curCursorY_ * sy - curCursorHotY_ * sy;
+      cairo_save(cr);
+      cairo_translate(cr, cx, cy);
+      cairo_scale(cr, sx, sy);
+      cairo_set_source_surface(cr, csurf, 0.0, 0.0);
+      cairo_paint(cr);
+      cairo_restore(cr);
+      cairo_surface_destroy(csurf);
+    }
+
+    // 4. Top-left transparent monospace network HUD
+    if (showStatsHud_ && !hudPanel_.isWaitModalVisible()) {
+      drawTopLeftStatsHud(cr);
+    }
+
+    // 5. Local IME preedit composition pill (Android host)
+    if (!imePreedit_.empty()) {
+      drawImePreeditPill(cr, cw, ch, fit);
+    }
+
+    // 6. Right floating orb / status capsule & Android IME orb
+    if (!hudPanel_.isOpen() && !hudPanel_.isWaitModalVisible()) {
+      drawRightFloatingOrbs(cr, cw, ch);
+    }
+
+    // 7. Android bottom 40px 3-button navigation bar
+    if (androidBottomNavHeightPx() > 0) {
+      drawAndroidBottomNav(cr, cw, ch);
+    }
+
+    // 8. Transient Toast notification
+    if (!toastText_.empty() && nowMs() < toastExpireMs_) {
+      drawToast(cr, cw, ch);
+    }
+
+    if (clipRounded) {
+      cairo_restore(cr);
+    }
+  }
+
+  void drawOutlinedMonoText(cairo_t* cr, PangoLayout* layout, const std::string& text, double x, double y,
+                            double r, double g, double b) {
+    pango_layout_set_text(layout, text.c_str(), static_cast<int>(text.size()));
+    static const double kCardOffsets[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+    static const double kDiagOffsets[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+    cairo_set_source_rgba(cr, 9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 0.56);
+    for (const auto& o : kCardOffsets) {
+      cairo_move_to(cr, x + o[0], y + o[1]);
+      pango_cairo_show_layout(cr, layout);
+    }
+    cairo_set_source_rgba(cr, 9.0 / 255.0, 9.0 / 255.0, 11.0 / 255.0, 0.22);
+    for (const auto& o : kDiagOffsets) {
+      cairo_move_to(cr, x + o[0], y + o[1]);
+      pango_cairo_show_layout(cr, layout);
+    }
+    cairo_set_source_rgba(cr, r, g, b, 0.96);
+    cairo_move_to(cr, x, y);
+    pango_cairo_show_layout(cr, layout);
+  }
+
+  void drawTopLeftStatsHud(cairo_t* cr) {
+    auto lines = hud_fmt::buildNetworkHudLines(
+        cfg_, telemetry_,
+        lastVideoW_ > 0 ? lastVideoW_ : static_cast<int>(videoInfo_.streamWidth),
+        lastVideoH_ > 0 ? lastVideoH_ : static_cast<int>(videoInfo_.streamHeight),
+        std::max<int64_t>(0, (nowMs() - sessionStartMs_) / 1000),
+        streamFpsNow_, streamRxMbps_, streamCodecTag_, networkLabel_);
+
+    if (interceptPaused_) {
+      lines.push_back({"热键拦截已暂停 · 点击画面 / 再聚焦 / Ctrl+Alt 恢复", true, false});
+    }
+    if (isAdaptingResolution_) {
+      lines.push_back({"正在适配分辨率，画面将短暂刷新...", false, true});
+    }
+    if (lines.empty()) return;
+
+    const int scale = canvasArea_ ? std::max(1, gtk_widget_get_scale_factor(canvasArea_)) : 1;
+    std::string key;
+    key.reserve(256);
+    for (const auto& ln : lines) {
+      key.append(ln.text);
+      key.push_back('|');
+      key.push_back(ln.isAlert ? 'A' : (ln.isWarning ? 'W' : 'N'));
+      key.push_back('\n');
+    }
+
+    if (!hudCacheSurf_ || key != hudCacheKey_ || scale != hudCacheScale_) {
+      if (hudCacheSurf_) {
+        cairo_surface_destroy(hudCacheSurf_);
+        hudCacheSurf_ = nullptr;
+      }
+      PangoLayout* measureLayout = pango_cairo_create_layout(cr);
+      PangoFontDescription* desc = pango_font_description_from_string("JetBrains Mono, DejaVu Sans Mono, Noto Sans CJK SC 9.5");
+      pango_layout_set_font_description(measureLayout, desc);
+      int maxW = 120;
+      for (const auto& ln : lines) {
+        pango_layout_set_text(measureLayout, ln.text.c_str(), static_cast<int>(ln.text.size()));
+        int tw = 0, th = 0;
+        pango_layout_get_pixel_size(measureLayout, &tw, &th);
+        if (tw > maxW) maxW = tw;
+      }
+      g_object_unref(measureLayout);
+
+      const int surfW = maxW + 24;
+      const int surfH = static_cast<int>(lines.size()) * 17 + 16;
+      hudCacheSurf_ = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, surfW * scale, surfH * scale);
+      cairo_surface_set_device_scale(hudCacheSurf_, scale, scale);
+      cairo_t* hcr = cairo_create(hudCacheSurf_);
+      PangoLayout* layout = pango_cairo_create_layout(hcr);
+      pango_layout_set_font_description(layout, desc);
+
+      double y = 8.0;
+      for (const auto& ln : lines) {
+        double r = 250.0 / 255.0, g = 250.0 / 255.0, b = 250.0 / 255.0;
+        if (ln.isAlert) { r = 239.0 / 255.0; g = 68.0 / 255.0; b = 68.0 / 255.0; }
+        else if (ln.isWarning) { r = 245.0 / 255.0; g = 158.0 / 255.0; b = 11.0 / 255.0; }
+        drawOutlinedMonoText(hcr, layout, ln.text, 10.0, y, r, g, b);
+        y += 17.0;
+      }
+      pango_font_description_free(desc);
+      g_object_unref(layout);
+      cairo_destroy(hcr);
+      hudCacheKey_ = std::move(key);
+      hudCacheScale_ = scale;
+    }
+
+    if (hudCacheSurf_) {
+      cairo_save(cr);
+      cairo_set_source_surface(cr, hudCacheSurf_, 0.0, 0.0);
+      cairo_paint(cr);
+      cairo_restore(cr);
+    }
+  }
+
+  void drawRightFloatingOrbs(cairo_t* cr, int cw, int ch) {
+    const RectD cap = computeCapsuleRect(cw, ch);
+    const bool expanded = isExpandedCapsuleMode();
+    if (!expanded) {
+      const double cx = cap.x + cap.w * 0.5;
+      const double cy = cap.y + cap.h * 0.5;
+      const double r = cap.w * 0.5;
+      cairo_new_path(cr);
+      cairo_arc(cr, cx, cy, r - 0.5, 0.0, 2.0 * 3.14159265358979323846);
+      if (hoverCapsule_) {
+        cairo_set_source_rgba(cr, 76.0 / 255.0, 76.0 / 255.0, 86.0 / 255.0, 0.86);
+      } else {
+        cairo_set_source_rgba(cr, 58.0 / 255.0, 58.0 / 255.0, 66.0 / 255.0, 0.62);
+      }
+      cairo_fill_preserve(cr);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hoverCapsule_ ? 0.45 : 0.28);
+      cairo_set_line_width(cr, 1.0);
+      cairo_stroke(cr);
+
+      svg_cairo::drawSvgIcon(cr, kSvgIconControlPanel, cap.x + 10.0, cap.y + 10.0, 20.0, 0.96, 0.96, 0.97, 0.96);
+    } else {
+      drawRoundedRectPath(cr, cap.x + 0.5, cap.y + 0.5, cap.w - 1.0, cap.h - 1.0, (cap.h - 1.0) * 0.5);
+      if (hoverCapsule_) {
+        cairo_set_source_rgba(cr, 27.0 / 255.0, 27.0 / 255.0, 32.0 / 255.0, 0.94);
+      } else {
+        cairo_set_source_rgba(cr, 19.0 / 255.0, 19.0 / 255.0, 22.0 / 255.0, 0.82);
+      }
+      cairo_fill_preserve(cr);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hoverCapsule_ ? 0.55 : 0.30);
+      cairo_set_line_width(cr, 1.0);
+      cairo_stroke(cr);
+
+      // Status dot
+      cairo_new_path(cr);
+      cairo_arc(cr, cap.x + 14.0, cap.y + cap.h * 0.5, 4.0, 0.0, 2.0 * 3.14159265358979323846);
+      if (sessionEnded_) cairo_set_source_rgb(cr, 239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0);
+      else cairo_set_source_rgb(cr, 245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0);
+      cairo_fill(cr);
+
+      PangoLayout* layout = pango_cairo_create_layout(cr);
+      PangoFontDescription* desc = pango_font_description_from_string("Noto Sans CJK SC 9");
+      pango_layout_set_font_description(layout, desc);
+      std::string txt = capsuleLabelText();
+      pango_layout_set_text(layout, txt.c_str(), static_cast<int>(txt.size()));
+      int tw = 0, th = 0;
+      pango_layout_get_pixel_size(layout, &tw, &th);
+      cairo_set_source_rgba(cr, 244.0 / 255.0, 244.0 / 255.0, 245.0 / 255.0, 0.96);
+      cairo_move_to(cr, cap.x + 24.0, cap.y + (cap.h - th) * 0.5);
+      pango_cairo_show_layout(cr, layout);
+      pango_font_description_free(desc);
+      g_object_unref(layout);
+    }
+
+    if (shouldShowAndroidImeOrb()) {
+      const RectD imeRc = computeAndroidImeOrbRect(cw, ch, cap);
+      const double cx = imeRc.x + imeRc.w * 0.5;
+      const double cy = imeRc.y + imeRc.h * 0.5;
+      cairo_new_path(cr);
+      cairo_arc(cr, cx, cy, imeRc.w * 0.5 - 0.5, 0.0, 2.0 * 3.14159265358979323846);
+      cairo_set_source_rgba(cr, hoverImeOrb_ ? 76.0 / 255.0 : 58.0 / 255.0,
+                            hoverImeOrb_ ? 76.0 / 255.0 : 58.0 / 255.0,
+                            hoverImeOrb_ ? 86.0 / 255.0 : 66.0 / 255.0,
+                            hoverImeOrb_ ? 0.86 : 0.62);
+      cairo_fill_preserve(cr);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hoverImeOrb_ ? 0.45 : 0.28);
+      cairo_set_line_width(cr, 1.0);
+      cairo_stroke(cr);
+      svg_cairo::drawSvgIcon(cr, kSvgIconKeyboard, imeRc.x + 10.0, imeRc.y + 10.0, 20.0, 0.96, 0.96, 0.97, 0.96);
+    }
+  }
+
+  void drawAndroidBottomNav(cairo_t* cr, int cw, int ch) {
+    const RectD nav = computeAndroidNavRect(cw, ch);
+    if (nav.w <= 0 || nav.h <= 0) return;
+    if (cfg_.lightTheme) {
+      cairo_set_source_rgb(cr, 248.0 / 255.0, 249.0 / 255.0, 251.0 / 255.0);
+    } else {
+      cairo_set_source_rgb(cr, 22.0 / 255.0, 24.0 / 255.0, 30.0 / 255.0);
+    }
+    cairo_rectangle(cr, nav.x, nav.y, nav.w, nav.h);
+    cairo_fill(cr);
+
+    cairo_set_source_rgba(cr, cfg_.lightTheme ? 0.85 : 0.22, cfg_.lightTheme ? 0.87 : 0.24, cfg_.lightTheme ? 0.90 : 0.28, 1.0);
+    cairo_rectangle(cr, nav.x, nav.y, nav.w, 1.0);
+    cairo_fill(cr);
+
+    const SvgStrokeIconSpec* icons[3] = {&kSvgIconAndroidNavRecents, &kSvgIconAndroidNavHome, &kSvgIconAndroidNavBack};
+    const double segW = nav.w / 3.0;
+    const double alpha = viewOnly_ ? 0.35 : 0.90;
+    const double col = cfg_.lightTheme ? 0.15 : 0.92;
+    for (int i = 0; i < 3; ++i) {
+      const double ix = nav.x + segW * i + (segW - 18.0) * 0.5;
+      const double iy = nav.y + (nav.h - 18.0) * 0.5;
+      svg_cairo::drawSvgIcon(cr, *icons[i], ix, iy, 18.0, col, col, col, alpha);
+    }
+  }
+
+  void drawImePreeditPill(cairo_t* cr, int cw, int ch, const stream::AspectFitRect& fit) {
+    PangoLayout* layout = pango_cairo_create_layout(cr);
+    PangoFontDescription* desc = pango_font_description_from_string("Noto Sans CJK SC 11");
+    pango_layout_set_font_description(layout, desc);
+    pango_layout_set_text(layout, imePreedit_.c_str(), static_cast<int>(imePreedit_.size()));
+    int tw = 0, th = 0;
+    pango_layout_get_pixel_size(layout, &tw, &th);
+
+    const double pillH = 32.0;
+    const double pillW = std::clamp(static_cast<double>(tw) + 28.0, 56.0, std::max(80.0, cw - 20.0));
+    double px = fit.x + 12.0;
+    double py = std::max(12.0, static_cast<double>(fit.y + fit.h) - 60.0);
+    if (remoteCaret_.valid && lastVideoW_ > 0 && lastVideoH_ > 0) {
+      int cx = 0, topY = 0, botY = 0;
+      stream::mapStreamCaretToClient(remoteCaret_.x, remoteCaret_.y, remoteCaret_.height, fit,
+                                     static_cast<uint32_t>(lastVideoW_), static_cast<uint32_t>(lastVideoH_),
+                                     cx, topY, botY);
+      px = std::clamp(static_cast<double>(cx), 10.0, std::max(10.0, cw - pillW - 10.0));
+      py = (botY + 12 + pillH <= ch - 10) ? static_cast<double>(botY + 8) : std::max(10.0, static_cast<double>(topY - pillH - 8));
+    }
+
+    drawRoundedRectPath(cr, px, py, pillW, pillH, 8.0);
+    cairo_set_source_rgba(cr, 18.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.94);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0, 0.65);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    // Blue accent bar
+    drawRoundedRectPath(cr, px + 8.0, py + (pillH - 14.0) * 0.5, 3.0, 14.0, 1.5);
+    cairo_set_source_rgb(cr, 59.0 / 255.0, 130.0 / 255.0, 246.0 / 255.0);
+    cairo_fill(cr);
+
+    cairo_set_source_rgb(cr, 244.0 / 255.0, 244.0 / 255.0, 245.0 / 255.0);
+    cairo_move_to(cr, px + 16.0, py + (pillH - th) * 0.5);
+    pango_cairo_show_layout(cr, layout);
+
+    pango_font_description_free(desc);
+    g_object_unref(layout);
+  }
+
+  void drawToast(cairo_t* cr, int cw, int ch) {
+    PangoLayout* layout = pango_cairo_create_layout(cr);
+    PangoFontDescription* desc = pango_font_description_from_string("Noto Sans CJK SC 10");
+    pango_layout_set_font_description(layout, desc);
+    pango_layout_set_text(layout, toastText_.c_str(), static_cast<int>(toastText_.size()));
+    int tw = 0, th = 0;
+    pango_layout_get_pixel_size(layout, &tw, &th);
+
+    const double padX = 16.0, padY = 8.0;
+    const double bw = std::min(static_cast<double>(cw) - 32.0, static_cast<double>(tw) + padX * 2.0);
+    const double bh = static_cast<double>(th) + padY * 2.0;
+    const double bx = (cw - bw) * 0.5;
+    const double by = std::max(16.0, ch - androidBottomNavHeightPx() - bh - 24.0);
+
+    drawRoundedRectPath(cr, bx, by, bw, bh, 10.0);
+    cairo_set_source_rgba(cr, 17.0 / 255.0, 17.0 / 255.0, 22.0 / 255.0, 0.92);
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.22);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    cairo_set_source_rgba(cr, 244.0 / 255.0, 244.0 / 255.0, 245.0 / 255.0, 0.96);
+    cairo_move_to(cr, bx + padX, by + padY);
+    pango_cairo_show_layout(cr, layout);
+
+    pango_font_description_free(desc);
+    g_object_unref(layout);
+  }
+
+  // ---------- Floating PiP Rendering & Pointer Handlers ----------
+
+  static gboolean onPipDraw(GtkWidget* w, cairo_t* cr, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    const int pw = gtk_widget_get_allocated_width(w);
+    const int ph = gtk_widget_get_allocated_height(w);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0);
+    cairo_paint(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+    drawRoundedRectPath(cr, 0.5, 0.5, pw - 1.0, ph - 1.0, 12.0);
+    cairo_save(cr);
+    cairo_clip(cr);
+    cairo_set_source_rgb(cr, 0.04, 0.04, 0.05);
+    cairo_paint(cr);
+
+    if (!self->uiFrame_.bgr0.empty() && self->uiFrame_.width > 0 && self->uiFrame_.height > 0) {
+      auto fit = stream::computeAspectFitRect(pw, ph, self->uiFrame_.width, self->uiFrame_.height);
+      cairo_surface_t* img = cairo_image_surface_create_for_data(
+          self->uiFrame_.bgr0.data(), CAIRO_FORMAT_RGB24, self->uiFrame_.width, self->uiFrame_.height, self->uiFrame_.stride);
+      if (cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) {
+        cairo_save(cr);
+        cairo_translate(cr, fit.x, fit.y);
+        cairo_scale(cr, static_cast<double>(fit.w) / self->uiFrame_.width, static_cast<double>(fit.h) / self->uiFrame_.height);
+        cairo_set_source_surface(cr, img, 0.0, 0.0);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_FAST);
+        cairo_paint(cr);
+        cairo_restore(cr);
+      }
+      cairo_surface_destroy(img);
+    }
+
+    if (self->pipHover_) {
+      // Top gradient + 3 circular buttons (Close left, Mute & Restore right) + host name bottom-left
+      auto drawCircleBtn = [&](double cx, double cy, bool danger, const SvgStrokeIconSpec& icon) {
+        cairo_new_path(cr);
+        cairo_arc(cr, cx, cy, 14.0, 0.0, 2.0 * 3.14159265358979323846);
+        if (danger) cairo_set_source_rgba(cr, 220.0 / 255.0, 38.0 / 255.0, 38.0 / 255.0, 0.88);
+        else cairo_set_source_rgba(cr, 18.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.82);
+        cairo_fill(cr);
+        svg_cairo::drawSvgIcon(cr, icon, cx - 7.5, cy - 7.5, 15.0, 1.0, 1.0, 1.0, 0.96);
+      };
+      drawCircleBtn(22.0, 22.0, true, kSvgIconPower);
+      drawCircleBtn(pw - 56.0, 22.0, false, self->cfg_.redirectAudio ? kSvgIconAudioOn : kSvgIconAudioOff);
+      drawCircleBtn(pw - 22.0, 22.0, false, kSvgIconFullscreen);
+
+      PangoLayout* layout = pango_cairo_create_layout(cr);
+      PangoFontDescription* desc = pango_font_description_from_string("Noto Sans CJK SC 9.5");
+      pango_layout_set_font_description(layout, desc);
+      std::string name = !self->cfg_.profileName.empty() ? self->cfg_.profileName : self->cfg_.host;
+      self->drawOutlinedMonoText(cr, layout, name, 10.0, ph - 24.0, 0.96, 0.96, 0.97);
+      pango_font_description_free(desc);
+      g_object_unref(layout);
+    }
+    cairo_restore(cr);
+
+    drawRoundedRectPath(cr, 0.5, 0.5, pw - 1.0, ph - 1.0, 12.0);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.25);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+    return FALSE;
+  }
+
+  static gboolean onPipMotion(GtkWidget* w, GdkEventMotion*, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (!self->pipHover_) {
+      self->pipHover_ = true;
+      gtk_widget_queue_draw(w);
+    }
+    return FALSE;
+  }
+
+  static gboolean onPipLeave(GtkWidget* w, GdkEventCrossing*, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    self->pipHover_ = false;
+    gtk_widget_queue_draw(w);
+    return FALSE;
+  }
+
+  static gboolean onPipButtonPress(GtkWidget* w, GdkEventButton* ev, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (ev->button != 1) return FALSE;
+    const int pw = gtk_widget_get_allocated_width(w);
+    const int ph = gtk_widget_get_allocated_height(w);
+    auto dist2 = [&](double cx, double cy) {
+      double dx = ev->x - cx, dy = ev->y - cy;
+      return dx * dx + dy * dy;
+    };
+    if (dist2(22.0, 22.0) <= 16.0 * 16.0) {
+      self->shutdownInternal(true);
+      return TRUE;
+    }
+    if (dist2(pw - 56.0, 22.0) <= 16.0 * 16.0) {
+      self->cfg_.redirectAudio = !self->cfg_.redirectAudio;
+      self->syncLocalAudioMuteState();
+      self->pushVideoConfigToRemote(true);
+      gtk_widget_queue_draw(w);
+      return TRUE;
+    }
+    if (dist2(pw - 22.0, 22.0) <= 16.0 * 16.0) {
+      self->exitFloatingMode();
+      return TRUE;
+    }
+    if (ev->type == GDK_2BUTTON_PRESS) {
+      self->pipLarge_ = !self->pipLarge_;
+      int workW = 1920, workH = 1080;
+      self->queryMonitorWorkArea(workW, workH);
+      int rw = self->lastVideoW_ > 0 ? self->lastVideoW_ : 1920;
+      int rh = self->lastVideoH_ > 0 ? self->lastVideoH_ : 1080;
+      int nw = 480, nh = 270;
+      stream::computeFloatingWindowSize(workW, workH, 1.0, rw, rh, self->pipLarge_, nw, nh);
+      gtk_window_resize(GTK_WINDOW(self->pipWin_), nw, nh);
+      return TRUE;
+    }
+    const double edge = 10.0;
+    if (ev->x >= pw - edge && ev->y >= ph - edge) {
+      gtk_window_begin_resize_drag(GTK_WINDOW(self->pipWin_), GDK_WINDOW_EDGE_SOUTH_EAST,
+                                   static_cast<gint>(ev->button), static_cast<gint>(ev->x_root),
+                                   static_cast<gint>(ev->y_root), ev->time);
+    } else {
+      gtk_window_begin_move_drag(GTK_WINDOW(self->pipWin_), static_cast<gint>(ev->button),
+                                 static_cast<gint>(ev->x_root), static_cast<gint>(ev->y_root), ev->time);
+    }
+    return TRUE;
+  }
+
+  // ---------- Main Window & Input Event Handlers ----------
+
+  static gboolean onMainDeleteEvent(GtkWidget*, GdkEvent*, gpointer data) {
+    static_cast<RemoteViewerApp*>(data)->shutdownInternal(true);
+    return TRUE;
+  }
+
+  static gboolean onWindowStateEvent(GtkWidget*, GdkEventWindowState* ev, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    bool wasMax = self->isMaximized_;
+    const GdkWindowState tiledMask = static_cast<GdkWindowState>(
+        GDK_WINDOW_STATE_TILED |
+        GDK_WINDOW_STATE_TOP_TILED |
+        GDK_WINDOW_STATE_BOTTOM_TILED |
+        GDK_WINDOW_STATE_LEFT_TILED |
+        GDK_WINDOW_STATE_RIGHT_TILED);
+    self->isMaximized_ = (ev->new_window_state & GDK_WINDOW_STATE_MAXIMIZED) != 0;
+    self->isMinimized_ = (ev->new_window_state & GDK_WINDOW_STATE_ICONIFIED) != 0;
+    self->fullscreen_ = (ev->new_window_state & GDK_WINDOW_STATE_FULLSCREEN) != 0;
+    self->isTiled_ = (ev->new_window_state & tiledMask) != 0;
+    self->syncWindowRoundedState();
+    self->streamClient_.setMinimized(self->isMinimized_);
+    self->syncLocalAudioMuteState();
+    self->updateShortcutInterceptState();
+    if (self->isMinimized_) self->releaseAllHeldKeys();
+    if (wasMax != self->isMaximized_) {
+      self->scheduleDynamicResize(true);
+    }
+    return FALSE;
+  }
+
+  static void onCompositedChanged(GtkWidget*, gpointer data) {
+    static_cast<RemoteViewerApp*>(data)->syncWindowRoundedState();
+  }
+
+  static gboolean onFocusIn(GtkWidget*, GdkEventFocus*, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    self->hasFocus_ = true;
+    if (self->interceptPaused_) {
+      self->interceptPaused_ = false;
+      self->queueCanvasRedraw();
+    }
+    self->syncLocalAudioMuteState();
+    self->updateShortcutInterceptState();
+    if (self->cfg_.isAndroidHost() && self->imCtx_) {
+      gtk_im_context_focus_in(self->imCtx_);
+    }
+    self->pushLocalClipboard(false);
+    return FALSE;
+  }
+
+  static gboolean onFocusOut(GtkWidget*, GdkEventFocus*, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    self->hasFocus_ = false;
+    self->releaseAllHeldKeys();
+    self->syncLocalAudioMuteState();
+    self->updateShortcutInterceptState();
+    if (self->imCtx_) {
+      gtk_im_context_focus_out(self->imCtx_);
+    }
+    return FALSE;
+  }
+
+  static gboolean onMainConfigure(GtkWidget* w, GdkEventConfigure*, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (!self->fullscreen_ && !self->isMaximized_ && !self->isFloating_) {
+      int ww = 0, wh = 0;
+      gtk_window_get_size(GTK_WINDOW(w), &ww, &wh);
+      if (ww >= 200 && wh >= 200) {
+        self->normalW_ = ww;
+        self->normalH_ = wh;
+      }
+    }
+    return FALSE;
+  }
+
+  static void onCanvasSizeAllocate(GtkWidget*, GtkAllocation* alloc, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (alloc->width == self->canvasW_ && alloc->height == self->canvasH_) return;
+    self->canvasW_ = alloc->width;
+    self->canvasH_ = alloc->height;
+    self->scheduleDynamicResize(false);
+    if (self->hudPanel_.isOpen()) {
+      self->hudPanel_.updateSnapshot(self->buildHudSnapshot(), self->canvasW_, self->canvasH_);
+    }
+  }
+
+  static void onDragDataReceived(GtkWidget*, GdkDragContext* ctx, gint, gint, GtkSelectionData* sel, guint, guint time, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    std::vector<std::string> paths;
+    if (gchar** uris = gtk_selection_data_get_uris(sel)) {
+      for (int i = 0; uris[i] != nullptr; ++i) {
+        gchar* localPath = g_filename_from_uri(uris[i], nullptr, nullptr);
+        if (localPath) {
+          paths.emplace_back(localPath);
+          g_free(localPath);
+        }
+      }
+      g_strfreev(uris);
+    }
+    if (!paths.empty()) {
+      self->ctrlClient_.sendUploadDroppedFiles(paths);
+      self->showToast("已开始上传 " + std::to_string(paths.size()) + " 项到被控端桌面");
+    }
+    gtk_drag_finish(ctx, !paths.empty(), FALSE, time);
+  }
+
+  static gboolean onCanvasMotion(GtkWidget*, GdkEventMotion* ev, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    return self->handleCanvasMotion(ev);
+  }
+
+  gboolean handleCanvasMotion(GdkEventMotion* ev) {
+    if (hudPanel_.isOpen() || hudPanel_.isWaitModalVisible()) return FALSE;
+
+    // 1. Dragging floating orb vertically
+    if (draggingCapsule_) {
+      double dy = ev->y - capsuleDragStartY_;
+      if (std::fabs(dy) >= 5.0) capsuleDidDrag_ = true;
+      const double capH = isExpandedCapsuleMode() ? 31.0 : 40.0;
+      const double minY = 8.0;
+      const double maxY = std::max(minY + 1.0, static_cast<double>(canvasH_) - capH - 8.0 - androidBottomNavHeightPx());
+      capsuleFraction_ = std::clamp((capsuleDragOriginY_ + dy - minY) / (maxY - minY), 0.0, 1.0);
+      queueCanvasRedraw();
+      return TRUE;
+    }
+
+    // 2. Android bottom nav upward swipe takeover
+    if (androidNavPressed_) {
+      const RectD nav = computeAndroidNavRect(canvasW_, canvasH_);
+      const double relY = ev->y - nav.y;
+      if (!androidNavSwiping_ && relY < 0.0 && !viewOnly_ && lastVideoW_ > 0 && lastVideoH_ > 0) {
+        androidNavSwiping_ = true;
+        auto fit = computeVideoFitRect(canvasW_, canvasH_);
+        double sxD = 0, syD = 0;
+        hud_fmt::computeAndroidBottomNavCanvasSwipePoint(true, androidNavDownX_ - fit.x, androidNavDownY_ - nav.y,
+                                                         ev->x - fit.x, relY, fit.w, fit.h, sxD, syD);
+        uint16_t rx = 0, ry = 0;
+        stream::mapClientFloatToStreamCoords(fit.x + sxD, fit.y + syD, fit, lastVideoW_, lastVideoH_, rx, ry);
+        streamClient_.sendMouseButton(1, true, rx, ry);
+      }
+      if (androidNavSwiping_ && lastVideoW_ > 0 && lastVideoH_ > 0) {
+        auto fit = computeVideoFitRect(canvasW_, canvasH_);
+        double sxD = 0, syD = 0;
+        hud_fmt::computeAndroidBottomNavCanvasSwipePoint(false, androidNavDownX_ - fit.x, androidNavDownY_ - nav.y,
+                                                         ev->x - fit.x, relY, fit.w, fit.h, sxD, syD);
+        uint16_t rx = 0, ry = 0;
+        stream::mapClientFloatToStreamCoords(fit.x + sxD, fit.y + syD, fit, lastVideoW_, lastVideoH_, rx, ry);
+        streamClient_.queueMouseMove(rx, ry);
+      }
+      return TRUE;
+    }
+
+    // 3. Hover check for floating orbs / nav bar
+    const RectD cap = computeCapsuleRect(canvasW_, canvasH_);
+    const bool overCap = cap.contains(ev->x, ev->y);
+    const bool overIme = shouldShowAndroidImeOrb() && computeAndroidImeOrbRect(canvasW_, canvasH_, cap).contains(ev->x, ev->y);
+    const bool overNav = androidBottomNavHeightPx() > 0 && computeAndroidNavRect(canvasW_, canvasH_).contains(ev->x, ev->y);
+    const bool overChrome = overCap || overIme || overNav;
+    if (overCap != hoverCapsule_ || overIme != hoverImeOrb_ || overChrome != hoveringHudChrome_) {
+      hoverCapsule_ = overCap;
+      hoverImeOrb_ = overIme;
+      hoveringHudChrome_ = overChrome;
+      reapplyCurrentCursor();
+      queueCanvasRedraw();
+    }
+    if (overChrome) return TRUE;
+
+    // 4. Forward mouse move to remote host
+    if (viewOnly_ || !streamClient_.isConnected() || lastVideoW_ <= 0 || lastVideoH_ <= 0) return FALSE;
+    auto fit = computeVideoFitRect(canvasW_, canvasH_);
+    if (cfg_.isAndroidHost()) {
+      auto res = androidDragFilter_.onMouseMove((ev->state & GDK_BUTTON1_MASK) != 0,
+                                                static_cast<int>(ev->x), static_cast<int>(ev->y),
+                                                fit, static_cast<uint32_t>(lastVideoW_), static_cast<uint32_t>(lastVideoH_));
+      if (res.action == stream::AndroidLeftDragResult::Action::EmitBoundaryUp) {
+        streamClient_.sendMouseButton(1, false, res.streamX, res.streamY);
+        return TRUE;
+      }
+      if (res.action == stream::AndroidLeftDragResult::Action::DropAfterExit) {
+        return TRUE;
+      }
+    }
+    uint16_t sx = 0, sy = 0;
+    stream::mapClientFloatToStreamCoords(ev->x, ev->y, fit, static_cast<uint32_t>(lastVideoW_), static_cast<uint32_t>(lastVideoH_), sx, sy);
+    streamClient_.queueMouseMove(sx, sy);
+    return TRUE;
+  }
+
+  static gboolean onCanvasButtonPress(GtkWidget*, GdkEventButton* ev, gpointer data) {
+    return static_cast<RemoteViewerApp*>(data)->handleCanvasButton(ev, true);
+  }
+
+  static gboolean onCanvasButtonRelease(GtkWidget*, GdkEventButton* ev, gpointer data) {
+    return static_cast<RemoteViewerApp*>(data)->handleCanvasButton(ev, false);
+  }
+
+  gboolean handleCanvasButton(GdkEventButton* ev, bool isDown) {
+    if (ev->type == GDK_2BUTTON_PRESS || ev->type == GDK_3BUTTON_PRESS) return TRUE;
+    if (hudPanel_.isOpen() || hudPanel_.isWaitModalVisible()) return FALSE;
+
+    if (isDown) {
+      gtk_widget_grab_focus(canvasArea_);
+      if (interceptPaused_) {
+        interceptPaused_ = false;
+        updateShortcutInterceptState();
+        queueCanvasRedraw();
+      }
+    }
+
+    const RectD cap = computeCapsuleRect(canvasW_, canvasH_);
+    if (isDown && ev->button == 1 && cap.contains(ev->x, ev->y)) {
+      draggingCapsule_ = true;
+      capsuleDidDrag_ = false;
+      capsuleDragStartY_ = ev->y;
+      capsuleDragOriginY_ = cap.y;
+      return TRUE;
+    }
+    if (!isDown && ev->button == 1 && draggingCapsule_) {
+      draggingCapsule_ = false;
+      if (!capsuleDidDrag_) {
+        releaseAllHeldKeys();
+        hudPanel_.open(HudPage::Home, buildHudSnapshot(), canvasW_, canvasH_);
+        reapplyCurrentCursor();
+        updateShortcutInterceptState();
+        queueCanvasRedraw();
+      }
+      return TRUE;
+    }
+
+    if (shouldShowAndroidImeOrb()) {
+      const RectD imeRc = computeAndroidImeOrbRect(canvasW_, canvasH_, cap);
+      if (ev->button == 1 && imeRc.contains(ev->x, ev->y)) {
+        if (isDown && !viewOnly_) {
+          streamClient_.sendSpecialAction(stream::SPECIAL_ANDROID_SWITCH_IME);
+        }
+        return TRUE;
+      }
+    }
+
+    if (androidBottomNavHeightPx() > 0) {
+      const RectD nav = computeAndroidNavRect(canvasW_, canvasH_);
+      if (isDown && ev->button == 1 && nav.contains(ev->x, ev->y)) {
+        androidNavPressed_ = true;
+        androidNavSwiping_ = false;
+        androidNavDownX_ = ev->x;
+        androidNavDownY_ = ev->y;
+        return TRUE;
+      }
+      if (!isDown && ev->button == 1 && androidNavPressed_) {
+        androidNavPressed_ = false;
+        if (androidNavSwiping_) {
+          androidNavSwiping_ = false;
+          if (!viewOnly_ && lastVideoW_ > 0 && lastVideoH_ > 0) {
+            auto fit = computeVideoFitRect(canvasW_, canvasH_);
+            double sxD = 0, syD = 0;
+            hud_fmt::computeAndroidBottomNavCanvasSwipePoint(false, androidNavDownX_ - fit.x, androidNavDownY_ - nav.y,
+                                                             ev->x - fit.x, ev->y - nav.y, fit.w, fit.h, sxD, syD);
+            uint16_t rx = 0, ry = 0;
+            stream::mapClientFloatToStreamCoords(fit.x + sxD, fit.y + syD, fit, lastVideoW_, lastVideoH_, rx, ry);
+            streamClient_.sendMouseButton(1, false, rx, ry);
+          }
+        } else if (!viewOnly_ && nav.contains(ev->x, ev->y)) {
+          int tab = hud_fmt::resolveAndroidBottomNavTabIndex(ev->x - nav.x, nav.w);
+          streamClient_.sendSpecialAction(hud_fmt::androidBottomNavActionForTab(tab));
+        }
+        return TRUE;
+      }
+    }
+
+    if (viewOnly_ || !streamClient_.isConnected() || lastVideoW_ <= 0 || lastVideoH_ <= 0) return FALSE;
+    uint8_t protoBtn = 0;
+    switch (ev->button) {
+      case 1: protoBtn = 1; break;  // Left
+      case 3: protoBtn = 2; break;  // Right
+      case 2: protoBtn = 3; break;  // Middle
+      case 8: protoBtn = 4; break;  // X1 Back
+      case 9: protoBtn = 5; break;  // X2 Forward
+      default: return FALSE;
+    }
+    auto fit = computeVideoFitRect(canvasW_, canvasH_);
+    uint16_t sx = 0, sy = 0;
+    stream::mapClientFloatToStreamCoords(ev->x, ev->y, fit, static_cast<uint32_t>(lastVideoW_), static_cast<uint32_t>(lastVideoH_), sx, sy);
+
+    if (cfg_.isAndroidHost() && protoBtn == 1) {
+      if (isDown) {
+        androidDragFilter_.onLeftButtonDown(static_cast<int>(ev->x), static_cast<int>(ev->y), fit, sx, sy);
+        if (imCtx_) {
+          GdkRectangle loc{static_cast<int>(ev->x), static_cast<int>(ev->y), 2, 24};
+          gtk_im_context_set_cursor_location(imCtx_, &loc);
+        }
+      } else {
+        auto res = androidDragFilter_.onLeftButtonUp();
+        if (res.action == stream::AndroidLeftDragResult::Action::DropAfterExit) return TRUE;
+      }
+    }
+
+    streamClient_.sendMouseButton(protoBtn, isDown, sx, sy);
+    return TRUE;
+  }
+
+  static gboolean onCanvasScroll(GtkWidget*, GdkEventScroll* ev, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (self->viewOnly_ || self->hudPanel_.isOpen() || self->hudPanel_.isWaitModalVisible() || !self->streamClient_.isConnected()) {
+      return FALSE;
+    }
+    int16_t dx = 0, dy = 0;
+    switch (ev->direction) {
+      case GDK_SCROLL_UP:    dy = 120; break;
+      case GDK_SCROLL_DOWN:  dy = -120; break;
+      case GDK_SCROLL_RIGHT: dx = 120; break;
+      case GDK_SCROLL_LEFT:  dx = -120; break;
+      case GDK_SCROLL_SMOOTH: {
+        self->smoothScrollAccX_ += ev->delta_x * 120.0;
+        self->smoothScrollAccY_ += -ev->delta_y * 120.0;
+        int ix = static_cast<int>(std::trunc(self->smoothScrollAccX_));
+        int iy = static_cast<int>(std::trunc(self->smoothScrollAccY_));
+        self->smoothScrollAccX_ -= ix;
+        self->smoothScrollAccY_ -= iy;
+        dx = static_cast<int16_t>(std::clamp(ix, -1200, 1200));
+        dy = static_cast<int16_t>(std::clamp(iy, -1200, 1200));
+        break;
+      }
+      default: break;
+    }
+    if (dx != 0 || dy != 0) {
+      self->streamClient_.sendMouseScroll(dx, dy);
+    }
+    return TRUE;
+  }
+
+  static gboolean onCanvasLeave(GtkWidget*, GdkEventCrossing*, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (self->hoverCapsule_ || self->hoverImeOrb_) {
+      self->hoverCapsule_ = false;
+      self->hoverImeOrb_ = false;
+      self->hoveringHudChrome_ = false;
+      self->queueCanvasRedraw();
+    }
+    return FALSE;
+  }
+
+  static gboolean onKeyPress(GtkWidget*, GdkEventKey* ev, gpointer data) {
+    return static_cast<RemoteViewerApp*>(data)->handleKeyEvent(ev, true);
+  }
+
+  static gboolean onKeyRelease(GtkWidget*, GdkEventKey* ev, gpointer data) {
+    return static_cast<RemoteViewerApp*>(data)->handleKeyEvent(ev, false);
+  }
+
+  gboolean handleKeyEvent(GdkEventKey* ev, bool isDown) {
+    if (hudPanel_.isWaitModalVisible()) {
+      if (isDown && ev->keyval == GDK_KEY_Escape) {
+        shutdownInternal(true);
+        return TRUE;
+      }
+      return FALSE;
+    }
+    if (hudPanel_.isOpen()) {
+      if (isDown && ev->keyval == GDK_KEY_Escape) {
+        hudPanel_.close();
+        gtk_widget_grab_focus(canvasArea_);
+        reapplyCurrentCursor();
+        updateShortcutInterceptState();
+        queueCanvasRedraw();
+        return TRUE;
+      }
+      return FALSE;
+    }
+
+    const bool ctrlDown = (ev->state & GDK_CONTROL_MASK) != 0;
+    const bool altDown = (ev->state & GDK_MOD1_MASK) != 0;
+    const bool isCtrlKey = (ev->keyval == GDK_KEY_Control_L || ev->keyval == GDK_KEY_Control_R);
+    const bool isAltKey = (ev->keyval == GDK_KEY_Alt_L || ev->keyval == GDK_KEY_Alt_R);
+
+    // Track standalone Ctrl+Alt press/release escape chord
+    if (isDown) {
+      if ((ctrlDown && isAltKey) || (altDown && isCtrlKey)) {
+        ctrlAltChordArmed_ = true;
+      } else if (!isCtrlKey && !isAltKey) {
+        ctrlAltChordArmed_ = false;
+      }
+    } else if (ctrlAltChordArmed_ && (isCtrlKey || isAltKey)) {
+      ctrlAltChordArmed_ = false;
+      releaseAllHeldKeys();
+      interceptPaused_ = !interceptPaused_;
+      updateShortcutInterceptState();
+      showToast(interceptPaused_ ? "热键拦截已暂停，按 Ctrl+Alt 或点击画面恢复" : "已恢复全键盘按键拦截");
+      refreshHudSnapshot();
+      queueCanvasRedraw();
+      return TRUE;
+    }
+
+    // Emergency escape hotkeys (always consumed locally)
+    if (isDown && ctrlDown && altDown) {
+      if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter ||
+          ev->keyval == GDK_KEY_Pause || ev->keyval == GDK_KEY_Break) {
+        releaseAllHeldKeys();
+        applyFullscreen(!fullscreen_, true);
+        return TRUE;
+      }
+      if (ev->keyval == GDK_KEY_Home) {
+        releaseAllHeldKeys();
+        hudPanel_.open(HudPage::Home, buildHudSnapshot(), canvasW_, canvasH_);
+        reapplyCurrentCursor();
+        updateShortcutInterceptState();
+        queueCanvasRedraw();
+        return TRUE;
+      }
+    }
+    if (isDown && ev->keyval == GDK_KEY_F11 && (!cfg_.interceptSystemKeys || interceptPaused_)) {
+      applyFullscreen(!fullscreen_, true);
+      return TRUE;
+    }
+
+    if (viewOnly_ || !streamClient_.isConnected()) return TRUE;
+
+    // Android host: route regular typing through local GtkIMContext for seamless CJK input
+    if (cfg_.isAndroidHost() && imCtx_) {
+      if (gtk_im_context_filter_keypress(imCtx_, ev)) {
+        return TRUE;
+      }
+      if (!keymap::isAndroidLocalImeAllowedKeyval(ev->keyval, ctrlDown, altDown, imeComposing_)) {
+        return TRUE;
+      }
+    }
+
+    keymap::WinScancode sc = keymap::gdkEventToWinScancode(ev->hardware_keycode, ev->keyval);
+    if (!sc.valid()) return TRUE;
+
+    const uint32_t packed = (static_cast<uint32_t>(sc.code) << 1) | (sc.extended ? 1U : 0U);
+    if (isDown) heldKeys_.insert(packed);
+    else heldKeys_.erase(packed);
+
+    bool hasNumLock = false;
+    bool numLockOn = false;
+    if (isDown && stream::isNumpadDigitOrDecimalScancode(sc.code, sc.extended)) {
+      hasNumLock = true;
+      if (GdkDisplay* disp = gdk_display_get_default()) {
+        if (GdkKeymap* km = gdk_keymap_get_for_display(disp)) {
+          numLockOn = gdk_keymap_get_num_lock_state(km) != FALSE;
+        }
+      }
+    }
+
+    streamClient_.sendKeyEvent(sc.code, isDown, sc.extended, hasNumLock, numLockOn);
+    return TRUE;
+  }
+
+  // ---------- Periodic 500ms Timer ----------
+
+  static gboolean onTickTimer(gpointer data) {
+    static_cast<RemoteViewerApp*>(data)->onTick();
+    return G_SOURCE_CONTINUE;
+  }
+
+  void onTick() {
+    const int64_t now = nowMs();
+    if (hudPanel_.isWaitModalVisible() && !sessionEnded_) {
+      if (waitStartMs_ == 0) waitStartMs_ = now;
+      hudPanel_.updateWaitModalElapsed("已等待 " + hud_fmt::formatElapsedHms((now - waitStartMs_) / 1000));
+      if (reconnecting_ && !autoRetryPaused_ && !hasVideoInfo_ && now - lastAutoRetryMs_ >= autoRetryIntervalMs_) {
+        lastAutoRetryMs_ = now;
+        autoRetryIntervalMs_ = 10000;
+        if (cfg_.transportMode == "DIRECT_TCP") {
+          startStreamConnection();
+        } else {
+          ctrlClient_.sendRetryReconnect();
+        }
+      }
+    }
+    if (!toastText_.empty() && now >= toastExpireMs_) {
+      toastText_.clear();
+      queueCanvasRedraw();
+    }
+    if (++tickCount_ % 2 == 0) {
+      if (tickCount_ % 20 == 0) networkLabel_ = detectLocalNetworkLabel();
+      if (showStatsHud_) queueCanvasRedraw();
+      if (hudPanel_.isOpen() && (hudPanel_.currentPage() == HudPage::Network || hudPanel_.currentPage() == HudPage::Home)) {
+        hudPanel_.updateLiveTelemetryOnly(buildHudSnapshot());
+      }
+    }
+  }
+
+  // ---------- Clean Shutdown ----------
+
+  void shutdownInternal(bool notifyController) {
+    if (shuttingDown_) return;
+    shuttingDown_ = true;
+
+    if (tickTimerId_ != 0) { g_source_remove(tickTimerId_); tickTimerId_ = 0; }
+    if (resizeTimerId_ != 0) { g_source_remove(resizeTimerId_); resizeTimerId_ = 0; }
+    if (clipboard_ && clipSignalId_ != 0) {
+      g_signal_handler_disconnect(clipboard_, clipSignalId_);
+      clipSignalId_ = 0;
+    }
+
+    releaseAllHeldKeys();
+    if (cfg_.lockOnDisconnect && hasVideoInfo_ && streamClient_.isConnected()) {
+      streamClient_.sendSpecialAction(stream::SPECIAL_DISCONNECT_LOCK);
+      ::usleep(50000);
+    }
+
+    persistWindowGeometry();
+    updateShortcutInterceptState();
+
+    if (notifyController) {
+      ctrlClient_.sendDisconnect();
+    }
+    streamClient_.stop();
+    ctrlClient_.close();
+
+    if (hudCacheSurf_) { cairo_surface_destroy(hudCacheSurf_); hudCacheSurf_ = nullptr; }
+    if (windowRoundedCss_) {
+      if (GdkScreen* scr = gdk_screen_get_default()) {
+        gtk_style_context_remove_provider_for_screen(scr, GTK_STYLE_PROVIDER(windowRoundedCss_));
+      }
+      g_object_unref(windowRoundedCss_);
+      windowRoundedCss_ = nullptr;
+    }
+    if (blankCursor_) { g_object_unref(blankCursor_); blankCursor_ = nullptr; }
+    if (imCtx_) { g_object_unref(imCtx_); imCtx_ = nullptr; }
+    if (pipWin_) { gtk_widget_destroy(pipWin_); pipWin_ = nullptr; }
+    if (mainWin_) { gtk_widget_destroy(mainWin_); mainWin_ = nullptr; }
+    gtk_main_quit();
+  }
+
+  // ---------- Members ----------
+
+  ViewerConfig cfg_;
+  ViewerTelemetry telemetry_{};
+  stream::VideoInfo videoInfo_{};
+  stream::HostDisplayList displays_{};
+  stream::HostEncoderList encoders_{};
+  DesktopControlClient ctrlClient_;
+  DirectStreamClient streamClient_;
+  HudPanel hudPanel_;
+  GtkRemoteCursorCache cursorCache_;
+
+  GtkWidget* mainWin_ = nullptr;
+  GtkWidget* headerBar_ = nullptr;
+  GtkWidget* overlay_ = nullptr;
+  GtkWidget* canvasArea_ = nullptr;
+  GtkWidget* pipWin_ = nullptr;
+  GtkWidget* pipCanvas_ = nullptr;
+  GtkCssProvider* windowRoundedCss_ = nullptr;
+  GtkIMContext* imCtx_ = nullptr;
+  GtkClipboard* clipboard_ = nullptr;
+  gulong clipSignalId_ = 0;
+
+  DecodedVideoFrame uiFrame_{};
+  uint64_t uiFrameSerial_ = 0;
+  std::atomic<bool> redrawQueued_{false};
+  cairo_surface_t* hudCacheSurf_ = nullptr;
+  std::string hudCacheKey_;
+  int hudCacheScale_ = 0;
+
+  int normalW_ = 1280;
+  int normalH_ = 800;
+  int canvasW_ = 1280;
+  int canvasH_ = 800;
+  int lastVideoW_ = 0;
+  int lastVideoH_ = 0;
+  bool initialMaximized_ = false;
+  bool isMaximized_ = false;
+  bool isMinimized_ = false;
+  bool isTiled_ = false;
+  bool roundedCorners_ = false;
+  bool fullscreen_ = false;
+  bool hasFocus_ = true;
+  bool viewOnly_ = false;
+  bool isFloating_ = false;
+  bool pipLarge_ = false;
+  bool pipHover_ = false;
+  bool showStatsHud_ = true;
+  bool hasVideoInfo_ = false;
+  bool isAdaptingResolution_ = false;
+  bool interceptPaused_ = false;
+  bool ctrlAltChordArmed_ = false;
+  bool x11KbdGrabbed_ = false;
+  bool shuttingDown_ = false;
+  bool testOpenPanelOnReady_ = false;
+
+  bool reconnecting_ = false;
+  bool hostUpdating_ = false;
+  bool awaitingConsent_ = false;
+  bool sessionEnded_ = false;
+  bool autoRetryPaused_ = false;
+  int64_t sessionStartMs_ = 0;
+  int64_t waitStartMs_ = 0;
+  int64_t lastAutoRetryMs_ = 0;
+  int64_t autoRetryIntervalMs_ = 2500;
+  uint64_t streamGen_ = 0;
+  uint64_t tickCount_ = 0;
+
+  uint32_t lastRequestedDynW_ = 0;
+  uint32_t lastRequestedDynH_ = 0;
+  guint resizeTimerId_ = 0;
+  guint tickTimerId_ = 0;
+
+  double streamFpsNow_ = 0.0;
+  double streamRxMbps_ = 0.0;
+  std::string streamCodecTag_;
+  std::string networkLabel_;
+  int64_t streamRetransTotal_ = -1;
+  std::string statusNotice_;
+
+  // Floating orb & Android bottom nav interaction
+  double capsuleFraction_ = 0.5;
+  bool hoverCapsule_ = false;
+  bool hoverImeOrb_ = false;
+  bool hoveringHudChrome_ = false;
+  bool draggingCapsule_ = false;
+  bool capsuleDidDrag_ = false;
+  double capsuleDragStartY_ = 0.0;
+  double capsuleDragOriginY_ = 0.0;
+
+  bool androidNavPressed_ = false;
+  bool androidNavSwiping_ = false;
+  double androidNavDownX_ = 0.0;
+  double androidNavDownY_ = 0.0;
+  stream::AndroidLeftDragBoundsFilter androidDragFilter_;
+
+  // Cursor state
+  bool hadCursorUpdate_ = false;
+  bool curCursorVisible_ = true;
+  bool lastAppliedCursorVisible_ = true;
+  bool nativeCursorApplied_ = true;
+  uint16_t curCursorX_ = 0, curCursorY_ = 0;
+  uint16_t curCursorW_ = 0, curCursorH_ = 0;
+  uint16_t curCursorHotX_ = 0, curCursorHotY_ = 0;
+  uint16_t remoteCursorRefHeightPx_ = 0;
+  uint16_t remoteHostScalePercent_ = 0;
+  uint16_t localArrowRefHeightPx_ = 0;
+  int localArrowRefScale_ = 0;
+  std::vector<uint8_t> curCursorRgba_;
+  GdkCursor* blankCursor_ = nullptr;
+
+  // Clipboard anti-echo
+  std::string lastRemoteClipKey_;
+  std::string lastSyncedLocalClipKey_;
+  int64_t suppressLocalClipUntilMs_ = 0;
+
+  // Input / IME
+  std::set<uint32_t> heldKeys_;
+  double smoothScrollAccX_ = 0.0;
+  double smoothScrollAccY_ = 0.0;
+  stream::CaretPosPacket remoteCaret_{};
+  bool imeComposing_ = false;
+  std::string imePreedit_;
+  int imePreeditCursor_ = 0;
+
+  // Toast
+  std::string toastText_;
+  int64_t toastExpireMs_ = 0;
+
+#ifdef LDQ_HAVE_WAYLAND_SHORTCUTS_INHIBIT
+  WaylandShortcutsInhibitor wlInhibitor_;
+#endif
+};
+
+}  // namespace ldq_viewer
+
+int main(int argc, char** argv) {
+  std::signal(SIGPIPE, SIG_IGN);
+
+  ldq_viewer::ViewerConfig cfg{};
+  bool readStdinInit = false;
+  bool testOpenPanel = false;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--stdin-init") {
+      readStdinInit = true;
+    } else if (arg == "--test-open-panel") {
+      testOpenPanel = true;
+    } else if (arg == "--host" && i + 1 < argc) {
+      cfg.host = argv[++i];
+    } else if (arg == "--port" && i + 1 < argc) {
+      cfg.port = std::atoi(argv[++i]);
+    } else if (arg == "--name" && i + 1 < argc) {
+      cfg.profileName = argv[++i];
+    } else if (arg == "--width" && i + 1 < argc) {
+      cfg.width = std::atoi(argv[++i]);
+    } else if (arg == "--height" && i + 1 < argc) {
+      cfg.height = std::atoi(argv[++i]);
+    } else if (arg == "--scale" && i + 1 < argc) {
+      cfg.scalePercent = std::atoi(argv[++i]);
+    } else if (arg == "--windowed") {
+      cfg.fullscreen = false;
+    } else if (arg == "--fullscreen") {
+      cfg.fullscreen = true;
+    } else if (arg == "--intercept") {
+      cfg.interceptSystemKeys = true;
+    } else if (arg == "--no-intercept") {
+      cfg.interceptSystemKeys = false;
+    } else if (arg == "--token" && i + 1 < argc) {
+      cfg.authToken = argv[++i];
+    }
+  }
+
+  if (readStdinInit) {
+    std::string line;
+    if (std::getline(std::cin, line)) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      ldq_viewer::parseViewerConfigJson(line, cfg);
+    }
+  }
+
+  if (cfg.host.empty()) {
+    std::fprintf(stderr, "[ldq-remote-viewer] missing target host (--stdin-init or --host <ip>)\n");
+    return 2;
+  }
+
+  g_set_prgname("ldq-remote-viewer");
+  g_set_application_name("LDQ远程串流");
+  gtk_init(&argc, &argv);
+
+  ldq_viewer::RemoteViewerApp app(std::move(cfg), testOpenPanel);
+  app.run();
+  return 0;
+}

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <thread>
 
 extern "C" {
@@ -15,6 +16,36 @@ namespace ldq::linux_streamer {
 
 namespace {
 
+bool is_software_drm_render_node(const std::string& render_name) {
+  auto is_sw_name = [](const std::string& s) {
+    return s == "vgem" || s == "vkms" || s == "simpledrm" || s == "evdi";
+  };
+  std::error_code ec;
+  const std::filesystem::path dev_dir = std::filesystem::path("/sys/class/drm") / render_name / "device";
+  const std::filesystem::path driver_link = dev_dir / "driver";
+  if (std::filesystem::exists(driver_link, ec)) {
+    const std::string drv = std::filesystem::canonical(driver_link, ec).filename().string();
+    if (!ec && is_sw_name(drv)) return true;
+  }
+  ec.clear();
+  if (std::filesystem::exists(dev_dir, ec)) {
+    const std::string dev_name = std::filesystem::canonical(dev_dir, ec).filename().string();
+    if (!ec && is_sw_name(dev_name)) return true;
+  }
+  std::ifstream uev(dev_dir / "uevent");
+  std::string line;
+  while (std::getline(uev, line)) {
+    if (line.find("platform:vgem") != std::string::npos ||
+        line.find("platform:vkms") != std::string::npos ||
+        line.find("platform:simple-framebuffer") != std::string::npos ||
+        line.find("DRIVER=vgem") != std::string::npos ||
+        line.find("DRIVER=vkms") != std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool has_dri_render_node(std::string& out_path) {
   std::error_code ec;
   const std::filesystem::path dri("/dev/dri");
@@ -22,6 +53,7 @@ bool has_dri_render_node(std::string& out_path) {
   for (const auto& ent : std::filesystem::directory_iterator(dri, ec)) {
     const std::string name = ent.path().filename().string();
     if (name.rfind("renderD", 0) == 0) {
+      if (is_software_drm_render_node(name)) continue;
       out_path = ent.path().string();
       return true;
     }
@@ -176,9 +208,10 @@ bool VideoEncoder::try_open_sw_codec(
   // Leave ~10% headroom for P2P/NACK/audio overhead so the stream respects the user's cap.
   const uint32_t max_kbps = std::max<uint32_t>(400, (bitrate_bps / 1000U) * 9U / 10U);
   const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 3U, 180U, 3000U);
-  const int gop_frames = static_cast<int>(fps * 10);
+  const int gop_frames = std::clamp<int>(static_cast<int>(fps * 4), 60, 180);
+  const int min_keyint = std::clamp<int>(static_cast<int>(fps / 2), 10, 30);
   c->gop_size = gop_frames;
-  c->keyint_min = gop_frames;
+  c->keyint_min = min_keyint;
   c->max_b_frames = 0;
   c->refs = 1;
   c->color_range = AVCOL_RANGE_MPEG;
@@ -201,7 +234,8 @@ bool VideoEncoder::try_open_sw_codec(
     av_opt_set(c->priv_data, "crf", std::to_string(crf).c_str(), 0);
     std::string x264p =
         "repeat-headers=1:bframes=0:scenecut=0:rc-lookahead=0:sync-lookahead=0:sliced-threads=1:"
-        "vbv-maxrate=" + std::to_string(max_kbps) + ":vbv-bufsize=" + std::to_string(buf_kbps);
+        "keyint=" + std::to_string(gop_frames) + ":min-keyint=" + std::to_string(min_keyint) +
+        ":vbv-maxrate=" + std::to_string(max_kbps) + ":vbv-bufsize=" + std::to_string(buf_kbps);
     av_opt_set(c->priv_data, "x264-params", x264p.c_str(), 0);
   } else if (cname == "libx265") {
     const int crf = crf_for_bitrate_bps(bitrate_bps, true);
@@ -214,7 +248,7 @@ bool VideoEncoder::try_open_sw_codec(
     av_opt_set(c->priv_data, "crf", std::to_string(crf).c_str(), 0);
     int pools = std::clamp(static_cast<int>(hw_threads == 0 ? 4 : hw_threads / 4), 2, 8);
     std::string x265p = "repeat-headers=1:bframes=0:scenecut=0:rc-lookahead=0:keyint=" +
-                        std::to_string(gop_frames) + ":min-keyint=" + std::to_string(gop_frames) +
+                        std::to_string(gop_frames) + ":min-keyint=" + std::to_string(min_keyint) +
                         ":open-gop=0:frame-threads=1:pools=" + std::to_string(pools) +
                         ":vbv-maxrate=" + std::to_string(max_kbps) +
                         ":vbv-bufsize=" + std::to_string(buf_kbps);
@@ -247,11 +281,18 @@ bool VideoEncoder::try_open_sw_codec(
 
 bool VideoEncoder::reopen_codec_locked(uint32_t bitrate_bps) {
   bool opened = false;
-  if (prefer_hevc_) {
+  // On CPU-only software encoding, prefer libx264 (superfast/zerolatency) over libx265
+  // because libx265 at high resolutions only reaches ~4-8fps on typical servers and stalls
+  // IDR recovery; honor libx265 first only when explicitly requested via encoder_pref_.
+  const bool explicit_hevc = (encoder_pref_ == "hevc" || encoder_pref_ == "x265");
+  if (explicit_hevc && prefer_hevc_) {
     opened = try_open_sw_codec("libx265", true, dst_w_, dst_h_, fps_, bitrate_bps);
   }
   if (!opened) {
     opened = try_open_sw_codec("libx264", false, dst_w_, dst_h_, fps_, bitrate_bps);
+  }
+  if (!opened && prefer_hevc_) {
+    opened = try_open_sw_codec("libx265", true, dst_w_, dst_h_, fps_, bitrate_bps);
   }
   if (!opened) {
     opened = try_open_sw_codec("libopenh264", false, dst_w_, dst_h_, fps_, bitrate_bps);
@@ -316,12 +357,13 @@ bool VideoEncoder::init(
   return true;
 }
 
-bool VideoEncoder::update_bitrate(uint32_t bitrate_bps) {
+bool VideoEncoder::update_bitrate(uint32_t bitrate_bps, bool is_user_change) {
   uint32_t clamped = std::clamp<uint32_t>(bitrate_bps, 500000, 100000000);
   if (clamped == bitrate_bps_ || !ctx_) return false;
   uint32_t diff = (clamped > bitrate_bps_) ? (clamped - bitrate_bps_) : (bitrate_bps_ - clamped);
-  // Avoid churning libx264/libx265 on tiny oscillation; re-open cleanly on material changes.
-  if (diff < 400000 && diff * 10 < bitrate_bps_) {
+  // Avoid repeatedly destroying/recreating software codecs on congestion oscillation;
+  // user slider changes apply immediately, automatic updates require >=800kbps and >=33% delta.
+  if (!is_user_change && (diff < 800000 || diff * 3 < bitrate_bps_)) {
     return false;
   }
   if (!reopen_codec_locked(clamped)) {

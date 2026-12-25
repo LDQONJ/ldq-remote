@@ -300,7 +300,8 @@ jobs:
             cmake pkg-config g++ \
             libgtk-3-dev libwebkit2gtk-4.1-dev \
             libx11-dev libxext-dev libxtst-dev libxdamage-dev libxfixes-dev libxrandr-dev \
-            libavcodec-dev libavutil-dev libswscale-dev libpulse-dev
+            libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libpulse-dev \
+            libpipewire-0.3-dev libglib2.0-dev wayland-protocols libwayland-dev
 
       - name: Run Linux unit tests & manifest checks
         shell: bash
