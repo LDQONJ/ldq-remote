@@ -213,7 +213,8 @@ public class LibFreeRDP {
         if (instance == 0) {
             return "";
         }
-        return freerdp_get_last_error_string(instance);
+        String err = freerdp_get_last_error_string(instance);
+        return err != null ? err : "";
     }
 
     public static void setTargetBandwidthKbps(long instance, int targetKbps) {
@@ -328,6 +329,10 @@ public class LibFreeRDP {
         return h != null && h.onAuthenticate(username, domain, password);
     }
 
+    private static String nonNull(String value) {
+        return value != null ? value : "";
+    }
+
     private static int OnVerifyCertificateEx(
         long inst,
         String host,
@@ -339,7 +344,17 @@ public class LibFreeRDP {
         long flags
     ) {
         CallbackHandler h = handlers.get(inst);
-        return h != null ? h.onVerifyCertificateEx(host, port, commonName, subject, issuer, fingerprint, flags) : 0;
+        return h != null
+            ? h.onVerifyCertificateEx(
+                nonNull(host),
+                port,
+                nonNull(commonName),
+                nonNull(subject),
+                nonNull(issuer),
+                nonNull(fingerprint),
+                flags
+            )
+            : 0;
     }
 
     private static int OnVerifyChangedCertificateEx(
@@ -356,7 +371,17 @@ public class LibFreeRDP {
         long flags
     ) {
         CallbackHandler h = handlers.get(inst);
-        return h != null ? h.onVerifyCertificateEx(host, port, commonName, subject, issuer, fingerprint, flags) : 0;
+        return h != null
+            ? h.onVerifyCertificateEx(
+                nonNull(host),
+                port,
+                nonNull(commonName),
+                nonNull(subject),
+                nonNull(issuer),
+                nonNull(fingerprint),
+                flags
+            )
+            : 0;
     }
 
     private static boolean OnExperimentalFeature(long inst, int feature) {

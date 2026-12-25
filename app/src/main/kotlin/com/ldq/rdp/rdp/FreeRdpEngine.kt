@@ -997,17 +997,17 @@ class FreeRdpEngine(
   }
 
   override fun onAuthenticate(
-    username: StringBuilder,
-    domain: StringBuilder,
-    password: StringBuilder,
+    username: StringBuilder?,
+    domain: StringBuilder?,
+    password: StringBuilder?,
   ): Boolean {
     val profile = activeProfile ?: return false
-    username.setLength(0)
-    domain.setLength(0)
-    password.setLength(0)
-    username.append(profile.username)
-    domain.append(profile.domain)
-    password.append(profile.password)
+    username?.setLength(0)
+    domain?.setLength(0)
+    password?.setLength(0)
+    username?.append(profile.username)
+    domain?.append(profile.domain)
+    password?.append(profile.password)
     val ok = profile.username.isNotBlank() && profile.password.isNotBlank()
     if (!ok) {
       authCancelledDueToMissingCreds = true
@@ -1016,12 +1016,12 @@ class FreeRdpEngine(
   }
 
   override fun onVerifyCertificateEx(
-    host: String,
+    host: String?,
     port: Long,
-    commonName: String,
-    subject: String,
-    issuer: String,
-    fingerprint: String,
+    commonName: String?,
+    subject: String?,
+    issuer: String?,
+    fingerprint: String?,
     flags: Long,
   ): Int {
     val profile = activeProfile ?: return 0
@@ -1051,7 +1051,7 @@ class FreeRdpEngine(
       }
       activeCertDecision = decision
     }
-    val displayHost = profile.host.trim().ifBlank { host.trim() }
+    val displayHost = profile.host.trim().ifBlank { host.orEmpty().trim() }
     val prevNormalized = normalizeCertFingerprint(profile.directCertFingerprint)
     _pendingCertPrompt.value = DirectCertPrompt(
       host = displayHost,
@@ -1092,8 +1092,8 @@ class FreeRdpEngine(
     }
   }
 
-  override fun onPointerSet(pixels: IntArray, width: Int, height: Int, hotX: Int, hotY: Int) {
-    if (width <= 0 || height <= 0 || pixels.size < width * height) return
+  override fun onPointerSet(pixels: IntArray?, width: Int, height: Int, hotX: Int, hotY: Int) {
+    if (pixels == null || width <= 0 || height <= 0 || pixels.size < width * height) return
     val newBmp = Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
     synchronized(cursorLock) {
       // Do not recycle the previous cursor Bitmap here: CursorOverlayView / RenderThread may
@@ -1320,8 +1320,8 @@ class FreeRdpEngine(
       PROMPT_CHANGED,
     }
 
-    internal fun normalizeCertFingerprint(raw: String): String =
-      raw.trim().uppercase().replace(":", "").replace(" ", "")
+    internal fun normalizeCertFingerprint(raw: String?): String =
+      raw.orEmpty().trim().uppercase().replace(":", "").replace(" ", "")
 
     internal fun evaluateDirectCertPolicy(
       transportMode: TransportMode,

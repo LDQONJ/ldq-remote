@@ -96,6 +96,9 @@ interface RdpEngine {
   /** Registers a callback invoked once a frame renders onto the active attached [Surface]. */
   fun setSurfaceFrameRenderedListener(listener: ((Surface) -> Unit)?) = Unit
 
+  /** Requests a recovery keyframe (e.g. after switching between fullscreen and floating surfaces). */
+  fun requestKeyFrame() = Unit
+
   fun setCursorListener(listener: ((CursorVisualState) -> Unit)?)
 
   fun setForeground(foreground: Boolean)

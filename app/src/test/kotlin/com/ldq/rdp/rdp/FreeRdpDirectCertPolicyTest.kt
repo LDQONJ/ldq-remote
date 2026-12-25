@@ -54,5 +54,61 @@ class FreeRdpDirectCertPolicyTest {
       "已取消连接",
       FreeRdpEngine.formatRdpConnectionError("raw error", authRejectedMissingCreds = false, certRejectedByUser = true),
     )
+    assertEquals("", FreeRdpEngine.normalizeCertFingerprint(null))
+  }
+
+  @Test
+  fun libFreeRdpCertificateCallbacksCoalesceNullStringsBeforeDispatch() {
+    val recorded = mutableListOf<List<String>>()
+    val handler = object : com.freerdp.freerdpcore.services.LibFreeRDP.CallbackHandler {
+      override fun onPreConnect(instance: Long) = Unit
+      override fun onConnectionSuccess(instance: Long) = Unit
+      override fun onConnectionFailure(instance: Long) = Unit
+      override fun onDisconnecting(instance: Long) = Unit
+      override fun onDisconnected(instance: Long) = Unit
+      override fun onReconnecting(instance: Long) = Unit
+      override fun onSettingsChanged(width: Int, height: Int, bpp: Int) = Unit
+      override fun onGraphicsUpdate(x: Int, y: Int, width: Int, height: Int) = Unit
+      override fun onGraphicsResize(width: Int, height: Int, bpp: Int) = Unit
+      override fun onAuthenticate(u: StringBuilder?, d: StringBuilder?, p: StringBuilder?): Boolean = false
+      override fun onVerifyCertificateEx(
+        host: String?,
+        port: Long,
+        commonName: String?,
+        subject: String?,
+        issuer: String?,
+        fingerprint: String?,
+        flags: Long,
+      ): Int {
+        recorded += listOf(host!!, commonName!!, subject!!, issuer!!, fingerprint!!)
+        return 2
+      }
+      override fun onRemoteClipboardChanged(data: String?) = Unit
+      override fun onPointerSet(pixels: IntArray?, width: Int, height: Int, hotX: Int, hotY: Int) = Unit
+      override fun onPointerSetNull() = Unit
+      override fun onPointerSetDefault() = Unit
+    }
+
+    val inst = 99912345L
+    com.freerdp.freerdpcore.services.LibFreeRDP.registerHandler(inst, handler)
+    try {
+      val method = com.freerdp.freerdpcore.services.LibFreeRDP::class.java.getDeclaredMethod(
+        "OnVerifyCertificateEx",
+        Long::class.javaPrimitiveType,
+        String::class.java,
+        Long::class.javaPrimitiveType,
+        String::class.java,
+        String::class.java,
+        String::class.java,
+        String::class.java,
+        Long::class.javaPrimitiveType,
+      )
+      method.isAccessible = true
+      val res = method.invoke(null, inst, "127.0.0.1", 3389L, null, null, null, "AA:BB", 0L) as Int
+      assertEquals(2, res)
+      assertEquals(listOf(listOf("127.0.0.1", "", "", "", "AA:BB")), recorded)
+    } finally {
+      com.freerdp.freerdpcore.services.LibFreeRDP.unregisterHandler(inst)
+    }
   }
 }

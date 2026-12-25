@@ -90,6 +90,7 @@ class FloatingSessionOverlay(
   private var pendingTransitionCover: Bitmap? = null
   @Volatile private var awaitingFirstLiveFrame: Boolean = false
   @Volatile private var hasRenderedLiveFrame: Boolean = false
+  private var coverRetryCount: Int = 0
   private var remoteWidth: Int = 1920
   private var remoteHeight: Int = 1080
   private var isLargeSize: Boolean = false
@@ -106,10 +107,22 @@ class FloatingSessionOverlay(
     setControlsVisible(false)
   }
 
-  private val coverTimeoutRunnable = Runnable {
-    if (awaitingFirstLiveFrame) {
-      awaitingFirstLiveFrame = false
-      fadeOutTransitionCover()
+  private val coverTimeoutRunnable: Runnable = object : Runnable {
+    override fun run() {
+      if (!isShowing || hasRenderedLiveFrame) {
+        if (awaitingFirstLiveFrame) {
+          awaitingFirstLiveFrame = false
+          fadeOutTransitionCover()
+        }
+        return
+      }
+      // Keep the static transition cover visible instead of revealing a pure black TextureView
+      // while waiting for the first live decoded frame; request recovery keyframes periodically.
+      if (coverRetryCount < MAX_COVER_IDR_RETRIES) {
+        coverRetryCount += 1
+        runCatching { boundEngine?.requestKeyFrame() }
+        mainHandler.postDelayed(this, COVER_IDR_RETRY_INTERVAL_MS)
+      }
     }
   }
 
@@ -152,6 +165,7 @@ class FloatingSessionOverlay(
 
     boundEngine = engine
     hasRenderedLiveFrame = false
+    coverRetryCount = 0
     val validSnapshot = initialSnapshot?.takeIf { !it.isRecycled }
     pendingTransitionCover = validSnapshot
     awaitingFirstLiveFrame = validSnapshot != null
@@ -214,9 +228,7 @@ class FloatingSessionOverlay(
     refreshFocusBorder()
     updateMuteLocked(muteLocked)
     updateEdgeHandleVisual(DockEdge.NONE, previewAlpha = 0f)
-    if (awaitingFirstLiveFrame) {
-      scheduleCoverTimeout()
-    }
+    scheduleCoverTimeout()
   }
 
   override fun updateTransitionCover(snapshot: Bitmap?) {
@@ -225,6 +237,7 @@ class FloatingSessionOverlay(
     if (awaitingFirstLiveFrame && cover.drawable != null) return
     pendingTransitionCover = snapshot
     awaitingFirstLiveFrame = true
+    coverRetryCount = 0
     cover.animate().cancel()
     cover.setImageBitmap(snapshot)
     cover.alpha = 1f
@@ -385,6 +398,7 @@ class FloatingSessionOverlay(
     pendingTransitionCover = null
     awaitingFirstLiveFrame = false
     hasRenderedLiveFrame = false
+    coverRetryCount = 0
 
     val view = rootView
     rootView = null
@@ -1057,6 +1071,8 @@ class FloatingSessionOverlay(
     private const val FULLSCREEN_HANDOFF_HIDE_DELAY_MS = 16L
     private const val TRANSITION_COVER_FADE_MS = 45L
     private const val TRANSITION_COVER_TIMEOUT_MS = 800L
+    private const val COVER_IDR_RETRY_INTERVAL_MS = 1000L
+    private const val MAX_COVER_IDR_RETRIES = 10
   }
 }
 

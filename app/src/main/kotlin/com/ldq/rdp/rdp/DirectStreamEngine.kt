@@ -147,6 +147,7 @@ class DirectStreamEngine(
   @Volatile private var needIdrAfterConfig: Boolean = true
   @Volatile private var videoSeqGate = VideoSequenceGateState()
   @Volatile private var lastIdrRequestElapsedMs: Long = 0L
+  @Volatile private var surfaceSwapRecoveryFuture: ScheduledFuture<*>? = null
   @Volatile private var videoInfoReceived: Boolean = false
   @Volatile private var clientAudioMuted: Boolean = false
 
@@ -288,6 +289,8 @@ class DirectStreamEngine(
       val prevBound = boundCodecSurface
       this.surface = surface
       if (surface == null) {
+        surfaceSwapRecoveryFuture?.cancel(false)
+        surfaceSwapRecoveryFuture = null
         lastNotifiedRenderedSurface = null
         releaseDecoder()
         return
@@ -310,6 +313,20 @@ class DirectStreamEngine(
         if (!swapOk) {
           initOrResetDecoder(infoW, infoH, isHevc)
           requestIdr()
+        } else if (videoInfoReceived && socket?.isConnected == true) {
+          // Some hardware decoders (e.g. Qualcomm HEVC low-latency) do not emit a frame onto a
+          // freshly swapped TextureView surface until an IDR arrives on a slow/static stream.
+          // Probe briefly so healthy hot-swaps keep reference buffers with zero extra IDR.
+          surfaceSwapRecoveryFuture?.cancel(false)
+          surfaceSwapRecoveryFuture = runCatching {
+            statsScheduler.schedule({
+              if (this.surface === surface && boundCodecSurface === surface &&
+                lastNotifiedRenderedSurface !== surface && socket?.isConnected == true
+              ) {
+                requestIdrThrottled(400L)
+              }
+            }, SURFACE_SWAP_IDR_CHECK_MS, TimeUnit.MILLISECONDS)
+          }.getOrNull()
         }
       }
     }
@@ -323,6 +340,12 @@ class DirectStreamEngine(
 
   override fun setSurfaceFrameRenderedListener(listener: ((Surface) -> Unit)?) {
     surfaceFrameRenderedListener = listener
+  }
+
+  override fun requestKeyFrame() {
+    if (videoInfoReceived && socket?.isConnected == true) {
+      requestIdrThrottled(450L)
+    }
   }
 
   override fun setCursorListener(listener: ((CursorVisualState) -> Unit)?) {
@@ -794,6 +817,8 @@ class DirectStreamEngine(
     statsFuture = null
     viewportSyncFuture?.cancel(true)
     viewportSyncFuture = null
+    surfaceSwapRecoveryFuture?.cancel(true)
+    surfaceSwapRecoveryFuture = null
     runCatching { socket?.close() }
     socket = null
     outStream = null
@@ -2543,6 +2568,7 @@ class DirectStreamEngine(
     private const val STREAM_DIRECT_TCP_PORT = 34890
     private const val INITIAL_HANDSHAKE_TIMEOUT_MS = 20000
     private const val RECOVERY_HANDSHAKE_TIMEOUT_MS = INITIAL_HANDSHAKE_TIMEOUT_MS
+    private const val SURFACE_SWAP_IDR_CHECK_MS = 280L
     private const val MAX_RECOVERY_SAME_TUNNEL_RETRIES = 3
     internal const val MAX_TRANSIENT_RECONNECT_ATTEMPTS = 5
     private const val DEFAULT_STREAM_BITRATE_MBPS = 15
