@@ -80,6 +80,7 @@ class HudOverlay {
       bool isViewOnly = false);
   void updateStreamStats(double fps, double rxMbps, const std::string& codecTag, int64_t retransTotal = -1);
   void updateDisplayList(const stream::HostDisplayList& list);
+  const stream::HostDisplayList& currentDisplayList() const { return displayList_; }
   void updateEncoderList(const stream::HostEncoderList& list);
   void tickElapsed();
   void reposition();

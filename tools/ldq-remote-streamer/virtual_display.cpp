@@ -2131,7 +2131,7 @@ bool position_extend_virtual_monitor(
   return out_rect.width > 0 && out_rect.height > 0;
 }
 
-bool needs_clamp_to_work_area(const RECT& src, const RECT& work, bool has_active_monitor) {
+bool needs_clamp_to_work_area(const RECT& src, const RECT& work, bool has_active_monitor, bool curtain_mode = false) {
   LONG sw = src.right - src.left;
   LONG sh = src.bottom - src.top;
   if (sw <= 0 || sh <= 0) return false;
@@ -2149,6 +2149,28 @@ bool needs_clamp_to_work_area(const RECT& src, const RECT& work, bool has_active
   LONG min_vis_h = std::min<LONG>(sh, 80);
   if (inter_w < min_vis_w || inter_h < min_vis_h) return true;
   if (src.top < work.top - 24 || src.top > work.bottom - 48) return true;
+
+  if (curtain_mode) {
+    // In privacy screensaver mode physical displays remain active behind the curtain;
+    // pull back any window whose center lies outside the virtual display work area or
+    // that spills significantly (>48px overhang, <75% visible area) onto covered monitors.
+    const LONG cx = src.left + sw / 2;
+    const LONG cy = src.top + sh / 2;
+    if (cx < work.left || cx >= work.right || cy < work.top || cy >= work.bottom) {
+      return true;
+    }
+    const bool big_overhang =
+        (src.left < work.left - 48) ||
+        (src.right > work.right + 48) ||
+        (src.bottom > work.bottom + 48);
+    if (big_overhang) {
+      const int64_t total_area = static_cast<int64_t>(sw) * static_cast<int64_t>(sh);
+      const int64_t inter_area = static_cast<int64_t>(inter_w) * static_cast<int64_t>(inter_h);
+      if (total_area > 0 && inter_area * 100 < total_area * 75) {
+        return true;
+      }
+    }
+  }
   return false;
 }
 
@@ -2272,9 +2294,17 @@ BOOL CALLBACK clamp_desktop_window_proc(HWND hwnd, LPARAM lp) {
   const LONG min_h = ctx->curtain_mode ? 80 : 100;
   LONG norm_w = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
   LONG norm_h = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
-  if (norm_w >= min_w && norm_h >= min_h) {
-    bool norm_has_mon = (::MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONULL) != nullptr);
-    if (needs_clamp_to_work_area(wp.rcNormalPosition, ctx->work, norm_has_mon)) {
+  HMONITOR norm_mon = (norm_w > 0 && norm_h > 0)
+                          ? ::MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONULL)
+                          : nullptr;
+  const bool norm_on_other_mon =
+      ctx->curtain_mode && ctx->vdd_mon &&
+      (wp.showCmd == SW_SHOWMINIMIZED || wp.showCmd == SW_SHOWMAXIMIZED) &&
+      norm_w > 0 && norm_h > 0 &&
+      (norm_mon == nullptr || norm_mon != ctx->vdd_mon);
+  if ((norm_w >= min_w && norm_h >= min_h) || norm_on_other_mon) {
+    bool norm_has_mon = (norm_mon != nullptr);
+    if (norm_on_other_mon || needs_clamp_to_work_area(wp.rcNormalPosition, ctx->work, norm_has_mon, ctx->curtain_mode)) {
       RECT orig = wp.rcNormalPosition;
       RECT next = clamp_rect_to_work_area(orig, ctx->work);
       if (next.left != orig.left || next.top != orig.top ||
@@ -2332,7 +2362,7 @@ BOOL CALLBACK clamp_desktop_window_proc(HWND hwnd, LPARAM lp) {
         HMONITOR cur_mon = ::MonitorFromRect(&cur, MONITOR_DEFAULTTONULL);
         bool cur_has_mon = (cur_mon != nullptr);
         bool on_other_mon = ctx->curtain_mode && ctx->vdd_mon && cur_mon && cur_mon != ctx->vdd_mon;
-        if (on_other_mon || needs_clamp_to_work_area(cur, ctx->work, cur_has_mon)) {
+        if (on_other_mon || needs_clamp_to_work_area(cur, ctx->work, cur_has_mon, ctx->curtain_mode)) {
           RECT next = clamp_rect_to_work_area(cur, ctx->work);
           if (::SetWindowPos(
                   hwnd,
@@ -2541,9 +2571,13 @@ bool VirtualDisplayManager::activate(
   }
 
   // Prefer the persistent out-of-process keeper so updates, crashes, and session switches never
-  // unplug ParsecVDA or expose an unlocked desktop on physical monitors.
+  // unplug ParsecVDA or expose an unlocked desktop on physical monitors. Retry once if we race
+  // against an idle-exiting keeper closing its pipe.
   bool k_reused_active = false;
-  if (keeper_.ensure_connected(true)) {
+  for (int k_try = 0; k_try < 2 && !keeper_backed_; ++k_try) {
+    if (!keeper_.ensure_connected(true)) {
+      break;
+    }
     KeeperStatus kst{};
     if (keeper_.claim(kst)) {
       if (kst.active && kst.index >= 0) {
@@ -2572,9 +2606,9 @@ bool VirtualDisplayManager::activate(
           }
           std::printf("[vdd] attached keeper virtual display index=%d (reused=%d)\n", vdd_index_, k_reused ? 1 : 0);
           std::fflush(stdout);
-        } else {
-          keeper_.disconnect();
+          break;
         }
+        keeper_.disconnect();
       } else {
         wait_topology_cooldown(1200);
         ensure_custom_vdd_slot_for_mode(req_w, req_h, req_fps);
@@ -2593,12 +2627,15 @@ bool VirtualDisplayManager::activate(
             mark_topology_changed_now();
             std::this_thread::sleep_for(std::chrono::milliseconds(450));
           }
-        } else {
-          keeper_.disconnect();
+          break;
         }
+        keeper_.disconnect();
       }
     } else {
       keeper_.disconnect();
+    }
+    if (k_try == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(120));
     }
   }
 
@@ -2788,6 +2825,9 @@ bool VirtualDisplayManager::reconfigure(
               static_cast<int>(cur_dm.dmPelsWidth),
               static_cast<int>(cur_dm.dmPelsHeight),
           };
+          if (on_def && privacy_mode && (want_curtain || ap_now == 0)) {
+            clamp_offscreen_windows_if_privacy();
+          }
           std::printf("[vdd] virtual display reused directly dev=%ls rect=%dx%d pos=(%d,%d) privacy=%d curtain=%d extend=%d\n",
                       out_gdi_device.c_str(), out_rect.width, out_rect.height,
                       out_rect.left, out_rect.top, privacy_mode ? 1 : 0, want_curtain ? 1 : 0, extend_mode ? 1 : 0);
@@ -3269,6 +3309,31 @@ int VirtualDisplayManager::run_window_clamp_self_test() {
   const RECT sliver{2780, 100, 3980, 900};
   if (!needs_clamp_to_work_area(sliver, work, true)) {
     std::fprintf(stderr, "[window-clamp-test] FAILED: expected thin sliver window to be clamped\n");
+    return 1;
+  }
+
+  // 5. Curtain mode pulls half-offscreen windows spilling onto privacy-covered physical displays (e.g., VS Code / Telegram)
+  const RECT work_1920{0, 0, 1920, 1140};
+  const RECT half_off_vscode{1450, 0, 2575, 759};
+  if (!needs_clamp_to_work_area(half_off_vscode, work_1920, true, true)) {
+    std::fprintf(stderr, "[window-clamp-test] FAILED: expected curtain-mode half-offscreen VS Code to clamp\n");
+    return 1;
+  }
+  const RECT half_off_tg{558, 96, 2125, 1638};
+  if (!needs_clamp_to_work_area(half_off_tg, work_1920, true, true)) {
+    std::fprintf(stderr, "[window-clamp-test] FAILED: expected curtain-mode bottom/right-spilling Telegram to clamp\n");
+    return 1;
+  }
+  const RECT shadow_1920{-9, 0, 1929, 1149};
+  if (needs_clamp_to_work_area(shadow_1920, work_1920, true, true)) {
+    std::fprintf(stderr, "[window-clamp-test] FAILED: erroneously clamped maximized shadow window in curtain mode\n");
+    return 1;
+  }
+  // 6. Minimized browser with tiny saved normal rect on secondary monitor clamps safely into virtual work area
+  const RECT tiny_edge{4357, 0, 4439, 26};
+  const RECT edge_out = clamp_rect_to_work_area(tiny_edge, work_1920);
+  if (edge_out.left < 0 || edge_out.right > 1920 || edge_out.top < 0 || edge_out.bottom > 1140) {
+    std::fprintf(stderr, "[window-clamp-test] FAILED: tiny Edge rect not clamped into work area\n");
     return 1;
   }
   const RECT sliver_out = clamp_rect_to_work_area(sliver, work);

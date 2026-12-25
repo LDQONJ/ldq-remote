@@ -10,9 +10,11 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -34,10 +36,114 @@ const IID kIidMmDeviceEnumerator = __uuidof(IMMDeviceEnumerator);
 const IID kIidAudioClient = __uuidof(IAudioClient);
 const IID kIidAudioRenderClient = __uuidof(IAudioRenderClient);
 
+std::string wideToUtf8Audio(const wchar_t* ws) {
+  if (!ws || !ws[0]) return {};
+  int needed = ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+  if (needed <= 1) return {};
+  std::string out(static_cast<size_t>(needed - 1), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), needed - 1, nullptr, nullptr);
+  return out;
+}
+
+std::wstring queryDefaultRenderDeviceId(IMMDeviceEnumerator* enumerator) {
+  if (!enumerator) return {};
+  ComPtr<IMMDevice> dev;
+  if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) {
+    return {};
+  }
+  LPWSTR rawId = nullptr;
+  if (FAILED(dev->GetId(&rawId)) || !rawId) {
+    return {};
+  }
+  std::wstring id(rawId);
+  ::CoTaskMemFree(rawId);
+  return id;
+}
+
+std::string queryDeviceFriendlyNameUtf8(IMMDevice* dev) {
+  if (!dev) return {};
+  static const PROPERTYKEY kPkeyDeviceFriendlyName = {
+      {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
+  ComPtr<IPropertyStore> ps;
+  if (FAILED(dev->OpenPropertyStore(STGM_READ, &ps)) || !ps) return {};
+  PROPVARIANT pv;
+  ::PropVariantInit(&pv);
+  std::string name;
+  if (SUCCEEDED(ps->GetValue(kPkeyDeviceFriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+    name = wideToUtf8Audio(pv.pwszVal);
+  }
+  ::PropVariantClear(&pv);
+  return name;
+}
+
+class DefaultRenderDeviceNotifier final : public IMMNotificationClient {
+ public:
+  DefaultRenderDeviceNotifier(
+      std::atomic<bool>& flag,
+      std::mutex& mu,
+      std::condition_variable& cv)
+      : flag_(flag), mu_(mu), cv_(cv) {}
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+    if (!ppv) return E_POINTER;
+    if (::IsEqualIID(riid, IID_IUnknown) || ::IsEqualIID(riid, __uuidof(IMMNotificationClient))) {
+      *ppv = static_cast<IMMNotificationClient*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef() override {
+    return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG prev = refCount_.fetch_sub(1, std::memory_order_acq_rel);
+    if (prev == 1) {
+      delete this;
+      return 0;
+    }
+    return prev - 1;
+  }
+
+  HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
+    trigger();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
+    trigger();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+    if (flow == eRender && (role == eConsole || role == eMultimedia)) {
+      trigger();
+    }
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+ private:
+  void trigger() {
+    flag_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(mu_);
+    cv_.notify_one();
+  }
+
+  std::atomic<ULONG> refCount_{1};
+  std::atomic<bool>& flag_;
+  std::mutex& mu_;
+  std::condition_variable& cv_;
+};
+
 struct MfAacDecoder {
   ComPtr<IMFTransform> mft;
   MFT_OUTPUT_STREAM_INFO osi{};
   DWORD outMinSize = 16384;
+  uint32_t sampleRate_ = 48000;
+  uint8_t channels_ = 2;
   bool active = false;
 
   void reset() {
@@ -49,8 +155,49 @@ struct MfAacDecoder {
     active = false;
   }
 
+  bool selectPcm16OutputType(uint32_t sampleRate, uint8_t channels) {
+    if (!mft) return false;
+    bool outOk = false;
+    for (DWORD idx = 0;; ++idx) {
+      ComPtr<IMFMediaType> avail;
+      HRESULT ohr = mft->GetOutputAvailableType(0, idx, &avail);
+      if (ohr == MF_E_NO_MORE_TYPES || FAILED(ohr)) break;
+      GUID sub{};
+      UINT32 ch = 0, sr = 0, bps = 0;
+      avail->GetGUID(MF_MT_SUBTYPE, &sub);
+      avail->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
+      avail->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
+      avail->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bps);
+      if (sub == MFAudioFormat_PCM && ch == channels && sr == sampleRate && bps == 16) {
+        if (SUCCEEDED(mft->SetOutputType(0, avail.Get(), 0))) {
+          outOk = true;
+          break;
+        }
+      }
+    }
+    if (!outOk) {
+      ComPtr<IMFMediaType> outMt;
+      if (SUCCEEDED(::MFCreateMediaType(&outMt)) && outMt) {
+        outMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+        outMt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+        outMt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
+        outMt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate);
+        outMt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        outMt->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 2);
+        outMt->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sampleRate * channels * 2);
+        outOk = SUCCEEDED(mft->SetOutputType(0, outMt.Get(), 0));
+      }
+    }
+    if (outOk && SUCCEEDED(mft->GetOutputStreamInfo(0, &osi))) {
+      outMinSize = std::max<DWORD>(osi.cbSize, 16384);
+    }
+    return outOk;
+  }
+
   bool init(uint32_t sampleRate, uint8_t channels, const std::vector<uint8_t>& asc) {
     reset();
+    sampleRate_ = sampleRate;
+    channels_ = channels;
     MFT_REGISTER_TYPE_INFO inInfo{MFMediaType_Audio, MFAudioFormat_AAC};
     MFT_REGISTER_TYPE_INFO outInfo{MFMediaType_Audio, MFAudioFormat_PCM};
     IMFActivate** acts = nullptr;
@@ -101,43 +248,9 @@ struct MfAacDecoder {
       return false;
     }
 
-    bool outOk = false;
-    for (DWORD idx = 0;; ++idx) {
-      ComPtr<IMFMediaType> avail;
-      HRESULT ohr = mft->GetOutputAvailableType(0, idx, &avail);
-      if (ohr == MF_E_NO_MORE_TYPES || FAILED(ohr)) break;
-      GUID sub{};
-      UINT32 ch = 0, sr = 0, bps = 0;
-      avail->GetGUID(MF_MT_SUBTYPE, &sub);
-      avail->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
-      avail->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr);
-      avail->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bps);
-      if (sub == MFAudioFormat_PCM && ch == channels && sr == sampleRate && bps == 16) {
-        if (SUCCEEDED(mft->SetOutputType(0, avail.Get(), 0))) {
-          outOk = true;
-          break;
-        }
-      }
-    }
-    if (!outOk) {
-      ComPtr<IMFMediaType> outMt;
-      ::MFCreateMediaType(&outMt);
-      outMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-      outMt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
-      outMt->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
-      outMt->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate);
-      outMt->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-      outMt->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, channels * 2);
-      outMt->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, sampleRate * channels * 2);
-      outOk = SUCCEEDED(mft->SetOutputType(0, outMt.Get(), 0));
-    }
-    if (!outOk) {
+    if (!selectPcm16OutputType(sampleRate, channels)) {
       mft.Reset();
       return false;
-    }
-
-    if (SUCCEEDED(mft->GetOutputStreamInfo(0, &osi))) {
-      outMinSize = std::max<DWORD>(osi.cbSize, 16384);
     }
     mft->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     mft->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -187,9 +300,8 @@ struct MfAacDecoder {
       if (odb.pEvents) odb.pEvents->Release();
       if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
         if (odb.pSample && odb.pSample != allocSample.Get()) odb.pSample->Release();
-        ComPtr<IMFMediaType> avail;
-        if (SUCCEEDED(mft->GetOutputAvailableType(0, 0, &avail)) && avail) {
-          mft->SetOutputType(0, avail.Get(), 0);
+        if (!selectPcm16OutputType(sampleRate_, channels_)) {
+          break;
         }
         continue;
       }
@@ -219,6 +331,8 @@ struct MfAacDecoder {
 struct WasapiSink {
   ComPtr<IAudioClient> client;
   ComPtr<IAudioRenderClient> render;
+  std::wstring activeDeviceId;
+  std::string activeDeviceName;
   UINT32 bufferFrames = 0;
   UINT32 frameBytes = 4;
   bool started = false;
@@ -230,21 +344,32 @@ struct WasapiSink {
     started = false;
     render.Reset();
     client.Reset();
+    activeDeviceId.clear();
+    activeDeviceName.clear();
     bufferFrames = 0;
   }
 
-  bool init(uint32_t sampleRate, uint8_t channels) {
+  bool init(uint32_t sampleRate, uint8_t channels, IMMDeviceEnumerator* sharedEnum = nullptr) {
     close();
-    ComPtr<IMMDeviceEnumerator> enumerator;
-    if (FAILED(::CoCreateInstance(kClsidMmDeviceEnumerator, nullptr, CLSCTX_ALL, kIidMmDeviceEnumerator,
-                                  reinterpret_cast<void**>(enumerator.GetAddressOf()))) || !enumerator) {
-      return false;
+    ComPtr<IMMDeviceEnumerator> enumerator(sharedEnum);
+    if (!enumerator) {
+      if (FAILED(::CoCreateInstance(kClsidMmDeviceEnumerator, nullptr, CLSCTX_ALL, kIidMmDeviceEnumerator,
+                                    reinterpret_cast<void**>(enumerator.GetAddressOf()))) || !enumerator) {
+        return false;
+      }
     }
     ComPtr<IMMDevice> dev;
     if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) || !dev) {
       return false;
     }
+    LPWSTR rawId = nullptr;
+    if (SUCCEEDED(dev->GetId(&rawId)) && rawId) {
+      activeDeviceId = rawId;
+      ::CoTaskMemFree(rawId);
+    }
+    activeDeviceName = queryDeviceFriendlyNameUtf8(dev.Get());
     if (FAILED(dev->Activate(kIidAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf()))) || !client) {
+      close();
       return false;
     }
 
@@ -264,7 +389,9 @@ struct WasapiSink {
       hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, bufferDur, 0, &wfx, nullptr);
     }
     if (FAILED(hr)) {
-      logViewer("WASAPI Initialize failed: 0x%08lX", static_cast<unsigned long>(hr));
+      logViewer("WASAPI Initialize failed on \"%s\": 0x%08lX",
+                activeDeviceName.empty() ? "default" : activeDeviceName.c_str(),
+                static_cast<unsigned long>(hr));
       close();
       return false;
     }
@@ -281,6 +408,9 @@ struct WasapiSink {
       return false;
     }
     started = true;
+    logViewer("WASAPI sink ready: dev=\"%s\" %uHz %uch bufFrames=%u",
+              activeDeviceName.empty() ? "default" : activeDeviceName.c_str(),
+              sampleRate, static_cast<unsigned>(channels), bufferFrames);
     return true;
   }
 
@@ -377,6 +507,20 @@ void RemoteAudioPlayer::playbackLoop() {
   HRESULT coHr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   HRESULT mfHr = ::MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
 
+  ComPtr<IMMDeviceEnumerator> deviceEnumerator;
+  ComPtr<DefaultRenderDeviceNotifier> deviceNotifier;
+  bool notifierRegistered = false;
+  if (SUCCEEDED(::CoCreateInstance(kClsidMmDeviceEnumerator, nullptr, CLSCTX_ALL, kIidMmDeviceEnumerator,
+                                   reinterpret_cast<void**>(deviceEnumerator.GetAddressOf()))) && deviceEnumerator) {
+    deviceNotifier.Attach(new DefaultRenderDeviceNotifier(defaultDeviceChanged_, mu_, cv_));
+    if (SUCCEEDED(deviceEnumerator->RegisterEndpointNotificationCallback(deviceNotifier.Get()))) {
+      notifierRegistered = true;
+    } else {
+      deviceNotifier.Reset();
+    }
+  }
+  defaultDeviceChanged_.store(false, std::memory_order_release);
+
   uint64_t boundGen = 0;
   AudioInfo curInfo{};
   WasapiSink sink;
@@ -390,14 +534,21 @@ void RemoteAudioPlayer::playbackLoop() {
     AudioFramePacket frame;
     AudioInfo nextInfo;
     bool needInit = false;
+    bool needDeviceCheck = false;
     {
       std::unique_lock<std::mutex> lk(mu_);
-      cv_.wait(lk, [&]() { return !running_ || !queue_.empty() || configGeneration_ != boundGen; });
+      cv_.wait(lk, [&]() {
+        return !running_ || !queue_.empty() || configGeneration_ != boundGen ||
+               defaultDeviceChanged_.load(std::memory_order_acquire);
+      });
       if (!running_) break;
       if (configGeneration_ != boundGen) {
         boundGen = configGeneration_;
         nextInfo = activeInfo_;
         needInit = true;
+        defaultDeviceChanged_.store(false, std::memory_order_release);
+      } else if (defaultDeviceChanged_.exchange(false, std::memory_order_acq_rel)) {
+        needDeviceCheck = true;
       } else {
         frame = std::move(queue_.front());
         queue_.pop_front();
@@ -410,10 +561,28 @@ void RemoteAudioPlayer::playbackLoop() {
       aacDec.reset();
       hasTriedSinkInit = true;
       lastSinkInitAttempt = std::chrono::steady_clock::now();
-      sinkReady = sink.init(curInfo.sampleRate, curInfo.channels);
-      if (sinkReady && curInfo.codec == AUDIO_CODEC_AAC) {
+      sinkReady = sink.init(curInfo.sampleRate, curInfo.channels, deviceEnumerator.Get());
+      if (curInfo.codec == AUDIO_CODEC_AAC) {
         if (!aacDec.init(curInfo.sampleRate, curInfo.channels, curInfo.codecConfig)) {
-          logViewer("RemoteAudioPlayer: MF AAC decoder init failed");
+          logViewer("RemoteAudioPlayer: MF AAC decoder init failed (sr=%u ch=%u asc=%zu)",
+                    curInfo.sampleRate, static_cast<unsigned>(curInfo.channels), curInfo.codecConfig.size());
+        }
+      }
+      continue;
+    }
+
+    if (needDeviceCheck && boundGen != 0) {
+      const std::wstring curDefId = queryDefaultRenderDeviceId(deviceEnumerator.Get());
+      if (!sinkReady || (!curDefId.empty() && curDefId != sink.activeDeviceId)) {
+        logViewer("RemoteAudioPlayer: default audio endpoint changed; rebinding WASAPI sink");
+        sink.close();
+        hasTriedSinkInit = true;
+        lastSinkInitAttempt = std::chrono::steady_clock::now();
+        sinkReady = sink.init(curInfo.sampleRate, curInfo.channels, deviceEnumerator.Get());
+        if (sinkReady && curInfo.codec == AUDIO_CODEC_AAC && !aacDec.active) {
+          if (!aacDec.init(curInfo.sampleRate, curInfo.channels, curInfo.codecConfig)) {
+            logViewer("RemoteAudioPlayer: MF AAC decoder init failed after endpoint rebind");
+          }
         }
       }
       continue;
@@ -421,13 +590,18 @@ void RemoteAudioPlayer::playbackLoop() {
 
     if (!sinkReady) {
       const auto now = std::chrono::steady_clock::now();
-      if (hasTriedSinkInit && (now - lastSinkInitAttempt) < std::chrono::milliseconds(2000)) {
+      if (hasTriedSinkInit && (now - lastSinkInitAttempt) < std::chrono::milliseconds(500)) {
         continue;
       }
       hasTriedSinkInit = true;
       lastSinkInitAttempt = now;
-      sinkReady = sink.init(curInfo.sampleRate, curInfo.channels);
+      sinkReady = sink.init(curInfo.sampleRate, curInfo.channels, deviceEnumerator.Get());
       if (!sinkReady) continue;
+      if (curInfo.codec == AUDIO_CODEC_AAC && !aacDec.active) {
+        if (!aacDec.init(curInfo.sampleRate, curInfo.channels, curInfo.codecConfig)) {
+          logViewer("RemoteAudioPlayer: MF AAC decoder init failed on retry");
+        }
+      }
     }
 
     const bool isMuted = muted_.load();
@@ -448,6 +622,11 @@ void RemoteAudioPlayer::playbackLoop() {
 
   sink.close();
   aacDec.reset();
+  if (notifierRegistered && deviceEnumerator && deviceNotifier) {
+    deviceEnumerator->UnregisterEndpointNotificationCallback(deviceNotifier.Get());
+  }
+  deviceNotifier.Reset();
+  deviceEnumerator.Reset();
   if (SUCCEEDED(mfHr)) ::MFShutdown();
   if (SUCCEEDED(coHr)) ::CoUninitialize();
 }

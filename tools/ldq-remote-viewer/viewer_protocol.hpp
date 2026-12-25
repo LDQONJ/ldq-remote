@@ -117,10 +117,14 @@ struct DisplayOverrideConfig {
   int width = 0;
   int height = 0;
   int scalePercent = 0;
+  bool followWindow = false;
 
-  bool isEmpty() const { return (width <= 0 || height <= 0) && scalePercent <= 0; }
+  bool isEmpty() const { return !followWindow && (width <= 0 || height <= 0) && scalePercent <= 0; }
   void normalize() {
-    if (width >= 320 && width <= 7680 && height >= 240 && height <= 4320) {
+    if (followWindow) {
+      width = 0;
+      height = 0;
+    } else if (width >= 320 && width <= 7680 && height >= 240 && height <= 4320) {
       width &= ~1;
       height &= ~1;
     } else {
@@ -208,6 +212,9 @@ struct ViewerConfig {
   bool isMacHost() const {
     return hostOs == "darwin" || hostOs == "macos" || hostOs == "mac";
   }
+  bool isLinuxHost() const {
+    return hostOs == "linux";
+  }
   bool isAndroidHost() const {
     return hostOs == "android";
   }
@@ -221,16 +228,20 @@ struct ViewerConfig {
     c.normalize();
     return c;
   }
-  void setDisplayOverride(const std::string& dispId, int w, int h, int sc) {
+  void setDisplayOverride(const std::string& dispId, int w, int h, int sc, bool followWindow = false) {
     if (dispId.empty() || dispId == "vdd") {
-      if (w >= 0 && h >= 0) {
+      if (followWindow) {
+        width = 0;
+        height = 0;
+        dynamicResolution = true;
+      } else if (w >= 0 && h >= 0) {
         width = w;
         height = h;
       }
       scalePercent = sc;
       return;
     }
-    DisplayOverrideConfig c{w, h, sc};
+    DisplayOverrideConfig c{followWindow ? 0 : w, followWindow ? 0 : h, sc, followWindow};
     c.normalize();
     if (c.isEmpty()) {
       displayOverrides.erase(dispId);
@@ -663,6 +674,7 @@ inline void parseDisplayOverridesJson(
       if (ok == "width") ov.width = std::atoi(ovVal.c_str());
       else if (ok == "height") ov.height = std::atoi(ovVal.c_str());
       else if (ok == "scalePercent") ov.scalePercent = std::atoi(ovVal.c_str());
+      else if (ok == "followWindow") ov.followWindow = (ovVal == "true");
     });
     ov.normalize();
     if (!ov.isEmpty()) {
@@ -684,7 +696,11 @@ inline std::string serializeDisplayOverridesJson(const std::map<std::string, Dis
     js += json_lite::escapeString(kv.first);
     js += ":{\"width\":" + std::to_string(c.width) +
           ",\"height\":" + std::to_string(c.height) +
-          ",\"scalePercent\":" + std::to_string(c.scalePercent) + "}";
+          ",\"scalePercent\":" + std::to_string(c.scalePercent);
+    if (c.followWindow) {
+      js += ",\"followWindow\":true";
+    }
+    js += "}";
   }
   js.push_back('}');
   return js;

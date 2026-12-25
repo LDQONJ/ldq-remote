@@ -65,9 +65,10 @@ class DirectStreamHost {
 
   void updateDisplaySettings(int width, int height, int scalePercent);
   void updateAndroidResolutionMode(const std::string& mode);
-  void selectDisplay(const std::string& displayId, int width = 0, int height = 0, int scalePercent = 0);
+  void selectDisplay(const std::string& displayId, int width = 0, int height = 0, int scalePercent = 0, bool followWindow = false);
   void setVideoEncoder(const std::string& encoderPref);
   bool isActiveDisplayPhysical() const;
+  bool isActivePhysicalDisplayFollowWindow() const;
   void updateStreamSettings(
       int fps,
       int bitrateMbps,
@@ -171,6 +172,7 @@ class DirectStreamHost {
   bool writeLocalClipboardUtf8(const std::string& utf8);
   void maybeEmitStatsTick();
   void computeTargetStreamDimensions(uint32_t& outW, uint32_t& outH) const;
+  void computeCurrentViewportDimensions(uint32_t& outW, uint32_t& outH) const;
   void fallbackToH264();
 
   HWND hwnd_ = nullptr;
@@ -183,6 +185,9 @@ class DirectStreamHost {
   stream::StreamRenderer renderer_;
   stream::MfVideoDecoder decoder_;
   stream::RemoteAudioPlayer audioPlayer_;
+  std::mutex audioInfoMu_;
+  bool hasLastAudioInfo_ = false;
+  stream::AudioInfo lastAudioInfo_{};
 
   std::mutex sockMu_;
   SOCKET sock_ = INVALID_SOCKET;

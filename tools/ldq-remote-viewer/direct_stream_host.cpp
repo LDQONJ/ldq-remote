@@ -169,6 +169,33 @@ void DirectStreamHost::computeTargetStreamDimensions(uint32_t& outW, uint32_t& o
   stream::resolveStreamDimensions(cfg_.width, cfg_.height, fallbackW, fallbackH, outW, outH);
 }
 
+void DirectStreamHost::computeCurrentViewportDimensions(uint32_t& outW, uint32_t& outH) const {
+  int monW = 1920;
+  int monH = 1080;
+  int clientW = 0;
+  int clientH = 0;
+  if (hwnd_) {
+    if (cfg_.fullscreen) {
+      HMONITOR hm = ::MonitorFromWindow(hwnd_, MONITOR_DEFAULTTONEAREST);
+      MONITORINFO mi{sizeof(mi)};
+      if (::GetMonitorInfoW(hm, &mi)) {
+        monW = mi.rcMonitor.right - mi.rcMonitor.left;
+        monH = mi.rcMonitor.bottom - mi.rcMonitor.top;
+      }
+    } else {
+      RECT rc{};
+      if (::GetClientRect(hwnd_, &rc)) {
+        clientW = rc.right - rc.left;
+        clientH = rc.bottom - rc.top;
+      }
+    }
+  }
+  int fallbackW = 1920;
+  int fallbackH = 1080;
+  stream::resolveWindowFallbackDimensions(cfg_.fullscreen, monW, monH, clientW, clientH, fallbackW, fallbackH);
+  stream::resolveStreamDimensions(0, 0, fallbackW, fallbackH, outW, outH);
+}
+
 std::vector<uint8_t> DirectStreamHost::buildVideoConfigPayload(bool hevcAllowed) const {
   uint32_t tw = 1920, th = 1080;
   computeTargetStreamDimensions(tw, th);
@@ -362,17 +389,28 @@ void DirectStreamHost::startNetworkThreads() {
     }
     const bool targetsVirtual = cfg_.useVirtualDisplay && (initDispId.empty() || initDispId == "vdd");
     int selW = 0, selH = 0, selScale = 0;
+    bool selFollow = false;
     if (targetsVirtual) {
       selW = static_cast<int>(initW);
       selH = static_cast<int>(initH);
       selScale = cfg_.scalePercent;
     } else {
       auto ov = cfg_.overrideForDisplay(initDispId);
-      selW = ov.width;
-      selH = ov.height;
       selScale = ov.scalePercent;
+      selFollow = ov.followWindow;
+      if (ov.followWindow) {
+        uint32_t vw = 1920, vh = 1080;
+        computeCurrentViewportDimensions(vw, vh);
+        selW = static_cast<int>(vw);
+        selH = static_cast<int>(vh);
+        lastDynTargetW_ = vw;
+        lastDynTargetH_ = vh;
+      } else {
+        selW = ov.width;
+        selH = ov.height;
+      }
     }
-    enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(initDispId, selW, selH, selScale));
+    enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(initDispId, selW, selH, selScale, selFollow));
   }
   if (!cfg_.isAndroidHost() && !cfg_.isMacHost()) {
     const std::string normEnc = stream::normalizeStreamEncoderPreference(cfg_.videoEncoder);
@@ -462,6 +500,10 @@ void DirectStreamHost::reconnect(const std::string& host, int port) {
     lastNotifiedRemoteImeShown_ = false;
   }
   resetRemoteCursorState();
+  {
+    std::lock_guard<std::mutex> lk(audioInfoMu_);
+    hasLastAudioInfo_ = false;
+  }
   audioPlayer_.reset();
   decoder_.shutdown();
   cfg_.host = host;
@@ -526,6 +568,10 @@ void DirectStreamHost::disconnect(bool sendLockIfConfigured) {
   lastDynTargetW_ = 0;
   lastDynTargetH_ = 0;
   resetRemoteCursorState();
+  {
+    std::lock_guard<std::mutex> lk(audioInfoMu_);
+    hasLastAudioInfo_ = false;
+  }
   audioPlayer_.reset();
   decoder_.shutdown();
   renderer_.shutdown();
@@ -940,6 +986,11 @@ void DirectStreamHost::recvThreadLoop() {
       case stream::MSG_AUDIO_INFO: {
         stream::AudioInfo ainfo{};
         if (stream::parseAudioInfo(body.data(), body.size(), ainfo)) {
+          {
+            std::lock_guard<std::mutex> lk(audioInfoMu_);
+            lastAudioInfo_ = ainfo;
+            hasLastAudioInfo_ = true;
+          }
           syncAudioMuteState();
           if (cfg_.redirectAudio) {
             audioPlayer_.configure(ainfo);
@@ -1530,15 +1581,30 @@ void DirectStreamHost::updateAndroidResolutionMode(const std::string& mode) {
   }
 }
 
-void DirectStreamHost::selectDisplay(const std::string& displayId, int width, int height, int scalePercent) {
+void DirectStreamHost::selectDisplay(
+    const std::string& displayId, int width, int height, int scalePercent, bool followWindow) {
   if (cfg_.isAndroidHost()) return;
+  const bool follow = followWindow || width < 0 || height < 0;
   cfg_.selectedDisplayId = displayId;
-  cfg_.setDisplayOverride(displayId, width, height, scalePercent);
+  cfg_.setDisplayOverride(displayId, follow ? 0 : width, follow ? 0 : height, scalePercent, follow);
   invalidateUiCursorCacheAndNotify();
-  enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(displayId, width, height, scalePercent));
+  int reqW = width;
+  int reqH = height;
+  if (follow) {
+    uint32_t vw = 1920, vh = 1080;
+    computeCurrentViewportDimensions(vw, vh);
+    reqW = static_cast<int>(vw);
+    reqH = static_cast<int>(vh);
+    lastDynTargetW_ = vw;
+    lastDynTargetH_ = vh;
+  } else {
+    lastDynTargetW_ = 0;
+    lastDynTargetH_ = 0;
+  }
+  enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(displayId, reqW, reqH, scalePercent, follow));
   if (videoInfoReceived_.load() && callbacks_.onResolutionChanging) {
-    callbacks_.onResolutionChanging(width > 0 ? width : static_cast<int>(streamW_.load()),
-                                    height > 0 ? height : static_cast<int>(streamH_.load()));
+    callbacks_.onResolutionChanging(reqW > 0 ? reqW : static_cast<int>(streamW_.load()),
+                                    reqH > 0 ? reqH : static_cast<int>(streamH_.load()));
   }
 }
 
@@ -1562,6 +1628,19 @@ bool DirectStreamHost::isActiveDisplayPhysical() const {
   return !cfg_.selectedDisplayId.empty() && cfg_.selectedDisplayId != "vdd";
 }
 
+bool DirectStreamHost::isActivePhysicalDisplayFollowWindow() const {
+  if (!isActiveDisplayPhysical()) return false;
+  std::string dispId = cfg_.selectedDisplayId;
+  if (dispId.empty()) {
+    std::lock_guard<std::mutex> lk(displayListMu_);
+    if (const auto* active = activeDisplayList_.findActive()) {
+      dispId = active->id;
+    }
+  }
+  if (dispId.empty() || dispId == "vdd") return false;
+  return cfg_.overrideForDisplay(dispId).followWindow;
+}
+
 void DirectStreamHost::updateStreamSettings(
     int fps,
     int bitrateMbps,
@@ -1577,6 +1656,7 @@ void DirectStreamHost::updateStreamSettings(
   cfg_.preferHevc = preferHevc;
   cfg_.useVirtualDisplay = useVirtualDisplay;
   cfg_.privacyScreen = useVirtualDisplay && privacyScreen;
+  const bool prevRedirectAudio = cfg_.redirectAudio;
   cfg_.redirectAudio = redirectAudio;
   cfg_.redirectClipboard = redirectClipboard;
   cfg_.lockOnDisconnect = lockOnDisconnect;
@@ -1584,6 +1664,19 @@ void DirectStreamHost::updateStreamSettings(
   syncAudioMuteState();
   if (!cfg_.redirectAudio) {
     audioPlayer_.reset();
+  } else if (!prevRedirectAudio) {
+    stream::AudioInfo cached{};
+    bool hasCached = false;
+    {
+      std::lock_guard<std::mutex> lk(audioInfoMu_);
+      if (hasLastAudioInfo_) {
+        cached = lastAudioInfo_;
+        hasCached = true;
+      }
+    }
+    if (hasCached) {
+      audioPlayer_.configure(cached);
+    }
   }
   enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(true));
 }
@@ -1653,6 +1746,7 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
     }
     const bool targetsVirtual = cfg_.useVirtualDisplay && (dispId.empty() || dispId == "vdd");
     int selW = 0, selH = 0, selScale = 0;
+    bool selFollow = false;
     if (targetsVirtual) {
       uint32_t tw = 1920, th = 1080;
       computeTargetStreamDimensions(tw, th);
@@ -1661,11 +1755,21 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
       selScale = cfg_.scalePercent;
     } else {
       auto ov = cfg_.overrideForDisplay(dispId);
-      selW = ov.width;
-      selH = ov.height;
       selScale = ov.scalePercent;
+      selFollow = ov.followWindow;
+      if (ov.followWindow) {
+        uint32_t vw = 1920, vh = 1080;
+        computeCurrentViewportDimensions(vw, vh);
+        selW = static_cast<int>(vw);
+        selH = static_cast<int>(vh);
+        lastDynTargetW_ = vw;
+        lastDynTargetH_ = vh;
+      } else {
+        selW = ov.width;
+        selH = ov.height;
+      }
     }
-    enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(dispId, selW, selH, selScale));
+    enqueuePacket(stream::MSG_SELECT_DISPLAY, stream::encodeSelectDisplay(dispId, selW, selH, selScale, selFollow));
   }
   if (!cfg_.isAndroidHost() && !cfg_.isMacHost() && msg.hasVideoEncoder) {
     const std::string nextEnc = stream::normalizeStreamEncoderPreference(msg.videoEncoder);
@@ -1697,7 +1801,35 @@ bool DirectStreamHost::syncWindowResolutionIfDynamic(bool forceResync) {
     return true;
   }
   if (isActiveDisplayPhysical()) {
-    return false;
+    std::string dispId = cfg_.selectedDisplayId;
+    if (dispId.empty()) {
+      std::lock_guard<std::mutex> lk(displayListMu_);
+      if (const auto* active = activeDisplayList_.findActive()) {
+        dispId = active->id;
+      }
+    }
+    if (dispId.empty() || dispId == "vdd") {
+      return false;
+    }
+    auto ov = cfg_.overrideForDisplay(dispId);
+    if (!ov.followWindow) {
+      return false;
+    }
+    uint32_t wantW = 1920, wantH = 1080;
+    computeCurrentViewportDimensions(wantW, wantH);
+    const uint32_t prevReqW = forceResync ? 0U : lastDynTargetW_;
+    const uint32_t prevReqH = forceResync ? 0U : lastDynTargetH_;
+    if (!forceResync && prevReqW > 0 && prevReqH > 0 &&
+        std::abs(static_cast<int>(wantW) - static_cast<int>(prevReqW)) < 24 &&
+        std::abs(static_cast<int>(wantH) - static_cast<int>(prevReqH)) < 24) {
+      return false;
+    }
+    lastDynTargetW_ = wantW;
+    lastDynTargetH_ = wantH;
+    enqueuePacket(
+        stream::MSG_SELECT_DISPLAY,
+        stream::encodeSelectDisplay(dispId, static_cast<int>(wantW), static_cast<int>(wantH), ov.scalePercent, true));
+    return true;
   }
   if (cfg_.width != 0 || cfg_.height != 0 || !cfg_.dynamicResolution) {
     return false;

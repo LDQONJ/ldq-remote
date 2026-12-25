@@ -1945,6 +1945,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
   auto session_start = std::chrono::steady_clock::now();
   auto next_encode_at = session_start;
   auto last_encoded_at = session_start - std::chrono::seconds(1);
+  auto last_real_dirty_at = session_start;
   auto last_prime_try = session_start - std::chrono::milliseconds(80);
   auto last_vdd_retry = session_start;
   auto last_vdd_heal_at = session_start - std::chrono::seconds(10);
@@ -1989,6 +1990,7 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
       logged_first_frame = false;
       next_encode_at = std::chrono::steady_clock::now();
       last_encoded_at = next_encode_at - std::chrono::seconds(1);
+      last_real_dirty_at = next_encode_at;
       last_prime_try = next_encode_at - std::chrono::milliseconds(80);
     }
   };
@@ -2511,9 +2513,17 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     bool congested_before = encoder.is_congested();
     bool have_frame = capturer.has_cached_frame();
     bool want_idr = shared.force_idr.load();
-    auto keepalive_interval = encoder.is_hardware() ? std::chrono::milliseconds(200) : std::chrono::milliseconds(500);
-    bool idle_keepalive = have_frame && (loop_now - last_encoded_at >= keepalive_interval);
     bool has_dirty = capturer.has_pending_dirty_frame();
+    if (has_dirty || want_idr || warmup_frames > 0) {
+      last_real_dirty_at = loop_now;
+    }
+    const bool recently_dirty = (loop_now - last_real_dirty_at) < std::chrono::milliseconds(1500);
+    auto keepalive_interval = encoder.is_hardware()
+                                  ? (recently_dirty ? std::chrono::milliseconds(200)
+                                                    : std::chrono::milliseconds(1000))
+                                  : (recently_dirty ? std::chrono::milliseconds(500)
+                                                    : std::chrono::milliseconds(1000));
+    bool idle_keepalive = have_frame && (loop_now - last_encoded_at >= keepalive_interval);
     bool want_encode_slot = !congested_before && have_frame &&
                             (want_idr || warmup_frames > 0 || idle_keepalive ||
                              (loop_now + std::chrono::milliseconds(2) >= next_encode_at));
@@ -2531,6 +2541,9 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
     }
     CursorUpdate cursor{};
     int cap_res = capturer.acquire_nv12_frame(cap_timeout_ms, force_reuse, &cursor, want_encode_slot || !have_frame);
+    if (cap_res == 1 && !force_reuse) {
+      last_real_dirty_at = std::chrono::steady_clock::now();
+    }
     if (sync_capture_binding_if_changed("acquire")) {
       have_frame = capturer.has_cached_frame();
       want_idr = true;
@@ -2918,6 +2931,13 @@ int run_self_test(bool prefer_hevc, bool force_gdi, bool native_size, const std:
         should_skip_hardware_pass_mft("Intel(R) Quick Sync Video H.265 Encoder MFT", true, true) ||
         should_skip_hardware_pass_mft("AMD HEVC Encoder MFT", false, true)) {
       std::fprintf(stderr, "[self-test] FAILED: hardware pass MFT filter check\n");
+      return 1;
+    }
+    if (ldq::compute_hw_cbr_min_qp(2000000U) != 24U ||
+        ldq::compute_hw_cbr_min_qp(5000000U) != 23U ||
+        ldq::compute_hw_cbr_min_qp(15000000U) != 20U ||
+        ldq::compute_hw_cbr_min_qp(60000000U) != 18U) {
+      std::fprintf(stderr, "[self-test] FAILED: compute_hw_cbr_min_qp check\n");
       return 1;
     }
   }

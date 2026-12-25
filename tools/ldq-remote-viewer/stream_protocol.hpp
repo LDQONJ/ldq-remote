@@ -2125,7 +2125,8 @@ inline std::vector<uint8_t> encodeSelectDisplay(
     const std::string& displayId,
     int width = 0,
     int height = 0,
-    int scalePercent = 0) {
+    int scalePercent = 0,
+    bool followWindow = false) {
   std::string cleanId = displayId;
   if (cleanId.size() > 256) cleanId.resize(256);
   int nw = 0, nh = 0;
@@ -2157,7 +2158,11 @@ inline std::vector<uint8_t> encodeSelectDisplay(
     }
   }
   std::string js = "{\"displayId\":\"" + esc + "\",\"width\":" + std::to_string(nw) +
-                   ",\"height\":" + std::to_string(nh) + ",\"scalePercent\":" + std::to_string(ns) + "}";
+                   ",\"height\":" + std::to_string(nh) + ",\"scalePercent\":" + std::to_string(ns);
+  if (followWindow) {
+    js += ",\"followWindow\":true";
+  }
+  js += "}";
   return std::vector<uint8_t>(js.begin(), js.end());
 }
 

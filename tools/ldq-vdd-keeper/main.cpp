@@ -359,6 +359,7 @@ class KeeperCore {
   bool stop_requested() const { return stop_.load(); }
   uint32_t session_id() const { return session_id_; }
   void set_session_id(uint32_t sid) { session_id_ = sid; }
+  void set_wake_accept(std::function<void()> fn) { wake_accept_ = std::move(fn); }
 
   void request_stop() {
     {
@@ -707,11 +708,20 @@ class KeeperCore {
           release_vdd_locked(true, true);
         }
       } else if (should_idle_exit) {
-        std::lock_guard<std::mutex> slk(mu_);
-        if (!owner_connected_ && vdd_index_ < 0 && !has_grace_deadline_ &&
-            Clock::now() >= last_activity_ + std::chrono::milliseconds(ldq::vdd_keeper::kIdleExitMs)) {
-          logf("idle timeout reached (%ums), exiting cleanly", static_cast<unsigned>(ldq::vdd_keeper::kIdleExitMs));
-          stop_.store(true);
+        bool do_wake = false;
+        {
+          std::lock_guard<std::mutex> slk(mu_);
+          if (!owner_connected_ && vdd_index_ < 0 && !has_grace_deadline_ &&
+              Clock::now() >= last_activity_ + std::chrono::milliseconds(ldq::vdd_keeper::kIdleExitMs)) {
+            logf("idle timeout reached (%ums), exiting cleanly", static_cast<unsigned>(ldq::vdd_keeper::kIdleExitMs));
+            stop_.store(true);
+            do_wake = true;
+          }
+        }
+        if (do_wake) {
+          if (wake_accept_) {
+            wake_accept_();
+          }
           break;
         }
       }
@@ -720,6 +730,7 @@ class KeeperCore {
 
   uint32_t session_id_ = 0;
   std::atomic<bool> stop_{false};
+  std::function<void()> wake_accept_;
 
   std::mutex op_mu_;
   std::mutex ioctl_mu_;
@@ -906,21 +917,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmd_line, int) {
     return 1;
   }
 
-  KeeperCore core;
-  core.set_session_id(sid);
-  core.start_watchdog();
-  logf("started (pid=%lu sid=%u ver=%d pipe=%ls)",
-       static_cast<unsigned long>(::GetCurrentProcessId()),
-       static_cast<unsigned>(sid),
-       ldq::vdd_keeper::kProtocolVersion,
-       pipe_name.c_str());
-
   auto wake_accept = [&pipe_name]() {
     HANDLE h = ::CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
       ::CloseHandle(h);
     }
   };
+
+  KeeperCore core;
+  core.set_session_id(sid);
+  core.set_wake_accept(wake_accept);
+  core.start_watchdog();
+  logf("started (pid=%lu sid=%u ver=%d pipe=%ls)",
+       static_cast<unsigned long>(::GetCurrentProcessId()),
+       static_cast<unsigned>(sid),
+       ldq::vdd_keeper::kProtocolVersion,
+       pipe_name.c_str());
 
   std::atomic<int> active_clients{0};
   std::mutex clients_mu;

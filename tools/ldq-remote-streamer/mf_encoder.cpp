@@ -308,6 +308,7 @@ void MfEncoder::shutdown() {
   in_flight_outputs_ = 0;
   consecutive_needin_timeouts_ = 0;
   configured_peak_bitrate_bps_ = 0;
+  configured_min_qp_ = 0;
   ready_packets_.clear();
 }
 
@@ -570,6 +571,7 @@ bool MfEncoder::activate_and_configure(IMFActivate* activate,
   in_flight_outputs_ = 0;
   consecutive_needin_timeouts_ = 0;
   configured_peak_bitrate_bps_ = 0;
+  configured_min_qp_ = 0;
   ready_packets_.clear();
 
   if (want_d3d11) {
@@ -958,6 +960,17 @@ uint32_t compute_intel_pvbr_mean_bps(uint32_t target_bps) {
 
 }  // namespace
 
+uint32_t compute_hw_cbr_min_qp(uint32_t target_bps) {
+  const uint32_t clamped = std::clamp<uint32_t>(target_bps, 500000U, 200000000U);
+  // NVIDIA/AMD hardware CBR MFTs drain VBV on static desktops and otherwise drive QP down to 0-4,
+  // spending 5-15 KB per identical static P-frame indefinitely (~1-2.5 Mbps idle). A modest MinQP
+  // floor keeps desktop text sharp while cutting static P-frames 15-30x (~150-550 B/frame).
+  if (clamped <= 2500000U) return 24U;
+  if (clamped <= 8000000U) return 23U;
+  if (clamped <= 20000000U) return 20U;
+  return 18U;
+}
+
 void MfEncoder::apply_rate_control_limits(uint32_t target_bps) {
   if (!codec_api_) return;
   const ULONG clamped = std::clamp<uint32_t>(target_bps, 500000U, 200000000U);
@@ -998,6 +1011,13 @@ void MfEncoder::apply_rate_control_limits(uint32_t target_bps) {
                         ? std::clamp<ULONG>(clamped / 8U, std::min<ULONG>(250000U, max_vbv), max_vbv)
                         : std::clamp<ULONG>(clamped / 36U, 32000U, max_vbv);
   set_variant_ui4(codec_api_.Get(), CODECAPI_AVEncCommonBufferSize, vbv_bytes);
+  if (is_hardware_) {
+    const ULONG min_qp = compute_hw_cbr_min_qp(clamped);
+    if (!initialized_ || min_qp != configured_min_qp_) {
+      set_variant_ui4(codec_api_.Get(), CODECAPI_AVEncVideoMinQP, min_qp);
+      configured_min_qp_ = min_qp;
+    }
+  }
 }
 
 bool MfEncoder::configure_codec_api() {

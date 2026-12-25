@@ -3838,13 +3838,18 @@ void testMultiDisplayProtocolAndHud() {
   // Physical display defaults to native resolution and scale sublabels.
   assert(hud.panelHitSubLabelForTest(L"分辨率") == L"默认 (3840×2160)");
   assert(hud.panelHitSubLabelForTest(L"显示缩放") == L"默认 (150%)");
-  // Expand resolution picker and choose 2560×1440.
+  // Expand resolution picker and choose 跟随窗口 (followWindow).
   assert(hud.clickPanelItemForTest(L"分辨率"));
-  assert(hud.clickPanelItemForTest(L"2560×1440"));
-  assert(physDispCb == "win:DISPLAY#DELA1D2#5" && physW == 2560 && physH == 1440 && physSc == 0);
-  // Expand scale picker and choose 125%.
+  assert(hud.hasPanelHitLabel(L"跟随窗口"));
+  assert(hud.clickPanelItemForTest(L"跟随窗口"));
+  assert(physDispCb == "win:DISPLAY#DELA1D2#5" && physW == -1 && physH == -1 && physSc == 0);
+  // Expand scale picker and choose 125% — followWindow must be preserved.
   assert(hud.clickPanelItemForTest(L"显示缩放"));
   assert(hud.clickPanelItemForTest(L"125%"));
+  assert(physDispCb == "win:DISPLAY#DELA1D2#5" && physW == -1 && physH == -1 && physSc == 125);
+  // Switch from 跟随窗口 to fixed 2560×1440.
+  assert(hud.clickPanelItemForTest(L"分辨率"));
+  assert(hud.clickPanelItemForTest(L"2560×1440"));
   assert(physDispCb == "win:DISPLAY#DELA1D2#5" && physW == 2560 && physH == 1440 && physSc == 125);
 
   hud.destroy();

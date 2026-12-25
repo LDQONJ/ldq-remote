@@ -2083,7 +2083,10 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       const int natH = activeDisp->nativeHeight > 0 ? activeDisp->nativeHeight : activeDisp->height;
       const int natScale = activeDisp->nativeScalePercent > 0 ? activeDisp->nativeScalePercent : activeDisp->scalePercent;
       wchar_t resVal[64];
-      if (ov.width <= 0 || ov.height <= 0) {
+      if (ov.followWindow) {
+        if (actualW_ > 0 && actualH_ > 0) swprintf_s(resVal, L"跟随窗口 (%d×%d)", actualW_, actualH_);
+        else wcscpy_s(resVal, L"跟随窗口");
+      } else if (ov.width <= 0 || ov.height <= 0) {
         if (natW > 0 && natH > 0) swprintf_s(resVal, L"默认 (%d×%d)", natW, natH);
         else wcscpy_s(resVal, L"默认 (物理屏原生)");
       } else {
@@ -2122,15 +2125,16 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           panelHits_.push_back(item);
           cx += cw + chipGap;
         };
+        pushPhysResChip(L"跟随窗口", -1, -1, ov.followWindow);
         wchar_t defLbl[48];
         if (natW > 0 && natH > 0) swprintf_s(defLbl, L"默认 (%d×%d)", natW, natH);
         else wcscpy_s(defLbl, L"默认");
-        pushPhysResChip(defLbl, 0, 0, ov.width <= 0 || ov.height <= 0);
+        pushPhysResChip(defLbl, 0, 0, !ov.followWindow && (ov.width <= 0 || ov.height <= 0));
         if (!activeDisp->modes.empty()) {
           for (const auto& m : activeDisp->modes) {
             wchar_t mbuf[32];
             swprintf_s(mbuf, L"%d×%d", m.width, m.height);
-            pushPhysResChip(mbuf, m.width, m.height, ov.width == m.width && ov.height == m.height);
+            pushPhysResChip(mbuf, m.width, m.height, !ov.followWindow && ov.width == m.width && ov.height == m.height);
           }
         } else {
           struct FallbackRes { const wchar_t* label; int w; int h; };
@@ -2140,7 +2144,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
               {L"1280×720", 1280, 720},
           };
           for (const auto& f : kFallback) {
-            pushPhysResChip(f.label, f.w, f.h, ov.width == f.w && ov.height == f.h);
+            pushPhysResChip(f.label, f.w, f.h, !ov.followWindow && ov.width == f.w && ov.height == f.h);
           }
         }
         innerY += chipH + scalePx(10, dpi);
@@ -5479,10 +5483,11 @@ void HudOverlay::handlePanelClick(POINT pt) {
     case HitItem::Action::SET_PHYS_RES: {
       if (!item.str1.empty()) {
         auto curOv = cfg_.overrideForDisplay(item.str1);
-        cfg_.setDisplayOverride(item.str1, item.arg1, item.arg2, curOv.scalePercent);
+        const bool follow = (item.arg1 < 0 || item.arg2 < 0);
+        cfg_.setDisplayOverride(item.str1, follow ? 0 : item.arg1, follow ? 0 : item.arg2, curOv.scalePercent, follow);
         expandResPicker_ = false;
         if (callbacks_.onApplyPhysicalDisplay) {
-          callbacks_.onApplyPhysicalDisplay(item.str1, item.arg1, item.arg2, curOv.scalePercent);
+          callbacks_.onApplyPhysicalDisplay(item.str1, follow ? -1 : item.arg1, follow ? -1 : item.arg2, curOv.scalePercent);
         }
         rebuildLayouts(currentDpi());
         reposition();
@@ -5492,10 +5497,14 @@ void HudOverlay::handlePanelClick(POINT pt) {
     case HitItem::Action::SET_PHYS_SCALE: {
       if (!item.str1.empty()) {
         auto curOv = cfg_.overrideForDisplay(item.str1);
-        cfg_.setDisplayOverride(item.str1, curOv.width, curOv.height, item.arg1);
+        cfg_.setDisplayOverride(item.str1, curOv.width, curOv.height, item.arg1, curOv.followWindow);
         expandScalePicker_ = false;
         if (callbacks_.onApplyPhysicalDisplay) {
-          callbacks_.onApplyPhysicalDisplay(item.str1, curOv.width, curOv.height, item.arg1);
+          callbacks_.onApplyPhysicalDisplay(
+              item.str1,
+              curOv.followWindow ? -1 : curOv.width,
+              curOv.followWindow ? -1 : curOv.height,
+              item.arg1);
         }
         rebuildLayouts(currentDpi());
         reposition();

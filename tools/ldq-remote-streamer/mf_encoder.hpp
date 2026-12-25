@@ -48,6 +48,7 @@ bool mft_matches_encoder_preference(const std::string& preference,
                                     const std::string& hw_vendor_attr = {});
 EncoderInventory enumerate_available_encoders();
 std::string format_encoder_inventory_json(const EncoderInventory& inv);
+uint32_t compute_hw_cbr_min_qp(uint32_t target_bps);
 
 struct EncodedPacket {
   std::vector<uint8_t> data;
@@ -160,6 +161,7 @@ class MfEncoder {
   uint32_t fps_ = 60;
   uint32_t bitrate_bps_ = 12000000;
   uint32_t configured_peak_bitrate_bps_ = 0;
+  uint32_t configured_min_qp_ = 0;
   bool pending_idr_ = false;
   bool logged_mismatch_ = false;
   UINT out_stream_flags_ = 0;

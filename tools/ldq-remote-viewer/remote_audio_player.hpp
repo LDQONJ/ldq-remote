@@ -45,6 +45,7 @@ class RemoteAudioPlayer {
   uint64_t configGeneration_ = 0;
   bool running_ = false;
   std::atomic<bool> muted_{false};
+  std::atomic<bool> defaultDeviceChanged_{false};
   std::thread playThread_;
 };
 

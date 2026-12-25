@@ -378,6 +378,9 @@ bool isDynamicViewportSyncEnabled(const ViewerApp* app) {
   if (app->isDirectStream && app->cfg.isAndroidHost()) {
     return stream::normalizeAndroidResolutionMode(app->cfg.androidResolutionMode) == "auto";
   }
+  if (app->isDirectStream && app->directStream.isActivePhysicalDisplayFollowWindow()) {
+    return true;
+  }
   return app->cfg.width == 0 && app->cfg.height == 0 && app->cfg.dynamicResolution;
 }
 
@@ -387,9 +390,11 @@ bool resolveLockedWindowAspect(const ViewerApp* app, int& outAspectW, int& outAs
       app->isDirectStream && app->cfg.isAndroidHost() && app->directStream.isVideoReady();
   const bool physicalDisplayLock =
       app->isDirectStream && !app->cfg.isAndroidHost() && app->directStream.isVideoReady() &&
-      app->directStream.isActiveDisplayPhysical();
+      app->directStream.isActiveDisplayPhysical() &&
+      !app->directStream.isActivePhysicalDisplayFollowWindow();
   if (!app->isFloating && !androidStreamLock && !physicalDisplayLock &&
-      (app->cfg.width <= 0 || app->cfg.height <= 0)) {
+      (app->cfg.width <= 0 || app->cfg.height <= 0 ||
+       (app->isDirectStream && app->directStream.isActivePhysicalDisplayFollowWindow()))) {
     return false;
   }
   if (app->isDirectStream && app->directStream.isVideoReady()) {
@@ -1278,7 +1283,78 @@ void applyToggleOrientation(ViewerApp* app) {
     return;
   }
   if (app->isDirectStream && app->directStream.isActiveDisplayPhysical()) {
-    setTransientStatusNotice(app, "物理显示器模式暂不支持直接旋转屏幕方向", 3500);
+    if (!app->cfg.isLinuxHost()) {
+      setTransientStatusNotice(app, "物理显示器模式暂不支持直接旋转屏幕方向", 3500);
+      return;
+    }
+    std::string dispId = app->cfg.selectedDisplayId;
+    if (dispId.empty()) {
+      const auto dl = app->hud.currentDisplayList();
+      if (const auto* act = dl.findActive()) dispId = act->id;
+    }
+    if (dispId.empty() || dispId == "vdd") {
+      setTransientStatusNotice(app, "当前显示器暂不支持旋转方向", 3500);
+      return;
+    }
+    auto ov = app->cfg.overrideForDisplay(dispId);
+    const int curW = app->directStream.currentWidth() > 0 ? app->directStream.currentWidth() : (ov.width > 0 ? ov.width : 1920);
+    const int curH = app->directStream.currentHeight() > 0 ? app->directStream.currentHeight() : (ov.height > 0 ? ov.height : 1080);
+    const bool wantPortrait = !(curH > curW);
+    int nextW = curW, nextH = curH;
+    stream::computeRotatedStreamDimensions(curW, curH, wantPortrait, nextW, nextH);
+
+    if (ov.followWindow && !app->isFullscreen && !app->isFloating) {
+      if (IsZoomed(app->mainHwnd)) {
+        ShowWindow(app->mainHwnd, SW_RESTORE);
+      }
+      RECT wr{}, cr{};
+      if (GetWindowRect(app->mainHwnd, &wr) && GetClientRect(app->mainHwnd, &cr)) {
+        const int frameW = std::max<int>(0, (wr.right - wr.left) - (cr.right - cr.left));
+        const int frameH = std::max<int>(0, (wr.bottom - wr.top) - (cr.bottom - cr.top));
+        const int curCW = std::max<int>(1, cr.right - cr.left);
+        const int curCH = std::max<int>(1, cr.bottom - cr.top);
+        HMONITOR hMon = MonitorFromWindow(app->mainHwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{sizeof(mi)};
+        RECT workRc{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        if (GetMonitorInfoW(hMon, &mi)) workRc = mi.rcWork;
+        const int maxClientW = std::max<int>(320, static_cast<int>(workRc.right - workRc.left) - frameW);
+        const int maxClientH = std::max<int>(240, static_cast<int>(workRc.bottom - workRc.top) - frameH);
+        const double ratio = static_cast<double>(nextW) / static_cast<double>(nextH);
+        const int desiredCW = static_cast<int>(std::lround(std::sqrt(static_cast<double>(curCW) * curCH * ratio)));
+        int nextCW = curCW, nextCH = curCH;
+        stream::fitClientSizeToAspectInBounds(desiredCW, 0, nextW, nextH, maxClientW, maxClientH, nextCW, nextCH);
+        const int nextWinW = nextCW + frameW;
+        const int nextWinH = nextCH + frameH;
+        const int cx = (wr.left + wr.right) / 2;
+        const int cy = (wr.top + wr.bottom) / 2;
+        const int minX = static_cast<int>(workRc.left);
+        const int minY = static_cast<int>(workRc.top);
+        const int maxX = std::max<int>(minX, static_cast<int>(workRc.right) - nextWinW);
+        const int maxY = std::max<int>(minY, static_cast<int>(workRc.bottom) - nextWinH);
+        SetWindowPos(app->mainHwnd, nullptr,
+                     std::clamp(cx - nextWinW / 2, minX, maxX),
+                     std::clamp(cy - nextWinH / 2, minY, maxY),
+                     nextWinW, nextWinH, SWP_NOZORDER | SWP_NOACTIVATE);
+        KillTimer(app->mainHwnd, kTimerResizeDebounce);
+        app->directStream.onWindowResized(nextCW, nextCH, false);
+        if (app->isConnected) {
+          app->directStream.syncWindowResolutionIfDynamic(true);
+        }
+        refreshHudState(app);
+        return;
+      }
+    }
+
+    app->cfg.selectedDisplayId = dispId;
+    app->cfg.setDisplayOverride(dispId, nextW, nextH, ov.scalePercent, false);
+    app->directStream.selectDisplay(dispId, nextW, nextH, ov.scalePercent, false);
+    if (app->isFloating) {
+      fitAndMoveFloatingWindow(app, nextW, nextH, true);
+    } else if (!app->isFullscreen) {
+      snapWindowToFixedAspect(app, nextW, nextH);
+    }
+    persistViewerConfigToDesktop(app);
+    refreshHudState(app);
     return;
   }
   const int curStreamW = app->isDirectStream ? app->directStream.currentWidth() : app->rdp.currentWidth();
@@ -1429,7 +1505,8 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               if (maximizedNow && !app->isFloating && isDynamicViewportSyncEnabled(app) && app->isConnected) {
                 app->directStream.syncWindowResolutionIfDynamic();
               }
-            } else if (isDynamicViewportSyncEnabled(app) && app->isConnected) {
+            } else if (isDynamicViewportSyncEnabled(app) && app->isConnected &&
+                       app->sizingStartCW == 0 && app->sizingStartCH == 0) {
               SetTimer(hwnd, kTimerResizeDebounce, 260, nullptr);
             }
           } else {
@@ -1668,9 +1745,19 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (app) {
         if (wp == kTimerResizeDebounce) {
           KillTimer(hwnd, kTimerResizeDebounce);
-          if (!app->isFloating && isDynamicViewportSyncEnabled(app) && app->isConnected) {
+          if (!app->isFloating && isDynamicViewportSyncEnabled(app) && app->isConnected &&
+              app->sizingStartCW == 0 && app->sizingStartCH == 0) {
             if (app->isDirectStream) {
-              app->directStream.syncWindowResolutionIfDynamic();
+              if (!app->directStream.syncWindowResolutionIfDynamic() &&
+                  app->hostDiscreteResolution &&
+                  app->directStream.hasVideoInfo()) {
+                snapWindowToHostStreamAspect(
+                    app,
+                    app->directStream.currentWidth(),
+                    app->directStream.currentHeight(),
+                    app->directStream.currentCaptureWidth(),
+                    app->directStream.currentCaptureHeight());
+              }
             } else {
               RECT rc{};
               GetClientRect(hwnd, &rc);
@@ -2649,6 +2736,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (!app->isDirectStream || app->cfg.isAndroidHost()) return;
     app->cfg.selectedDisplayId = displayId;
     int w = 0, h = 0, sc = 0;
+    bool follow = false;
     if (displayId == "vdd") {
       w = app->cfg.width;
       h = app->cfg.height;
@@ -2658,16 +2746,18 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       w = ov.width;
       h = ov.height;
       sc = ov.scalePercent;
+      follow = ov.followWindow;
     }
-    app->directStream.selectDisplay(displayId, w, h, sc);
+    app->directStream.selectDisplay(displayId, w, h, sc, follow);
     persistViewerConfigToDesktop(app.get());
     refreshHudState(app.get());
   };
   hudCb.onApplyPhysicalDisplay = [&](const std::string& displayId, int w, int h, int sc) {
     if (!app->isDirectStream || app->cfg.isAndroidHost()) return;
+    const bool follow = (w < 0 || h < 0);
     app->cfg.selectedDisplayId = displayId;
-    app->cfg.setDisplayOverride(displayId, w, h, sc);
-    app->directStream.selectDisplay(displayId, w, h, sc);
+    app->cfg.setDisplayOverride(displayId, follow ? 0 : w, follow ? 0 : h, sc, follow);
+    app->directStream.selectDisplay(displayId, follow ? 0 : w, follow ? 0 : h, sc, follow);
     persistViewerConfigToDesktop(app.get());
     refreshHudState(app.get());
   };
@@ -2698,7 +2788,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
           app->directStream.selectDisplay("vdd", app->cfg.width, app->cfg.height, app->cfg.scalePercent);
         } else {
           auto ov = app->cfg.overrideForDisplay(app->cfg.selectedDisplayId);
-          app->directStream.selectDisplay(app->cfg.selectedDisplayId, ov.width, ov.height, ov.scalePercent);
+          app->directStream.selectDisplay(app->cfg.selectedDisplayId, ov.width, ov.height, ov.scalePercent, ov.followWindow);
         }
       }
     }
