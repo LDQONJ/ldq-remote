@@ -860,7 +860,14 @@ func (a *App) maybeNotifyRemoteControlled(remoteControlled bool, controllers []t
 		return
 	}
 	title, body, ok := a.controlNotifyTracker.evaluate(remoteControlled, controllers)
-	if !ok || a.tray == nil || a.quitting.Load() {
+	if a.tray == nil || a.quitting.Load() {
+		return
+	}
+	if !remoteControlled {
+		a.tray.ClearNotification()
+		return
+	}
+	if !ok {
 		return
 	}
 	a.tray.ShowNotification(title, body)
@@ -1243,7 +1250,7 @@ func escapeAppleScriptString(s string) string {
 
 func (a *App) OpenLocalTerminalWindow(focusSessionID string) error {
 	sid := strings.TrimSpace(focusSessionID)
-	if stdruntime.GOOS != "windows" && stdruntime.GOOS != "darwin" {
+	if stdruntime.GOOS != "windows" && stdruntime.GOOS != "darwin" && stdruntime.GOOS != "linux" {
 		return fmt.Errorf("当前平台暂不支持原生本机终端窗口")
 	}
 	// On macOS, a non-root ldq-term-viewer cannot dial root-owned session sockets; fall back to Terminal.app with sudo.
@@ -1261,7 +1268,7 @@ func (a *App) OpenLocalTerminalWindow(focusSessionID string) error {
 		if sid != "" {
 			return a.OpenLocalTerminalSessionInHost(sid, "")
 		}
-		if stdruntime.GOOS == "darwin" {
+		if stdruntime.GOOS == "darwin" || stdruntime.GOOS == "linux" {
 			return fmt.Errorf("未找到原生终端程序 ldq-term-viewer，请重新安装或更新客户端")
 		}
 		return fmt.Errorf("未找到原生终端程序 ldq-term-viewer.exe，请重新安装或更新客户端")
@@ -1317,6 +1324,26 @@ activate
 do script "%s"
 end tell`, escapeAppleScriptString(shellCmd))
 		return exec.Command("/usr/bin/osascript", "-e", script).Start()
+	}
+	if stdruntime.GOOS == "linux" {
+		attachCmd := escapePosixSingleQuoted(termExe) + " attach " + escapePosixSingleQuoted(sid)
+		for _, cand := range []struct {
+			bin  string
+			args []string
+		}{
+			{"gnome-terminal", []string{"--", "sh", "-c", attachCmd}},
+			{"konsole", []string{"-e", "sh", "-c", attachCmd}},
+			{"xfce4-terminal", []string{"-e", "sh -c " + escapePosixSingleQuoted(attachCmd)}},
+			{"x-terminal-emulator", []string{"-e", "sh", "-c", attachCmd}},
+			{"xterm", []string{"-e", "sh", "-c", attachCmd}},
+		} {
+			if binPath, lErr := exec.LookPath(cand.bin); lErr == nil && binPath != "" {
+				if err := exec.Command(binPath, cand.args...).Start(); err == nil {
+					return nil
+				}
+			}
+		}
+		return fmt.Errorf("未找到可用的系统终端模拟器")
 	}
 	if stdruntime.GOOS != "windows" {
 		return fmt.Errorf("当前平台暂不支持打开本机终端接管")

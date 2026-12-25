@@ -138,6 +138,19 @@ func (t *TrayController) ShowNotification(title, body string) {
 	C.ldqDarwinShowNotification(cTitle, cBody)
 }
 
+func (t *TrayController) ClearNotification() {
+	if t == nil {
+		return
+	}
+	t.mu.RLock()
+	closed := t.closed
+	t.mu.RUnlock()
+	if closed || activeDarwinTray.Load() != t {
+		return
+	}
+	C.ldqDarwinClearNotification()
+}
+
 func pushDarwinTrayState(st TrayState) {
 	cLabel := C.CString(st.StatusLabel)
 	cTip := C.CString(st.Tooltip)

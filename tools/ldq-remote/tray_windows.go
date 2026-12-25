@@ -329,6 +329,8 @@ func (t *TrayController) ShowNotification(title, body string) {
 	}
 }
 
+func (t *TrayController) ClearNotification() {}
+
 func platformHideToTray() {}
 
 func platformShowMainWindow() {}

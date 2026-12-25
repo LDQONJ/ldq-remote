@@ -165,7 +165,7 @@ func (a *App) OpenRemoteTerminalWindow(profileID string) error {
 	}
 	if cmd == nil {
 		a.releaseSharedTunnelHolder(id, sess, holderTerminal, false)
-		return errors.New("未找到原生终端程序 ldq-term-viewer.exe，请重新安装最新版客户端")
+		return errors.New("未找到原生终端程序 ldq-term-viewer，请重新安装最新版客户端")
 	}
 
 	winProc := &terminalWindowProc{

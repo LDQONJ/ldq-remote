@@ -39,11 +39,13 @@ const (
 
 // RemoteHostProfile stores a saved target Windows machine managed by the desktop client,
 // DisplayOverrideConfig stores per-display resolution and DPI scale overrides for a remote host.
-// Width/Height == 0 keeps the display's native resolution; ScalePercent == 0 keeps native DPI scale.
+// Width/Height == 0 keeps the display's native resolution unless FollowWindow is true;
+// ScalePercent == 0 keeps native DPI scale.
 type DisplayOverrideConfig struct {
-	Width        int `json:"width"`
-	Height       int `json:"height"`
-	ScalePercent int `json:"scalePercent"`
+	Width        int  `json:"width"`
+	Height       int  `json:"height"`
+	ScalePercent int  `json:"scalePercent"`
+	FollowWindow bool `json:"followWindow,omitempty"`
 }
 
 func normalizeDisplayOverrides(in map[string]DisplayOverrideConfig) map[string]DisplayOverrideConfig {
@@ -56,8 +58,9 @@ func normalizeDisplayOverrides(in map[string]DisplayOverrideConfig) map[string]D
 		if key == "" || len(key) > 256 {
 			continue
 		}
+		follow := v.FollowWindow
 		w, h := v.Width, v.Height
-		if w <= 0 || h <= 0 || w > 7680 || h > 4320 {
+		if follow || w <= 0 || h <= 0 || w > 7680 || h > 4320 {
 			w, h = 0, 0
 		} else {
 			w &^= 1
@@ -74,10 +77,10 @@ func normalizeDisplayOverrides(in map[string]DisplayOverrideConfig) map[string]D
 		} else if sc > 300 {
 			sc = 300
 		}
-		if w == 0 && h == 0 && sc == 0 {
+		if !follow && w == 0 && h == 0 && sc == 0 {
 			continue
 		}
-		out[key] = DisplayOverrideConfig{Width: w, Height: h, ScalePercent: sc}
+		out[key] = DisplayOverrideConfig{Width: w, Height: h, ScalePercent: sc, FollowWindow: follow}
 	}
 	if len(out) == 0 {
 		return nil
@@ -514,7 +517,7 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 		p.ID = newRandomProfileID()
 	}
 	p.HostOS = tunnel.NormalizeHostOS(p.HostOS)
-	if p.HostOS == "darwin" || p.HostOS == "android" {
+	if p.HostOS == "darwin" || p.HostOS == "linux" || p.HostOS == "android" {
 		p.SessionProtocol = SessionProtocolDirectStream
 	} else {
 		p.SessionProtocol = normalizeSessionProtocol(p.SessionProtocol)
@@ -962,6 +965,8 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		switch pairedOS {
 		case "darwin":
 			hostName = "Mac 主机"
+		case "linux":
+			hostName = "Linux 主机"
 		case "android":
 			hostName = "Android 设备"
 		default:
@@ -969,7 +974,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		}
 	}
 	initProto := SessionProtocolRDP
-	if pairedOS == "darwin" || pairedOS == "android" || runtime.GOOS == "darwin" {
+	if pairedOS == "darwin" || pairedOS == "linux" || pairedOS == "android" || runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 		initProto = SessionProtocolDirectStream
 	}
 	isAndroidHost := pairedOS == "android"
@@ -2233,7 +2238,7 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 		}
 		if peerOS := tunnel.NormalizeHostOS(st.PeerHostOS); peerOS != "" && peerOS != profile.HostOS {
 			profile.HostOS = peerOS
-			if (peerOS == "darwin" || peerOS == "android") && profile.SessionProtocol != SessionProtocolDirectStream {
+			if (peerOS == "darwin" || peerOS == "linux" || peerOS == "android") && profile.SessionProtocol != SessionProtocolDirectStream {
 				profile.SessionProtocol = SessionProtocolDirectStream
 			}
 			profileDirty = true
@@ -2821,8 +2826,11 @@ func (a *App) applyViewerNetworkConfigForSession(active *activeClientSession, cm
 	if cmd.SessionProtocol != nil {
 		nextProto := normalizeSessionProtocol(*cmd.SessionProtocol)
 		normHostOS := tunnel.NormalizeHostOS(prev.HostOS)
-		if (normHostOS == "darwin" || normHostOS == "android") && nextProto != SessionProtocolDirectStream {
+		if (normHostOS == "darwin" || normHostOS == "linux" || normHostOS == "android") && nextProto != SessionProtocolDirectStream {
 			return errors.New("当前被控端仅支持视频串流模式")
+		}
+		if runtime.GOOS != "windows" && nextProto != SessionProtocolDirectStream {
+			return errors.New("当前平台控制端仅支持视频串流模式")
 		}
 		candidate.SessionProtocol = nextProto
 	}

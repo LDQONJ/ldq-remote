@@ -1838,12 +1838,25 @@ func TestDarwinProfilePairingNormalizationAndProbePersistence(t *testing.T) {
 		StreamPort:      34890,
 		HostOS:          "windows",
 	})
-	if stdruntime.GOOS == "darwin" {
+	if stdruntime.GOOS == "darwin" || stdruntime.GOOS == "linux" {
 		if createdWin.SessionProtocol != SessionProtocolDirectStream {
-			t.Fatalf("expected darwin controller pairing windows host to default DIRECT_STREAM, got %q", createdWin.SessionProtocol)
+			t.Fatalf("expected %s controller pairing windows host to default DIRECT_STREAM, got %q", stdruntime.GOOS, createdWin.SessionProtocol)
 		}
 	} else if createdWin.SessionProtocol != SessionProtocolRDP {
-		t.Fatalf("expected non-darwin pairing windows host to default RDP, got %q", createdWin.SessionProtocol)
+		t.Fatalf("expected windows controller pairing windows host to default RDP, got %q", createdWin.SessionProtocol)
+	}
+	_, createdLinux := mergePairedRemoteProfile(nil, &tunnel.PairHostResult{
+		HostName:        "",
+		HostFingerprint: strings.Repeat("55", 32),
+		ServerHost:      "relay.example.com",
+		ServerPort:      34880,
+		Room:            "",
+		Token:           "pair-linux-tok",
+		StreamPort:      34890,
+		HostOS:          "linux",
+	})
+	if createdLinux.HostOS != "linux" || createdLinux.SessionProtocol != SessionProtocolDirectStream || createdLinux.Name != "Linux 主机" {
+		t.Fatalf("expected paired Linux host to default DIRECT_STREAM and Linux 主机, got %+v", createdLinux)
 	}
 	if !created.UseVirtualDisplay || created.PrivacyScreen || !created.AutoUnlockWindows {
 		t.Fatalf("expected UseVirtualDisplay/AutoUnlockWindows=true and PrivacyScreen=false for paired macOS host, got %+v", created)

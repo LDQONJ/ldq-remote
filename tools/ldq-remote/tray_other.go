@@ -16,6 +16,8 @@ func (t *TrayController) SetWindowVisible(_ bool) {}
 
 func (t *TrayController) ShowNotification(_, _ string) {}
 
+func (t *TrayController) ClearNotification() {}
+
 func (t *TrayController) Close() {}
 
 func platformHideToTray() {}

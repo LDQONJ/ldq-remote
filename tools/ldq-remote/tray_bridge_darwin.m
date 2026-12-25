@@ -548,8 +548,7 @@ static void ldqPostUNNotificationNow(UNUserNotificationCenter *center, NSString 
         [content setBody:body];
     }
     [content setSound:[UNNotificationSound defaultSound]];
-    NSString *reqID = [NSString stringWithFormat:@"ldq-remote-controlled-%lld",
-        (long long)([[NSDate date] timeIntervalSince1970] * 1000.0)];
+    NSString *reqID = @"ldq-remote-controlled";
     UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:reqID
                                                                       content:content
                                                                       trigger:nil];
@@ -732,6 +731,24 @@ void ldqDarwinShowNotification(const char *title, const char *body) {
             }
             [titleCopy release];
             [bodyCopy release];
+        }
+    });
+}
+
+void ldqDarwinClearNotification(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (!ldqCanUseUserNotificationCenter()) {
+                return;
+            }
+            @try {
+                UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+                NSArray<NSString *> *ids = @[@"ldq-remote-controlled"];
+                [center removeDeliveredNotificationsWithIdentifiers:ids];
+                [center removePendingNotificationRequestsWithIdentifiers:ids];
+            } @catch (NSException *ex) {
+                (void)ex;
+            }
         }
     });
 }

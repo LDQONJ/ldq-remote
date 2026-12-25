@@ -39,6 +39,7 @@ typedef struct {
 void ldqDarwinTrayInit(const void *icon1xPNG, size_t icon1xLen, const void *icon2xPNG, size_t icon2xLen);
 void ldqDarwinTrayUpdateState(LdqDarwinTrayState st);
 void ldqDarwinShowNotification(const char *title, const char *body);
+void ldqDarwinClearNotification(void);
 void ldqDarwinTrayClose(void);
 void ldqDarwinHideToTray(void);
 void ldqDarwinShowMainWindow(void);

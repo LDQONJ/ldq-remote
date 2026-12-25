@@ -13,10 +13,12 @@ func configurePlatformWailsOptions(_ *App, appOpts *options.App) {
 	if appOpts == nil {
 		return
 	}
+	setLinuxAppIdentity()
 	iconBytes, _ := fs.ReadFile(frontendFS, "frontend/icon.png")
 	appOpts.Linux = &linux.Options{
 		Icon:                iconBytes,
-		WindowIsTranslucent: false,
+		WindowIsTranslucent: true,
 		ProgramName:         "ldq-remote",
+		WebviewGpuPolicy:    linux.WebviewGpuPolicyNever,
 	}
 }

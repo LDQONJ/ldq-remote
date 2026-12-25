@@ -89,7 +89,7 @@ func waitUnixSocketClient(ln net.Listener, timeout time.Duration) (net.Conn, err
 }
 
 func (b *desktopTerminalBridge) launchNativeTerminalWindow(profileID string, sess *tunnel.ClientSession) (*exec.Cmd, *nativeTermUIProc, error) {
-	if runtime.GOOS != "darwin" {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return nil, nil, errors.New("当前平台暂不支持原生远程终端窗口")
 	}
 	viewerExe := FindTermViewerBinaryPath()

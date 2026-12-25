@@ -27,6 +27,7 @@ func TestDisplayOverridesNormalizationAndViewerInitPayload(t *testing.T) {
 			"win:DISPLAY#DEL1234": {Width: 2561, Height: 1441, ScalePercent: 125},
 			"win:empty":           {Width: 0, Height: 0, ScalePercent: 0},
 			"win:scaleOnly":       {Width: 0, Height: 0, ScalePercent: 450},
+			"Virtual-1":           {Width: 1920, Height: 1080, ScalePercent: 150, FollowWindow: true},
 		},
 	}
 
@@ -34,16 +35,20 @@ func TestDisplayOverridesNormalizationAndViewerInitPayload(t *testing.T) {
 	if norm.SelectedDisplayID != "win:DISPLAY#DEL1234" {
 		t.Fatalf("expected trimmed selectedDisplayId, got %q", norm.SelectedDisplayID)
 	}
-	if len(norm.DisplayOverrides) != 2 {
-		t.Fatalf("expected 2 non-empty overrides, got %+v", norm.DisplayOverrides)
+	if len(norm.DisplayOverrides) != 3 {
+		t.Fatalf("expected 3 non-empty overrides, got %+v", norm.DisplayOverrides)
 	}
 	ov1 := norm.DisplayOverrides["win:DISPLAY#DEL1234"]
-	if ov1.Width != 2560 || ov1.Height != 1440 || ov1.ScalePercent != 125 {
+	if ov1.Width != 2560 || ov1.Height != 1440 || ov1.ScalePercent != 125 || ov1.FollowWindow {
 		t.Fatalf("unexpected normalized ov1: %+v", ov1)
 	}
 	ov2 := norm.DisplayOverrides["win:scaleOnly"]
-	if ov2.Width != 0 || ov2.Height != 0 || ov2.ScalePercent != 300 {
+	if ov2.Width != 0 || ov2.Height != 0 || ov2.ScalePercent != 300 || ov2.FollowWindow {
 		t.Fatalf("unexpected clamped ov2: %+v", ov2)
+	}
+	ov3 := norm.DisplayOverrides["Virtual-1"]
+	if ov3.Width != 0 || ov3.Height != 0 || ov3.ScalePercent != 150 || !ov3.FollowWindow {
+		t.Fatalf("unexpected normalized followWindow ov3: %+v", ov3)
 	}
 
 	initPayload := buildViewerInitPayload(norm, "127.0.0.1", 34890, "127.0.0.1:12345", "tok")
@@ -58,7 +63,7 @@ func TestDisplayOverridesNormalizationAndViewerInitPayload(t *testing.T) {
 	if decoded.SelectedDisplayID != norm.SelectedDisplayID {
 		t.Fatalf("selectedDisplayId lost in IPC roundtrip: %q", decoded.SelectedDisplayID)
 	}
-	if decoded.DisplayOverrides["win:DISPLAY#DEL1234"] != ov1 {
+	if decoded.DisplayOverrides["win:DISPLAY#DEL1234"] != ov1 || decoded.DisplayOverrides["Virtual-1"] != ov3 {
 		t.Fatalf("displayOverrides lost in IPC roundtrip: %+v", decoded.DisplayOverrides)
 	}
 

@@ -377,13 +377,16 @@ function renderStatusOverview(snap) {
   }
   const vddBadge = document.getElementById("metricVddBadge");
   if (vddBadge) {
-    vddBadge.classList.toggle("hidden", isLinuxHost);
+    const hideBadge = isLinuxHost && !snap.vddInstalled;
     vddBadge.textContent = snap.vddInstalled ? "虚拟屏就绪" : "未安装虚拟屏";
-    vddBadge.className = `tag ${snap.vddInstalled ? "tag-success" : "tag-warn tag-clickable"}`;
+    const tagClass = snap.vddInstalled
+      ? "tag tag-success"
+      : (isLinuxHost ? "tag tag-warn" : "tag tag-warn tag-clickable");
+    vddBadge.className = hideBadge ? `${tagClass} hidden` : tagClass;
     if (isDarwinHost) {
       vddBadge.title = snap.vddDetail || "macOS 原生虚拟显示 (CGVirtualDisplay) 已就绪，无需额外驱动";
     } else if (isLinuxHost) {
-      vddBadge.title = "Linux 虚拟显示器将在后续版本支持";
+      vddBadge.title = snap.vddDetail || "Linux 原生虚拟显示 (Mutter RecordVirtual) 已就绪，支持串流自适应分辨率与缩放（扩展屏暂未支持）";
     } else {
       vddBadge.title = snap.vddInstalled
         ? (snap.vddDetail || "虚拟显示器驱动已就绪")
@@ -5216,7 +5219,9 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   document.getElementById("reUnlockPasswordInput").type = "password";
   document.getElementById("reToggleUnlockPassBtn").textContent = "显示";
 
-  const initialIsStream = resolvedHostOS === "darwin" || resolvedHostOS === "linux" || resolvedHostOS === "android" || p.sessionProtocol === "DIRECT_STREAM";
+  const localControllerOS = String(currentSnapshot?.hostOs || "").toLowerCase();
+  const isLocalStreamOnlyController = localControllerOS === "darwin" || localControllerOS === "linux";
+  const initialIsStream = isLocalStreamOnlyController || resolvedHostOS === "darwin" || resolvedHostOS === "linux" || resolvedHostOS === "android" || p.sessionProtocol === "DIRECT_STREAM";
   const liveScreenW = Number(liveSt?.screenWidth || p.hostScreenWidth) || 0;
   const liveScreenH = Number(liveSt?.screenHeight || p.hostScreenHeight) || 0;
   editorState = {
@@ -5392,11 +5397,13 @@ function applyRemoteEditorSectionScope(sectionKey, isStream) {
 }
 
 function syncRemoteEditorUI() {
+  const localControllerOS = String(currentSnapshot?.hostOs || "").toLowerCase();
+  const isLocalStreamOnlyController = localControllerOS === "darwin" || localControllerOS === "linux";
   const isMacTarget = editorState.hostOS === "darwin";
   const isLinuxTarget = editorState.hostOS === "linux";
   const isAndroidTarget = editorState.hostOS === "android";
   const isStreamOnlyTarget = isMacTarget || isLinuxTarget || isAndroidTarget;
-  if (isStreamOnlyTarget) {
+  if (isStreamOnlyTarget || isLocalStreamOnlyController) {
     editorState.sessionProtocol = "DIRECT_STREAM";
   }
   const isStream = editorState.sessionProtocol === "DIRECT_STREAM";
@@ -5858,6 +5865,11 @@ function wireRemoteClientEvents() {
   };
   document.querySelectorAll("#reProtocolChips .chip").forEach((c) => {
     c.onclick = () => {
+      const localControllerOS = String(currentSnapshot?.hostOs || "").toLowerCase();
+      if ((localControllerOS === "darwin" || localControllerOS === "linux") && c.dataset.val === "RDP") {
+        showToast("当前平台控制端仅支持串流模式 (DirectStream)");
+        return;
+      }
       if ((editorState.hostOS === "darwin" || editorState.hostOS === "linux" || editorState.hostOS === "android") && c.dataset.val === "RDP") {
         showToast("当前被控端仅支持串流模式 (DirectStream)");
         return;

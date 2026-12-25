@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/introspect"
@@ -25,6 +26,7 @@ const (
 	notifyBusName      = "org.freedesktop.Notifications"
 	notifyObjectPath   = dbus.ObjectPath("/org/freedesktop/Notifications")
 	notifyInterface    = "org.freedesktop.Notifications"
+	linuxNotifTimeout  = 5 * time.Second
 )
 
 const (
@@ -181,20 +183,24 @@ type dbusMenuEvent struct {
 var linuxTrayRegistered atomic.Bool
 
 type TrayController struct {
-	mu           sync.RWMutex
-	conn         *dbus.Conn
-	busName      string
-	sniProps     *prop.Properties
-	menuProps    *prop.Properties
-	iconOnline   []sniPixmap
-	iconStandby  []sniPixmap
-	state        TrayState
-	hasState     bool
-	menuRevision uint32
-	closed       bool
-	stopCh       chan struct{}
-	sigCh        chan *dbus.Signal
-	callbacks    TrayCallbacks
+	mu             sync.RWMutex
+	conn           *dbus.Conn
+	busName        string
+	sniProps       *prop.Properties
+	menuProps      *prop.Properties
+	iconOnline     []sniPixmap
+	iconStandby    []sniPixmap
+	state          TrayState
+	hasState       bool
+	menuRevision   uint32
+	closed         bool
+	stopCh         chan struct{}
+	sigCh          chan *dbus.Signal
+	callbacks      TrayCallbacks
+	notifMu        sync.Mutex
+	lastNotifID    uint32
+	lastNotifTimer *time.Timer
+	hasActiveNotif atomic.Bool
 }
 
 func nrgbaToSNIPixmap(img *image.NRGBA) sniPixmap {
@@ -491,19 +497,104 @@ func (t *TrayController) ShowNotification(title, body string) {
 		return
 	}
 	go func() {
-		obj := conn.Object(notifyBusName, notifyObjectPath)
-		_ = obj.Call(
+		t.notifMu.Lock()
+		defer t.notifMu.Unlock()
+
+		t.mu.RLock()
+		curConn := t.conn
+		isClosed := t.closed
+		t.mu.RUnlock()
+		if isClosed || curConn == nil {
+			return
+		}
+
+		obj := curConn.Object(notifyBusName, notifyObjectPath)
+		var newID uint32
+		err := obj.Call(
 			notifyInterface+".Notify",
 			0,
 			"LDQ远程",
-			uint32(0),
+			t.lastNotifID, // Replace previous LDQ notification in-place instead of stacking duplicates
 			"ldq-remote",
 			cleanTitle,
 			cleanBody,
 			[]string{},
-			map[string]dbus.Variant{},
-			int32(5000),
-		).Err
+			map[string]dbus.Variant{
+				"desktop-entry": dbus.MakeVariant("ldq-remote"),
+				"transient":     dbus.MakeVariant(true), // Do not persist in GNOME notification tray history
+				"category":      dbus.MakeVariant("network.connected"),
+			},
+			int32(linuxNotifTimeout/time.Millisecond),
+		).Store(&newID)
+		if err != nil {
+			return
+		}
+		if newID != 0 {
+			t.lastNotifID = newID
+			t.hasActiveNotif.Store(true)
+			if t.lastNotifTimer != nil {
+				t.lastNotifTimer.Stop()
+			}
+			dismissID := newID
+			t.lastNotifTimer = time.AfterFunc(linuxNotifTimeout, func() {
+				t.closeNotificationByID(dismissID)
+			})
+		}
+	}()
+}
+
+func (t *TrayController) closeNotificationByID(targetID uint32) {
+	if t == nil || targetID == 0 {
+		return
+	}
+	t.notifMu.Lock()
+	if t.lastNotifID != targetID {
+		t.notifMu.Unlock()
+		return
+	}
+	t.lastNotifID = 0
+	t.hasActiveNotif.Store(false)
+	if t.lastNotifTimer != nil {
+		t.lastNotifTimer.Stop()
+		t.lastNotifTimer = nil
+	}
+	t.mu.RLock()
+	conn := t.conn
+	closed := t.closed
+	t.mu.RUnlock()
+	t.notifMu.Unlock()
+
+	if closed || conn == nil {
+		return
+	}
+	obj := conn.Object(notifyBusName, notifyObjectPath)
+	_ = obj.Call(notifyInterface+".CloseNotification", 0, targetID).Err
+}
+
+func (t *TrayController) ClearNotification() {
+	if t == nil || !t.hasActiveNotif.Load() {
+		return
+	}
+	t.notifMu.Lock()
+	id := t.lastNotifID
+	t.lastNotifID = 0
+	t.hasActiveNotif.Store(false)
+	if t.lastNotifTimer != nil {
+		t.lastNotifTimer.Stop()
+		t.lastNotifTimer = nil
+	}
+	t.mu.RLock()
+	conn := t.conn
+	closed := t.closed
+	t.mu.RUnlock()
+	t.notifMu.Unlock()
+
+	if id == 0 || closed || conn == nil {
+		return
+	}
+	go func() {
+		obj := conn.Object(notifyBusName, notifyObjectPath)
+		_ = obj.Call(notifyInterface+".CloseNotification", 0, id).Err
 	}()
 }
 
@@ -511,6 +602,16 @@ func (t *TrayController) Close() {
 	if t == nil {
 		return
 	}
+	t.notifMu.Lock()
+	notifID := t.lastNotifID
+	t.lastNotifID = 0
+	t.hasActiveNotif.Store(false)
+	if t.lastNotifTimer != nil {
+		t.lastNotifTimer.Stop()
+		t.lastNotifTimer = nil
+	}
+	t.notifMu.Unlock()
+
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
@@ -524,6 +625,9 @@ func (t *TrayController) Close() {
 
 	linuxTrayRegistered.Store(false)
 	if conn != nil {
+		if notifID != 0 {
+			_ = conn.Object(notifyBusName, notifyObjectPath).Call(notifyInterface+".CloseNotification", 0, notifID).Err
+		}
 		conn.RemoveSignal(t.sigCh)
 		_ = conn.Close()
 	}
