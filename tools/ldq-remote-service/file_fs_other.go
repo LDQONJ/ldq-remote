@@ -323,6 +323,44 @@ func localRename(oldPath, newName string) (FileEntry, error) {
 	return localStatPath(target)
 }
 
+func localMovePath(srcPath, dstPath string, overwrite bool) (FileEntry, error) {
+	cleanSrc := normalizeUnixBrowsePath(srcPath)
+	cleanDst := normalizeUnixBrowsePath(dstPath)
+	primary := resolvePrimaryStorageRoot()
+	if cleanSrc == "" || cleanSrc == "/" || cleanSrc == primary || cleanSrc == "/storage" {
+		return FileEntry{}, errors.New("不支持移动根目录")
+	}
+	if cleanDst == "" || cleanDst == "/" || cleanDst == primary || cleanDst == "/storage" {
+		return FileEntry{}, errors.New("目标路径无效")
+	}
+	if cleanSrc == cleanDst {
+		return localStatPath(cleanSrc)
+	}
+	if !overwrite {
+		if _, err := os.Lstat(cleanDst); err == nil {
+			return FileEntry{}, errors.New("目标路径已存在")
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(cleanDst), 0o755); err != nil {
+		return FileEntry{}, fmt.Errorf("创建目标父目录失败: %w", err)
+	}
+	if err := os.Rename(cleanSrc, cleanDst); err != nil {
+		return FileEntry{}, fmt.Errorf("移动失败: %w", err)
+	}
+	return localStatPath(cleanDst)
+}
+
+func localTruncatePath(rawPath string, size int64) error {
+	clean := normalizeUnixBrowsePath(rawPath)
+	if clean == "" || clean == "/" {
+		return errors.New("无效文件路径")
+	}
+	if size < 0 {
+		return errors.New("文件大小不能为负数")
+	}
+	return os.Truncate(clean, size)
+}
+
 func localDeletePaths(paths []string) (int, error) {
 	if len(paths) == 0 {
 		return 0, nil

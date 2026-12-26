@@ -1,0 +1,395 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+	"time"
+
+	tunnel "com.ldq/ldq-tunnel"
+)
+
+func printMountUsage() {
+	fmt.Println(`LDQ 远程文件系统挂载管理（Linux 纯 Go FUSE，无需 CGO / 外置依赖）
+
+用法:
+  mount                                                查看所有已配置与活跃的远程挂载点
+  mount <peer> [mountpoint] [options]                  挂载远端设备到本地目录（由后台服务托管，默认 /mnt/ldq/<设备>）
+  mount list [-json]                                   列出所有远程挂载规则与实时连接状态
+  mount run <peer> [mountpoint] [options]              前台临时挂载（Ctrl+C 自动卸载，不保存规则）
+  mount add <peer> [mountpoint] [options]              添加后台持久化挂载规则（默认立即挂载）
+  mount start <id|mountpoint|peer|序号>                启动并挂载指定规则
+  mount stop <id|mountpoint|peer|序号|all>             卸载并停止指定挂载（别名: umount）
+  mount enable <id|mountpoint|peer|序号>               启用该挂载的开机自动挂载
+  mount disable <id|mountpoint|peer|序号>              关闭开机自动挂载并卸载
+  mount remove <id|mountpoint|peer|序号>               卸载并删除该挂载规则
+
+常用选项:
+  -remote <path>        仅挂载远端指定目录（如 D:\Work 或 /home/user；留空则挂载整台设备）
+  -ro                   以只读模式挂载
+  -allow-other          允许本机其他非当前用户访问挂载点
+  -autostart            开机自启时自动挂载（用于 add / 快捷挂载）
+  -no-start             仅保存规则，暂不立即挂载（用于 add）
+  -fg                   强制前台运行（等同于 mount run）
+  -name <名称>          为挂载规则设置备注名称
+  -mode <p2p|relay>     覆盖前台挂载的连接传输模式（用于 run / -fg）
+  -cache-ttl <秒数>     目录与属性缓存秒数（默认 3，用于 run / -fg）
+  -cache-mb <MiB>       本地只读文件磁盘缓存上限（默认 256，用于 run / -fg）
+
+远端目录映射说明:
+  • Windows 设备（未指定 -remote）: 挂载根目录自动列出 C / D / E 等磁盘目录
+  • Linux / macOS 设备（未指定 -remote）: 挂载根目录对应远端 /
+  • Android 设备（未指定 -remote）: 挂载根目录对应内部存储 (/storage/emulated/0)`)
+}
+
+func runMountCmd(ctx context.Context, args []string) {
+	if len(args) == 0 {
+		runMountListCmd(nil)
+		return
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "help", "-h", "--help":
+		printMountUsage()
+	case "list", "ls", "status":
+		runMountListCmd(args[1:])
+	case "run", "fg":
+		runMountForegroundCmd(ctx, args[1:])
+	case "add":
+		runMountAddCmd(args[1:], false)
+	case "start":
+		runMountSimpleOpCmd("start", args[1:])
+	case "stop", "umount", "unmount":
+		runMountSimpleOpCmd("stop", args[1:])
+	case "enable":
+		runMountSimpleOpCmd("enable", args[1:])
+	case "disable":
+		runMountSimpleOpCmd("disable", args[1:])
+	case "remove", "rm", "del", "delete":
+		runMountSimpleOpCmd("remove", args[1:])
+	default:
+		// Shorthand: `ldq-agent mount <peer> [mountpoint] [flags...]`
+		// If -fg / -foreground is present, run in foreground; otherwise add/start via daemon.
+		for _, a := range args {
+			low := strings.ToLower(strings.TrimSpace(a))
+			if low == "-fg" || low == "--fg" || low == "-foreground" || low == "--foreground" {
+				runMountForegroundCmd(ctx, args)
+				return
+			}
+		}
+		runMountAddCmd(args, true)
+	}
+}
+
+func runUmountCmd(args []string) {
+	if len(args) == 0 || (len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || strings.EqualFold(args[0], "help"))) {
+		fmt.Println("用法: ldq-agent umount <id|mountpoint|peer|序号|all>")
+		return
+	}
+	runMountSimpleOpCmd("stop", args)
+}
+
+func runMountListCmd(args []string) {
+	fs := flag.NewFlagSet("mount list", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "以 JSON 输出")
+	_ = fs.Parse(args)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+
+	var mounts []tunnel.HeadlessMountStatus
+	resp, err := tunnel.CallControlPipe(ctx, tunnel.StatusPipeName, tunnel.PipeRequest{
+		Action: tunnel.PipeActionHeadlessMountStatus,
+	})
+	if err == nil && resp.OK {
+		mounts = resp.HeadlessMounts
+	} else {
+		// Fallback to local file when service isn't running.
+		stateDir, _, _ := resolveControllerStateDir()
+		peers, lErr := tunnel.LoadHeadlessPeers(stateDir)
+		if lErr != nil {
+			log.Fatalf("读取远程挂载列表失败: %v", lErr)
+		}
+		for _, p := range peers {
+			for _, r := range p.Mounts {
+				mounts = append(mounts, tunnel.HeadlessMountStatus{
+					ID:                   r.ID,
+					PeerID:               p.ID,
+					PeerName:             p.Name,
+					PeerShortFingerprint: tunnel.ShortFingerprint(p.PeerCertFingerprint),
+					Name:                 r.Name,
+					RemotePath:           r.RemotePath,
+					MountPoint:           r.MountPoint,
+					ReadOnly:             r.ReadOnly,
+					AllowOther:           r.AllowOther,
+					AutoStart:            r.AutoStart,
+					Enabled:              r.Enabled,
+					Mounted:              false,
+					RemoteOS:             p.HostOS,
+				})
+			}
+		}
+	}
+
+	if *asJSON {
+		blob, _ := json.MarshalIndent(mounts, "", "  ")
+		fmt.Println(string(blob))
+		return
+	}
+	printHeadlessMountTable(mounts)
+}
+
+func printHeadlessMountTable(mounts []tunnel.HeadlessMountStatus) {
+	if len(mounts) == 0 {
+		fmt.Println("暂无远程挂载规则。可执行 `ldq-agent mount <设备> [本地目录]` 挂载远端文件系统。")
+		return
+	}
+	rows := make([][]string, 0, len(mounts))
+	for i, m := range mounts {
+		remoteShow := m.RemotePath
+		if remoteShow == "" {
+			if strings.EqualFold(m.RemoteOS, "windows") {
+				remoteShow = "全部磁盘"
+			} else if strings.EqualFold(m.RemoteOS, "android") {
+				remoteShow = "内部存储"
+			} else {
+				remoteShow = "/"
+			}
+		}
+		perm := "读写"
+		if m.ReadOnly {
+			perm = "只读"
+		}
+		auto := "关"
+		if m.AutoStart && m.Enabled {
+			auto = "开"
+		}
+		state := "未挂载"
+		switch {
+		case m.Mounted && m.Connected:
+			state = "已挂载"
+		case m.Mounted && !m.Connected:
+			state = "重连中"
+		case m.Connecting:
+			state = "连接中"
+		case m.Error != "":
+			state = "异常: " + m.Error
+		}
+		route := "-"
+		if m.Connected {
+			rLbl := formatRouteLabelShort(m.ActiveRoute)
+			if rLbl == "" {
+				rLbl = m.ModeLabel
+			}
+			if m.RttMs > 0 {
+				route = fmt.Sprintf("%s %.0fms", rLbl, m.RttMs)
+			} else if rLbl != "" {
+				route = rLbl
+			}
+		}
+		rows = append(rows, []string{
+			fmt.Sprintf("%d", i+1),
+			m.ID,
+			m.PeerName,
+			remoteShow,
+			m.MountPoint,
+			perm,
+			auto,
+			state,
+			route,
+		})
+	}
+	fmt.Print(formatAlignedTable(
+		[]string{"序号", "规则ID", "设备", "远端路径", "本地挂载点", "权限", "自启", "状态", "线路"},
+		rows,
+	))
+}
+
+func runMountForegroundCmd(ctx context.Context, args []string) {
+	reordered := reorderFlagsBeforePositionals(args, map[string]bool{
+		"remote":    true,
+		"mode":      true,
+		"cache-ttl": true,
+		"cache-mb":  true,
+		"name":      true,
+	})
+	fs := flag.NewFlagSet("mount run", flag.ExitOnError)
+	remotePath := fs.String("remote", "", "远端起始目录（留空挂载整台设备）")
+	readOnly := fs.Bool("ro", false, "以只读模式挂载")
+	readOnlyLong := fs.Bool("read-only", false, "以只读模式挂载")
+	allowOther := fs.Bool("allow-other", false, "允许其他本机用户访问挂载点")
+	modeOverride := fs.String("mode", "", "覆盖传输模式 (p2p|relay)")
+	cacheTTLSec := fs.Int("cache-ttl", 3, "目录/属性缓存秒数")
+	cacheMiB := fs.Int("cache-mb", 256, "本地只读磁盘缓存上限 (MiB)")
+	_ = fs.Bool("fg", true, "前台运行")
+	_ = fs.Bool("foreground", true, "前台运行")
+	_ = fs.String("name", "", "备注名称（前台模式忽略）")
+	_ = fs.Parse(reordered)
+
+	if fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "用法: ldq-agent mount run <peer> [mountpoint] [-remote <path>] [-ro] [-allow-other]")
+		os.Exit(2)
+	}
+	peerSel := fs.Arg(0)
+	mountPoint := ""
+	if fs.NArg() >= 2 {
+		mountPoint = fs.Arg(1)
+	}
+
+	peer, stateDir, disableOverlay, err := loadFullHeadlessPeerForDial(ctx, peerSel)
+	if err != nil {
+		log.Fatalf("加载目标设备失败: %v", err)
+	}
+	if mountPoint == "" {
+		mountPoint = tunnel.DefaultMountPointForPeer(peer.Name)
+	}
+	ro := *readOnly || *readOnlyLong
+
+	fmt.Fprintf(os.Stderr, "⏳ 正在连接「%s」并挂载到 %s ...\n", peer.Name, mountPoint)
+	err = tunnel.RunForegroundRemoteMount(ctx, tunnel.ForegroundMountOptions{
+		Peer:            peer,
+		StateDir:        stateDir,
+		ModeOverride:    *modeOverride,
+		DisableOverlay:  disableOverlay,
+		RemotePath:      strings.TrimSpace(*remotePath),
+		MountPoint:      mountPoint,
+		ReadOnly:        ro,
+		AllowOther:      *allowOther,
+		CacheTTL:        time.Duration(max(1, *cacheTTLSec)) * time.Second,
+		DiskCacheMaxMiB: *cacheMiB,
+		OnReady: func(info tunnel.ForegroundMountReadyInfo) {
+			perm := "读写"
+			if info.ReadOnly {
+				perm = "只读"
+			}
+			fmt.Fprintf(os.Stderr, "✅ 已挂载「%s」(%s, %s) -> %s\n", info.PeerName, info.RemoteRoot, perm, info.MountPoint)
+			if len(info.Drives) > 0 {
+				fmt.Fprintf(os.Stderr, "   可用磁盘目录: %s\n", strings.Join(info.Drives, ", "))
+			}
+			fmt.Fprintln(os.Stderr, "   前台运行中，按 Ctrl+C 自动安全卸载并退出。")
+		},
+	})
+	if err != nil {
+		log.Fatalf("远程挂载失败: %v", err)
+	}
+	fmt.Fprintf(os.Stderr, "\n✅ 已安全卸载 %s。\n", mountPoint)
+}
+
+func runMountAddCmd(args []string, allowReuseExisting bool) {
+	reordered := reorderFlagsBeforePositionals(args, map[string]bool{
+		"remote": true,
+		"name":   true,
+	})
+	fs := flag.NewFlagSet("mount add", flag.ExitOnError)
+	remotePath := fs.String("remote", "", "远端起始目录（留空挂载整台设备）")
+	readOnly := fs.Bool("ro", false, "以只读模式挂载")
+	readOnlyLong := fs.Bool("read-only", false, "以只读模式挂载")
+	allowOther := fs.Bool("allow-other", false, "允许其他本机用户访问挂载点")
+	autoStart := fs.Bool("autostart", false, "开机自动挂载")
+	noStart := fs.Bool("no-start", false, "仅添加规则，暂不立即挂载")
+	startFlag := fs.Bool("start", true, "添加后立即挂载")
+	name := fs.String("name", "", "挂载规则备注名称")
+	_ = fs.Parse(reordered)
+
+	if fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "用法: ldq-agent mount add <peer> [mountpoint] [-remote <path>] [-ro] [-allow-other] [-autostart]")
+		os.Exit(2)
+	}
+	peerSel := fs.Arg(0)
+	mountPoint := ""
+	if fs.NArg() >= 2 {
+		mountPoint = fs.Arg(1)
+	}
+	startNow := *startFlag && !*noStart
+	ro := *readOnly || *readOnlyLong
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	rule := tunnel.MountRule{
+		Name:       strings.TrimSpace(*name),
+		RemotePath: strings.TrimSpace(*remotePath),
+		MountPoint: strings.TrimSpace(mountPoint),
+		ReadOnly:   ro,
+		AllowOther: *allowOther,
+		AutoStart:  *autoStart,
+		Enabled:    true,
+	}
+
+	resp, err := callControlPipeChecked(ctx, tunnel.PipeRequest{
+		Action: tunnel.PipeActionHeadlessMountOp,
+		HeadlessMountOp: &tunnel.HeadlessMountOpRequest{
+			Op:            "add",
+			PeerSelector:  peerSel,
+			Rule:          &rule,
+			StartNow:      startNow,
+			ReuseExisting: allowReuseExisting,
+		},
+	})
+	if err != nil {
+		log.Fatalf("添加/启动远程挂载失败: %v（如需脱离后台服务直接前台挂载，可执行 `ldq-agent mount run %s`）", err, quoteShellArg(peerSel))
+	}
+	if startNow {
+		fmt.Println("✅ 远程文件系统已挂载（后台运行，可执行 `ldq-agent umount <设备>` 卸载）")
+	} else {
+		fmt.Println("✅ 已保存远程挂载规则")
+	}
+	printHeadlessMountTable(resp.HeadlessMounts)
+}
+
+func runMountSimpleOpCmd(op string, args []string) {
+	fs := flag.NewFlagSet("mount "+op, flag.ExitOnError)
+	startNow := fs.Bool("start", true, "启用时立即挂载")
+	_ = fs.Parse(reorderFlagsBeforePositionals(args, nil))
+
+	if fs.NArg() < 1 {
+		fmt.Fprintf(os.Stderr, "用法: ldq-agent mount %s <id|mountpoint|peer|序号>\n", op)
+		os.Exit(2)
+	}
+	sel := strings.TrimSpace(fs.Arg(0))
+	peerSel := ""
+	if fs.NArg() >= 2 {
+		peerSel = sel
+		sel = strings.TrimSpace(fs.Arg(1))
+	}
+
+	reqOp := op
+	if op == "stop" && strings.EqualFold(sel, "all") {
+		reqOp = "stop_all"
+		sel = ""
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	resp, err := callControlPipeChecked(ctx, tunnel.PipeRequest{
+		Action: tunnel.PipeActionHeadlessMountOp,
+		HeadlessMountOp: &tunnel.HeadlessMountOpRequest{
+			Op:           reqOp,
+			PeerSelector: peerSel,
+			Selector:     sel,
+			StartNow:     *startNow,
+		},
+	})
+	if err != nil {
+		log.Fatalf("执行 mount %s 失败: %v", op, err)
+	}
+	switch reqOp {
+	case "start":
+		fmt.Println("✅ 远程挂载已启动")
+	case "stop":
+		fmt.Println("✅ 远程挂载已卸载")
+	case "stop_all":
+		fmt.Println("✅ 已卸载全部后台远程挂载")
+	case "enable":
+		fmt.Println("✅ 已启用开机自动挂载")
+	case "disable":
+		fmt.Println("✅ 已关闭开机自动挂载并卸载")
+	case "remove":
+		fmt.Println("✅ 已卸载并删除远程挂载规则")
+	}
+	printHeadlessMountTable(resp.HeadlessMounts)
+}

@@ -570,6 +570,8 @@ LDQ Remote 无桌面端管理工具 (ldq-agent)
   peers [subcmd ...]             管理可连接的远端设备与在线状态
   term [peer] [options]          打开本机或远端设备的多标签持久化终端
   forward [subcmd ...]           管理前台或后台持久化 TCP 端口映射
+  mount [peer] [dir] [opts]      通过 FUSE 挂载远端设备文件系统为本地目录
+  umount <target|all>            卸载远程文件系统挂载点
   clients [subcmd ...]           管理已授权本机访问的设备权限
   relay [list|set|sync-free]     查看或配置中继节点
   config [show|set ...]          查看或修改服务配置
@@ -584,6 +586,7 @@ LDQ Remote 无桌面端管理工具 (ldq-agent)
   peers:   list | show | rename | transport | remove（执行 ldq-agent peers help 查看详情）
   term:    [local|<peer>] | list | attach | kill（执行 ldq-agent term help 查看详情）
   forward: list | run | add | remove | enable | disable | start | stop（执行 ldq-agent forward help）
+  mount:   list | run | add | remove | enable | disable | start | stop（执行 ldq-agent mount help）
   clients: list | terminal | file | control | rename | unpair（执行 ldq-agent clients help 查看详情）
 HELP_EOF
 }
@@ -694,6 +697,20 @@ case "$cmd" in
       *) require_root_cli "forward $*" ;;
     esac
     exec "$BIN_PATH" forward "$@"
+    ;;
+  mount)
+    case "${1:-list}" in
+      list|ls|status|-h|--help|help) ;;
+      *) require_root_cli "mount $*" ;;
+    esac
+    exec "$BIN_PATH" mount "$@"
+    ;;
+  umount|unmount)
+    case "${1:-help}" in
+      -h|--help|help) ;;
+      *) require_root_cli "umount $*" ;;
+    esac
+    exec "$BIN_PATH" umount "$@"
     ;;
   relay)
     case "${1:-list}" in

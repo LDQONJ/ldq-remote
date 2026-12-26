@@ -267,7 +267,7 @@ func runStatusCmd(args []string) {
 
 	modeLabel := "桌面完整模式"
 	if st.Config.Headless {
-		modeLabel = "无桌面模式 (被控 + 控制：远程终端 / 文件传输 / 端口映射)"
+		modeLabel = "无桌面模式 (被控 + 控制：远程终端 / 文件传输 / 端口映射 / 远程挂载)"
 	}
 	fmt.Printf("运行模式 : %s\n", modeLabel)
 	fmt.Printf("主机状态 : 运行中=%v | 正在被控=%v\n", st.HostRunning, st.RemoteControlled)
@@ -307,8 +307,25 @@ func runStatusCmd(args []string) {
 				}
 			}
 		}
-		fmt.Printf("远端设备 : %d 台 | 后台端口映射: %d 台运行中 (%d 条活跃规则)\n",
-			len(st.HeadlessPeers), runningPeers, activeRules)
+		mountedCnt := 0
+		for _, m := range st.HeadlessMounts {
+			if m.Mounted {
+				mountedCnt++
+			}
+		}
+		fmt.Printf("远端设备 : %d 台 | 后台端口映射: %d 台运行中 (%d 条活跃规则) | 远程挂载: %d/%d 个已挂载\n",
+			len(st.HeadlessPeers), runningPeers, activeRules, mountedCnt, len(st.HeadlessMounts))
+		if len(st.HeadlessMounts) > 0 {
+			for _, m := range st.HeadlessMounts {
+				stTxt := "未挂载"
+				if m.Mounted {
+					stTxt = "已挂载"
+				} else if m.Connecting {
+					stTxt = "连接中"
+				}
+				fmt.Printf("           - [%s] %s -> %s (%s)\n", m.ID, m.PeerName, m.MountPoint, stTxt)
+			}
+		}
 	}
 }
 
@@ -449,7 +466,8 @@ func runPairCmd(ctx context.Context, args []string) {
 						if peerName == "" {
 							peerName = devName
 						}
-						fmt.Printf("   已同步添加远端设备「%s」，可执行 `ldq-agent term %s` 或 `ldq-agent forward` 连接对方。\n", peerName, peerName)
+						quotedPeer := quoteShellArg(peerName)
+						fmt.Printf("   已同步添加远端设备「%s」，可执行 `ldq-agent term %s`、`ldq-agent mount %s` 或 `ldq-agent forward` 连接对方。\n", peerName, quotedPeer, quotedPeer)
 					}
 				}
 				return
@@ -539,8 +557,9 @@ func runPairJoinCmd(ctx context.Context, args []string) {
 		fmt.Printf("✅ 已与「%s」(%s) 完成双向配对！\n",
 			resp.PairResult.HostName, tunnel.ShortFingerprint(resp.PairResult.HostFingerprint))
 		if st.Config.Headless {
-			fmt.Printf("   已保存为远端设备，可执行 `ldq-agent term %s` 或 `ldq-agent forward add %s -L ...` 连接对方。\n",
-				resp.PairResult.HostName, resp.PairResult.HostName)
+			quotedPeer := quoteShellArg(resp.PairResult.HostName)
+			fmt.Printf("   已保存为远端设备，可执行 `ldq-agent term %s`、`ldq-agent mount %s` 或 `ldq-agent forward add %s -L ...` 连接对方。\n",
+				quotedPeer, quotedPeer, quotedPeer)
 		}
 	} else {
 		fmt.Println("✅ 反向配对完成！")

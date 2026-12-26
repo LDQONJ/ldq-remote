@@ -62,6 +62,8 @@ const (
 	PipeActionHeadlessPeerManage         PipeAction = "headless_peer_manage"
 	PipeActionHeadlessForwardStatus      PipeAction = "headless_forward_status"
 	PipeActionHeadlessForwardOp          PipeAction = "headless_forward_op"
+	PipeActionHeadlessMountStatus        PipeAction = "headless_mount_status"
+	PipeActionHeadlessMountOp            PipeAction = "headless_mount_op"
 )
 
 type ExtendDeviceInfo struct {
@@ -134,6 +136,7 @@ type PipeRequest struct {
 	PeerSelector             string                        `json:"peerSelector,omitempty"`
 	HeadlessPeerManage       *HeadlessPeerManageRequest    `json:"headlessPeerManage,omitempty"`
 	HeadlessForwardOp        *HeadlessForwardOpRequest     `json:"headlessForwardOp,omitempty"`
+	HeadlessMountOp          *HeadlessMountOpRequest       `json:"headlessMountOp,omitempty"`
 }
 
 type PipeResponse struct {
@@ -148,6 +151,7 @@ type PipeResponse struct {
 	HeadlessPeers    []HeadlessPeerSummary       `json:"headlessPeers,omitempty"`
 	HeadlessPeer     *HeadlessPeerProfile        `json:"headlessPeer,omitempty"`
 	HeadlessForwards []HeadlessForwardPeerStatus `json:"headlessForwards,omitempty"`
+	HeadlessMounts   []HeadlessMountStatus       `json:"headlessMounts,omitempty"`
 }
 
 type AuthorizedClientInfo struct {
@@ -192,6 +196,7 @@ type PipeStatusReply struct {
 	ActiveTerminalSessions []TerminalSessionInfo       `json:"activeTerminalSessions,omitempty"`
 	HeadlessPeers          []HeadlessPeerSummary       `json:"headlessPeers,omitempty"`
 	HeadlessForwards       []HeadlessForwardPeerStatus `json:"headlessForwards,omitempty"`
+	HeadlessMounts         []HeadlessMountStatus       `json:"headlessMounts,omitempty"`
 	RecentLogs             []string                    `json:"recentLogs"`
 	LastHostExitCode      uint32                    `json:"lastHostExitCode"`
 	UpdatedAtUnixMs       int64                     `json:"updatedAtUnixMs"`
@@ -410,7 +415,7 @@ func (r *redactedStatusPipeHandler) HandleControlPipeRequest(req PipeRequest) Pi
 		PipeActionTerminalRename,
 		PipeActionTerminalReorder,
 		PipeActionForwardSyncClientListeners, PipeActionForwardLoopTrace,
-		PipeActionHeadlessPeersList, PipeActionHeadlessForwardStatus:
+		PipeActionHeadlessPeersList, PipeActionHeadlessForwardStatus, PipeActionHeadlessMountStatus:
 	default:
 		return PipeResponse{OK: false, Error: "需要管理员权限"}
 	}

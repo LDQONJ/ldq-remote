@@ -181,10 +181,13 @@ type fileCtrlRequest struct {
 	Op         string   `json:"op"`
 	Path       string   `json:"path,omitempty"`
 	ParentPath string   `json:"parentPath,omitempty"`
+	DestPath   string   `json:"destPath,omitempty"`
 	Name       string   `json:"name,omitempty"`
 	NewName    string   `json:"newName,omitempty"`
 	Paths      []string `json:"paths,omitempty"`
 	ShowHidden bool     `json:"showHidden,omitempty"`
+	Overwrite  bool     `json:"overwrite,omitempty"`
+	Size       int64    `json:"size,omitempty"`
 }
 
 type fileCtrlResponse struct {
@@ -227,11 +230,16 @@ type filePushCommit struct {
 type filePullHeader struct {
 	TransferID string `json:"transferId"`
 	SrcPath    string `json:"srcPath"`
+	Offset     int64  `json:"offset,omitempty"`
+	Length     int64  `json:"length,omitempty"`
 }
 
 type filePullAck struct {
 	OK               bool   `json:"ok"`
 	Size             int64  `json:"size,omitempty"`
+	Offset           int64  `json:"offset,omitempty"`
+	Length           int64  `json:"length,omitempty"`
+	RangeApplied     bool   `json:"rangeApplied,omitempty"`
 	ModTimeMs        int64  `json:"modTimeMs,omitempty"`
 	PermissionDenied bool   `json:"permissionDenied,omitempty"`
 	Error            string `json:"error,omitempty"`
@@ -771,6 +779,18 @@ func executeLocalFileCtrlRequest(req fileCtrlRequest) fileCtrlResponse {
 			return fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}
 		}
 		return fileCtrlResponse{OK: true, Entry: &ent}
+	case "move":
+		ent, err := localMovePath(req.Path, req.DestPath, req.Overwrite)
+		if err != nil {
+			return fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}
+		}
+		return fileCtrlResponse{OK: true, Entry: &ent}
+	case "truncate":
+		if err := localTruncatePath(req.Path, req.Size); err != nil {
+			return fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}
+		}
+		ent, _ := localStatPath(req.Path)
+		return fileCtrlResponse{OK: true, Entry: &ent}
 	case "delete":
 		deleted, err := localDeletePaths(req.Paths)
 		if err != nil {
@@ -973,17 +993,49 @@ func (h *FileHub) handleIncomingPullStream(st *quic.Stream) {
 	defer f.Close()
 
 	size := info.Size()
+	if hdr.Offset < 0 || hdr.Length < 0 {
+		writeFramedJSON(st, fileDataPullAckMsg, filePullAck{OK: false, Error: "无效的读取偏移或长度"})
+		return
+	}
+	isRange := hdr.Offset > 0 || hdr.Length > 0
+	var sendOff, sendLen int64
+	if isRange {
+		sendOff = hdr.Offset
+		if sendOff >= size {
+			sendLen = 0
+		} else {
+			rem := size - sendOff
+			if hdr.Length > 0 && hdr.Length < rem {
+				sendLen = hdr.Length
+			} else {
+				sendLen = rem
+			}
+		}
+		if sendLen > 0 && sendOff > 0 {
+			if _, sErr := f.Seek(sendOff, io.SeekStart); sErr != nil {
+				writeFramedJSON(st, fileDataPullAckMsg, filePullAck{OK: false, Error: fmt.Sprintf("定位文件偏移失败: %v", sErr)})
+				return
+			}
+		}
+	} else {
+		sendOff = 0
+		sendLen = size
+	}
+
 	if !writeFramedJSON(st, fileDataPullAckMsg, filePullAck{
-		OK:        true,
-		Size:      size,
-		ModTimeMs: info.ModTime().UnixMilli(),
+		OK:           true,
+		Size:         size,
+		Offset:       sendOff,
+		Length:       sendLen,
+		RangeApplied: isRange,
+		ModTimeMs:    info.ModTime().UnixMilli(),
 	}) {
 		return
 	}
 
-	if size > 0 {
+	if sendLen > 0 {
 		buf := make([]byte, fileTransferChunkBytes)
-		_, _ = io.CopyBuffer(st, io.LimitReader(f, size), buf)
+		_, _ = io.CopyBuffer(st, io.LimitReader(f, sendLen), buf)
 	}
 }
 
@@ -1128,6 +1180,345 @@ func RemoteDeleteOnConn(ctx context.Context, conn *quic.Conn, paths []string) (i
 		Paths: paths,
 	})
 	return resp.Deleted, err
+}
+
+func RemoteStatPathOnConn(ctx context.Context, conn *quic.Conn, remotePath string) (FileEntry, error) {
+	resp, err := CallFileControlRPCOnConn(ctx, conn, fileCtrlRequest{
+		Op:   "stat",
+		Path: remotePath,
+	})
+	if err != nil {
+		return FileEntry{}, err
+	}
+	if resp.Entry == nil {
+		return FileEntry{}, errors.New("对端未返回文件属性")
+	}
+	return *resp.Entry, nil
+}
+
+func RemoteMovePathOnConn(ctx context.Context, conn *quic.Conn, srcPath, dstPath string, overwrite bool) (FileEntry, error) {
+	resp, err := CallFileControlRPCOnConn(ctx, conn, fileCtrlRequest{
+		Op:        "move",
+		Path:      srcPath,
+		DestPath:  dstPath,
+		Overwrite: overwrite,
+	})
+	if err != nil {
+		return FileEntry{}, err
+	}
+	if resp.Entry == nil {
+		return FileEntry{}, nil
+	}
+	return *resp.Entry, nil
+}
+
+func RemoteTruncatePathOnConn(ctx context.Context, conn *quic.Conn, remotePath string, size int64) (FileEntry, error) {
+	resp, err := CallFileControlRPCOnConn(ctx, conn, fileCtrlRequest{
+		Op:   "truncate",
+		Path: remotePath,
+		Size: size,
+	})
+	if err != nil {
+		return FileEntry{}, err
+	}
+	if resp.Entry == nil {
+		return FileEntry{}, nil
+	}
+	return *resp.Entry, nil
+}
+
+// RemotePullFileRangeOnConn requests a byte range from a remote file.
+// If the remote host supports range reads, rangeApplied=true and data holds only the requested slice.
+// Older hosts that ignore offset/length return rangeApplied=false without consuming the stream body
+// when offset>0 (canceling the stream cleanly so the caller can fall back to full-file caching).
+func RemotePullFileRangeOnConn(
+	ctx context.Context,
+	conn *quic.Conn,
+	remotePath string,
+	offset, length int64,
+) (data []byte, totalSize int64, modTimeMs int64, rangeApplied bool, err error) {
+	if conn == nil || conn.Context().Err() != nil {
+		return nil, 0, 0, false, errors.New("安全隧道未连接")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	openCtx, openCancel := context.WithTimeout(ctx, fileTransferDefaultOpenWait)
+	st, err := conn.OpenStreamSync(openCtx)
+	openCancel()
+	if err != nil {
+		return nil, 0, 0, false, fmt.Errorf("打开文件读取流失败: %w", err)
+	}
+	defer closeQUICStreamBothHalves(st)
+
+	doneWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			st.CancelRead(1)
+			st.CancelWrite(1)
+		case <-doneWatch:
+		}
+	}()
+	defer close(doneWatch)
+
+	if err := writeAll(st, []byte{streamTypeFileData, fileDataModePull}); err != nil {
+		return nil, 0, 0, false, err
+	}
+	if !writeFramedJSON(st, fileDataPullHdrMsg, filePullHeader{
+		TransferID: "mnt-" + newRandomHexSuffix(4),
+		SrcPath:    remotePath,
+		Offset:     offset,
+		Length:     length,
+	}) {
+		return nil, 0, 0, false, errors.New("发送文件读取请求失败")
+	}
+
+	msgType, ackPayload, err := readFramedPacket(st)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, 0, 0, false, ctx.Err()
+		}
+		var streamErr *quic.StreamError
+		if conn.Context().Err() == nil && (errors.Is(err, io.EOF) || errors.As(err, &streamErr)) {
+			return nil, 0, 0, false, ErrFileTransferUnsupported
+		}
+		return nil, 0, 0, false, fmt.Errorf("等待读取确认失败: %w", err)
+	}
+	if msgType != fileDataPullAckMsg {
+		return nil, 0, 0, false, fmt.Errorf("无效读取确认包 (%d)", msgType)
+	}
+	var ack filePullAck
+	if err := json.Unmarshal(ackPayload, &ack); err != nil {
+		return nil, 0, 0, false, err
+	}
+	if !ack.OK {
+		if ack.PermissionDenied {
+			return nil, 0, 0, false, fmt.Errorf("%w: %s", ErrFilePermissionDenied, ack.Error)
+		}
+		return nil, 0, 0, false, errors.New(ack.Error)
+	}
+	if ack.Size < 0 {
+		return nil, 0, 0, false, errors.New("无效的远端文件大小")
+	}
+	if !ack.RangeApplied {
+		// Older host streaming from offset 0: if caller requested a bounded prefix at offset 0 and file fits, read it;
+		// otherwise signal rangeApplied=false so caller falls back to full-file disk cache.
+		if offset == 0 && (length <= 0 || ack.Size <= length) {
+			buf := make([]byte, ack.Size)
+			if ack.Size > 0 {
+				if _, rErr := io.ReadFull(st, buf); rErr != nil {
+					return nil, ack.Size, ack.ModTimeMs, false, rErr
+				}
+			}
+			return buf, ack.Size, ack.ModTimeMs, false, nil
+		}
+		st.CancelRead(0)
+		return nil, ack.Size, ack.ModTimeMs, false, nil
+	}
+
+	want := ack.Length
+	if want < 0 {
+		want = 0
+	}
+	buf := make([]byte, want)
+	if want > 0 {
+		if _, rErr := io.ReadFull(st, buf); rErr != nil {
+			return nil, ack.Size, ack.ModTimeMs, true, rErr
+		}
+	}
+	return buf, ack.Size, ack.ModTimeMs, true, nil
+}
+
+// RemotePullFileToWriterOnConn streams an entire remote file directly into dst.
+func RemotePullFileToWriterOnConn(
+	ctx context.Context,
+	conn *quic.Conn,
+	remotePath string,
+	dst io.Writer,
+) (size int64, modTimeMs int64, err error) {
+	if conn == nil || conn.Context().Err() != nil {
+		return 0, 0, errors.New("安全隧道未连接")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	openCtx, openCancel := context.WithTimeout(ctx, fileTransferDefaultOpenWait)
+	st, err := conn.OpenStreamSync(openCtx)
+	openCancel()
+	if err != nil {
+		return 0, 0, fmt.Errorf("打开文件下载流失败: %w", err)
+	}
+	defer closeQUICStreamBothHalves(st)
+
+	doneWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			st.CancelRead(1)
+			st.CancelWrite(1)
+		case <-doneWatch:
+		}
+	}()
+	defer close(doneWatch)
+
+	if err := writeAll(st, []byte{streamTypeFileData, fileDataModePull}); err != nil {
+		return 0, 0, err
+	}
+	if !writeFramedJSON(st, fileDataPullHdrMsg, filePullHeader{
+		TransferID: "mnt-" + newRandomHexSuffix(4),
+		SrcPath:    remotePath,
+	}) {
+		return 0, 0, errors.New("发送下载请求失败")
+	}
+
+	msgType, ackPayload, err := readFramedPacket(st)
+	if err != nil {
+		if ctx.Err() != nil {
+			return 0, 0, ctx.Err()
+		}
+		var streamErr *quic.StreamError
+		if conn.Context().Err() == nil && (errors.Is(err, io.EOF) || errors.As(err, &streamErr)) {
+			return 0, 0, ErrFileTransferUnsupported
+		}
+		return 0, 0, fmt.Errorf("等待下载确认失败: %w", err)
+	}
+	if msgType != fileDataPullAckMsg {
+		return 0, 0, fmt.Errorf("无效下载确认包 (%d)", msgType)
+	}
+	var ack filePullAck
+	if err := json.Unmarshal(ackPayload, &ack); err != nil {
+		return 0, 0, err
+	}
+	if !ack.OK {
+		if ack.PermissionDenied {
+			return 0, 0, fmt.Errorf("%w: %s", ErrFilePermissionDenied, ack.Error)
+		}
+		return 0, 0, errors.New(ack.Error)
+	}
+	if ack.Size < 0 {
+		return 0, 0, errors.New("无效的远端文件大小")
+	}
+	if ack.Size > 0 {
+		buf := make([]byte, fileTransferChunkBytes)
+		n, cErr := io.CopyBuffer(dst, io.LimitReader(st, ack.Size), buf)
+		if cErr != nil {
+			return n, ack.ModTimeMs, cErr
+		}
+		if n != ack.Size {
+			return n, ack.ModTimeMs, fmt.Errorf("远端文件下载不完整 (%d/%d)", n, ack.Size)
+		}
+	}
+	return ack.Size, ack.ModTimeMs, nil
+}
+
+// RemotePushFileFromReaderOnConn streams file contents from r directly to destDir/relPath on the remote host.
+func RemotePushFileFromReaderOnConn(
+	ctx context.Context,
+	conn *quic.Conn,
+	destDir, relPath string,
+	size, modTimeMs int64,
+	r io.Reader,
+	conflictPolicy string,
+) (string, error) {
+	if conn == nil || conn.Context().Err() != nil {
+		return "", errors.New("安全隧道未连接")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	openCtx, openCancel := context.WithTimeout(ctx, fileTransferDefaultOpenWait)
+	st, err := conn.OpenStreamSync(openCtx)
+	openCancel()
+	if err != nil {
+		return "", fmt.Errorf("打开文件上传流失败: %w", err)
+	}
+	defer closeQUICStreamBothHalves(st)
+
+	doneWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			st.CancelRead(1)
+			st.CancelWrite(1)
+		case <-doneWatch:
+		}
+	}()
+	defer close(doneWatch)
+
+	if err := writeAll(st, []byte{streamTypeFileData, fileDataModePush}); err != nil {
+		return "", err
+	}
+	hdr := filePushHeader{
+		TransferID:     "mnt-" + newRandomHexSuffix(4),
+		DestDir:        destDir,
+		RelPath:        relPath,
+		Size:           size,
+		ModTimeMs:      modTimeMs,
+		IsDir:          false,
+		ConflictPolicy: normalizeConflictPolicy(conflictPolicy),
+	}
+	if !writeFramedJSON(st, fileDataPushHdrMsg, hdr) {
+		return "", errors.New("发送上传元数据失败")
+	}
+
+	msgType, ackPayload, err := readFramedPacket(st)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		var streamErr *quic.StreamError
+		if conn.Context().Err() == nil && (errors.Is(err, io.EOF) || errors.As(err, &streamErr)) {
+			return "", ErrFileTransferUnsupported
+		}
+		return "", fmt.Errorf("等待上传确认失败: %w", err)
+	}
+	if msgType != fileDataPushAckMsg {
+		return "", fmt.Errorf("无效上传确认包 (%d)", msgType)
+	}
+	var ack filePushAck
+	if err := json.Unmarshal(ackPayload, &ack); err != nil {
+		return "", err
+	}
+	if !ack.OK {
+		if ack.PermissionDenied {
+			return "", fmt.Errorf("%w: %s", ErrFilePermissionDenied, ack.Error)
+		}
+		return "", errors.New(ack.Error)
+	}
+	if ack.Skipped {
+		return ack.FinalPath, nil
+	}
+
+	if size > 0 {
+		buf := make([]byte, fileTransferChunkBytes)
+		written, cErr := io.CopyBuffer(st, io.LimitReader(r, size), buf)
+		if cErr != nil {
+			return "", fmt.Errorf("发送文件数据失败: %w", cErr)
+		}
+		if written != size {
+			return "", fmt.Errorf("本地写入长度不匹配 (%d/%d)", written, size)
+		}
+	}
+
+	cMsgType, commitPayload, err := readFramedPacket(st)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", fmt.Errorf("等待对端保存确认失败: %w", err)
+	}
+	if cMsgType != fileDataPushCommitMsg {
+		return "", fmt.Errorf("无效保存确认包 (%d)", cMsgType)
+	}
+	var commit filePushCommit
+	if err := json.Unmarshal(commitPayload, &commit); err != nil {
+		return "", err
+	}
+	if !commit.OK {
+		return "", errors.New(commit.Error)
+	}
+	return commit.FinalPath, nil
 }
 
 func (h *FileHub) markUnsupportedIfNeeded(err error) {

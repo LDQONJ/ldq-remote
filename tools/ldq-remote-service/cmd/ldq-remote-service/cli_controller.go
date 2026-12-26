@@ -107,6 +107,38 @@ func formatRouteLabelShort(route string) string {
 	}
 }
 
+// quoteShellArg wraps s in POSIX double quotes if it contains whitespace or shell metacharacters,
+// keeping UTF-8 names legible while making copy-pasted CLI hints safe to execute directly.
+func quoteShellArg(s string) string {
+	if s == "" {
+		return `""`
+	}
+	needsQuote := false
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || strings.ContainsRune("\"'\\$`()&;|<>?*[]{}!~#", r) {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 4)
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\', '"', '$', '`':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
 func formatRuleEndpoint(r tunnel.PortForwardRule) string {
 	if r.Direction == tunnel.PortForwardReverse {
 		return fmt.Sprintf("远端 :%d -> 本机 %s:%d", r.RemotePort, r.LocalHost, r.LocalPort)

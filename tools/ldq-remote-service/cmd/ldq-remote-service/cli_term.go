@@ -607,7 +607,7 @@ func runTermCmd(ctx context.Context, args []string) {
 					cliInfo.SessionID, cliInfo.SessionID)
 			} else {
 				fmt.Fprintf(os.Stderr, "\n✅ 已分离远程终端（会话 %s 仍在对端后台运行，可用 `ldq-agent term attach %s %s` 重连）\n",
-					cliInfo.SessionID, targetName, cliInfo.SessionID)
+					cliInfo.SessionID, quoteShellArg(targetName), cliInfo.SessionID)
 			}
 			return
 

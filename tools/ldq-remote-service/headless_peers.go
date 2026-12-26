@@ -39,6 +39,7 @@ type HeadlessPeerProfile struct {
 	OverlayHintIPs        []string           `json:"overlayHintIps,omitempty"`
 	PortForwards          []PortForwardRule  `json:"portForwards,omitempty"`
 	PortForwardAutoStart  bool               `json:"portForwardAutoStart,omitempty"`
+	Mounts                []MountRule        `json:"mounts,omitempty"`
 	CreatedAtMs           int64              `json:"createdAtMs,omitempty"`
 	UpdatedAtMs           int64              `json:"updatedAtMs,omitempty"`
 }
@@ -60,6 +61,7 @@ type HeadlessPeerSummary struct {
 	RelayServers          []RelayServerEntry `json:"relayServers,omitempty"`
 	PortForwards          []PortForwardRule  `json:"portForwards,omitempty"`
 	PortForwardAutoStart  bool               `json:"portForwardAutoStart,omitempty"`
+	Mounts                []MountRule        `json:"mounts,omitempty"`
 	UpdatedAtMs           int64              `json:"updatedAtMs,omitempty"`
 }
 
@@ -182,6 +184,15 @@ func NormalizeHeadlessPeer(p HeadlessPeerProfile) HeadlessPeerProfile {
 	} else {
 		p.PortForwards = nil
 	}
+	if len(p.Mounts) > 0 {
+		normMounts := make([]MountRule, 0, len(p.Mounts))
+		for _, mr := range p.Mounts {
+			normMounts = append(normMounts, NormalizeMountRule(mr, p.Name))
+		}
+		p.Mounts = normMounts
+	} else {
+		p.Mounts = nil
+	}
 	p.Name = SanitizeDeviceName(p.Name)
 	if p.Name == "" {
 		switch {
@@ -237,6 +248,7 @@ func RedactHeadlessPeerSummary(p HeadlessPeerProfile) HeadlessPeerSummary {
 		RelayServers:          redactedRelays,
 		PortForwards:          append([]PortForwardRule(nil), norm.PortForwards...),
 		PortForwardAutoStart:  norm.PortForwardAutoStart,
+		Mounts:                append([]MountRule(nil), norm.Mounts...),
 		UpdatedAtMs:           norm.UpdatedAtMs,
 	}
 }

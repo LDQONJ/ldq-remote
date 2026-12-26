@@ -539,6 +539,51 @@ func localRename(oldPath, newName string) (FileEntry, error) {
 	return localStatPath(target)
 }
 
+func localMovePath(srcPath, dstPath string, overwrite bool) (FileEntry, error) {
+	cleanSrc := normalizeWindowsBrowsePath(srcPath)
+	cleanDst := normalizeWindowsBrowsePath(dstPath)
+	if cleanSrc == "" || isWindowsDriveRoot(cleanSrc) {
+		return FileEntry{}, errors.New("不支持移动磁盘驱动器")
+	}
+	if cleanDst == "" || isWindowsDriveRoot(cleanDst) {
+		return FileEntry{}, errors.New("目标路径无效")
+	}
+	if strings.EqualFold(cleanSrc, cleanDst) && cleanSrc == cleanDst {
+		return localStatPath(cleanSrc)
+	}
+	if !overwrite && !strings.EqualFold(cleanSrc, cleanDst) {
+		if _, err := os.Lstat(cleanDst); err == nil {
+			return FileEntry{}, errors.New("目标路径已存在")
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(cleanDst), 0o755); err != nil {
+		return FileEntry{}, fmt.Errorf("创建目标父目录失败: %w", err)
+	}
+	if overwrite && !strings.EqualFold(cleanSrc, cleanDst) {
+		if err := replaceFileAtomic(cleanSrc, cleanDst, true); err != nil {
+			if rErr := os.Rename(cleanSrc, cleanDst); rErr != nil {
+				return FileEntry{}, fmt.Errorf("移动失败: %w", err)
+			}
+		}
+	} else {
+		if err := os.Rename(cleanSrc, cleanDst); err != nil {
+			return FileEntry{}, fmt.Errorf("移动失败: %w", err)
+		}
+	}
+	return localStatPath(cleanDst)
+}
+
+func localTruncatePath(rawPath string, size int64) error {
+	clean := normalizeWindowsBrowsePath(rawPath)
+	if clean == "" || isWindowsDriveRoot(clean) {
+		return errors.New("无效文件路径")
+	}
+	if size < 0 {
+		return errors.New("文件大小不能为负数")
+	}
+	return os.Truncate(clean, size)
+}
+
 func localDeletePaths(paths []string) (int, error) {
 	if len(paths) == 0 {
 		return 0, nil

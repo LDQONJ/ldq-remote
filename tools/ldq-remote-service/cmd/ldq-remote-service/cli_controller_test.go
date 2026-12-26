@@ -171,3 +171,22 @@ func TestResolveTermCLITarget(t *testing.T) {
 		})
 	}
 }
+
+func TestQuoteShellArg(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"HUAWEI", "HUAWEI"},
+		{"ldq-sg-2", "ldq-sg-2"},
+		{"HUAWEI Tab S9 Plus", `"HUAWEI Tab S9 Plus"`},
+		{"MacBook Pro (M4)", `"MacBook Pro (M4)"`},
+		{`A"B$C`, `"A\"B\$C"`},
+		{"我的电脑 1", `"我的电脑 1"`},
+	}
+	for _, tc := range cases {
+		if got := quoteShellArg(tc.in); got != tc.want {
+			t.Fatalf("quoteShellArg(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

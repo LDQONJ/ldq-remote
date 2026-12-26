@@ -80,7 +80,9 @@ func (b *remoteTermBackend) StatusBrief() (bool, string) {
 
 func (b *remoteTermBackend) IsLocal() bool           { return false }
 func (b *remoteTermBackend) DisplayName() string     { return b.peerName }
-func (b *remoteTermBackend) ReattachCmdHint() string { return "ldq-agent term " + b.peerName }
+func (b *remoteTermBackend) ReattachCmdHint() string {
+	return "ldq-agent term " + quoteShellArg(b.peerName)
+}
 
 type localTermBackend struct {
 	hostName string
@@ -778,7 +780,7 @@ func (ui *termTUI) detachAndQuit(customMsg string) {
 			ui.exitMsg = fmt.Sprintf("✅ 已分离本机终端「%s」（%d 个标签页仍在后台运行，随时执行 `ldq-agent term` 恢复）",
 				ui.peerName, runningCnt)
 		} else {
-			cmdHint := "ldq-agent term " + ui.peerName
+			cmdHint := "ldq-agent term " + quoteShellArg(ui.peerName)
 			if ui.backend != nil {
 				cmdHint = ui.backend.ReattachCmdHint()
 			}

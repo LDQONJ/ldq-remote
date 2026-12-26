@@ -52,6 +52,10 @@ func main() {
 		runTermCmd(ctx, os.Args[2:])
 	case "forward", "fwd":
 		runForwardCmd(ctx, os.Args[2:])
+	case "mount":
+		runMountCmd(ctx, os.Args[2:])
+	case "umount", "unmount":
+		runUmountCmd(os.Args[2:])
 	case "relay":
 		runRelayCmd(os.Args[2:])
 	case "config":
@@ -1053,6 +1057,7 @@ func formatMainUsageForOS(goos string) string {
      ldq-remote-service peers                                 管理可连接的远端设备
      ldq-remote-service term [peer]                           打开本机或远端设备的多标签持久化终端
      ldq-remote-service forward                               管理前台或后台持久化 TCP 端口映射
+     ldq-remote-service mount [peer] [mountpoint]             通过纯 Go FUSE 挂载远端设备文件系统
      ldq-remote-service relay                                 管理信令/中继节点
 
   4. 桌面客户端命令行调试:

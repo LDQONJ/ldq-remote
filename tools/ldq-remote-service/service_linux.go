@@ -295,6 +295,7 @@ type linuxSvcHandler struct {
 	activeHost    *HostService
 	reloadCh      chan struct{}
 	fwdMgr        *HeadlessForwardManager
+	mntMgr        *HeadlessMountManager
 }
 
 func (h *linuxSvcHandler) currentConfig() (ServiceConfig, string) {
@@ -411,6 +412,7 @@ func (h *linuxSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 
 	var headlessPeers []HeadlessPeerSummary
 	var headlessForwards []HeadlessForwardPeerStatus
+	var headlessMounts []HeadlessMountStatus
 	if cfg.Headless {
 		if list, lErr := LoadHeadlessPeers(cfg.StateDir); lErr == nil && len(list) > 0 {
 			headlessPeers = make([]HeadlessPeerSummary, 0, len(list))
@@ -420,6 +422,9 @@ func (h *linuxSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		}
 		if h.fwdMgr != nil {
 			headlessForwards = h.fwdMgr.Statuses()
+		}
+		if h.mntMgr != nil {
+			headlessMounts = h.mntMgr.Statuses()
 		}
 	}
 
@@ -447,6 +452,7 @@ func (h *linuxSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		ActiveTerminalSessions: activeTerminals,
 		HeadlessPeers:          headlessPeers,
 		HeadlessForwards:       headlessForwards,
+		HeadlessMounts:         headlessMounts,
 		RecentLogs:             lines,
 		UpdatedAtUnixMs:        time.Now().UnixMilli(),
 	}
@@ -763,6 +769,9 @@ func (h *linuxSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse
 			if h.fwdMgr != nil {
 				_ = h.fwdMgr.StopPeer(removedPeer.ID, false)
 			}
+			if h.mntMgr != nil {
+				h.mntMgr.StopPeer(removedPeer.ID)
+			}
 			go func(rem HeadlessPeerProfile, stateDir string, hostFP string) {
 				if rem.TunnelRoom == "" || rem.TunnelToken == "" || len(rem.PeerCertFingerprint) != 64 {
 					return
@@ -788,12 +797,17 @@ func (h *linuxSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse
 				}
 				return ""
 			}())
-		} else if updatedPeer != nil && h.fwdMgr != nil {
-			if transportChanged && updatedPeer.PortForwardAutoStart && hasEnabledPortForwardRule(updatedPeer.PortForwards) {
-				_ = h.fwdMgr.StopPeer(updatedPeer.ID, false)
-				_, _ = h.fwdMgr.StartPeer(updatedPeer.ID)
-			} else {
-				h.fwdMgr.SyncPeer(*updatedPeer)
+		} else if updatedPeer != nil {
+			if h.fwdMgr != nil {
+				if transportChanged && updatedPeer.PortForwardAutoStart && hasEnabledPortForwardRule(updatedPeer.PortForwards) {
+					_ = h.fwdMgr.StopPeer(updatedPeer.ID, false)
+					_, _ = h.fwdMgr.StartPeer(updatedPeer.ID)
+				} else {
+					h.fwdMgr.SyncPeer(*updatedPeer)
+				}
+			}
+			if h.mntMgr != nil {
+				h.mntMgr.SyncPeer(*updatedPeer)
 			}
 		}
 		summaries := make([]HeadlessPeerSummary, 0, len(nextList))
@@ -820,6 +834,25 @@ func (h *linuxSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse
 			return PipeResponse{OK: false, Error: err.Error()}
 		}
 		return PipeResponse{OK: true, HeadlessForwards: statuses}
+
+	case PipeActionHeadlessMountStatus:
+		if h.mntMgr == nil {
+			return PipeResponse{OK: true}
+		}
+		return PipeResponse{OK: true, HeadlessMounts: h.mntMgr.Statuses()}
+
+	case PipeActionHeadlessMountOp:
+		if req.HeadlessMountOp == nil {
+			return PipeResponse{OK: false, Error: "缺少 headlessMountOp 参数"}
+		}
+		if h.mntMgr == nil {
+			return PipeResponse{OK: false, Error: "后台远程挂载管理器未就绪"}
+		}
+		statuses, err := h.mntMgr.HandleMountOp(*req.HeadlessMountOp)
+		if err != nil {
+			return PipeResponse{OK: false, Error: err.Error(), HeadlessMounts: statuses}
+		}
+		return PipeResponse{OK: true, HeadlessMounts: statuses}
 
 	case PipeActionSyncClients, PipeActionHostUpdating,
 		PipeActionExtendStatus, PipeActionExtendConnect, PipeActionExtendUpdate, PipeActionExtendDisconnect,
@@ -887,6 +920,11 @@ func RunService(hostArgs []string) error {
 		return c
 	})
 	defer handler.fwdMgr.Close()
+	handler.mntMgr = NewHeadlessMountManager(norm.StateDir, func() ServiceConfig {
+		c, _ := handler.currentConfig()
+		return c
+	})
+	defer handler.mntMgr.Close()
 
 	stopCtl, ctlErr := StartControlPipeServer(ctx, ControlPipeName, handler)
 	if ctlErr != nil {
@@ -908,6 +946,7 @@ func RunService(hostArgs []string) error {
 
 	if norm.Headless {
 		go handler.fwdMgr.StartAutoForwardPeers()
+		go handler.mntMgr.StartAutoMounts()
 	}
 
 	for {
