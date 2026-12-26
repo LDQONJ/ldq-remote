@@ -94,11 +94,15 @@ final class DesktopControlClient {
             for (k, v) in cfg.displayOverrides {
                 let norm = v.normalized()
                 if !norm.isEmpty {
-                    ovDict[k] = [
+                    var entry: [String: Any] = [
                         "width": norm.width,
                         "height": norm.height,
                         "scalePercent": norm.scalePercent,
                     ]
+                    if norm.followWindow {
+                        entry["followWindow"] = true
+                    }
+                    ovDict[k] = entry
                 }
             }
             obj["displayOverrides"] = ovDict

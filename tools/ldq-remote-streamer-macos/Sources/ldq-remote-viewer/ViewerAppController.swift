@@ -58,6 +58,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var remoteCursorRefHeightPx: Int = 0
     private var remoteHostScalePercent: Int = 0
     private var hasVideoInfo: Bool = false
+    private var hostDiscreteResolution: Bool = false
+    private var discreteSnapWorkItem: DispatchWorkItem?
     private var hasReceivedFirstFrame: Bool = false
     private var hasEstablishedSession: Bool = false
     private var needSyncAndroidHostToggles: Bool = true
@@ -179,6 +181,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func windowWillStartLiveResize(_ notification: Notification) {
         _ = notification
+        discreteSnapWorkItem?.cancel()
+        discreteSnapWorkItem = nil
         isLiveResizingWindow = true
         let frame = mainWindow.frame
         let contentRect = mainWindow.contentRect(forFrameRect: frame)
@@ -207,15 +211,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         let contentRect = sender.contentRect(forFrameRect: frame)
         let chromeW = max(0.0, Double(frame.width - contentRect.width))
         let chromeH = max(0.0, Double(frame.height - contentRect.height))
-        let aspect = resolveLockedWindowAspectSize(
-            configWidth: config.width,
-            configHeight: config.height,
-            streamWidth: currentStreamW,
-            streamHeight: currentStreamH,
-            hasVideoInfo: hasVideoInfo,
-            isAdaptingResolution: hudController.isAdaptingResolution,
-            lockToStreamAspectWhenDynamic: config.isHostAndroid
-        )
+        let aspect = currentLockedWindowAspect()
         let navReserve = currentAndroidBottomNavReservePoints()
         let effectiveChromeH = chromeH + navReserve
         let clamped: (width: Double, height: Double)
@@ -301,7 +297,19 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         ensureMainWindowVisibleForRecall(preferCursorScreen: false)
         updateWindowAspectConstraint()
         captureNormalContentSize()
-        reportCanvasViewportSize(allowDynamicSync: !inPipMode)
+        if !inPipMode && isDynamicViewportSyncEnabled() {
+            reportCanvasViewportSize(allowDynamicSync: false)
+            let sent = streamClient.syncWindowResolutionIfDynamic(forceResync: false)
+            if hostDiscreteResolution && hasVideoInfo {
+                if sent {
+                    scheduleDiscreteAspectSnapFallback()
+                } else {
+                    snapWindowToHostStreamAspectIfNeeded()
+                }
+            }
+        } else {
+            reportCanvasViewportSize(allowDynamicSync: !inPipMode)
+        }
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -405,7 +413,13 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                     streamClient.selectDisplay(displayId: "vdd", width: newConfig.width, height: newConfig.height, scalePercent: newConfig.scalePercent)
                 } else {
                     let ov = newConfig.overrideForDisplay(targetId)
-                    streamClient.selectDisplay(displayId: targetId, width: ov.width, height: ov.height, scalePercent: ov.scalePercent)
+                    streamClient.selectDisplay(
+                        displayId: targetId,
+                        width: ov.width,
+                        height: ov.height,
+                        scalePercent: ov.scalePercent,
+                        followWindow: ov.followWindow
+                    )
                 }
             }
         }
@@ -439,11 +453,13 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 displayId: displayId,
                 width: ov.width,
                 height: ov.height,
-                scalePercent: ov.scalePercent
+                scalePercent: ov.scalePercent,
+                followWindow: ov.followWindow
             )
         }
         controlClient?.sendSaveDisplay(config)
         hudController.updateConfig(config, rebuildPanelIfOpen: true)
+        updateWindowAspectConstraint()
     }
 
     func hudDidApplyVideoEncoder(_ encoderPref: String) {
@@ -454,18 +470,32 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         hudController.updateConfig(config, rebuildPanelIfOpen: true)
     }
 
-    func hudDidUpdatePhysicalDisplay(_ displayId: String, width: Int, height: Int, scalePercent: Int) {
+    func hudDidUpdatePhysicalDisplay(
+        _ displayId: String,
+        width: Int,
+        height: Int,
+        scalePercent: Int,
+        followWindow: Bool
+    ) {
         guard !config.isHostAndroid else { return }
         config.selectedDisplayId = displayId
-        config.setDisplayOverride(displayId, width: width, height: height, scalePercent: scalePercent)
+        config.setDisplayOverride(
+            displayId,
+            width: followWindow ? 0 : width,
+            height: followWindow ? 0 : height,
+            scalePercent: scalePercent,
+            followWindow: followWindow
+        )
         streamClient.selectDisplay(
             displayId: displayId,
-            width: width,
-            height: height,
-            scalePercent: scalePercent
+            width: followWindow ? 0 : width,
+            height: followWindow ? 0 : height,
+            scalePercent: scalePercent,
+            followWindow: followWindow
         )
         controlClient?.sendSaveDisplay(config)
         hudController.updateConfig(config, rebuildPanelIfOpen: true)
+        updateWindowAspectConstraint()
     }
 
     func hudDidRequestSwitchRoute(kind: String, addr: String) {
@@ -699,7 +729,85 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             return
         }
         if streamClient.isActiveDisplayPhysical() {
-            hudController.showToast("物理显示器模式暂不支持直接旋转屏幕方向")
+            if !config.isHostLinux {
+                hudController.showToast("物理显示器模式暂不支持直接旋转屏幕方向")
+                return
+            }
+            guard let dispId = resolveActivePhysicalDisplayId(), !dispId.isEmpty, dispId != "vdd" else {
+                hudController.showToast("当前显示器暂不支持旋转方向")
+                return
+            }
+            let ov = config.overrideForDisplay(dispId)
+            let curW = currentStreamW > 0 ? currentStreamW : (ov.width > 0 ? ov.width : 1920)
+            let curH = currentStreamH > 0 ? currentStreamH : (ov.height > 0 ? ov.height : 1080)
+            let wantPortrait = !(curH > curW)
+            let rotated = computeRotatedStreamDimensions(currentWidth: curW, currentHeight: curH, wantPortrait: wantPortrait)
+
+            if ov.followWindow && !isFullscreenMode && !mainWindow.styleMask.contains(.fullScreen) && !inPipMode {
+                if mainWindow.isZoomed {
+                    mainWindow.zoom(nil)
+                }
+                let visible = activeTargetScreen()?.visibleFrame ?? mainWindow.frame
+                let frame = mainWindow.frame
+                let contentRect = mainWindow.contentRect(forFrameRect: frame)
+                let chromeW = max(0.0, Double(frame.width - contentRect.width))
+                let chromeH = max(0.0, Double(frame.height - contentRect.height))
+                let curCW = max(1.0, Double(contentRect.width))
+                let curCH = max(1.0, Double(contentRect.height))
+                let maxCW = max(320, Int((Double(visible.width) - chromeW).rounded(.down)))
+                let maxCH = max(240, Int((Double(visible.height) - chromeH).rounded(.down)))
+                let ratio = Double(rotated.width) / Double(max(1, rotated.height))
+                let desiredCW = Int((sqrt(curCW * curCH * ratio)).rounded())
+                let nextContent = fitClientSizeToAspectInBounds(
+                    desiredWidth: desiredCW,
+                    desiredHeight: 0,
+                    aspectWidth: rotated.width,
+                    aspectHeight: rotated.height,
+                    maxWidth: maxCW,
+                    maxHeight: maxCH
+                )
+                let nextWinW = Double(nextContent.width) + chromeW
+                let nextWinH = Double(nextContent.height) + chromeH
+                let cx = Double(frame.midX)
+                let cy = Double(frame.midY)
+                let minX = Double(visible.minX)
+                let minY = Double(visible.minY)
+                let maxX = max(minX, Double(visible.maxX) - nextWinW)
+                let maxY = max(minY, Double(visible.maxY) - nextWinH)
+                let nextX = min(max(cx - nextWinW * 0.5, minX), maxX)
+                let nextY = min(max(cy - nextWinH * 0.5, minY), maxY)
+                suppressDynamicViewportSync = true
+                mainWindow.setFrame(NSRect(x: nextX, y: nextY, width: nextWinW, height: nextWinH), display: true)
+                suppressDynamicViewportSync = false
+                hudController.layoutOverlaySubviews()
+                hudController.setAdaptingResolution(true)
+                reportCanvasViewportSize(allowDynamicSync: false)
+                streamClient.syncWindowResolutionIfDynamic(forceResync: true)
+                hudController.updateConfig(config, rebuildPanelIfOpen: true)
+                hudController.showToast("已请求切换为 \(rotated.width)×\(rotated.height)")
+                return
+            }
+
+            config.selectedDisplayId = dispId
+            config.setDisplayOverride(
+                dispId,
+                width: rotated.width,
+                height: rotated.height,
+                scalePercent: ov.scalePercent,
+                followWindow: false
+            )
+            streamClient.selectDisplay(
+                displayId: dispId,
+                width: rotated.width,
+                height: rotated.height,
+                scalePercent: ov.scalePercent,
+                followWindow: false
+            )
+            controlClient?.sendSaveDisplay(config)
+            hudController.setAdaptingResolution(true)
+            hudController.updateConfig(config, rebuildPanelIfOpen: true)
+            updateWindowAspectConstraint()
+            hudController.showToast("已请求切换为 \(rotated.width)×\(rotated.height)")
             return
         }
         let baseW = (config.width > 0 && config.height > 0) ? config.width : currentStreamW
@@ -932,7 +1040,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             guard !self.isSessionEndedState && !self.isHostUpdatingState else { return }
             if !connected || !self.hasReceivedFirstFrame {
                 if !connected {
+                    self.discreteSnapWorkItem?.cancel()
+                    self.discreteSnapWorkItem = nil
                     self.hasVideoInfo = false
+                    self.hostDiscreteResolution = false
                     self.hasReceivedFirstFrame = false
                     self.needSyncAndroidHostToggles = true
                 }
@@ -945,9 +1056,12 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         streamClient.onVideoInfoChanged = { [weak self] info in
             guard let self else { return }
+            self.discreteSnapWorkItem?.cancel()
+            self.discreteSnapWorkItem = nil
             self.currentStreamW = info.streamWidth
             self.currentStreamH = info.streamHeight
             self.currentStreamIsHevc = info.isHevc
+            self.hostDiscreteResolution = info.discreteResolution
             self.remoteCursorRefHeightPx = info.cursorRefHeightPx
             self.remoteHostScalePercent = info.hostScalePercent
             self.hasVideoInfo = true
@@ -969,6 +1083,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.floatingController.updateVideoAspect(width: info.streamWidth, height: info.streamHeight)
             if !self.mainWindow.inLiveResize && !self.isLiveResizingWindow {
                 self.updateWindowAspectConstraint()
+                if self.hostDiscreteResolution && self.isDynamicViewportSyncEnabled() {
+                    self.snapWindowToHostStreamAspectIfNeeded()
+                }
             }
             if self.config.isHostAndroid && self.needSyncAndroidHostToggles {
                 self.needSyncAndroidHostToggles = false
@@ -1028,7 +1145,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             )
         }
         streamClient.onDisplayListChanged = { [weak self] list in
-            self?.hudController.updateDisplayList(list)
+            guard let self else { return }
+            self.hudController.updateDisplayList(list)
+            if !self.mainWindow.inLiveResize && !self.isLiveResizingWindow {
+                self.updateWindowAspectConstraint()
+            }
         }
         streamClient.onEncoderListChanged = { [weak self] list in
             guard let self else { return }
@@ -1362,7 +1483,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                             displayId: targetId,
                             width: ov.width,
                             height: ov.height,
-                            scalePercent: ov.scalePercent
+                            scalePercent: ov.scalePercent,
+                            followWindow: ov.followWindow
                         )
                     }
                 }
@@ -1474,15 +1596,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             let nextVideoH = max(1.0, nextFrameH - chromeH - nextReserve)
             var nextFrameW = max(180.0, Double(frame.width))
             if desiredH > maxH,
-               let aspect = resolveLockedWindowAspectSize(
-                configWidth: config.width,
-                configHeight: config.height,
-                streamWidth: currentStreamW,
-                streamHeight: currentStreamH,
-                hasVideoInfo: hasVideoInfo,
-                isAdaptingResolution: hudController.isAdaptingResolution,
-                lockToStreamAspectWhenDynamic: config.isHostAndroid
-            ), aspect.width > 0, aspect.height > 0 {
+               let aspect = currentLockedWindowAspect(),
+               aspect.width > 0, aspect.height > 0 {
                 let ratio = Double(aspect.width) / Double(aspect.height)
                 nextFrameW = min(max(180.0, (nextVideoH * ratio).rounded() + chromeW), Double(visible.width))
             }
@@ -1498,6 +1613,43 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         if mainWindow != nil {
             updateWindowAspectConstraint()
         }
+    }
+
+    private func resolveActivePhysicalDisplayId() -> String? {
+        let sel = config.selectedDisplayId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !sel.isEmpty && sel != "vdd" {
+            return sel
+        }
+        if let active = streamClient.activeDisplayId(), !active.isEmpty && active != "vdd" {
+            return active
+        }
+        return nil
+    }
+
+    private func currentLockedWindowAspect() -> (width: Int, height: Int)? {
+        let isPhys = !config.isHostAndroid && streamClient.isActiveDisplayPhysical()
+        let isPhysFollow = isPhys && streamClient.isActivePhysicalDisplayFollowWindow()
+        let effCfgW: Int
+        let effCfgH: Int
+        if isPhys && !isPhysFollow {
+            let ov = resolveActivePhysicalDisplayId().map { config.overrideForDisplay($0) }
+            effCfgW = ov?.width ?? 0
+            effCfgH = ov?.height ?? 0
+        } else {
+            effCfgW = config.width
+            effCfgH = config.height
+        }
+        return resolveLockedWindowAspectSize(
+            configWidth: effCfgW,
+            configHeight: effCfgH,
+            streamWidth: currentStreamW,
+            streamHeight: currentStreamH,
+            hasVideoInfo: hasVideoInfo,
+            isAdaptingResolution: hudController.isAdaptingResolution,
+            lockToStreamAspectWhenDynamic: config.isHostAndroid,
+            physicalDisplayFollowWindow: isPhysFollow,
+            physicalDisplayLocked: isPhys && !isPhysFollow
+        )
     }
 
     private func updateWindowAspectConstraint() {
@@ -1518,15 +1670,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         let navReserve = currentAndroidBottomNavReservePoints()
         let chromeH = max(0.0, Double(frame.height - contentRect.height)) + navReserve
 
-        guard let aspect = resolveLockedWindowAspectSize(
-            configWidth: config.width,
-            configHeight: config.height,
-            streamWidth: currentStreamW,
-            streamHeight: currentStreamH,
-            hasVideoInfo: hasVideoInfo,
-            isAdaptingResolution: hudController.isAdaptingResolution,
-            lockToStreamAspectWhenDynamic: config.isHostAndroid
-        ) else {
+        guard let aspect = currentLockedWindowAspect() else {
             let bounds = resolveWindowContentMinMaxSizes(
                 aspectW: 0,
                 aspectH: 0,
@@ -1570,6 +1714,73 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             visibleMinY: Double(visible.minY),
             visibleW: Double(visible.width),
             visibleH: Double(visible.height)
+        ) {
+            suppressDynamicViewportSync = true
+            mainWindow.setFrame(
+                NSRect(x: snapped.x, y: snapped.y, width: snapped.width, height: snapped.height),
+                display: true
+            )
+            suppressDynamicViewportSync = false
+            hudController.layoutOverlaySubviews()
+            reportCanvasViewportSize(allowDynamicSync: false)
+        }
+    }
+
+    private func isDynamicViewportSyncEnabled() -> Bool {
+        if config.isHostAndroid {
+            return normalizeAndroidResolutionMode(config.androidResolutionMode) == "auto"
+        }
+        if streamClient.isActivePhysicalDisplayFollowWindow() {
+            return true
+        }
+        return !streamClient.isActiveDisplayPhysical() && config.width == 0 && config.height == 0 && config.dynamicResolution
+    }
+
+    private func scheduleDiscreteAspectSnapFallback() {
+        discreteSnapWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.discreteSnapWorkItem = nil
+            guard self.hostDiscreteResolution, self.hasVideoInfo, self.isDynamicViewportSyncEnabled() else { return }
+            self.snapWindowToHostStreamAspectIfNeeded()
+        }
+        discreteSnapWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9, execute: work)
+    }
+
+    private func snapWindowToHostStreamAspectIfNeeded() {
+        guard mainWindow != nil,
+              hasVideoInfo,
+              currentStreamW > 0,
+              currentStreamH > 0,
+              !isFullscreenMode,
+              !mainWindow.styleMask.contains(.fullScreen),
+              !inPipMode,
+              !mainWindow.isZoomed,
+              !mainWindow.inLiveResize,
+              !isLiveResizingWindow else {
+            return
+        }
+        let visible = activeTargetScreen()?.visibleFrame ?? mainWindow.frame
+        let frame = mainWindow.frame
+        let contentRect = mainWindow.contentRect(forFrameRect: frame)
+        let chromeW = max(0.0, Double(frame.width - contentRect.width))
+        let navReserve = currentAndroidBottomNavReservePoints()
+        let chromeH = max(0.0, Double(frame.height - contentRect.height)) + navReserve
+        if let snapped = snapWindowedFrameToFixedAspect(
+            currentX: Double(frame.origin.x),
+            currentY: Double(frame.origin.y),
+            currentW: Double(frame.width),
+            currentH: Double(frame.height),
+            chromeW: chromeW,
+            chromeH: chromeH,
+            aspectW: currentStreamW,
+            aspectH: currentStreamH,
+            visibleMinX: Double(visible.minX),
+            visibleMinY: Double(visible.minY),
+            visibleW: Double(visible.width),
+            visibleH: Double(visible.height),
+            aspectToleranceRatio: 0.002
         ) {
             suppressDynamicViewportSync = true
             mainWindow.setFrame(

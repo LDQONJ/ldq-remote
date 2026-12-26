@@ -2613,4 +2613,134 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertNotNil(HudVectorIcons.resolvedPath(for: .androidNavHome))
         XCTAssertNotNil(HudVectorIcons.resolvedPath(for: .androidNavBack))
     }
+
+    func testPhysicalDisplayFollowWindowAndLinuxRotationHelpers() {
+        // Legacy JSON without followWindow decodes as false and omits followWindow on re-encode.
+        let legacyData = Data(#"{"width":1920,"height":1080,"scalePercent":125}"#.utf8)
+        let legacyOv = try? JSONDecoder().decode(ViewerDisplayOverrideConfig.self, from: legacyData)
+        XCTAssertEqual(legacyOv, ViewerDisplayOverrideConfig(width: 1920, height: 1080, scalePercent: 125, followWindow: false))
+        if let encodedLegacy = try? JSONEncoder().encode(legacyOv),
+           let text = String(data: encodedLegacy, encoding: .utf8) {
+            XCTAssertFalse(text.contains("followWindow"))
+        } else {
+            XCTFail("Failed to encode legacy override")
+        }
+
+        // followWindow override stays non-empty, zeroes fixed dimensions on normalize, and encodes followWindow:true.
+        let followRaw = ViewerDisplayOverrideConfig(width: 2560, height: 1440, scalePercent: 150, followWindow: true)
+        XCTAssertFalse(followRaw.isEmpty)
+        let followNorm = followRaw.normalized()
+        XCTAssertEqual(followNorm, ViewerDisplayOverrideConfig(width: 0, height: 0, scalePercent: 150, followWindow: true))
+        XCTAssertFalse(followNorm.isEmpty)
+        if let encodedFollow = try? JSONEncoder().encode(followNorm),
+           let text = String(data: encodedFollow, encoding: .utf8) {
+            XCTAssertTrue(text.contains("\"followWindow\":true"))
+        } else {
+            XCTFail("Failed to encode followWindow override")
+        }
+
+        // ViewerConfig host OS helpers & setDisplayOverride followWindow behavior.
+        var linuxCfg = ViewerConfig()
+        linuxCfg.hostOs = "Linux"
+        XCTAssertTrue(linuxCfg.isHostLinux)
+        XCTAssertFalse(linuxCfg.isHostWindows)
+        XCTAssertFalse(linuxCfg.isHostDarwin)
+        XCTAssertFalse(linuxCfg.isHostAndroid)
+
+        linuxCfg.setDisplayOverride("Wayland-1", width: 2048, height: 1152, scalePercent: 125, followWindow: true)
+        XCTAssertEqual(
+            linuxCfg.overrideForDisplay("Wayland-1"),
+            ViewerDisplayOverrideConfig(width: 0, height: 0, scalePercent: 125, followWindow: true)
+        )
+        // Updating scale while preserving followWindow keeps followWindow active.
+        let curOv = linuxCfg.overrideForDisplay("Wayland-1")
+        linuxCfg.setDisplayOverride("Wayland-1", width: curOv.width, height: curOv.height, scalePercent: 150, followWindow: curOv.followWindow)
+        XCTAssertEqual(
+            linuxCfg.overrideForDisplay("Wayland-1"),
+            ViewerDisplayOverrideConfig(width: 0, height: 0, scalePercent: 150, followWindow: true)
+        )
+        // Selecting vdd followWindow resets width/height to 0 and enables dynamicResolution.
+        linuxCfg.width = 1920
+        linuxCfg.height = 1080
+        linuxCfg.dynamicResolution = false
+        linuxCfg.setDisplayOverride("vdd", width: 1920, height: 1080, scalePercent: 100, followWindow: true)
+        XCTAssertEqual(linuxCfg.width, 0)
+        XCTAssertEqual(linuxCfg.height, 0)
+        XCTAssertTrue(linuxCfg.dynamicResolution)
+
+        // SelectDisplayMessage wire JSON omits followWindow when false and emits true when enabled.
+        let fixedMsg = SelectDisplayMessage(displayId: "Wayland-1", width: 1920, height: 1080, scalePercent: 100)
+        let fixedEncoded = StreamProtocol.encodeSelectDisplay(fixedMsg)
+        XCTAssertFalse((String(data: fixedEncoded, encoding: .utf8) ?? "").contains("followWindow"))
+        XCTAssertEqual(StreamProtocol.parseSelectDisplay(fixedEncoded)?.isFollowWindow, false)
+
+        let followMsg = SelectDisplayMessage(displayId: "Wayland-1", width: 2048, height: 1152, scalePercent: 125, followWindow: true)
+        let followEncoded = StreamProtocol.encodeSelectDisplay(followMsg)
+        XCTAssertTrue((String(data: followEncoded, encoding: .utf8) ?? "").contains("\"followWindow\":true"))
+        let decodedFollowMsg = StreamProtocol.parseSelectDisplay(followEncoded)
+        XCTAssertEqual(decodedFollowMsg?.isFollowWindow, true)
+        XCTAssertEqual(decodedFollowMsg?.width, 2048)
+        XCTAssertEqual(decodedFollowMsg?.height, 1152)
+
+        // Physical followWindow unlocks aspect ratio even if stale fixed configWidth/Height exist.
+        XCTAssertNil(resolveLockedWindowAspectSize(
+            configWidth: 1920, configHeight: 1080,
+            streamWidth: 2048, streamHeight: 1152,
+            hasVideoInfo: true, isAdaptingResolution: false,
+            lockToStreamAspectWhenDynamic: false,
+            physicalDisplayFollowWindow: true,
+            physicalDisplayLocked: false
+        ))
+        let physLockedAspect = resolveLockedWindowAspectSize(
+            configWidth: 0, configHeight: 0,
+            streamWidth: 1080, streamHeight: 1920,
+            hasVideoInfo: true, isAdaptingResolution: false,
+            lockToStreamAspectWhenDynamic: false,
+            physicalDisplayFollowWindow: false,
+            physicalDisplayLocked: true
+        )
+        XCTAssertEqual(physLockedAspect?.width, 1080)
+        XCTAssertEqual(physLockedAspect?.height, 1920)
+
+        // Rotation & aspect fitting helpers match Windows stream_protocol.hpp semantics.
+        let toPortrait = computeRotatedStreamDimensions(currentWidth: 1920, currentHeight: 1080, wantPortrait: true)
+        XCTAssertEqual(toPortrait.width, 1080)
+        XCTAssertEqual(toPortrait.height, 1920)
+        let toLandscape = computeRotatedStreamDimensions(currentWidth: 1080, currentHeight: 1920, wantPortrait: false)
+        XCTAssertEqual(toLandscape.width, 1920)
+        XCTAssertEqual(toLandscape.height, 1080)
+        let fitted = fitClientSizeToAspectInBounds(
+            desiredWidth: 3840, desiredHeight: 2160,
+            aspectWidth: 3840, aspectHeight: 2160,
+            maxWidth: 1800, maxHeight: 1000
+        )
+        XCTAssertEqual(fitted.width, 1777)
+        XCTAssertEqual(fitted.height, 1000)
+
+        // VIDEO_INFO_FLAG_DISCRETE_RESOLUTION (0x02) round-trip + tight aspect snap eliminates small black bars.
+        let discretePayload = StreamProtocol.encodeVideoInfo(
+            captureW: 1440, captureH: 900,
+            streamW: 1440, streamH: 900,
+            fps: 60, isHEVC: false,
+            discreteResolution: true,
+            cursorRefHeightPx: 24, hostScalePercent: 125
+        )
+        let parsedDiscrete = ViewerWireCodec.parseVideoInfo(discretePayload)
+        XCTAssertEqual(parsedDiscrete?.discreteResolution, true)
+        XCTAssertEqual(parsedDiscrete?.isHevc, false)
+        XCTAssertEqual(parsedDiscrete?.streamWidth, 1440)
+        XCTAssertEqual(parsedDiscrete?.streamHeight, 900)
+
+        let tightSnap = snapWindowedFrameToFixedAspect(
+            currentX: 200, currentY: 120, currentW: 1096, currentH: 756,
+            chromeW: 0, chromeH: 28,
+            aspectW: 1440, aspectH: 900,
+            visibleMinX: 0, visibleMinY: 90, visibleW: 1770, visibleH: 940,
+            aspectToleranceRatio: 0.002
+        )
+        XCTAssertNotNil(tightSnap)
+        if let s = tightSnap {
+            XCTAssertEqual(s.width / (s.height - 28.0), 1440.0 / 900.0, accuracy: 0.003)
+        }
+    }
 }

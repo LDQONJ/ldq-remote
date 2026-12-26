@@ -30,7 +30,7 @@ enum HudTab: Int, CaseIterable {
 protocol ViewerHudActionDelegate: AnyObject {
     func hudDidUpdateConfig(_ newConfig: ViewerConfig, sendToRemote: Bool, saveToBridge: Bool)
     func hudDidSelectDisplay(_ displayId: String)
-    func hudDidUpdatePhysicalDisplay(_ displayId: String, width: Int, height: Int, scalePercent: Int)
+    func hudDidUpdatePhysicalDisplay(_ displayId: String, width: Int, height: Int, scalePercent: Int, followWindow: Bool)
     func hudDidApplyVideoEncoder(_ encoderPref: String)
     func hudDidRequestSwitchRoute(kind: String, addr: String)
     func hudDidRequestPortForwards(_ rules: [ViewerPortForwardRule])
@@ -3267,7 +3267,11 @@ final class ViewerHudController: NSObject {
                 let natH = physDisp.nativeHeight > 0 ? physDisp.nativeHeight : physDisp.height
                 let natScale = physDisp.nativeScalePercent > 0 ? physDisp.nativeScalePercent : physDisp.scalePercent
                 let resVal: String
-                if ov.width <= 0 || ov.height <= 0 {
+                if ov.followWindow {
+                    resVal = (currentActualWidth > 0 && currentActualHeight > 0)
+                        ? "跟随窗口 (\(currentActualWidth)×\(currentActualHeight))"
+                        : "跟随窗口"
+                } else if ov.width <= 0 || ov.height <= 0 {
                     resVal = (natW > 0 && natH > 0) ? "默认 (\(natW)×\(natH))" : "默认 (物理屏原生)"
                 } else {
                     resVal = "\(ov.width)×\(ov.height)"
@@ -3287,21 +3291,38 @@ final class ViewerHudController: NSObject {
 
                 if expandResPicker {
                     var chipButtons: [CallbackButton] = []
-                    let defLabel = (natW > 0 && natH > 0) ? "默认 (\(natW)×\(natH))" : "默认"
                     chipButtons.append(
                         CallbackButton.pill(
-                            defLabel,
+                            "跟随窗口",
                             palette: palette,
-                            selected: ov.width <= 0 || ov.height <= 0,
+                            selected: ov.followWindow,
                             fontSize: 11.5,
                             minHeight: 30
                         ) { [weak self] in
                             guard let self else { return }
                             let cur = self.config.overrideForDisplay(physDisp.id)
-                            self.config.setDisplayOverride(physDisp.id, width: 0, height: 0, scalePercent: cur.scalePercent)
+                            self.config.setDisplayOverride(physDisp.id, width: 0, height: 0, scalePercent: cur.scalePercent, followWindow: true)
                             self.expandResPicker = false
                             self.setAdaptingResolution(true)
-                            self.delegate?.hudDidUpdatePhysicalDisplay(physDisp.id, width: 0, height: 0, scalePercent: cur.scalePercent)
+                            self.delegate?.hudDidUpdatePhysicalDisplay(physDisp.id, width: 0, height: 0, scalePercent: cur.scalePercent, followWindow: true)
+                            self.rebuildCurrentTabBody()
+                        }
+                    )
+                    let defLabel = (natW > 0 && natH > 0) ? "默认 (\(natW)×\(natH))" : "默认"
+                    chipButtons.append(
+                        CallbackButton.pill(
+                            defLabel,
+                            palette: palette,
+                            selected: !ov.followWindow && (ov.width <= 0 || ov.height <= 0),
+                            fontSize: 11.5,
+                            minHeight: 30
+                        ) { [weak self] in
+                            guard let self else { return }
+                            let cur = self.config.overrideForDisplay(physDisp.id)
+                            self.config.setDisplayOverride(physDisp.id, width: 0, height: 0, scalePercent: cur.scalePercent, followWindow: false)
+                            self.expandResPicker = false
+                            self.setAdaptingResolution(true)
+                            self.delegate?.hudDidUpdatePhysicalDisplay(physDisp.id, width: 0, height: 0, scalePercent: cur.scalePercent, followWindow: false)
                             self.rebuildCurrentTabBody()
                         }
                     )
@@ -3317,16 +3338,16 @@ final class ViewerHudController: NSObject {
                             CallbackButton.pill(
                                 "\(m.w)×\(m.h)",
                                 palette: palette,
-                                selected: ov.width == m.w && ov.height == m.h,
+                                selected: !ov.followWindow && ov.width == m.w && ov.height == m.h,
                                 fontSize: 11.5,
                                 minHeight: 30
                             ) { [weak self] in
                                 guard let self else { return }
                                 let cur = self.config.overrideForDisplay(physDisp.id)
-                                self.config.setDisplayOverride(physDisp.id, width: m.w, height: m.h, scalePercent: cur.scalePercent)
+                                self.config.setDisplayOverride(physDisp.id, width: m.w, height: m.h, scalePercent: cur.scalePercent, followWindow: false)
                                 self.expandResPicker = false
                                 self.setAdaptingResolution(true)
-                                self.delegate?.hudDidUpdatePhysicalDisplay(physDisp.id, width: m.w, height: m.h, scalePercent: cur.scalePercent)
+                                self.delegate?.hudDidUpdatePhysicalDisplay(physDisp.id, width: m.w, height: m.h, scalePercent: cur.scalePercent, followWindow: false)
                                 self.rebuildCurrentTabBody()
                             }
                         )
@@ -3360,9 +3381,9 @@ final class ViewerHudController: NSObject {
                         ) { [weak self] in
                             guard let self else { return }
                             let cur = self.config.overrideForDisplay(physDisp.id)
-                            self.config.setDisplayOverride(physDisp.id, width: cur.width, height: cur.height, scalePercent: sc)
+                            self.config.setDisplayOverride(physDisp.id, width: cur.width, height: cur.height, scalePercent: sc, followWindow: cur.followWindow)
                             self.expandScalePicker = false
-                            self.delegate?.hudDidUpdatePhysicalDisplay(physDisp.id, width: cur.width, height: cur.height, scalePercent: sc)
+                            self.delegate?.hudDidUpdatePhysicalDisplay(physDisp.id, width: cur.width, height: cur.height, scalePercent: sc, followWindow: cur.followWindow)
                             self.rebuildCurrentTabBody()
                         }
                     }
@@ -5157,7 +5178,9 @@ final class ViewerHudController: NSObject {
                     ? "当前远端为 macOS，默认建议关闭以 1:1 使用 ⌘C/⌘V"
                     : (config.isHostAndroid
                         ? "控制 Android 设备时开启可用 ⌘C/⌘V/⌘A 发送对应快捷键"
-                        : "控制 Windows 主机时开启可用习惯的 ⌘C/⌘V 代替 Ctrl+C/V"),
+                        : (config.isHostLinux
+                            ? "控制 Linux 主机时开启可用习惯的 ⌘C/⌘V 代替 Ctrl+C/V"
+                            : "控制 Windows 主机时开启可用习惯的 ⌘C/⌘V 代替 Ctrl+C/V")),
                 isOn: config.swapCmdCtrl,
                 palette: palette
             ) { [weak self] on in

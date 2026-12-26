@@ -165,6 +165,9 @@ public enum StreamProtocol {
         return out
     }
 
+    public static let videoInfoFlagHevc: UInt8 = 0x01
+    public static let videoInfoFlagDiscreteResolution: UInt8 = 0x02
+
     public static func encodeVideoInfo(
         captureW: UInt16,
         captureH: UInt16,
@@ -172,6 +175,7 @@ public enum StreamProtocol {
         streamH: UInt16,
         fps: UInt8,
         isHEVC: Bool,
+        discreteResolution: Bool = false,
         cursorRefHeightPx: UInt16 = 0,
         hostScalePercent: UInt16 = 0
     ) -> Data {
@@ -182,7 +186,11 @@ public enum StreamProtocol {
         writeUInt16BE(streamW, into: &payload)
         writeUInt16BE(streamH, into: &payload)
         payload.append(fps)
-        payload.append(isHEVC ? 1 : 0)
+        var flags: UInt8 = isHEVC ? videoInfoFlagHevc : 0
+        if discreteResolution {
+            flags |= videoInfoFlagDiscreteResolution
+        }
+        payload.append(flags)
         if includeCursorMeta {
             writeUInt16BE(cursorRefHeightPx, into: &payload)
             writeUInt16BE(hostScalePercent, into: &payload)
@@ -650,12 +658,24 @@ public struct SelectDisplayMessage: Codable, Equatable, Sendable {
     public let width: Int
     public let height: Int
     public let scalePercent: Int
+    public let followWindow: Bool?
 
-    public init(displayId: String, width: Int = 0, height: Int = 0, scalePercent: Int = 0) {
+    public var isFollowWindow: Bool {
+        followWindow == true
+    }
+
+    public init(
+        displayId: String,
+        width: Int = 0,
+        height: Int = 0,
+        scalePercent: Int = 0,
+        followWindow: Bool = false
+    ) {
         self.displayId = displayId
         self.width = width
         self.height = height
         self.scalePercent = scalePercent
+        self.followWindow = followWindow ? true : nil
     }
 }
 

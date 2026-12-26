@@ -190,8 +190,10 @@ final class DirectStreamClient {
         let dyn: Bool
         if config.isHostAndroid {
             dyn = allowDynamicSync && normalizeAndroidResolutionMode(config.androidResolutionMode) == "auto"
+        } else if isActivePhysicalDisplayFollowWindowLocked() {
+            dyn = allowDynamicSync
         } else {
-            dyn = allowDynamicSync && config.dynamicResolution && config.width == 0 && config.height == 0
+            dyn = allowDynamicSync && !isActiveDisplayPhysicalLocked() && config.dynamicResolution && config.width == 0 && config.height == 0
         }
         stateLock.unlock()
 
@@ -409,6 +411,8 @@ final class DirectStreamClient {
                 lastDynamicTargetW = 0
                 lastDynamicTargetH = 0
             }
+        } else if isActivePhysicalDisplayFollowWindowLocked() {
+            // Keep physical followWindow tracking intact across non-resolution config updates.
         } else if newConfig.width > 0 && newConfig.height > 0 {
             lastDynamicTargetW = 0
             lastDynamicTargetH = 0
@@ -424,19 +428,56 @@ final class DirectStreamClient {
         enqueuePacket(type: MsgType.setVideoConfig.rawValue, payload: payload)
     }
 
-    func selectDisplay(displayId: String, width: Int = 0, height: Int = 0, scalePercent: Int = 0) {
+    func selectDisplay(
+        displayId: String,
+        width: Int = 0,
+        height: Int = 0,
+        scalePercent: Int = 0,
+        followWindow: Bool = false
+    ) {
         stateLock.lock()
         guard !config.isHostAndroid else {
             stateLock.unlock()
             return
         }
         let cleanId = String(displayId.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
+        let targetsVirtual = config.useVirtualDisplay && (cleanId.isEmpty || cleanId == "vdd")
+        let selFollow = !targetsVirtual && followWindow
+        let selW: Int
+        let selH: Int
+        if targetsVirtual {
+            selW = width
+            selH = height
+        } else if selFollow {
+            let dims = computeCurrentViewportDimensionsLocked()
+            selW = dims.width
+            selH = dims.height
+            lastDynamicTargetW = dims.width
+            lastDynamicTargetH = dims.height
+        } else {
+            selW = width
+            selH = height
+            lastDynamicTargetW = 0
+            lastDynamicTargetH = 0
+        }
         config.selectedDisplayId = cleanId
-        config.setDisplayOverride(cleanId, width: width, height: height, scalePercent: scalePercent)
+        config.setDisplayOverride(
+            cleanId,
+            width: selFollow ? 0 : width,
+            height: selFollow ? 0 : height,
+            scalePercent: scalePercent,
+            followWindow: followWindow
+        )
         stateLock.unlock()
 
         let payload = StreamProtocol.encodeSelectDisplay(
-            SelectDisplayMessage(displayId: cleanId, width: width, height: height, scalePercent: scalePercent)
+            SelectDisplayMessage(
+                displayId: cleanId,
+                width: selW,
+                height: selH,
+                scalePercent: scalePercent,
+                followWindow: selFollow
+            )
         )
         enqueuePacket(type: MsgType.selectDisplay.rawValue, payload: payload)
     }
@@ -455,6 +496,30 @@ final class DirectStreamClient {
         enqueuePacket(type: MsgType.setVideoEncoder.rawValue, payload: payload)
     }
 
+    private func activeDisplayIdLocked() -> String? {
+        if let list = activeDisplayList {
+            if let active = list.displays.first(where: { $0.id == list.activeDisplayId }) ?? list.displays.first {
+                return active.id
+            }
+        }
+        return nil
+    }
+
+    func activeDisplayId() -> String? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeDisplayIdLocked()
+    }
+
+    private func computeCurrentViewportDimensionsLocked() -> (width: Int, height: Int) {
+        resolveStreamDimensions(
+            cfgW: 0,
+            cfgH: 0,
+            fallbackW: pendingClientWidth,
+            fallbackH: pendingClientHeight
+        )
+    }
+
     private func isActiveDisplayPhysicalLocked() -> Bool {
         if config.isHostAndroid { return false }
         if config.useVirtualDisplay && config.privacyScreen { return false }
@@ -468,10 +533,33 @@ final class DirectStreamClient {
         return !config.selectedDisplayId.isEmpty && config.selectedDisplayId != "vdd"
     }
 
+    private func isActivePhysicalDisplayFollowWindowLocked() -> Bool {
+        guard isActiveDisplayPhysicalLocked() else { return false }
+        var dispId = config.selectedDisplayId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if dispId.isEmpty, let activeId = activeDisplayIdLocked() {
+            dispId = activeId
+        }
+        guard !dispId.isEmpty, dispId != "vdd" else { return false }
+        return config.overrideForDisplay(dispId).followWindow
+    }
+
     func isActiveDisplayPhysical() -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
         return isActiveDisplayPhysicalLocked()
+    }
+
+    func isActivePhysicalDisplayFollowWindow() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isActivePhysicalDisplayFollowWindowLocked()
+    }
+
+    @discardableResult
+    func syncWindowResolutionIfDynamic(forceResync: Bool = false) -> Bool {
+        dynamicResizeWorkItem?.cancel()
+        dynamicResizeWorkItem = nil
+        return performDynamicResizeSyncIfNeeded(forceResync: forceResync)
     }
 
     func setLocalAudioMuted(_ muted: Bool) {
@@ -809,6 +897,7 @@ final class DirectStreamClient {
         inputLock.unlock()
         let cfgSnapshot = config
         let dynDims = resolveTargetStreamDimensionsLocked(cfg: cfgSnapshot)
+        let initViewportDims = computeCurrentViewportDimensionsLocked()
         currentStreamW = dynDims.width
         currentStreamH = dynDims.height
         let isDynActive = cfgSnapshot.isHostAndroid
@@ -819,16 +908,7 @@ final class DirectStreamClient {
             lastDynamicTargetH = dynDims.height
         }
         let helloPayload = buildVideoConfigPayloadLocked(width: dynDims.width, height: dynDims.height)
-        statsWindowStartMs = monotonicMs()
-        statsFramesDecoded = 0
-        statsBytesReceived = 0
-        stateLock.unlock()
-
-        decoder.reset()
-        if !cfgSnapshot.authToken.isEmpty {
-            enqueuePacket(type: MsgType.auth.rawValue, payload: Data(cfgSnapshot.authToken.utf8))
-        }
-        enqueuePacket(type: MsgType.hello.rawValue, payload: helloPayload)
+        var initSelectPayload: Data?
         if !cfgSnapshot.isHostAndroid {
             var initDispId = cfgSnapshot.selectedDisplayId
             if cfgSnapshot.useVirtualDisplay && cfgSnapshot.privacyScreen {
@@ -840,20 +920,48 @@ final class DirectStreamClient {
             let selW: Int
             let selH: Int
             let selSc: Int
+            let selFollow: Bool
             if targetsVirtual {
                 selW = dynDims.width
                 selH = dynDims.height
                 selSc = cfgSnapshot.scalePercent
+                selFollow = false
             } else {
                 let ov = cfgSnapshot.overrideForDisplay(initDispId)
-                selW = ov.width
-                selH = ov.height
                 selSc = ov.scalePercent
+                selFollow = ov.followWindow
+                if ov.followWindow {
+                    selW = initViewportDims.width
+                    selH = initViewportDims.height
+                    lastDynamicTargetW = initViewportDims.width
+                    lastDynamicTargetH = initViewportDims.height
+                } else {
+                    selW = ov.width
+                    selH = ov.height
+                }
             }
-            let selPayload = StreamProtocol.encodeSelectDisplay(
-                SelectDisplayMessage(displayId: initDispId, width: selW, height: selH, scalePercent: selSc)
+            initSelectPayload = StreamProtocol.encodeSelectDisplay(
+                SelectDisplayMessage(
+                    displayId: initDispId,
+                    width: selW,
+                    height: selH,
+                    scalePercent: selSc,
+                    followWindow: selFollow
+                )
             )
-            enqueuePacket(type: MsgType.selectDisplay.rawValue, payload: selPayload)
+        }
+        statsWindowStartMs = monotonicMs()
+        statsFramesDecoded = 0
+        statsBytesReceived = 0
+        stateLock.unlock()
+
+        decoder.reset()
+        if !cfgSnapshot.authToken.isEmpty {
+            enqueuePacket(type: MsgType.auth.rawValue, payload: Data(cfgSnapshot.authToken.utf8))
+        }
+        enqueuePacket(type: MsgType.hello.rawValue, payload: helloPayload)
+        if let initSelectPayload {
+            enqueuePacket(type: MsgType.selectDisplay.rawValue, payload: initSelectPayload)
         }
         if cfgSnapshot.isHostWindows {
             let normEnc = normalizeViewerVideoEncoder(cfgSnapshot.videoEncoder)
@@ -1333,38 +1441,81 @@ final class DirectStreamClient {
         )
     }
 
+    @discardableResult
+    private func performDynamicResizeSyncIfNeeded(forceResync: Bool) -> Bool {
+        stateLock.lock()
+        guard !stopped else {
+            stateLock.unlock()
+            return false
+        }
+        if isActivePhysicalDisplayFollowWindowLocked() {
+            var dispId = config.selectedDisplayId.trimmingCharacters(in: .whitespacesAndNewlines)
+            if dispId.isEmpty, let activeId = activeDisplayIdLocked() {
+                dispId = activeId
+            }
+            guard !dispId.isEmpty, dispId != "vdd" else {
+                stateLock.unlock()
+                return false
+            }
+            let ov = config.overrideForDisplay(dispId)
+            let dims = computeCurrentViewportDimensionsLocked()
+            if !forceResync && lastDynamicTargetW > 0 && lastDynamicTargetH > 0 {
+                let dw = abs(dims.width - lastDynamicTargetW)
+                let dh = abs(dims.height - lastDynamicTargetH)
+                if dw < 24 && dh < 24 {
+                    stateLock.unlock()
+                    return false
+                }
+            }
+            lastDynamicTargetW = dims.width
+            lastDynamicTargetH = dims.height
+            stateLock.unlock()
+            let payload = StreamProtocol.encodeSelectDisplay(
+                SelectDisplayMessage(
+                    displayId: dispId,
+                    width: dims.width,
+                    height: dims.height,
+                    scalePercent: ov.scalePercent,
+                    followWindow: true
+                )
+            )
+            enqueuePacket(type: MsgType.selectDisplay.rawValue, payload: payload)
+            return true
+        }
+        let isAndroidAuto = config.isHostAndroid
+            && normalizeAndroidResolutionMode(config.androidResolutionMode) == "auto"
+        let isDesktopAuto = !config.isHostAndroid
+            && !isActiveDisplayPhysicalLocked()
+            && config.dynamicResolution
+            && config.width == 0
+            && config.height == 0
+        guard isAndroidAuto || isDesktopAuto else {
+            stateLock.unlock()
+            return false
+        }
+        let dims = resolveTargetStreamDimensionsLocked(cfg: config)
+        if !forceResync && lastDynamicTargetW > 0 && lastDynamicTargetH > 0 {
+            let dw = abs(dims.width - lastDynamicTargetW)
+            let dh = abs(dims.height - lastDynamicTargetH)
+            if dw <= 6 && dh <= 6 {
+                stateLock.unlock()
+                return false
+            }
+        }
+        lastDynamicTargetW = dims.width
+        lastDynamicTargetH = dims.height
+        let payload = buildVideoConfigPayloadLocked(width: dims.width, height: dims.height)
+        stateLock.unlock()
+        enqueuePacket(type: MsgType.setVideoConfig.rawValue, payload: payload)
+        return true
+    }
+
     private func scheduleDynamicResizeSend() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.dynamicResizeWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self] in
-                guard let self else { return }
-                self.stateLock.lock()
-                let isAndroidAuto = self.config.isHostAndroid
-                    && normalizeAndroidResolutionMode(self.config.androidResolutionMode) == "auto"
-                let isDesktopAuto = !self.config.isHostAndroid
-                    && !self.isActiveDisplayPhysicalLocked()
-                    && self.config.dynamicResolution
-                    && self.config.width == 0
-                    && self.config.height == 0
-                guard !self.stopped, (isAndroidAuto || isDesktopAuto) else {
-                    self.stateLock.unlock()
-                    return
-                }
-                let dims = self.resolveTargetStreamDimensionsLocked(cfg: self.config)
-                if self.lastDynamicTargetW > 0 && self.lastDynamicTargetH > 0 {
-                    let dw = abs(dims.width - self.lastDynamicTargetW)
-                    let dh = abs(dims.height - self.lastDynamicTargetH)
-                    if dw <= 6 && dh <= 6 {
-                        self.stateLock.unlock()
-                        return
-                    }
-                }
-                self.lastDynamicTargetW = dims.width
-                self.lastDynamicTargetH = dims.height
-                let payload = self.buildVideoConfigPayloadLocked(width: dims.width, height: dims.height)
-                self.stateLock.unlock()
-                self.enqueuePacket(type: MsgType.setVideoConfig.rawValue, payload: payload)
+                self?.performDynamicResizeSyncIfNeeded(forceResync: false)
             }
             self.dynamicResizeWorkItem = work
             DispatchQueue.main.asyncAfter(

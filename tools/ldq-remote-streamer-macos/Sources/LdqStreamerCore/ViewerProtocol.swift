@@ -463,21 +463,48 @@ public struct ViewerDisplayOverrideConfig: Codable, Equatable, Sendable {
     public var width: Int
     public var height: Int
     public var scalePercent: Int
+    public var followWindow: Bool
 
-    public init(width: Int = 0, height: Int = 0, scalePercent: Int = 0) {
+    public init(width: Int = 0, height: Int = 0, scalePercent: Int = 0, followWindow: Bool = false) {
         self.width = width
         self.height = height
         self.scalePercent = scalePercent
+        self.followWindow = followWindow
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case width, height, scalePercent, followWindow
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        width = (try? c.decodeIfPresent(Int.self, forKey: .width)) ?? 0
+        height = (try? c.decodeIfPresent(Int.self, forKey: .height)) ?? 0
+        scalePercent = (try? c.decodeIfPresent(Int.self, forKey: .scalePercent)) ?? 0
+        followWindow = (try? c.decodeIfPresent(Bool.self, forKey: .followWindow)) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(width, forKey: .width)
+        try c.encode(height, forKey: .height)
+        try c.encode(scalePercent, forKey: .scalePercent)
+        if followWindow {
+            try c.encode(true, forKey: .followWindow)
+        }
     }
 
     public var isEmpty: Bool {
-        (width <= 0 || height <= 0) && scalePercent <= 0
+        !followWindow && (width <= 0 || height <= 0) && scalePercent <= 0
     }
 
     public func normalized() -> ViewerDisplayOverrideConfig {
         let nw: Int
         let nh: Int
-        if width >= 320 && width <= 7680 && height >= 240 && height <= 4320 {
+        if followWindow {
+            nw = 0
+            nh = 0
+        } else if width >= 320 && width <= 7680 && height >= 240 && height <= 4320 {
             nw = width & ~1
             nh = height & ~1
         } else {
@@ -485,7 +512,7 @@ public struct ViewerDisplayOverrideConfig: Codable, Equatable, Sendable {
             nh = 0
         }
         let ns = scalePercent <= 0 ? 0 : min(max(scalePercent, 100), 300)
-        return ViewerDisplayOverrideConfig(width: nw, height: nh, scalePercent: ns)
+        return ViewerDisplayOverrideConfig(width: nw, height: nh, scalePercent: ns, followWindow: followWindow)
     }
 }
 
@@ -558,12 +585,16 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         (hostOs ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "darwin"
     }
 
+    public var isHostLinux: Bool {
+        (hostOs ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "linux"
+    }
+
     public var isHostAndroid: Bool {
         (hostOs ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "android"
     }
 
     public var isHostWindows: Bool {
-        !isHostDarwin && !isHostAndroid
+        !isHostDarwin && !isHostLinux && !isHostAndroid
     }
 
     public var isStreamOnlyHost: Bool {
@@ -607,17 +638,32 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         displayOverrides[displayId]?.normalized() ?? ViewerDisplayOverrideConfig()
     }
 
-    public mutating func setDisplayOverride(_ displayId: String, width w: Int, height h: Int, scalePercent sc: Int) {
+    public mutating func setDisplayOverride(
+        _ displayId: String,
+        width w: Int,
+        height h: Int,
+        scalePercent sc: Int,
+        followWindow: Bool = false
+    ) {
         let cleanId = displayId.trimmingCharacters(in: .whitespacesAndNewlines)
         if cleanId.isEmpty || cleanId == "vdd" {
-            if w >= 0 && h >= 0 {
+            if followWindow {
+                self.width = 0
+                self.height = 0
+                self.dynamicResolution = true
+            } else if w >= 0 && h >= 0 {
                 self.width = w
                 self.height = h
             }
             self.scalePercent = sc
             return
         }
-        let norm = ViewerDisplayOverrideConfig(width: w, height: h, scalePercent: sc).normalized()
+        let norm = ViewerDisplayOverrideConfig(
+            width: followWindow ? 0 : w,
+            height: followWindow ? 0 : h,
+            scalePercent: sc,
+            followWindow: followWindow
+        ).normalized()
         if norm.isEmpty {
             displayOverrides.removeValue(forKey: cleanId)
         } else {
@@ -999,6 +1045,7 @@ public struct DirectStreamVideoInfo: Equatable, Sendable {
     public let streamHeight: Int
     public let fps: Int
     public let isHevc: Bool
+    public let discreteResolution: Bool
     public let cursorRefHeightPx: Int
     public let hostScalePercent: Int
 
@@ -1009,6 +1056,7 @@ public struct DirectStreamVideoInfo: Equatable, Sendable {
         streamHeight: Int,
         fps: Int,
         isHevc: Bool,
+        discreteResolution: Bool = false,
         cursorRefHeightPx: Int = 0,
         hostScalePercent: Int = 0
     ) {
@@ -1018,6 +1066,7 @@ public struct DirectStreamVideoInfo: Equatable, Sendable {
         self.streamHeight = streamHeight
         self.fps = fps
         self.isHevc = isHevc
+        self.discreteResolution = discreteResolution
         self.cursorRefHeightPx = cursorRefHeightPx
         self.hostScalePercent = hostScalePercent
     }
@@ -1181,7 +1230,8 @@ public enum ViewerWireCodec {
             streamWidth: max(1, Int(readUInt16BE(data, offset: 4))),
             streamHeight: max(1, Int(readUInt16BE(data, offset: 6))),
             fps: Int(data[base + 8]),
-            isHevc: (data[base + 9] & 0x01) != 0,
+            isHevc: (data[base + 9] & StreamProtocol.videoInfoFlagHevc) != 0,
+            discreteResolution: (data[base + 9] & StreamProtocol.videoInfoFlagDiscreteResolution) != 0,
             cursorRefHeightPx: refHeightPx,
             hostScalePercent: hostScale
         )
@@ -1598,6 +1648,59 @@ public func resolveStreamDimensions(
         rh = Int((Double(rh) * s).rounded())
     }
     return clampSymmetricStreamEnvelope(width: rw, height: rh)
+}
+
+public func computeRotatedStreamDimensions(
+    currentWidth: Int,
+    currentHeight: Int,
+    wantPortrait: Bool
+) -> (width: Int, height: Int) {
+    let safeW = currentWidth > 0 ? currentWidth : 1920
+    let safeH = currentHeight > 0 ? currentHeight : 1080
+    let shortSide = max(320, min(safeW, safeH) & ~1)
+    let longSide = max(shortSide, max(safeW, safeH) & ~1)
+    if wantPortrait {
+        return (shortSide, longSide)
+    }
+    return (longSide, shortSide)
+}
+
+public func fitClientSizeToAspectInBounds(
+    desiredWidth: Int,
+    desiredHeight: Int,
+    aspectWidth: Int,
+    aspectHeight: Int,
+    maxWidth: Int,
+    maxHeight: Int,
+    minWidth: Int = 320,
+    minHeight: Int = 240
+) -> (width: Int, height: Int) {
+    let capW = max(minWidth, maxWidth)
+    let capH = max(minHeight, maxHeight)
+    guard aspectWidth > 0 && aspectHeight > 0 else {
+        return (
+            min(max(desiredWidth, minWidth), capW),
+            min(max(desiredHeight, minHeight), capH)
+        )
+    }
+    let ratio = Double(aspectWidth) / Double(aspectHeight)
+    let effMinW = max(minWidth, Int(ceil(Double(minHeight) * ratio)))
+    let effMaxW = max(effMinW, min(capW, Int(floor(Double(capH) * ratio))))
+
+    var cw = desiredWidth
+    if cw <= 0 && desiredHeight > 0 {
+        cw = Int((Double(desiredHeight) * ratio).rounded())
+    }
+    if cw <= 0 {
+        cw = aspectWidth
+    }
+    cw = min(max(cw, effMinW), effMaxW)
+    var ch = max(1, Int((Double(cw) * Double(aspectHeight) / Double(aspectWidth)).rounded()))
+    if ch > capH {
+        ch = capH
+        cw = max(1, Int((Double(ch) * Double(aspectWidth) / Double(aspectHeight)).rounded()))
+    }
+    return (cw, ch)
 }
 
 public func resolveWindowFallbackDimensions(
@@ -3222,10 +3325,15 @@ public func resolveLockedWindowAspectSize(
     streamHeight: Int,
     hasVideoInfo: Bool,
     isAdaptingResolution: Bool,
-    lockToStreamAspectWhenDynamic: Bool = false
+    lockToStreamAspectWhenDynamic: Bool = false,
+    physicalDisplayFollowWindow: Bool = false,
+    physicalDisplayLocked: Bool = false
 ) -> (width: Int, height: Int)? {
+    if physicalDisplayFollowWindow {
+        return nil
+    }
     let hasFixedConfig = configWidth > 0 && configHeight > 0
-    if !hasFixedConfig && !lockToStreamAspectWhenDynamic {
+    if !hasFixedConfig && !lockToStreamAspectWhenDynamic && !physicalDisplayLocked {
         return nil
     }
     if hasVideoInfo && !isAdaptingResolution && streamWidth > 0 && streamHeight > 0 {
@@ -3505,7 +3613,8 @@ public func snapWindowedFrameToFixedAspect(
     visibleW: Double,
     visibleH: Double,
     minContentW: Double = 320.0,
-    minContentH: Double = 240.0
+    minContentH: Double = 240.0,
+    aspectToleranceRatio: Double = 0.012
 ) -> ViewerWindowRect? {
     guard aspectW > 0 && aspectH > 0 else { return nil }
 
@@ -3529,7 +3638,7 @@ public func snapWindowedFrameToFixedAspect(
         && currentY >= visibleMinY - 0.5
         && currentY + currentH <= visibleMinY + safeVisibleH + 0.5
 
-    if alreadyFits && abs(curRatio - ratio) <= ratio * 0.012 {
+    if alreadyFits && abs(curRatio - ratio) <= ratio * max(0.0, aspectToleranceRatio) {
         return nil
     }
 
