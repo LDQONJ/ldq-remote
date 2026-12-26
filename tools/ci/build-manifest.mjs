@@ -150,6 +150,9 @@ export function mergeUpdateManifest({
       const debFile = [...allFileNames].find((n) =>
         new RegExp(`-linux-${arch}\\.deb$`, "i").test(n)
       );
+      const rpmFile = [...allFileNames].find((n) =>
+        new RegExp(`-linux-${arch}\\.rpm$`, "i").test(n)
+      );
       const tarFile = [...allFileNames].find((n) =>
         new RegExp(`-linux-${arch}-portable\\.tar\\.gz$`, "i").test(n)
       );
@@ -157,7 +160,7 @@ export function mergeUpdateManifest({
         new RegExp(`-linux-${arch}-portable\\.zip$`, "i").test(n)
       );
       const portableFile = tarFile || zipFile;
-      if (debFile || portableFile) {
+      if (debFile || rpmFile || portableFile) {
         const entry = {
           version: cleanVer,
           tag,
@@ -166,6 +169,9 @@ export function mergeUpdateManifest({
         };
         if (debFile) {
           entry.setup = buildAssetEntry({ fileName: debFile, repo, tag, shaMap, sizeMap });
+        }
+        if (rpmFile) {
+          entry.rpm = buildAssetEntry({ fileName: rpmFile, repo, tag, shaMap, sizeMap });
         }
         if (portableFile) {
           entry.portable = buildAssetEntry({ fileName: portableFile, repo, tag, shaMap, sizeMap });

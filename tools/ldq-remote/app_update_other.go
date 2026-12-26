@@ -24,7 +24,7 @@ func openUpdateURLFallback(targetURL string) error {
 }
 
 func installerHandlesGracefulCutover() bool {
-	return runtime.GOOS == "darwin"
+	return runtime.GOOS == "darwin" || runtime.GOOS == "linux"
 }
 
 func launchSilentSetupInstaller(installerPath string) error {
@@ -38,6 +38,12 @@ func launchSilentSetupInstaller(installerPath string) error {
 			return launchDarwinSelfUpdater(kind, clean, filepath.Dir(clean), "")
 		}
 		return exec.Command("open", clean).Start()
+	}
+	if runtime.GOOS == "linux" {
+		kind := classifyLinuxUpdatePackage(clean)
+		if kind == "deb" || kind == "rpm" || kind == "tar.gz" {
+			return launchLinuxSelfUpdater(kind, clean, filepath.Dir(clean))
+		}
 	}
 	return exec.Command("xdg-open", clean).Start()
 }
@@ -308,4 +314,128 @@ func appleScriptQuoted(s string) string {
 	esc := strings.ReplaceAll(s, `\`, `\\`)
 	esc = strings.ReplaceAll(esc, `"`, `\"`)
 	return `"` + esc + `"`
+}
+
+func linuxDirWritableForCurrentUser(dir string) bool {
+	if os.Geteuid() == 0 {
+		return true
+	}
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." {
+		return false
+	}
+	probe, err := os.CreateTemp(clean, ".ldq-write-probe-*")
+	if err != nil {
+		return false
+	}
+	name := probe.Name()
+	_ = probe.Close()
+	_ = os.Remove(name)
+	// Atomic directory swap also requires write permission on parent directory.
+	parent := filepath.Dir(clean)
+	if parent != clean {
+		pProbe, pErr := os.CreateTemp(parent, ".ldq-write-probe-*")
+		if pErr != nil {
+			return false
+		}
+		pName := pProbe.Name()
+		_ = pProbe.Close()
+		_ = os.Remove(pName)
+	}
+	return true
+}
+
+func launchLinuxSelfUpdater(pkgKind, pkgPath, cleanupDir string) error {
+	exePath, err := os.Executable()
+	if err != nil || strings.TrimSpace(exePath) == "" {
+		return exec.Command("xdg-open", pkgPath).Start()
+	}
+	if resolved, rErr := filepath.EvalSymlinks(exePath); rErr == nil && strings.TrimSpace(resolved) != "" {
+		exePath = resolved
+	}
+	targetDir := filepath.Dir(exePath)
+	consoleUID, consoleUser, consoleHome := resolveDarwinConsoleUserInfo()
+
+	_, sysUnitErr := os.Stat("/etc/systemd/system/" + tunnel.LinuxSystemdUnitName)
+	hasSystemUnit := sysUnitErr == nil
+	needsAdmin := shouldRequireAdminForLinuxUpdate(
+		pkgKind,
+		os.Geteuid(),
+		hasSystemUnit,
+		linuxDirWritableForCurrentUser(targetDir),
+	)
+
+	logPath := "/var/log/ldq-remote-update.log"
+	if !needsAdmin && consoleHome != "" {
+		logPath = filepath.Join(consoleHome, ".local", "state", "ldq-remote", "update.log")
+	}
+
+	plan := linuxUpdatePlan{
+		PkgKind:      pkgKind,
+		PkgPath:      pkgPath,
+		CleanupDir:   cleanupDir,
+		TargetDir:    targetDir,
+		AppPID:       os.Getpid(),
+		ConsoleUID:   consoleUID,
+		ConsoleUser:  consoleUser,
+		ConsoleHome:  consoleHome,
+		WasMinimized: updateRelaunchMinimized.Load(),
+		NeedsAdmin:   needsAdmin,
+		LogPath:      logPath,
+	}
+
+	sanitizeProcessTempDir()
+	workDir, err := os.MkdirTemp("", "ldq-remote-upd-work-*")
+	if err != nil {
+		return fmt.Errorf("创建临时工作目录失败: %w", err)
+	}
+	if needsAdmin {
+		_ = os.Chmod(workDir, 0o755)
+	}
+	scriptPath := filepath.Join(workDir, "run-update.sh")
+	if err := os.WriteFile(scriptPath, []byte(buildLinuxSelfUpdateScript(plan, workDir)), 0o755); err != nil {
+		_ = os.RemoveAll(workDir)
+		return fmt.Errorf("写入 Linux 更新脚本失败: %w", err)
+	}
+
+	if !needsAdmin {
+		cmd := exec.Command("/bin/bash", scriptPath)
+		cmd.Stdin = nil
+		cmd.Stdout = nil
+		cmd.Stderr = nil
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err := cmd.Start(); err != nil {
+			_ = os.RemoveAll(workDir)
+			return fmt.Errorf("启动 Linux 更新脚本失败: %w", err)
+		}
+		_ = cmd.Process.Release()
+		return nil
+	}
+
+	pkexecPath, lkErr := exec.LookPath("pkexec")
+	if lkErr != nil {
+		_ = os.RemoveAll(workDir)
+		return errors.New("未找到图形提权工具 pkexec，请手动使用 sudo 安装更新包")
+	}
+	bootstrapPath := filepath.Join(workDir, "launch-root.sh")
+	if err := os.WriteFile(bootstrapPath, []byte(buildLinuxAdminBootstrapScript(scriptPath, logPath)), 0o755); err != nil {
+		_ = os.RemoveAll(workDir)
+		return fmt.Errorf("写入提权引导脚本失败: %w", err)
+	}
+
+	cmd := exec.Command(pkexecPath, "/bin/bash", bootstrapPath)
+	out, pkErr := cmd.CombinedOutput()
+	if pkErr != nil {
+		_ = os.RemoveAll(workDir)
+		var exitErr *exec.ExitError
+		if errors.As(pkErr, &exitErr) && (exitErr.ExitCode() == 126 || exitErr.ExitCode() == 127) {
+			return errors.New("已取消管理员授权，未安装更新")
+		}
+		msg := strings.TrimSpace(string(out))
+		if msg == "" {
+			return fmt.Errorf("管理员授权失败: %w", pkErr)
+		}
+		return fmt.Errorf("管理员授权失败: %s", msg)
+	}
+	return nil
 }

@@ -43,6 +43,7 @@ type WindowsManifestTarget struct {
 	PublishedAt string       `json:"publishedAt"`
 	Notes       string       `json:"notes"`
 	Setup       *UpdateAsset `json:"setup,omitempty"`
+	RPM         *UpdateAsset `json:"rpm,omitempty"`
 	Portable    *UpdateAsset `json:"portable,omitempty"`
 	DMG         *UpdateAsset `json:"dmg,omitempty"`
 }
@@ -417,6 +418,11 @@ func detectInstallModeFromExePath(exePath string) string {
 			return "installer"
 		}
 	}
+	if stdruntime.GOOS == "linux" {
+		if detectLinuxPackageFormat(trimmed) != "portable" {
+			return "installer"
+		}
+	}
 	return "portable"
 }
 
@@ -435,9 +441,17 @@ func selectManifestTargetForOS(manifest UpdateManifest, goos, arch string) (Wind
 }
 
 func selectPlatformUpdateAsset(target WindowsManifestTarget, goos, installMode string) *UpdateAsset {
+	return selectPlatformUpdateAssetWithFormat(target, goos, installMode, "")
+}
+
+func selectPlatformUpdateAssetWithFormat(target WindowsManifestTarget, goos, installMode, linuxPkgFmt string) *UpdateAsset {
 	cleanOS := strings.ToLower(strings.TrimSpace(goos))
 	if cleanOS == "linux" {
-		if strings.EqualFold(strings.TrimSpace(installMode), "installer") &&
+		fmtKind := strings.ToLower(strings.TrimSpace(linuxPkgFmt))
+		if fmtKind == "rpm" && target.RPM != nil && strings.TrimSpace(target.RPM.URL) != "" {
+			return target.RPM
+		}
+		if (fmtKind == "deb" || strings.EqualFold(strings.TrimSpace(installMode), "installer")) &&
 			target.Setup != nil && strings.TrimSpace(target.Setup.URL) != "" {
 			return target.Setup
 		}
@@ -446,6 +460,9 @@ func selectPlatformUpdateAsset(target WindowsManifestTarget, goos, installMode s
 		}
 		if target.Setup != nil && strings.TrimSpace(target.Setup.URL) != "" {
 			return target.Setup
+		}
+		if target.RPM != nil && strings.TrimSpace(target.RPM.URL) != "" {
+			return target.RPM
 		}
 		return nil
 	}
@@ -657,7 +674,12 @@ func (a *App) CheckAppUpdate(manual bool) (AppUpdateStatus, error) {
 		return a.finishCheckWithErr(fmt.Sprintf("检查更新失败: %v", fetchErr), manual)
 	}
 
-	asset := selectPlatformUpdateAsset(target, stdruntime.GOOS, installMode)
+	exePath, _ := os.Executable()
+	linuxPkgFmt := ""
+	if stdruntime.GOOS == "linux" {
+		linuxPkgFmt = detectLinuxPackageFormat(exePath)
+	}
+	asset := selectPlatformUpdateAssetWithFormat(target, stdruntime.GOOS, installMode, linuxPkgFmt)
 	nowMs := time.Now().UnixMilli()
 	latestClean := stripVersionPrefix(target.Version)
 	hasUpdate := CompareSemver(currentVer, latestClean) < 0

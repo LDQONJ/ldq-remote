@@ -278,7 +278,7 @@ jobs:
     name: Linux Desktop amd64 (${{ needs.prepare.outputs.tag }})
     needs: prepare
     if: needs.prepare.outputs.component == 'all' || needs.prepare.outputs.component == 'linux'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -297,7 +297,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            cmake pkg-config g++ \
+            cmake pkg-config g++ patchelf file rpm \
             libgtk-3-dev libwebkit2gtk-4.1-dev \
             libx11-dev libxext-dev libxtst-dev libxdamage-dev libxfixes-dev libxrandr-dev \
             libavcodec-dev libavutil-dev libswscale-dev libswresample-dev libpulse-dev \
@@ -328,7 +328,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-amd64-packages
-          path: dist/ldq-remote-*-linux-amd64-portable.tar.gz
+          path: |
+            dist/ldq-remote-*-linux-amd64-portable.tar.gz
+            dist/ldq-remote-*-linux-amd64.deb
+            dist/ldq-remote-*-linux-amd64.rpm
           if-no-files-found: error
 
   windows-build:
@@ -673,6 +676,8 @@ jobs:
           fi
           if [[ "$COMPONENT" == "all" || "$COMPONENT" == "linux" ]]; then
             require_file "ldq-remote-${ARTIFACT_TAG}-linux-amd64-portable.tar.gz"
+            require_file "ldq-remote-${ARTIFACT_TAG}-linux-amd64.deb"
+            require_file "ldq-remote-${ARTIFACT_TAG}-linux-amd64.rpm"
           fi
           if [[ "$COMPONENT" == "all" || "$COMPONENT" == "android" ]]; then
             if [[ ! -f "ldq-remote-${ARTIFACT_TAG}-android-arm64.apk" && ! -f "ldq-remote-${ARTIFACT_TAG}-android-arm64-debug.apk" ]]; then

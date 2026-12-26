@@ -534,9 +534,19 @@ func runServiceSyncInstalled(args []string) {
 	}
 }
 
-func runServiceNotifyUpdating(_ []string) {
+func runServiceNotifyUpdating(args []string) {
+	fs := flag.NewFlagSet("service notify-updating", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "可选指定状态目录（用于 root 提权更新时定位桌面用户控制 socket）")
+	_ = fs.Parse(args)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
+	if dir := strings.TrimSpace(*stateDir); dir != "" {
+		sockPath := filepath.Join(dir, "run", "ctl.sock")
+		if resp, err := tunnel.CallControlPipe(ctx, sockPath, tunnel.PipeRequest{Action: tunnel.PipeActionHostUpdating}); err == nil && resp.OK {
+			return
+		}
+	}
 	if err := tunnel.NotifyServiceHostUpdating(ctx); err != nil {
 		// Best-effort during upgrades; older or stopped services must never block installation.
 		return

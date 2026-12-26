@@ -783,10 +783,10 @@ func TestInstallAppUpdateInstallerCutoverNotification(t *testing.T) {
 	if executedPath == "" {
 		t.Fatalf("expected updateExecInstaller to run")
 	}
-	if (stdruntime.GOOS == "windows" || stdruntime.GOOS == "darwin") && spy.gotHostUpdating.Load() {
+	if (stdruntime.GOOS == "windows" || stdruntime.GOOS == "darwin" || stdruntime.GOOS == "linux") && spy.gotHostUpdating.Load() {
 		t.Fatalf("expected %s installer path not to send host_updating before staging verification finishes", stdruntime.GOOS)
 	}
-	if stdruntime.GOOS != "windows" && stdruntime.GOOS != "darwin" && !spy.gotHostUpdating.Load() {
-		t.Fatalf("expected non-Windows/non-Darwin installer path to keep sending host_updating immediately")
+	if stdruntime.GOOS != "windows" && stdruntime.GOOS != "darwin" && stdruntime.GOOS != "linux" && !spy.gotHostUpdating.Load() {
+		t.Fatalf("expected non-desktop installer path to keep sending host_updating immediately")
 	}
 }

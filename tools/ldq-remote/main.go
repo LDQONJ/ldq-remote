@@ -11,6 +11,7 @@ import (
 	stdruntime "runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	tunnel "com.ldq/ldq-tunnel"
 	"github.com/wailsapp/wails/v2"
@@ -132,6 +133,15 @@ func main() {
 		Bind: []any{app},
 	}
 	configurePlatformWailsOptions(app, appOpts)
+	if stdruntime.GOOS == "linux" {
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		go func() {
+			<-sigCh
+			time.AfterFunc(2*time.Second, func() { os.Exit(0) })
+			app.QuitApp()
+		}()
+	}
 	err = wails.Run(appOpts)
 	if err != nil {
 		log.Fatal(err)
