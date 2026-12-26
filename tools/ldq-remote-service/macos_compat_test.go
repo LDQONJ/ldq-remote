@@ -590,6 +590,29 @@ func TestResolveDarwinInstallAppDir(t *testing.T) {
 	if len(cands) != 2 || cands[0] != wantHelper || cands[1] != filepath.Join(helpersMacOS, "ldq-remote-streamer") {
 		t.Fatalf("appendDarwinHelperBinaryCandidates = %v, want [%q %q]", cands, wantHelper, filepath.Join(helpersMacOS, "ldq-remote-streamer"))
 	}
+
+	// 5. Nested helper app bundle (Contents/Helpers/LDQ远程后台服务.app) resolves back to main app Contents/MacOS.
+	svcAppBundle := filepath.Join(newMacOSDir, "..", "Helpers", DarwinServiceHelperAppName)
+	svcAppMacOS := filepath.Join(svcAppBundle, "Contents", "MacOS")
+	if err := os.MkdirAll(svcAppMacOS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svcHelperExe := filepath.Join(svcAppMacOS, "ldq-remote-service")
+	writeDummy(svcHelperExe)
+	writeDummy(filepath.Join(svcAppBundle, "Contents", "Info.plist"))
+
+	if got := resolveDarwinMainAppMacOSDir(svcHelperExe); filepath.Clean(got) != filepath.Clean(newMacOSDir) {
+		t.Fatalf("resolveDarwinMainAppMacOSDir(svcHelperExe) = %q, want %q", got, newMacOSDir)
+	}
+	if got := resolveDarwinServiceBundleAppPath(svcHelperExe); filepath.Clean(got) != filepath.Clean(svcAppBundle) {
+		t.Fatalf("resolveDarwinServiceBundleAppPath(svcHelperExe) = %q, want %q", got, svcAppBundle)
+	}
+	if got := resolveDarwinServiceBundleAppPath(filepath.Join(newMacOSDir, "ldq-remote-service")); filepath.Clean(got) != filepath.Clean(svcAppBundle) {
+		t.Fatalf("resolveDarwinServiceBundleAppPath(mainMacOS svc) = %q, want %q", got, svcAppBundle)
+	}
+	if got := resolveDarwinInstallAppDir(oldMacOSDir, svcHelperExe, ""); filepath.Clean(got) != filepath.Clean(newMacOSDir) {
+		t.Fatalf("resolveDarwinInstallAppDir(svcHelperExe) = %q, want %q", got, newMacOSDir)
+	}
 }
 
 func TestResolveUserConfigBaseDirIgnoresRootPollutedHome(t *testing.T) {

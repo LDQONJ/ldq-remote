@@ -43,7 +43,7 @@ const (
 	fileTransferChunkBytes       = 64 * 1024
 	fileTransferMaxConcurrent    = 2
 	fileTransferMaxHistoryTasks  = 80
-	fileTransferRPCTimeout       = 15 * time.Second
+	fileTransferRPCTimeout       = 35 * time.Second
 	fileTransferDefaultOpenWait  = 8 * time.Second
 )
 
@@ -666,7 +666,14 @@ func (h *FileHub) Close() {
 }
 
 func (h *FileHub) HandleControlStream(st *quic.Stream) {
+	h.HandleControlStreamForPeer(st, "")
+}
+
+func (h *FileHub) HandleControlStreamForPeer(st *quic.Stream, peerName string) {
 	defer closeQUICStreamBothHalves(st)
+	if tryHandleDarwinDelegatedFileControlStream(st, peerName) {
+		return
+	}
 	msgType, payload, err := readFramedPacket(st)
 	if err != nil || msgType != fileCtrlReqMsg {
 		return
@@ -676,7 +683,7 @@ func (h *FileHub) HandleControlStream(st *quic.Stream) {
 	if err := json.Unmarshal(payload, &req); err != nil {
 		resp = fileCtrlResponse{OK: false, Error: "文件控制请求格式错误: " + err.Error()}
 	} else {
-		resp = executeLocalFileCtrlRequest(req)
+		resp = executeLocalFileCtrlRequestForPeer(req, peerName)
 	}
 	raw, err := json.Marshal(resp)
 	if err != nil {
@@ -733,34 +740,54 @@ func (h *FileHub) RejectPermissionDeniedDataStream(st *quic.Stream, errMsg strin
 }
 
 func executeLocalFileCtrlRequest(req fileCtrlRequest) fileCtrlResponse {
+	return executeLocalFileCtrlRequestForPeer(req, "")
+}
+
+func enrichPermErrResp(resp fileCtrlResponse, peerName, targetPath string) fileCtrlResponse {
+	if !resp.PermissionDenied {
+		return resp
+	}
+	notifyDarwinFilePermissionDenied(peerName, targetPath)
+	if hint := darwinFilePermissionHint(targetPath); hint != "" {
+		if resp.PermissionHint == "" {
+			resp.PermissionHint = hint
+		}
+		if !resp.OK {
+			resp.Error = hint
+		}
+	}
+	return resp
+}
+
+func executeLocalFileCtrlRequestForPeer(req fileCtrlRequest, peerName string) fileCtrlResponse {
 	switch req.Op {
 	case "roots":
 		roots := localFileSystemRoots()
-		return fileCtrlResponse{
+		return enrichPermErrResp(fileCtrlResponse{
 			OK:               true,
 			PermissionDenied: roots.PermissionDenied,
 			PermissionHint:   roots.PermissionHint,
 			Roots:            &roots,
-		}
+		}, peerName, roots.HomeDir)
 	case "list":
 		lst, err := localListDir(req.Path, req.ShowHidden)
 		if err != nil {
-			return fileCtrlResponse{
+			return enrichPermErrResp(fileCtrlResponse{
 				OK:               false,
 				Error:            err.Error(),
 				PermissionDenied: isPermissionError(err),
-			}
+			}, peerName, req.Path)
 		}
-		return fileCtrlResponse{
+		return enrichPermErrResp(fileCtrlResponse{
 			OK:               true,
 			PermissionDenied: lst.PermissionDenied,
 			PermissionHint:   lst.PermissionHint,
 			List:             &lst,
-		}
+		}, peerName, req.Path)
 	case "stat":
 		ent, err := localStatPath(req.Path)
 		if err != nil {
-			return fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}
+			return enrichPermErrResp(fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}, peerName, req.Path)
 		}
 		return fileCtrlResponse{OK: true, Entry: &ent}
 	case "mkdir":
@@ -770,37 +797,49 @@ func executeLocalFileCtrlRequest(req fileCtrlRequest) fileCtrlResponse {
 		}
 		ent, err := localMkdir(base, req.Name)
 		if err != nil {
-			return fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}
+			return enrichPermErrResp(fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}, peerName, base)
 		}
 		return fileCtrlResponse{OK: true, Entry: &ent}
 	case "rename":
 		ent, err := localRename(req.Path, req.NewName)
 		if err != nil {
-			return fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}
+			return enrichPermErrResp(fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}, peerName, req.Path)
 		}
 		return fileCtrlResponse{OK: true, Entry: &ent}
 	case "move":
 		ent, err := localMovePath(req.Path, req.DestPath, req.Overwrite)
 		if err != nil {
-			return fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}
+			target := req.DestPath
+			if target == "" {
+				target = req.Path
+			}
+			return enrichPermErrResp(fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}, peerName, target)
 		}
 		return fileCtrlResponse{OK: true, Entry: &ent}
 	case "truncate":
 		if err := localTruncatePath(req.Path, req.Size); err != nil {
-			return fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}
+			return enrichPermErrResp(fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: isPermissionError(err)}, peerName, req.Path)
 		}
 		ent, _ := localStatPath(req.Path)
 		return fileCtrlResponse{OK: true, Entry: &ent}
 	case "delete":
 		deleted, err := localDeletePaths(req.Paths)
 		if err != nil {
-			return fileCtrlResponse{OK: false, Deleted: deleted, Error: err.Error(), PermissionDenied: isPermissionError(err)}
+			firstPath := ""
+			if len(req.Paths) > 0 {
+				firstPath = req.Paths[0]
+			}
+			return enrichPermErrResp(fileCtrlResponse{OK: false, Deleted: deleted, Error: err.Error(), PermissionDenied: isPermissionError(err)}, peerName, firstPath)
 		}
 		return fileCtrlResponse{OK: true, Deleted: deleted}
 	case "walk":
 		w, err := localWalkPaths(req.Paths)
 		if err != nil {
-			return fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: IsFilePermissionDenied(err) || isPermissionError(err)}
+			firstPath := ""
+			if len(req.Paths) > 0 {
+				firstPath = req.Paths[0]
+			}
+			return enrichPermErrResp(fileCtrlResponse{OK: false, Error: err.Error(), PermissionDenied: IsFilePermissionDenied(err) || isPermissionError(err)}, peerName, firstPath)
 		}
 		return fileCtrlResponse{OK: true, Walk: &w}
 	default:
@@ -809,20 +848,38 @@ func executeLocalFileCtrlRequest(req fileCtrlRequest) fileCtrlResponse {
 }
 
 func (h *FileHub) HandleDataStream(st *quic.Stream) {
+	h.HandleDataStreamForPeer(st, "")
+}
+
+func (h *FileHub) HandleDataStreamForPeer(st *quic.Stream, peerName string) {
 	defer closeQUICStreamBothHalves(st)
+	if tryHandleDarwinDelegatedFileDataStream(st, peerName) {
+		return
+	}
 	var mode [1]byte
 	if _, err := io.ReadFull(st, mode[:]); err != nil {
 		return
 	}
 	switch mode[0] {
 	case fileDataModePush:
-		h.handleIncomingPushStream(st)
+		handleIncomingPushStreamRW(st, peerName)
 	case fileDataModePull:
-		h.handleIncomingPullStream(st)
+		handleIncomingPullStreamRW(st, peerName)
 	}
 }
 
-func (h *FileHub) handleIncomingPushStream(st *quic.Stream) {
+func formatDataStreamPermError(fallback string, err error, peerName, targetPath string) (bool, string) {
+	if !isPermissionError(err) {
+		return false, fallback
+	}
+	notifyDarwinFilePermissionDenied(peerName, targetPath)
+	if hint := darwinFilePermissionHint(targetPath); hint != "" {
+		return true, hint
+	}
+	return true, fallback
+}
+
+func handleIncomingPushStreamRW(st io.ReadWriter, peerName string) {
 	msgType, payload, err := readFramedPacket(st)
 	if err != nil || msgType != fileDataPushHdrMsg {
 		return
@@ -848,10 +905,11 @@ func (h *FileHub) handleIncomingPushStream(st *quic.Stream) {
 
 	if hdr.IsDir {
 		if mErr := os.MkdirAll(targetPath, 0755); mErr != nil {
+			denied, msg := formatDataStreamPermError(fmt.Sprintf("创建目录失败: %v", mErr), mErr, peerName, targetPath)
 			writeFramedJSON(st, fileDataPushAckMsg, filePushAck{
 				OK:               false,
-				PermissionDenied: isPermissionError(mErr),
-				Error:            fmt.Sprintf("创建目录失败: %v", mErr),
+				PermissionDenied: denied,
+				Error:            msg,
 			})
 			return
 		}
@@ -861,10 +919,11 @@ func (h *FileHub) handleIncomingPushStream(st *quic.Stream) {
 
 	finalPath, skip, overwrite, cErr := resolveConflictPath(targetPath, hdr.ConflictPolicy)
 	if cErr != nil {
+		denied, msg := formatDataStreamPermError(fmt.Sprintf("检查目标文件失败: %v", cErr), cErr, peerName, targetPath)
 		writeFramedJSON(st, fileDataPushAckMsg, filePushAck{
 			OK:               false,
-			PermissionDenied: isPermissionError(cErr),
-			Error:            fmt.Sprintf("检查目标文件失败: %v", cErr),
+			PermissionDenied: denied,
+			Error:            msg,
 		})
 		return
 	}
@@ -875,10 +934,11 @@ func (h *FileHub) handleIncomingPushStream(st *quic.Stream) {
 
 	parentDir := filepath.Dir(finalPath)
 	if mErr := os.MkdirAll(parentDir, 0755); mErr != nil {
+		denied, msg := formatDataStreamPermError(fmt.Sprintf("创建父目录失败: %v", mErr), mErr, peerName, parentDir)
 		writeFramedJSON(st, fileDataPushAckMsg, filePushAck{
 			OK:               false,
-			PermissionDenied: isPermissionError(mErr),
-			Error:            fmt.Sprintf("创建父目录失败: %v", mErr),
+			PermissionDenied: denied,
+			Error:            msg,
 		})
 		return
 	}
@@ -886,10 +946,11 @@ func (h *FileHub) handleIncomingPushStream(st *quic.Stream) {
 	tmpPath := finalPath + ".ldqpart." + newRandomHexSuffix(4)
 	tmpFile, fErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if fErr != nil {
+		denied, msg := formatDataStreamPermError(fmt.Sprintf("创建临时文件失败: %v", fErr), fErr, peerName, parentDir)
 		writeFramedJSON(st, fileDataPushAckMsg, filePushAck{
 			OK:               false,
-			PermissionDenied: isPermissionError(fErr),
-			Error:            fmt.Sprintf("创建临时文件失败: %v", fErr),
+			PermissionDenied: denied,
+			Error:            msg,
 		})
 		return
 	}
@@ -953,7 +1014,7 @@ func (h *FileHub) handleIncomingPushStream(st *quic.Stream) {
 	})
 }
 
-func (h *FileHub) handleIncomingPullStream(st *quic.Stream) {
+func handleIncomingPullStreamRW(st io.ReadWriter, peerName string) {
 	msgType, payload, err := readFramedPacket(st)
 	if err != nil || msgType != fileDataPullHdrMsg {
 		return
@@ -970,10 +1031,11 @@ func (h *FileHub) handleIncomingPullStream(st *quic.Stream) {
 	}
 	info, err := os.Stat(srcPath)
 	if err != nil {
+		denied, msg := formatDataStreamPermError(fmt.Sprintf("读取文件失败: %v", err), err, peerName, srcPath)
 		writeFramedJSON(st, fileDataPullAckMsg, filePullAck{
 			OK:               false,
-			PermissionDenied: isPermissionError(err),
-			Error:            fmt.Sprintf("读取文件失败: %v", err),
+			PermissionDenied: denied,
+			Error:            msg,
 		})
 		return
 	}
@@ -983,10 +1045,11 @@ func (h *FileHub) handleIncomingPullStream(st *quic.Stream) {
 	}
 	f, err := os.Open(srcPath)
 	if err != nil {
+		denied, msg := formatDataStreamPermError(fmt.Sprintf("打开文件失败: %v", err), err, peerName, srcPath)
 		writeFramedJSON(st, fileDataPullAckMsg, filePullAck{
 			OK:               false,
-			PermissionDenied: isPermissionError(err),
-			Error:            fmt.Sprintf("打开文件失败: %v", err),
+			PermissionDenied: denied,
+			Error:            msg,
 		})
 		return
 	}

@@ -29,8 +29,16 @@ func resolveDarwinBundleServiceBinaryPath() string {
 	} else if abs, aErr := filepath.Abs(exePath); aErr == nil {
 		exePath = abs
 	}
-	cand := filepath.Join(filepath.Dir(exePath), "ldq-remote-service")
+	dir := filepath.Dir(exePath)
+	helperCand := filepath.Join(filepath.Dir(dir), "Helpers", tunnel.DarwinServiceHelperAppName, "Contents", "MacOS", "ldq-remote-service")
+	if st, err := os.Stat(helperCand); err == nil && !st.IsDir() {
+		return helperCand
+	}
+	cand := filepath.Join(dir, "ldq-remote-service")
 	if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+		if resolved, rErr := filepath.EvalSymlinks(cand); rErr == nil && strings.TrimSpace(resolved) != "" {
+			return resolved
+		}
 		return cand
 	}
 	return ""
@@ -111,10 +119,14 @@ func EnsureDarwinInstalledServiceSyncedOnStartup() {
 		return
 	}
 
-	bundleStreamer := resolveDarwinBundleHelperPath(filepath.Dir(bundleSvc), "ldq-remote-streamer")
-	installedStreamer := filepath.Join(filepath.Dir(installedSvc), "ldq-remote-streamer")
-	bundleTermHost := resolveDarwinBundleHelperPath(filepath.Dir(bundleSvc), "ldq-term-host")
-	installedTermHost := filepath.Join(filepath.Dir(installedSvc), "ldq-term-host")
+	mainMacOSDir := resolveDarwinMainBundleMacOSDir(bundleSvc)
+	if mainMacOSDir == "" {
+		mainMacOSDir = filepath.Dir(bundleSvc)
+	}
+	bundleStreamer := resolveDarwinBundleHelperPath(mainMacOSDir, "ldq-remote-streamer")
+	installedStreamer := filepath.Join(tunnel.DarwinSystemStateDir, "bin", "ldq-remote-streamer")
+	bundleTermHost := resolveDarwinBundleHelperPath(mainMacOSDir, "ldq-term-host")
+	installedTermHost := filepath.Join(tunnel.DarwinSystemStateDir, "bin", "ldq-term-host")
 
 	bundleVer, bundleSvcMod, bundleSvcSHA := queryDarwinServiceBinaryMeta(bundleSvc)
 	instVer, instSvcMod, instSvcSHA := queryDarwinServiceBinaryMeta(installedSvc)

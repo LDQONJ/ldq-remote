@@ -88,14 +88,17 @@ RES_DIR="${APP_DIR}/Contents/Resources"
 TERM_APP_DIR="${HELPERS_DIR}/LDQ远程终端.app"
 TERM_APP_MACOS_DIR="${TERM_APP_DIR}/Contents/MacOS"
 TERM_APP_RES_DIR="${TERM_APP_DIR}/Contents/Resources"
-mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$RES_DIR/zh_CN.lproj" "$RES_DIR/en.lproj" "$OUT_DIR"
+SVC_APP_DIR="${HELPERS_DIR}/LDQ远程后台服务.app"
+SVC_APP_MACOS_DIR="${SVC_APP_DIR}/Contents/MacOS"
+SVC_APP_RES_DIR="${SVC_APP_DIR}/Contents/Resources"
+mkdir -p "$MACOS_DIR" "$HELPERS_DIR" "$SVC_APP_MACOS_DIR" "$SVC_APP_RES_DIR/zh_CN.lproj" "$SVC_APP_RES_DIR/en.lproj" "$RES_DIR/zh_CN.lproj" "$RES_DIR/en.lproj" "$OUT_DIR"
 
 VERSION_TAG="v${CLEAN_SEMVER}"
 GO_LDFLAGS="-s -w -X com.ldq/ldq-tunnel.AppVersion=${VERSION_TAG} -X main.appVersion=${VERSION_TAG}"
 
 if [[ -n "$PREBUILT_BIN_DIR" ]]; then
   cp "${PREBUILT_BIN_DIR}/ldq-remote" "${MACOS_DIR}/ldq-remote"
-  cp "${PREBUILT_BIN_DIR}/ldq-remote-service" "${MACOS_DIR}/ldq-remote-service"
+  cp "${PREBUILT_BIN_DIR}/ldq-remote-service" "${SVC_APP_MACOS_DIR}/ldq-remote-service"
   cp "${PREBUILT_BIN_DIR}/ldq-remote-streamer" "${HELPERS_DIR}/ldq-remote-streamer"
   if [[ -f "${PREBUILT_BIN_DIR}/ldq-remote-viewer" ]]; then
     cp "${PREBUILT_BIN_DIR}/ldq-remote-viewer" "${HELPERS_DIR}/ldq-remote-viewer"
@@ -111,7 +114,7 @@ else
   echo "[pkg] Building ldq-remote-service & ldq-term-host (darwin/${GO_ARCH} ${VERSION_TAG})..."
   (
     cd "${REPO_ROOT}/tools/ldq-remote-service"
-    CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" go build -ldflags="$GO_LDFLAGS" -o "${MACOS_DIR}/ldq-remote-service" ./cmd/ldq-remote-service
+    CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" go build -ldflags="$GO_LDFLAGS" -o "${SVC_APP_MACOS_DIR}/ldq-remote-service" ./cmd/ldq-remote-service
     CGO_ENABLED=0 GOOS=darwin GOARCH="$GO_ARCH" go build -ldflags="-s -w -X main.daemonVersion=${VERSION_TAG}" -o "${HELPERS_DIR}/ldq-term-host" ./cmd/ldq-term-host
   )
 
@@ -139,7 +142,48 @@ else
   )
 fi
 
-chmod +x "${MACOS_DIR}/ldq-remote" "${MACOS_DIR}/ldq-remote-service" "${HELPERS_DIR}/ldq-remote-streamer"
+chmod +x "${MACOS_DIR}/ldq-remote" "${SVC_APP_MACOS_DIR}/ldq-remote-service" "${HELPERS_DIR}/ldq-remote-streamer"
+# Keep relative symlink in Contents/MacOS for backward compatibility with older self-updaters & CLI callers.
+ln -sfn "../Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" "${MACOS_DIR}/ldq-remote-service"
+
+cp "${REPO_ROOT}/tools/ldq-remote/assets/appicon.icns" "${SVC_APP_RES_DIR}/appicon.icns"
+cat > "${SVC_APP_RES_DIR}/zh_CN.lproj/InfoPlist.strings" << 'EOF'
+CFBundleName = "LDQ远程后台服务";
+CFBundleDisplayName = "LDQ远程后台服务";
+EOF
+cp "${SVC_APP_RES_DIR}/zh_CN.lproj/InfoPlist.strings" "${SVC_APP_RES_DIR}/en.lproj/InfoPlist.strings"
+cat > "${SVC_APP_DIR}/Contents/Info.plist" << EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>LDQ远程后台服务</string>
+  <key>CFBundleExecutable</key>
+  <string>ldq-remote-service</string>
+  <key>CFBundleIconFile</key>
+  <string>appicon</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.ldq.remote.service</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>LDQ远程后台服务</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${CLEAN_SEMVER}</string>
+  <key>CFBundleVersion</key>
+  <string>${CLEAN_SEMVER}</string>
+  <key>LSBackgroundOnly</key>
+  <true/>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+</dict>
+</plist>
+EOF
 if [[ -f "${HELPERS_DIR}/ldq-remote-viewer" ]]; then
   chmod +x "${HELPERS_DIR}/ldq-remote-viewer"
 fi
@@ -229,6 +273,16 @@ cat > "${APP_DIR}/Contents/Info.plist" << EOF
   </array>
   <key>NSScreenCaptureUsageDescription</key>
   <string>LDQ远程 需要屏幕录制权限以便远控端实时查看桌面画面并捕获系统音频。</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>LDQ远程 需要访问“桌面”文件夹以便远控端浏览和传输桌面文件。</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>LDQ远程 需要访问“文稿”文件夹以便远控端浏览和传输文稿文件。</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>LDQ远程 需要访问“下载”文件夹以便远控端浏览和传输下载文件。</string>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>LDQ远程 需要访问可移动宗卷以便远控端浏览和传输外接存储设备文件。</string>
+  <key>NSNetworkVolumesUsageDescription</key>
+  <string>LDQ远程 需要访问网络宗卷以便远控端浏览和传输网络共享文件。</string>
 </dict>
 </plist>
 EOF
@@ -326,7 +380,11 @@ fi
 chmod 600 "$STATE_FILE"
 
 OLD_SVC_BIN=""
-if [ -x "$SYS_SVC_BIN" ]; then
+if [ -x "/Applications/LDQ远程.app/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" ]; then
+  OLD_SVC_BIN="/Applications/LDQ远程.app/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service"
+elif [ -x "/Library/Application Support/ldq-remote/bin/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" ]; then
+  OLD_SVC_BIN="/Library/Application Support/ldq-remote/bin/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service"
+elif [ -x "$SYS_SVC_BIN" ]; then
   OLD_SVC_BIN="$SYS_SVC_BIN"
 elif [ -x "/Applications/LDQ远程.app/Contents/MacOS/ldq-remote-service" ]; then
   OLD_SVC_BIN="/Applications/LDQ远程.app/Contents/MacOS/ldq-remote-service"
@@ -371,10 +429,16 @@ TARGET_APP="/Applications/LDQ远程.app"
 if [ -d "$TARGET_APP/Contents/Helpers" ]; then
   /bin/chmod +x "$TARGET_APP/Contents/Helpers/"* >/dev/null 2>&1 || true
 fi
+if [ -d "$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS" ]; then
+  /bin/chmod +x "$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/"* >/dev/null 2>&1 || true
+fi
 if [ -d "$TARGET_APP/Contents/Helpers/LDQ远程终端.app/Contents/MacOS" ]; then
   /bin/chmod +x "$TARGET_APP/Contents/Helpers/LDQ远程终端.app/Contents/MacOS/"* >/dev/null 2>&1 || true
 fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" >/dev/null 2>&1 || true
+if [ -d "$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app" ]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app" >/dev/null 2>&1 || true
+fi
 if [ -d "$TARGET_APP/Contents/Helpers/LDQ远程终端.app" ]; then
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP/Contents/Helpers/LDQ远程终端.app" >/dev/null 2>&1 || true
 fi
@@ -423,16 +487,23 @@ if [ -n "$CONSOLE_UID" ] && [ -n "$RESTORE_STREAMER" ]; then
   fi
 fi
 
-if [ "$WAS_INSTALLED" = "1" ] && [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-service" ]; then
+NEW_SVC_BIN=""
+if [ -x "$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" ]; then
+  NEW_SVC_BIN="$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service"
+elif [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-service" ]; then
+  NEW_SVC_BIN="$TARGET_APP/Contents/MacOS/ldq-remote-service"
+fi
+
+if [ "$WAS_INSTALLED" = "1" ] && [ -n "$NEW_SVC_BIN" ]; then
   START_FLAG="false"
   [ "$WAS_RUNNING" = "1" ] && START_FLAG="true"
-  /usr/bin/env -u TMPDIR "$TARGET_APP/Contents/MacOS/ldq-remote-service" service sync-installed -notify-updating=false -start="$START_FLAG" >/dev/null 2>&1 || true
-elif [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-service" ]; then
+  /usr/bin/env -u TMPDIR "$NEW_SVC_BIN" service sync-installed -notify-updating=false -start="$START_FLAG" >/dev/null 2>&1 || true
+elif [ -n "$NEW_SVC_BIN" ]; then
   BOOTSTRAP_ARGS=(service bootstrap-default -timeout-sec=10 -start=true -app-exe-dir "$TARGET_APP/Contents/MacOS")
   if [ -n "${CONSOLE_USER:-}" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
     BOOTSTRAP_ARGS+=(-login-user "$CONSOLE_USER")
   fi
-  /usr/bin/env -u TMPDIR "$TARGET_APP/Contents/MacOS/ldq-remote-service" "${BOOTSTRAP_ARGS[@]}" >/dev/null 2>&1 || true
+  /usr/bin/env -u TMPDIR "$NEW_SVC_BIN" "${BOOTSTRAP_ARGS[@]}" >/dev/null 2>&1 || true
 fi
 
 if [ -n "$CONSOLE_UID" ]; then

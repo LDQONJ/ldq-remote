@@ -30,21 +30,25 @@ const (
 )
 
 type bridgeAgentMsg struct {
-	Type         string `json:"type"`
-	ReqID        string `json:"reqId,omitempty"`
-	PID          int    `json:"pid,omitempty"`
-	UID          uint32 `json:"uid,omitempty"`
-	SessionType  string `json:"sessionType,omitempty"` // "LoginWindow" | "Aqua"
-	User         string `json:"user,omitempty"`
-	ListenTarget string `json:"listenTarget,omitempty"`
-	AuthToken    string `json:"authToken,omitempty"`
-	LoginUser    string `json:"loginUser,omitempty"`
-	AppExeDir    string `json:"appExeDir,omitempty"`
-	SessionMode  string `json:"sessionMode,omitempty"`
-	StreamerID   string `json:"streamerId,omitempty"`
-	Line         string `json:"line,omitempty"`
-	OK           bool   `json:"ok,omitempty"`
-	Error        string `json:"error,omitempty"`
+	Type           string `json:"type"`
+	ReqID          string `json:"reqId,omitempty"`
+	PID            int    `json:"pid,omitempty"`
+	UID            uint32 `json:"uid,omitempty"`
+	SessionType    string `json:"sessionType,omitempty"` // "LoginWindow" | "Aqua"
+	User           string `json:"user,omitempty"`
+	FileSocketPath string `json:"fileSocketPath,omitempty"`
+	FileAuthToken  string `json:"fileAuthToken,omitempty"`
+	PeerName       string `json:"peerName,omitempty"`
+	TargetPath     string `json:"targetPath,omitempty"`
+	ListenTarget   string `json:"listenTarget,omitempty"`
+	AuthToken      string `json:"authToken,omitempty"`
+	LoginUser      string `json:"loginUser,omitempty"`
+	AppExeDir      string `json:"appExeDir,omitempty"`
+	SessionMode    string `json:"sessionMode,omitempty"`
+	StreamerID     string `json:"streamerId,omitempty"`
+	Line           string `json:"line,omitempty"`
+	OK             bool   `json:"ok,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 type bridgePendingCall struct {
@@ -71,12 +75,14 @@ func (h *bridgeStreamerHandle) markExited() {
 }
 
 type connectedBridgeAgent struct {
-	conn        net.Conn
-	uid         uint32
-	pid         int
-	sessionType string
-	user        string
-	sessionID   uint32
+	conn           net.Conn
+	uid            uint32
+	pid            int
+	sessionType    string
+	user           string
+	sessionID      uint32
+	fileSocketPath string
+	fileAuthToken  string
 
 	writeMu sync.Mutex
 
@@ -345,15 +351,17 @@ func (b *DarwinSessionBridge) serveAgentConn(conn net.Conn) {
 	}
 
 	agent := &connectedBridgeAgent{
-		conn:        conn,
-		uid:         peerUID,
-		pid:         peerPID,
-		sessionType: sessType,
-		user:        strings.TrimSpace(hello.User),
-		sessionID:   sid,
-		pending:     make(map[string]*bridgePendingCall),
-		streamers:   make(map[string]*bridgeStreamerHandle),
-		closedCh:    make(chan struct{}),
+		conn:           conn,
+		uid:            peerUID,
+		pid:            peerPID,
+		sessionType:    sessType,
+		user:           strings.TrimSpace(hello.User),
+		sessionID:      sid,
+		fileSocketPath: strings.TrimSpace(hello.FileSocketPath),
+		fileAuthToken:  strings.TrimSpace(hello.FileAuthToken),
+		pending:        make(map[string]*bridgePendingCall),
+		streamers:      make(map[string]*bridgeStreamerHandle),
+		closedCh:       make(chan struct{}),
 	}
 	b.mu.Lock()
 	// Replace any older agent from the same sessionType+uid cleanly.
@@ -559,6 +567,9 @@ func resolveSessionStreamerExecutable(appExeDir, sessMode string) (string, error
 		addExe(appExeDir)
 		addExe("/Applications/LDQ远程.app/Contents/MacOS")
 		if selfExe, err := os.Executable(); err == nil {
+			if mainMacOS := resolveDarwinMainAppMacOSDir(selfExe); mainMacOS != "" {
+				addExe(mainMacOS)
+			}
 			addExe(filepath.Dir(selfExe))
 		}
 		addExe(sysBinDir)
@@ -711,6 +722,17 @@ func RunDarwinSessionAgentWithType(ctx context.Context, _ string, explicitSessio
 
 	log.Printf("[session-agent] 启动 macOS 会话代理: session=%s uid=%d user=%q pid=%d", sessType, uid, userName, os.Getpid())
 
+	var fileSrv *darwinAgentFileServer
+	if sessType == "Aqua" && uid > 0 {
+		var fsErr error
+		fileSrv, fsErr = startDarwinAgentFileServer(ctx, uid)
+		if fsErr != nil {
+			log.Printf("[session-agent] ⚠️ 启动 Aqua 文件访问代理失败: %v", fsErr)
+		} else {
+			defer fileSrv.Close()
+		}
+	}
+
 	sockPath := darwinAgentBridgeSocketPath()
 	for {
 		if ctx.Err() != nil {
@@ -727,7 +749,7 @@ func RunDarwinSessionAgentWithType(ctx context.Context, _ string, explicitSessio
 			}
 		}
 
-		runErr := serveSingleAgentBridgeSession(ctx, conn, uid, sessType, userName, fwd)
+		runErr := serveSingleAgentBridgeSession(ctx, conn, uid, sessType, userName, fileSrv.SocketPath(), fileSrv.Token(), fwd)
 		_ = conn.Close()
 		if ctx.Err() != nil {
 			return nil
@@ -764,7 +786,7 @@ func (s *agentOwnedStreamer) kill() {
 	})
 }
 
-func serveSingleAgentBridgeSession(ctx context.Context, conn net.Conn, uid uint32, sessType, userName string, fwd *agentLogForwarder) error {
+func serveSingleAgentBridgeSession(ctx context.Context, conn net.Conn, uid uint32, sessType, userName, fileSocketPath, fileAuthToken string, fwd *agentLogForwarder) error {
 	var writeMu sync.Mutex
 	send := func(msg bridgeAgentMsg) error {
 		raw, err := json.Marshal(msg)
@@ -781,11 +803,13 @@ func serveSingleAgentBridgeSession(ctx context.Context, conn net.Conn, uid uint3
 	}
 
 	if err := send(bridgeAgentMsg{
-		Type:        "hello",
-		PID:         os.Getpid(),
-		UID:         uid,
-		SessionType: sessType,
-		User:        userName,
+		Type:           "hello",
+		PID:            os.Getpid(),
+		UID:            uid,
+		SessionType:    sessType,
+		User:           userName,
+		FileSocketPath: strings.TrimSpace(fileSocketPath),
+		FileAuthToken:  strings.TrimSpace(fileAuthToken),
 	}); err != nil {
 		return err
 	}
@@ -929,6 +953,9 @@ func serveSingleAgentBridgeSession(ctx context.Context, conn net.Conn, uid uint3
 			if st != nil {
 				st.kill()
 			}
+
+		case "notify_file_perm":
+			notifyDarwinFilePermissionDenied(msg.PeerName, msg.TargetPath)
 		}
 	}
 }

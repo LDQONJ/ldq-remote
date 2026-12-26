@@ -18,6 +18,9 @@ func resolvePrimaryStorageRoot() string {
 		}
 		return "/storage/emulated/0"
 	}
+	if fallback := resolveDarwinFallbackUserHomeDir(); fallback != "" {
+		return fallback
+	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		return filepath.Clean(home)
 	}
@@ -59,6 +62,9 @@ func probeDirPermission(path string) (denied bool, hint string) {
 	if err != nil && isPermissionError(err) {
 		if runtime.GOOS == "android" {
 			return true, "请在安卓端授予「所有文件访问权限」以浏览全盘文件"
+		}
+		if h := darwinFilePermissionHint(path); h != "" {
+			return true, h
 		}
 		return true, fmt.Sprintf("没有权限访问目录 %s", path)
 	}
@@ -192,6 +198,8 @@ func localListDir(rawPath string, showHidden bool) (FileListResponse, error) {
 			hint := fmt.Sprintf("没有权限访问目录 %s", clean)
 			if runtime.GOOS == "android" {
 				hint = "请在安卓端授予「所有文件访问权限」以浏览此目录"
+			} else if h := darwinFilePermissionHint(clean); h != "" {
+				hint = h
 			}
 			return FileListResponse{
 				CurrentPath:      clean,

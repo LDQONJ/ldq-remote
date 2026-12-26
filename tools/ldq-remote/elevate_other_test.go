@@ -74,4 +74,20 @@ func TestResolveDarwinBundleHelperPath(t *testing.T) {
 	if got := resolveDarwinBundleHelperPath(macOSDir, "ldq-remote-streamer"); got != helperStreamer {
 		t.Fatalf("preferred Contents/Helpers streamer = %q, want %q", got, helperStreamer)
 	}
+
+	desktopExe := filepath.Join(macOSDir, "ldq-remote")
+	if err := os.WriteFile(desktopExe, []byte("gui"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svcHelperMacOS := filepath.Join(helpersDir, "LDQ远程后台服务.app", "Contents", "MacOS")
+	if err := os.MkdirAll(svcHelperMacOS, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svcHelperExe := filepath.Join(svcHelperMacOS, "ldq-remote-service")
+	if err := os.WriteFile(svcHelperExe, []byte("svc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveDarwinMainBundleMacOSDir(svcHelperExe); got != macOSDir {
+		t.Fatalf("resolveDarwinMainBundleMacOSDir(svcHelperExe) = %q, want %q", got, macOSDir)
+	}
 }

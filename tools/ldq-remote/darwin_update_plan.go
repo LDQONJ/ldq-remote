@@ -232,7 +232,11 @@ if [ -n "$CONSOLE_HOME" ]; then
 fi
 
 OLD_SVC_BIN=""
-if [ -x "$SYS_SVC_BIN" ]; then
+if [ -n "$TARGET_APP" ] && [ -x "$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" ]; then
+  OLD_SVC_BIN="$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service"
+elif [ -x "/Library/Application Support/ldq-remote/bin/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" ]; then
+  OLD_SVC_BIN="/Library/Application Support/ldq-remote/bin/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service"
+elif [ -x "$SYS_SVC_BIN" ]; then
   OLD_SVC_BIN="$SYS_SVC_BIN"
 elif [ -n "$TARGET_APP" ] && [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-service" ]; then
   OLD_SVC_BIN="$TARGET_APP/Contents/MacOS/ldq-remote-service"
@@ -318,7 +322,11 @@ if [ -n "$FOUND_APP" ]; then
     /bin/chmod +x "$STAGE_APP/Contents/Helpers/"* >/dev/null 2>&1 || true
   fi
   if ! /usr/bin/codesign --verify --deep --strict "$STAGE_APP" >/dev/null 2>&1; then
-    [ -f "$STAGE_APP/Contents/MacOS/ldq-remote-service" ] && /usr/bin/codesign --force --sign - -i com.ldq.remote.service "$STAGE_APP/Contents/MacOS/ldq-remote-service" >/dev/null 2>&1 || true
+    if [ -d "$STAGE_APP/Contents/Helpers/LDQ远程后台服务.app" ]; then
+      [ -f "$STAGE_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" ] && /bin/chmod +x "$STAGE_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" >/dev/null 2>&1 || true
+      /usr/bin/codesign --force --sign - -i com.ldq.remote.service "$STAGE_APP/Contents/Helpers/LDQ远程后台服务.app" >/dev/null 2>&1 || true
+    fi
+    [ -f "$STAGE_APP/Contents/MacOS/ldq-remote-service" ] && [ ! -L "$STAGE_APP/Contents/MacOS/ldq-remote-service" ] && /usr/bin/codesign --force --sign - -i com.ldq.remote.service "$STAGE_APP/Contents/MacOS/ldq-remote-service" >/dev/null 2>&1 || true
     for helper_name_id in "ldq-remote-streamer:com.ldq.remote.streamer" "ldq-remote-viewer:com.ldq.remote.viewer" "ldq-term-viewer:com.ldq.remote.termviewer" "ldq-term-host:com.ldq.remote.termhost"; do
       h_name="${helper_name_id%%:*}"
       h_id="${helper_name_id##*:}"
@@ -464,6 +472,9 @@ fi
 
 if [ -d "$FINAL_APP" ]; then
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$FINAL_APP" >/dev/null 2>&1 || true
+  if [ -d "$FINAL_APP/Contents/Helpers/LDQ远程后台服务.app" ]; then
+    /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$FINAL_APP/Contents/Helpers/LDQ远程后台服务.app" >/dev/null 2>&1 || true
+  fi
   if [ -d "$FINAL_APP/Contents/Helpers/LDQ远程终端.app" ]; then
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$FINAL_APP/Contents/Helpers/LDQ远程终端.app" >/dev/null 2>&1 || true
   fi
@@ -471,8 +482,13 @@ fi
 
 # 6) Restore service binaries, plists, LaunchDaemon/Aqua agent, and restart for seamless reconnect.
 echo "=== $(/bin/date '+%Y-%m-%d %H:%M:%S') app swapped, syncing service ==="
-NEW_SVC_BIN="$FINAL_APP/Contents/MacOS/ldq-remote-service"
-if [ "$WAS_INSTALLED" = "1" ] && [ -x "$NEW_SVC_BIN" ]; then
+NEW_SVC_BIN=""
+if [ -x "$FINAL_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" ]; then
+  NEW_SVC_BIN="$FINAL_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service"
+elif [ -x "$FINAL_APP/Contents/MacOS/ldq-remote-service" ]; then
+  NEW_SVC_BIN="$FINAL_APP/Contents/MacOS/ldq-remote-service"
+fi
+if [ "$WAS_INSTALLED" = "1" ] && [ -n "$NEW_SVC_BIN" ]; then
   START_FLAG="false"
   [ "$WAS_RUNNING" = "1" ] && START_FLAG="true"
   if ! "$NEW_SVC_BIN" service sync-installed -notify-updating=false -start="$START_FLAG"; then
@@ -596,7 +612,11 @@ if [ "$APP_PID" -gt 0 ] 2>/dev/null; then
 fi
 
 OLD_SVC_BIN=""
-if [ -x "/Library/Application Support/ldq-remote/bin/ldq-remote-service" ]; then
+if [ -n "$TARGET_APP" ] && [ -x "$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" ]; then
+  OLD_SVC_BIN="$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service"
+elif [ -x "/Library/Application Support/ldq-remote/bin/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" ]; then
+  OLD_SVC_BIN="/Library/Application Support/ldq-remote/bin/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service"
+elif [ -x "/Library/Application Support/ldq-remote/bin/ldq-remote-service" ]; then
   OLD_SVC_BIN="/Library/Application Support/ldq-remote/bin/ldq-remote-service"
 elif [ -n "$TARGET_APP" ] && [ -x "$TARGET_APP/Contents/MacOS/ldq-remote-service" ]; then
   OLD_SVC_BIN="$TARGET_APP/Contents/MacOS/ldq-remote-service"

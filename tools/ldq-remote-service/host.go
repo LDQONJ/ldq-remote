@@ -6673,7 +6673,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		}
 		releaseSvc := h.acquireServiceConnActive(conn)
 		defer releaseSvc()
-		h.hostFileHub.HandleControlStream(stream)
+		peerName, _ := h.resolveClientDisplayMeta(clientFP)
+		h.hostFileHub.HandleControlStreamForPeer(stream, peerName)
 		return
 	}
 	if stype == streamTypeFileData {
@@ -6687,7 +6688,8 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		}
 		releaseSvc := h.acquireServiceConnActive(conn)
 		defer releaseSvc()
-		h.hostFileHub.HandleDataStream(stream)
+		peerName, _ := h.resolveClientDisplayMeta(clientFP)
+		h.hostFileHub.HandleDataStreamForPeer(stream, peerName)
 		return
 	}
 	if stype == streamTypeTerminal {
@@ -7365,17 +7367,33 @@ func streamerBinaryCandidateNames(goos string) []string {
 func findStreamerBinary() (string, error) {
 	exeNames := streamerBinaryCandidateNames(runtime.GOOS)
 	platformDir := runtime.GOOS + "-" + runtime.GOARCH
-	candidates := make([]string, 0, 16)
-	var selfDir string
-	if selfExe, err := os.Executable(); err == nil {
-		selfDir = filepath.Dir(selfExe)
+	candidates := make([]string, 0, 20)
+	var selfExe, selfDir string
+	if exe, err := os.Executable(); err == nil {
+		selfExe = exe
+		selfDir = filepath.Dir(exe)
+	}
+	var darwinMainMacOS string
+	if runtime.GOOS == "darwin" && selfExe != "" {
+		darwinMainMacOS = resolveDarwinMainAppMacOSDir(selfExe)
 	}
 	for _, exeName := range exeNames {
+		if runtime.GOOS == "darwin" {
+			if darwinMainMacOS != "" {
+				candidates = appendDarwinHelperBinaryCandidates(candidates, darwinMainMacOS, exeName)
+			}
+		}
 		if selfDir != "" {
 			if runtime.GOOS == "darwin" && strings.EqualFold(filepath.Base(filepath.Clean(selfDir)), "MacOS") {
 				candidates = append(candidates, filepath.Join(filepath.Dir(selfDir), "Helpers", exeName))
 			}
 			candidates = append(candidates, filepath.Join(selfDir, exeName))
+		}
+		if runtime.GOOS == "darwin" {
+			candidates = append(candidates,
+				filepath.Join("/Applications/LDQ远程.app/Contents/Helpers", exeName),
+				filepath.Join(DarwinSystemStateDir, "bin", exeName),
+			)
 		}
 		candidates = append(
 			candidates,

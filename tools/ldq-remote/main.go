@@ -42,6 +42,7 @@ func tryRunDarwinSessionAgentCLI(args []string) bool {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	tunnel.SetDarwinFilePermissionPromptHandler(ShowDarwinFilePermissionAlert)
 	if err := tunnel.RunDarwinSessionAgentWithType(ctx, strings.TrimSpace(*stateDir), strings.TrimSpace(*sessionType)); err != nil {
 		log.Fatalf("macOS 会话代理退出失败: %v", err)
 	}
@@ -50,6 +51,7 @@ func tryRunDarwinSessionAgentCLI(args []string) bool {
 
 func main() {
 	sanitizeProcessTempDir()
+	tunnel.SetDarwinFilePermissionPromptHandler(ShowDarwinFilePermissionAlert)
 	if len(os.Args) > 1 {
 		filtered := make([]string, 0, len(os.Args))
 		filtered = append(filtered, os.Args[0])

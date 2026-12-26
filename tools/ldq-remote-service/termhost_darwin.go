@@ -30,6 +30,9 @@ var darwinTermHostStageMu sync.Mutex
 func locateTermHostExecutable() string {
 	var cands []string
 	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		if mainMacOS := resolveDarwinMainAppMacOSDir(exe); mainMacOS != "" {
+			cands = appendDarwinHelperBinaryCandidates(cands, mainMacOS, termHostBinName)
+		}
 		dir := filepath.Dir(exe)
 		cands = append(cands,
 			filepath.Join(dir, termHostBinName),
@@ -37,8 +40,8 @@ func locateTermHostExecutable() string {
 		)
 	}
 	cands = append(cands,
-		"/Library/Application Support/ldq-remote/bin/"+termHostBinName,
 		"/Applications/LDQ远程.app/Contents/Helpers/"+termHostBinName,
+		"/Library/Application Support/ldq-remote/bin/"+termHostBinName,
 	)
 	for _, cand := range cands {
 		if st, err := os.Stat(cand); err == nil && !st.IsDir() {

@@ -196,7 +196,14 @@ xattr -cr "$APP_DIR" 2>/dev/null || true
 
 MACOS_DIR="${APP_DIR}/Contents/MacOS"
 HELPERS_DIR="${APP_DIR}/Contents/Helpers"
-if [[ -f "${MACOS_DIR}/ldq-remote-service" ]]; then
+SVC_APP_BUNDLE="${HELPERS_DIR}/LDQ远程后台服务.app"
+if [[ -d "${SVC_APP_BUNDLE}" ]]; then
+  if [[ -f "${SVC_APP_BUNDLE}/Contents/MacOS/ldq-remote-service" ]]; then
+    chmod +x "${SVC_APP_BUNDLE}/Contents/MacOS/ldq-remote-service"
+  fi
+  sign_item "com.ldq.remote.service" "${SVC_APP_BUNDLE}"
+fi
+if [[ -f "${MACOS_DIR}/ldq-remote-service" && ! -L "${MACOS_DIR}/ldq-remote-service" ]]; then
   chmod +x "${MACOS_DIR}/ldq-remote-service"
   sign_item "com.ldq.remote.service" "${MACOS_DIR}/ldq-remote-service"
 fi
@@ -234,6 +241,7 @@ codesign --verify --deep --strict "$APP_DIR"
 
 if [[ "$PIN_SELF_SIGNED_LEAF" -eq 1 && -n "$LEAF_SHA1" ]]; then
   for check_target in \
+    "${HELPERS_DIR}/LDQ远程后台服务.app" \
     "${MACOS_DIR}/ldq-remote-service" \
     "${HELPERS_DIR}/ldq-remote-streamer" \
     "${MACOS_DIR}/ldq-remote-streamer" \
@@ -246,6 +254,7 @@ if [[ "$PIN_SELF_SIGNED_LEAF" -eq 1 && -n "$LEAF_SHA1" ]]; then
     "${MACOS_DIR}/ldq-term-host" \
     "$APP_DIR"; do
     [[ -e "$check_target" ]] || continue
+    [[ -L "$check_target" ]] && continue
     REQ_OUT="$(codesign -d -r- "$check_target" 2>&1)"
     if ! printf '%s' "$REQ_OUT" | grep -qi "certificate leaf = H\"${LEAF_SHA1}\""; then
       echo "ERROR: ${check_target} Designated Requirement missing pinned leaf SHA-1:" >&2

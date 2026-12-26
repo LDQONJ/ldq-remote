@@ -2487,6 +2487,12 @@ func (a *App) RequestMacPermission(kind string) (MacPermissionsStatus, error) {
 				return QueryMacPermissions(), err
 			}
 		}
+	case "full_disk", "fulldisk", "all_files", "allfiles", "files", "disk":
+		if !perms.FullDiskAccessGranted {
+			if err := OpenMacPrivacySettingsPane("full_disk"); err != nil {
+				return QueryMacPermissions(), err
+			}
+		}
 	default:
 		if !perms.AccessibilityGranted {
 			if err := OpenMacPrivacySettingsPane("accessibility"); err != nil {

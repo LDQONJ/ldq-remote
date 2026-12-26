@@ -27,6 +27,7 @@ const (
 	darwinSystemDaemonPlistPath       = "/Library/LaunchDaemons/" + LaunchdAgentLabel + ".plist"
 	darwinLoginWindowAgentPlistPath   = "/Library/LaunchAgents/" + LaunchdLoginWindowAgentLabel + ".plist"
 	darwinSystemSessionAgentPlistPath = "/Library/LaunchAgents/" + LaunchdSessionAgentLabel + ".plist"
+	DarwinSystemDaemonPlistPath       = darwinSystemDaemonPlistPath
 	DarwinSystemSessionAgentPlistPath = darwinSystemSessionAgentPlistPath
 	DarwinLoginWindowAgentPlistPath   = darwinLoginWindowAgentPlistPath
 )
@@ -148,6 +149,62 @@ func copyFileAtomicMode(srcPath, dstPath string, perm os.FileMode) error {
 	return nil
 }
 
+func copyDarwinAppBundleAtomic(srcAppDir, dstAppDir string) error {
+	srcClean := filepath.Clean(strings.TrimSpace(srcAppDir))
+	dstClean := filepath.Clean(strings.TrimSpace(dstAppDir))
+	if srcClean == "" || dstClean == "" {
+		return errors.New("源应用包或目标应用包路径为空")
+	}
+	if srcClean == dstClean {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dstClean), 0o755); err != nil {
+		return err
+	}
+	stageDir := dstClean + ".staging"
+	backupDir := dstClean + ".backup"
+	_ = os.RemoveAll(stageDir)
+	_ = os.RemoveAll(backupDir)
+
+	cmd := exec.Command("/usr/bin/ditto", srcClean, stageDir)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.RemoveAll(stageDir)
+		return fmt.Errorf("复制后台服务应用包失败 (%s): %w", strings.TrimSpace(string(out)), err)
+	}
+	if os.Geteuid() == 0 {
+		_ = exec.Command("/usr/sbin/chown", "-R", "root:wheel", stageDir).Run()
+	}
+	_ = os.Chmod(filepath.Join(stageDir, "Contents", "MacOS", "ldq-remote-service"), 0o755)
+
+	hadDst := darwinDirExists(dstClean)
+	if hadDst {
+		if err := os.Rename(dstClean, backupDir); err != nil {
+			_ = os.RemoveAll(stageDir)
+			return fmt.Errorf("备份旧后台服务应用包失败: %w", err)
+		}
+	}
+	if err := os.Rename(stageDir, dstClean); err != nil {
+		if hadDst {
+			_ = os.Rename(backupDir, dstClean)
+		}
+		_ = os.RemoveAll(stageDir)
+		return fmt.Errorf("原子替换后台服务应用包失败: %w", err)
+	}
+	_ = os.RemoveAll(backupDir)
+	return nil
+}
+
+func registerDarwinBundleWithLaunchServices(appDir string) {
+	clean := filepath.Clean(strings.TrimSpace(appDir))
+	if clean == "" || !darwinDirExists(clean) {
+		return
+	}
+	const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+	if fileExistsRegular(lsregister) {
+		_ = exec.Command(lsregister, "-f", clean).Run()
+	}
+}
+
 func resolveDarwinSourceBinaryPaths(explicit string) (svcExe, streamerExe, appExeDir string, err error) {
 	if clean := strings.TrimSpace(explicit); clean != "" {
 		abs, aErr := filepath.Abs(clean)
@@ -160,6 +217,9 @@ func resolveDarwinSourceBinaryPaths(explicit string) (svcExe, streamerExe, appEx
 		if !fileExistsRegular(abs) {
 			return "", "", "", fmt.Errorf("后台服务程序不存在: %s", abs)
 		}
+		if resolved, rErr := filepath.EvalSymlinks(abs); rErr == nil && strings.TrimSpace(resolved) != "" && fileExistsRegular(resolved) {
+			abs = resolved
+		}
 		svcExe = abs
 	} else {
 		exe, eErr := os.Executable()
@@ -167,25 +227,47 @@ func resolveDarwinSourceBinaryPaths(explicit string) (svcExe, streamerExe, appEx
 			return "", "", "", eErr
 		}
 		abs, _ := filepath.Abs(exe)
+		if resolved, rErr := filepath.EvalSymlinks(abs); rErr == nil && strings.TrimSpace(resolved) != "" && fileExistsRegular(resolved) {
+			abs = resolved
+		}
 		if IsDesktopGUIBinaryName(abs) {
+			helperCand := filepath.Join(filepath.Dir(filepath.Dir(abs)), "Helpers", DarwinServiceHelperAppName, "Contents", "MacOS", "ldq-remote-service")
 			cand := filepath.Join(filepath.Dir(abs), "ldq-remote-service")
-			if fileExistsRegular(cand) {
-				abs = cand
-			} else {
+			switch {
+			case fileExistsRegular(helperCand):
+				abs = helperCand
+			case fileExistsRegular(cand):
+				if resolved, rErr := filepath.EvalSymlinks(cand); rErr == nil && fileExistsRegular(resolved) {
+					abs = resolved
+				} else {
+					abs = cand
+				}
+			default:
 				return "", "", "", errors.New("请使用 ldq-remote-service 安装后台服务")
 			}
 		}
 		svcExe = abs
 	}
 
+	// If caller pointed at Contents/MacOS/ldq-remote-service (non-symlink) while helper .app exists, prefer helper .app.
+	if helperApp := resolveDarwinServiceBundleAppPath(svcExe); helperApp != "" {
+		helperExe := filepath.Join(helperApp, "Contents", "MacOS", "ldq-remote-service")
+		if fileExistsRegular(helperExe) {
+			svcExe = helperExe
+		}
+	}
+
 	dir := filepath.Dir(svcExe)
 	sysBinDir := filepath.Join(DarwinSystemStateDir, "bin")
-	if filepath.Clean(dir) != filepath.Clean(sysBinDir) {
+	if mainMacOS := resolveDarwinMainAppMacOSDir(svcExe); mainMacOS != "" {
+		appExeDir = mainMacOS
+	} else if filepath.Clean(dir) != filepath.Clean(sysBinDir) &&
+		!strings.HasPrefix(filepath.Clean(dir), filepath.Clean(sysBinDir)+string(filepath.Separator)) {
 		appExeDir = dir
 	}
 	streamerCands := make([]string, 0, 8)
-	streamerCands = appendDarwinHelperBinaryCandidates(streamerCands, dir, "ldq-remote-streamer")
 	streamerCands = appendDarwinHelperBinaryCandidates(streamerCands, appExeDir, "ldq-remote-streamer")
+	streamerCands = appendDarwinHelperBinaryCandidates(streamerCands, dir, "ldq-remote-streamer")
 	streamerCands = appendDarwinHelperBinaryCandidates(streamerCands, "/Applications/LDQ远程.app/Contents/MacOS", "ldq-remote-streamer")
 	streamerCands = append(streamerCands, filepath.Join(sysBinDir, "ldq-remote-streamer"))
 	for _, cand := range streamerCands {
@@ -264,12 +346,29 @@ func cleanupLegacyUserLaunchAgentForUser(loginUser, explicitUserDir string) {
 }
 
 func resolveDarwinSysDaemonServiceExe(explicit string) (string, error) {
-	sysSvc := filepath.Join(DarwinSystemStateDir, "bin", "ldq-remote-service")
-	if clean := strings.TrimSpace(explicit); clean != "" && filepath.Clean(clean) != filepath.Clean(sysSvc) {
+	if clean := strings.TrimSpace(explicit); clean != "" {
+		if helperApp := resolveDarwinServiceBundleAppPath(clean); helperApp != "" && isDarwinUnderApplications(helperApp) {
+			return filepath.Join(helperApp, "Contents", "MacOS", "ldq-remote-service"), nil
+		}
 		return clean, nil
 	}
-	if fileExistsRegular(sysSvc) {
-		return sysSvc, nil
+	if raw, err := os.ReadFile(darwinSystemDaemonPlistPath); err == nil {
+		if meta, pErr := ParseLaunchAgentPlistFull(raw); pErr == nil && len(meta.ProgramArgs) > 0 {
+			cand := strings.TrimSpace(meta.ProgramArgs[0])
+			if cand != "" && fileExistsRegular(cand) {
+				return cand, nil
+			}
+		}
+	}
+	cands := []string{
+		filepath.Join("/Applications/LDQ远程.app/Contents/Helpers", DarwinServiceHelperAppName, "Contents", "MacOS", "ldq-remote-service"),
+		filepath.Join(DarwinSystemStateDir, "bin", DarwinServiceHelperAppName, "Contents", "MacOS", "ldq-remote-service"),
+		filepath.Join(DarwinSystemStateDir, "bin", "ldq-remote-service"),
+	}
+	for _, c := range cands {
+		if fileExistsRegular(c) {
+			return c, nil
+		}
 	}
 	svcExe, _, _, err := resolveDarwinSourceBinaryPaths(explicit)
 	return svcExe, err
@@ -632,9 +731,33 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 	migrateUserStateToSystemDirOnce(srcUserDir, stateDir)
 
 	sysBinDir := filepath.Join(stateDir, "bin")
-	sysSvcExe := filepath.Join(sysBinDir, "ldq-remote-service")
-	if cErr := copyFileAtomicMode(srcSvcExe, sysSvcExe, 0o755); cErr != nil {
-		return ServiceStatusInfo{}, fmt.Errorf("同步系统服务二进制失败: %w", cErr)
+	legacySysSvcExe := filepath.Join(sysBinDir, "ldq-remote-service")
+	sysSvcBundleApp := filepath.Join(sysBinDir, DarwinServiceHelperAppName)
+	var daemonSvcExe string
+
+	if srcSvcApp := resolveDarwinServiceBundleAppPath(srcSvcExe); srcSvcApp != "" {
+		if isDarwinUnderApplications(srcSvcApp) {
+			// Run directly from the signed helper .app bundle inside /Applications/LDQ远程.app
+			// so macOS TCC / Login Items displays our icon & localized name ("LDQ远程后台服务").
+			daemonSvcExe = filepath.Join(srcSvcApp, "Contents", "MacOS", "ldq-remote-service")
+			registerDarwinBundleWithLaunchServices(srcSvcApp)
+			_ = os.Remove(legacySysSvcExe)
+			_ = os.RemoveAll(sysSvcBundleApp)
+		} else {
+			// Portable/non-/Applications install: preserve resilience by staging the full signed
+			// helper .app bundle into /Library/Application Support/ldq-remote/bin/.
+			if cErr := copyDarwinAppBundleAtomic(srcSvcApp, sysSvcBundleApp); cErr != nil {
+				return ServiceStatusInfo{}, fmt.Errorf("同步系统服务应用包失败: %w", cErr)
+			}
+			daemonSvcExe = filepath.Join(sysSvcBundleApp, "Contents", "MacOS", "ldq-remote-service")
+			registerDarwinBundleWithLaunchServices(sysSvcBundleApp)
+			_ = os.Remove(legacySysSvcExe)
+		}
+	} else {
+		if cErr := copyFileAtomicMode(srcSvcExe, legacySysSvcExe, 0o755); cErr != nil {
+			return ServiceStatusInfo{}, fmt.Errorf("同步系统服务二进制失败: %w", cErr)
+		}
+		daemonSvcExe = legacySysSvcExe
 	}
 	if srcStreamerExe != "" {
 		sysStreamerExe := filepath.Join(sysBinDir, "ldq-remote-streamer")
@@ -677,7 +800,7 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 
 	cleanupLegacyUserLaunchAgentForUser(loginUser, srcUserDir)
 
-	if err := writeDarwinSystemPlists(sysSvcExe, norm); err != nil {
+	if err := writeDarwinSystemPlists(daemonSvcExe, norm); err != nil {
 		return ServiceStatusInfo{}, err
 	}
 
@@ -1544,7 +1667,11 @@ func LaunchDesktopDetached(args []string) error {
 		selfExe = abs
 	}
 	dir := filepath.Dir(selfExe)
-	candDirs := []string{dir}
+	candDirs := make([]string, 0, 4)
+	if mainMacOS := resolveDarwinMainAppMacOSDir(selfExe); mainMacOS != "" {
+		candDirs = append(candDirs, mainMacOS)
+	}
+	candDirs = append(candDirs, dir)
 	if cfg, cErr := LoadServiceConfig(ServiceConfigPath(DarwinSystemStateDir)); cErr == nil && cfg.DarwinAppExeDir != "" {
 		candDirs = append(candDirs, cfg.DarwinAppExeDir)
 	}

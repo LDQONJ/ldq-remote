@@ -6,6 +6,7 @@ package main
 type MacPermissionsStatus struct {
 	ScreenRecordingGranted  bool `json:"screenRecordingGranted"`
 	AccessibilityGranted    bool `json:"accessibilityGranted"`
+	FullDiskAccessGranted   bool `json:"fullDiskAccessGranted"`
 	SystemDaemonInstalled   bool `json:"systemDaemonInstalled"`
 	SystemDaemonNeedsRepair bool `json:"systemDaemonNeedsRepair"`
 	FileVaultEnabled        bool `json:"fileVaultEnabled"`
@@ -16,6 +17,7 @@ func QueryMacPermissions() MacPermissionsStatus {
 	return MacPermissionsStatus{
 		ScreenRecordingGranted: true,
 		AccessibilityGranted:   true,
+		FullDiskAccessGranted:  true,
 	}
 }
 
@@ -23,3 +25,6 @@ func QueryMacPermissions() MacPermissionsStatus {
 func OpenMacPrivacySettingsPane(_ string) error {
 	return nil
 }
+
+// ShowDarwinFilePermissionAlert is a no-op outside macOS GUI builds.
+func ShowDarwinFilePermissionAlert(_, _ string) {}

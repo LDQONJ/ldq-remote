@@ -64,6 +64,48 @@ func resolveDarwinBundleHelperPath(baseDir, binaryName string) string {
 	return ""
 }
 
+func walkUpDarwinMainBundleMacOSDir(start string) string {
+	cur := filepath.Clean(strings.TrimSpace(start))
+	if cur == "" || cur == "." {
+		return ""
+	}
+	for i := 0; i < 10; i++ {
+		if strings.EqualFold(filepath.Base(cur), "MacOS") &&
+			strings.EqualFold(filepath.Base(filepath.Dir(cur)), "Contents") &&
+			strings.HasSuffix(strings.ToLower(filepath.Base(filepath.Dir(filepath.Dir(cur)))), ".app") {
+			if st, err := os.Stat(filepath.Join(cur, "ldq-remote")); err == nil && !st.IsDir() {
+				return cur
+			}
+		}
+		if strings.HasSuffix(strings.ToLower(filepath.Base(cur)), ".app") {
+			macDir := filepath.Join(cur, "Contents", "MacOS")
+			if st, err := os.Stat(filepath.Join(macDir, "ldq-remote")); err == nil && !st.IsDir() {
+				return macDir
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur || parent == "" {
+			break
+		}
+		cur = parent
+	}
+	return ""
+}
+
+func resolveDarwinMainBundleMacOSDir(path string) string {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	if hit := walkUpDarwinMainBundleMacOSDir(clean); hit != "" {
+		return hit
+	}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(resolved) != "" {
+		return walkUpDarwinMainBundleMacOSDir(resolved)
+	}
+	return ""
+}
+
 func appendDistBinaryCandidates(dst []string, names []string) []string {
 	platformDir := runtime.GOOS + "-" + runtime.GOARCH
 	stageDir := filepath.Join("build", "stage", platformDir)
@@ -71,6 +113,7 @@ func appendDistBinaryCandidates(dst []string, names []string) []string {
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
 		dst = appendBinaryCandidates(dst, []string{
+			filepath.Join(dir, "..", "Helpers", tunnel.DarwinServiceHelperAppName, "Contents", "MacOS"),
 			filepath.Join(dir, "..", "Helpers"),
 			dir,
 			filepath.Join(dir, "..", "Resources"),

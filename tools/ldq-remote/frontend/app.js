@@ -453,13 +453,14 @@ function renderStatusOverview(snap) {
   if (macDetailEl && isDarwinHost && macPerms) {
     const sText = macPerms.screenRecordingGranted ? "已授权" : "未授权";
     const aText = macPerms.accessibilityGranted ? "已授权" : "未授权（不授权无法响应键鼠点击）";
+    const dText = macPerms.fullDiskAccessGranted ? "已授权" : "未授权（远程访问桌面/文稿/全盘文件建议开启）";
     const daemonText = daemonNeedsRepair
       ? "系统级 Daemon（需修复会话代理配置）"
       : daemonInstalled
         ? "系统级 Daemon（未登录可控）"
         : "用户级 LaunchAgent（需登录后可控）";
     const fvText = macPerms.fileVaultEnabled ? " · FileVault 已开启（冷开机需先本地解锁）" : "";
-    macDetailEl.textContent = `屏幕录制：${sText} · 辅助功能：${aText} · 服务模式：${daemonText}${fvText}`;
+    macDetailEl.textContent = `屏幕录制：${sText} · 辅助功能：${aText} · 完全磁盘访问：${dText} · 服务模式：${daemonText}${fvText}`;
   }
   if (upgDaemonBtn) {
     upgDaemonBtn.classList.toggle("hidden", !isDarwinHost || (daemonInstalled && !daemonNeedsRepair));
@@ -2273,6 +2274,16 @@ function wireEvents() {
         currentSnapshot.macPermissions = perms;
         renderStatusOverview(currentSnapshot);
       }
+      if (kind === "full_disk") {
+        const ok = Boolean(perms?.fullDiskAccessGranted);
+        showToast(
+          ok
+            ? "完全磁盘访问权限已开启"
+            : "请在系统设置「完全磁盘访问权限」中开启 LDQ远程（若列表中暂无，可点左下角“+”选择「应用程序/LDQ远程」）",
+          !ok
+        );
+        return;
+      }
       const targetName = kind === "screen" ? "屏幕录制" : "辅助功能";
       const ok = kind === "screen" ? perms?.screenRecordingGranted : perms?.accessibilityGranted;
       showToast(ok ? `${targetName}权限已开启` : `请在系统设置中勾选 LDQ远程 的「${targetName}」权限`, !ok);
@@ -2294,6 +2305,10 @@ function wireEvents() {
 
   document.getElementById("reqMacAccessBtn")?.addEventListener("click", async () => {
     await requestDarwinPermission("accessibility");
+  });
+
+  document.getElementById("reqMacFullDiskBtn")?.addEventListener("click", async () => {
+    await requestDarwinPermission("full_disk");
   });
 
   document.getElementById("upgradeMacDaemonBtn")?.addEventListener("click", async (e) => {

@@ -815,20 +815,30 @@ func TestMacPermissionsStatusHelper(t *testing.T) {
 	app := NewApp()
 	st := app.GetMacPermissionsStatus()
 	if runtime.GOOS != "darwin" {
-		if !st.ScreenRecordingGranted || !st.AccessibilityGranted {
+		if !st.ScreenRecordingGranted || !st.AccessibilityGranted || !st.FullDiskAccessGranted {
 			t.Fatalf("expected non-darwin permission check to report granted=true, got %+v", st)
 		}
 		got, err := app.RequestMacPermission("accessibility")
 		if err != nil || got != st {
 			t.Fatalf("expected non-darwin RequestMacPermission no-op, got %+v err=%v", got, err)
 		}
+		gotFDA, err := app.RequestMacPermission("full_disk")
+		if err != nil || gotFDA != st {
+			t.Fatalf("expected non-darwin RequestMacPermission(full_disk) no-op, got %+v err=%v", gotFDA, err)
+		}
 		if err := app.OpenMacPrivacySettings("screen"); err != nil {
 			t.Fatalf("expected non-darwin OpenMacPrivacySettings nil, got %v", err)
+		}
+		if err := app.OpenMacPrivacySettings("full_disk"); err != nil {
+			t.Fatalf("expected non-darwin OpenMacPrivacySettings(full_disk) nil, got %v", err)
 		}
 		return
 	}
 	raw, err := json.Marshal(st)
-	if err != nil || !strings.Contains(string(raw), "accessibilityGranted") || !strings.Contains(string(raw), "systemDaemonNeedsRepair") {
+	if err != nil ||
+		!strings.Contains(string(raw), "accessibilityGranted") ||
+		!strings.Contains(string(raw), "fullDiskAccessGranted") ||
+		!strings.Contains(string(raw), "systemDaemonNeedsRepair") {
 		t.Fatalf("unexpected darwin MacPermissionsStatus JSON %s err=%v", raw, err)
 	}
 }
