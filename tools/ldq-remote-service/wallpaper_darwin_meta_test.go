@@ -137,3 +137,46 @@ func TestExtractMacDesktopFilePathsAndLegacyPlist(t *testing.T) {
 		t.Fatalf("unexpected legacy paths: %+v", legacyPaths)
 	}
 }
+
+func TestExtractMacWallpaperIndexCandidatesLinkedContainer(t *testing.T) {
+	aerialCfg := base64.StdEncoding.EncodeToString([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>assetID</key><string>4C108785-A7BA-422E-9C79-B0129F1D5550</string>
+</dict></plist>`))
+
+	indexXML := `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>AllSpacesAndDisplays</key>
+  <dict>
+    <key>Type</key><string>linked</string>
+    <key>Linked</key>
+    <dict>
+      <key>Content</key>
+      <dict>
+        <key>Choices</key>
+        <array>
+          <dict>
+            <key>Configuration</key><data>` + aerialCfg + `</data>
+            <key>Files</key><array/>
+            <key>Provider</key><string>com.apple.wallpaper.choice.aerials</string>
+          </dict>
+        </array>
+      </dict>
+    </dict>
+  </dict>
+</dict>
+</plist>`
+
+	cands, err := extractMacWallpaperIndexCandidates([]byte(indexXML), "/Users/alice", nil)
+	if err != nil {
+		t.Fatalf("extractMacWallpaperIndexCandidates(linked): %v", err)
+	}
+	if len(cands) != 1 {
+		t.Fatalf("expected 1 candidate from Linked container, got %d: %+v", len(cands), cands)
+	}
+	if cands[0].Kind != macWallpaperKindAerial || cands[0].AssetID != "4C108785-A7BA-422E-9C79-B0129F1D5550" {
+		t.Fatalf("unexpected linked candidate: %+v", cands[0])
+	}
+}

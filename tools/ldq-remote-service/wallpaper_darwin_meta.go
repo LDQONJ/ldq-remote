@@ -344,8 +344,11 @@ func collectMacDesktopChoicesFromContainer(container map[string]any, out *[]map[
 	if container == nil {
 		return
 	}
-	if desktop := plistDictMap(container, "Desktop"); desktop != nil {
-		if content := plistDictMap(desktop, "Content"); content != nil {
+	appendChoices := func(section map[string]any) {
+		if section == nil {
+			return
+		}
+		if content := plistDictMap(section, "Content"); content != nil {
 			if rawChoices, ok := plistDictLookup(content, "Choices"); ok {
 				if arr, ok := rawChoices.([]any); ok {
 					for _, item := range arr {
@@ -356,6 +359,15 @@ func collectMacDesktopChoicesFromContainer(container map[string]any, out *[]map[
 				}
 			}
 		}
+	}
+	// macOS 14/15/26 stores the active wallpaper under "Linked" when Desktop and Screen Saver
+	// share the same selection (Type == "linked"), and under "Desktop" otherwise.
+	if strings.EqualFold(plistDictString(container, "Type"), "linked") {
+		appendChoices(plistDictMap(container, "Linked"))
+		appendChoices(plistDictMap(container, "Desktop"))
+	} else {
+		appendChoices(plistDictMap(container, "Desktop"))
+		appendChoices(plistDictMap(container, "Linked"))
 	}
 }
 

@@ -320,6 +320,9 @@ func convertImageViaSips(srcPath string) ([]byte, error) {
 
 func collectMacDefaultWallpaperFallbacks() []string {
 	preferred := []string{
+		"/System/Library/Wallpapers/.default/DefaultAerial.jpg",
+		"/System/Library/Wallpapers/.default/DefaultAerial.heic",
+		"/System/Library/CoreServices/DefaultDesktop.heic",
 		"/System/Library/Desktop Pictures/.thumbnails/macOS Sequoia.heic",
 		"/System/Library/Desktop Pictures/.thumbnails/Sonoma.heic",
 		"/System/Library/Desktop Pictures/.thumbnails/Ventura Graphic.heic",
