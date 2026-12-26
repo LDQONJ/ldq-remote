@@ -359,6 +359,10 @@ function renderStatusOverview(snap) {
   const localHostOS = normalizeHostOSClient(snap.hostOs);
   const isDarwinHost = localHostOS === "darwin";
   const isLinuxHost = localHostOS === "linux";
+  if (isLinuxHost && document.documentElement.dataset.platform !== "linux") {
+    document.documentElement.dataset.platform = "linux";
+    initLinuxTitlebar();
+  }
   const isUnixLocalHost = isDarwinHost || isLinuxHost;
   document.getElementById("uninstallAppBtn")?.classList.toggle("hidden", !isDarwinHost);
   const hideBtn = document.getElementById("hideToTrayBtn");
@@ -6411,6 +6415,7 @@ async function bootstrap() {
     setTimeout(bootstrap, 30);
     return;
   }
+  initLinuxTitlebar();
   await initUITheme(api);
   await initUIFont(api);
   wireEvents();
@@ -7858,6 +7863,82 @@ async function initUIFont(api) {
   }
   applyUIFontLocally(saved);
   void ensureSystemFontsLoaded(false);
+}
+
+let linuxTitlebarInitialized = false;
+
+function initLinuxTitlebar() {
+  if (linuxTitlebarInitialized) return;
+  if (document.documentElement.dataset.platform !== "linux") return;
+  linuxTitlebarInitialized = true;
+
+  const configureDragFlags = () => {
+    if (window.wails && window.wails.flags) {
+      window.wails.flags.deferDragToMouseMove = true;
+      if (!window.wails.flags.borderThickness || window.wails.flags.borderThickness < 6) {
+        window.wails.flags.borderThickness = 6;
+      }
+    }
+  };
+  configureDragFlags();
+  setTimeout(configureDragFlags, 100);
+
+  const syncMaxState = async () => {
+    try {
+      const wasMax = document.documentElement.classList.contains("is-win-maximized");
+      const isMax = Boolean(await window.runtime?.WindowIsMaximised?.());
+      document.documentElement.classList.toggle("is-win-maximized", isMax);
+      const maxBtn = document.getElementById("linuxWinMaxBtn");
+      if (maxBtn) {
+        const lbl = isMax ? "还原" : "最大化";
+        maxBtn.title = lbl;
+        maxBtn.setAttribute("aria-label", lbl);
+      }
+      if (wasMax && !isMax) {
+        const frame = document.getElementById("appFrame");
+        if (frame) {
+          // Force WebKitGTK software renderer to invalidate stale corner tiles after unmaximize.
+          frame.style.transform = "translateZ(0)";
+          requestAnimationFrame(() => {
+            frame.style.transform = "";
+          });
+        }
+      }
+    } catch {
+      // Ignore runtime unavailability.
+    }
+  };
+
+  const titlebar = document.getElementById("linuxTitlebar");
+  const minBtn = document.getElementById("linuxWinMinBtn");
+  const maxBtn = document.getElementById("linuxWinMaxBtn");
+  const closeBtn = document.getElementById("linuxWinCloseBtn");
+
+  minBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    window.runtime?.WindowMinimise?.();
+  });
+  maxBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    window.runtime?.WindowToggleMaximise?.();
+    setTimeout(syncMaxState, 60);
+    setTimeout(syncMaxState, 180);
+  });
+  closeBtn?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    window.runtime?.Quit?.();
+  });
+  titlebar?.addEventListener("dblclick", (e) => {
+    if (e.target instanceof Element && e.target.closest(".linux-win-ctrls")) return;
+    window.runtime?.WindowToggleMaximise?.();
+    setTimeout(syncMaxState, 60);
+    setTimeout(syncMaxState, 180);
+  });
+
+  window.addEventListener("resize", () => {
+    void syncMaxState();
+  });
+  void syncMaxState();
 }
 
 document.addEventListener("DOMContentLoaded", bootstrap);

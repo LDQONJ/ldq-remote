@@ -1,3 +1,35 @@
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("fonts/JetBrainsMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("fonts/JetBrainsMono-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("fonts/JetBrainsMono-Italic.ttf") format("truetype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("fonts/JetBrainsMono-BoldItalic.ttf") format("truetype");
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
 :root {
   --bg: #0a0a0c;
   --sidebar-bg: #0d0d10;
@@ -16,7 +48,7 @@
   --danger: #ef4444;
   color-scheme: dark;
   --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, "Microsoft YaHei UI", monospace;
 }
 
 :root[data-theme="light"] {
@@ -5377,4 +5409,130 @@ body.is-reordering-local-terms * {
 .priv-builtin-canvas.is-compact .priv-builtin-label {
   font-size: 7.5px;
   letter-spacing: 0;
+}
+
+/* Linux frameless rounded window chrome (Plan A: crisp 10px radius + 1px hairline border) */
+.app-frame {
+  display: contents;
+}
+
+.linux-titlebar {
+  display: none;
+}
+
+html[data-platform="linux"],
+html[data-platform="linux"] body {
+  background: transparent !important;
+  height: 100%;
+  overflow: hidden;
+}
+
+html[data-platform="linux"] .app-frame {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+html[data-platform="linux"].is-win-maximized .app-frame {
+  border: none;
+  border-radius: 0;
+}
+
+html[data-platform="linux"] .linux-titlebar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 0 0 32px;
+  height: 32px;
+  padding-left: 10px;
+  background: var(--sidebar-bg);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.linux-titlebar-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  pointer-events: none;
+}
+
+.linux-titlebar-icon {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.linux-titlebar-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.linux-win-ctrls {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  flex-shrink: 0;
+}
+
+.linux-win-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 42px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: default;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.linux-win-btn:hover {
+  background: var(--elevated);
+  color: var(--text-primary);
+}
+
+.linux-win-btn.is-close:hover {
+  background: #e81123;
+  color: #ffffff;
+}
+
+.linux-win-btn .ico-restore {
+  display: none;
+}
+
+html.is-win-maximized .linux-win-btn .ico-max {
+  display: none;
+}
+
+html.is-win-maximized .linux-win-btn .ico-restore {
+  display: block;
+}
+
+html[data-platform="linux"] .shell {
+  flex: 1 1 auto;
+  min-height: 0;
+  height: auto;
+}
+
+html[data-platform="linux"] .content {
+  height: 100%;
+  min-height: 0;
+}
+
+html[data-platform="linux"]:not(.is-win-maximized) .modal-backdrop {
+  border-radius: 10px;
 }

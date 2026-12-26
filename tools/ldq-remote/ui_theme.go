@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	stdruntime "runtime"
 	"sort"
 	"strings"
 	"unicode"
@@ -264,7 +265,10 @@ func (a *App) applyNativeWindowTheme(mode string, isLight bool) {
 		default:
 			runtime.WindowSetDarkTheme(a.ctx)
 		}
-		if isLight {
+		if stdruntime.GOOS == "linux" {
+			// Keep GTK #webview-box transparent so frameless rounded corners stay crisp.
+			runtime.WindowSetBackgroundColour(a.ctx, 0, 0, 0, 0)
+		} else if isLight {
 			runtime.WindowSetBackgroundColour(a.ctx, 244, 245, 247, 255)
 		} else {
 			runtime.WindowSetBackgroundColour(a.ctx, 10, 10, 12, 255)

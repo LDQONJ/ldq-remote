@@ -14,6 +14,10 @@
         document.documentElement.dataset.theme = effective;
         document.documentElement.dataset.themeMode = mode;
         document.documentElement.style.colorScheme = effective;
+        var ua = navigator.userAgent || "";
+        if (/Linux/i.test(ua) && !/Android/i.test(ua)) {
+          document.documentElement.dataset.platform = "linux";
+        }
         var savedFont = (localStorage.getItem("ldq_ui_font") || "").replace(/["';{}\\/<>]/g, "").trim();
         if (savedFont) {
           document.documentElement.style.setProperty(
@@ -27,6 +31,25 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <div id="appFrame" class="app-frame">
+  <header id="linuxTitlebar" class="linux-titlebar" style="--wails-draggable: drag;">
+    <div class="linux-titlebar-left">
+      <img src="icon.png" alt="" class="linux-titlebar-icon" draggable="false" />
+      <span class="linux-titlebar-title">LDQ远程控制台</span>
+    </div>
+    <div class="linux-win-ctrls" style="--wails-draggable: no-drag;">
+      <button id="linuxWinMinBtn" type="button" class="linux-win-btn" title="最小化" aria-label="最小化">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15"><line x1="1.5" y1="6.5" x2="10.5" y2="6.5"/></svg>
+      </button>
+      <button id="linuxWinMaxBtn" type="button" class="linux-win-btn" title="最大化" aria-label="最大化">
+        <svg class="ico-max" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15"><rect x="1.75" y="1.75" width="8.5" height="8.5"/></svg>
+        <svg class="ico-restore" width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15"><path d="M3.75 3.75V2.25h6.25v6.25H8.5"/><rect x="1.75" y="3.75" width="6.75" height="6.5"/></svg>
+      </button>
+      <button id="linuxWinCloseBtn" type="button" class="linux-win-btn is-close" title="关闭" aria-label="关闭">
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.15"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg>
+      </button>
+    </div>
+  </header>
   <div class="shell">
     <aside class="sidebar">
       <div class="brand">
@@ -569,6 +592,7 @@
         </div>
       </section>
     </main>
+  </div>
   </div>
 
   <!-- File Action Prompt Modal (Mkdir / Rename / Delete Confirm) -->

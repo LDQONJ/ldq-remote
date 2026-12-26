@@ -18,6 +18,100 @@ static GtkWidget *g_ldq_clipped_webview = NULL;
 static int g_ldq_rounded_active = 0;
 static int g_ldq_in_wv_draw = 0;
 static int g_ldq_in_style_sync = 0;
+static gboolean g_ldq_frameless_hook_installed = FALSE;
+static void (*g_ldq_orig_window_realize)(GtkWidget *widget) = NULL;
+static GtkCssProvider *g_ldq_frameless_provider = NULL;
+
+static void ldq_install_frameless_css_once(GdkScreen *screen) {
+    if (g_ldq_frameless_provider || !screen) return;
+    static const char *kFramelessCss =
+        "window.csd.ldq-frameless-csd,"
+        "window.csd.ldq-frameless-csd:backdrop,"
+        "window.csd.ldq-frameless-csd > box,"
+        "window.csd.ldq-frameless-csd > box:backdrop,"
+        "window.csd.ldq-frameless-csd #webview-box,"
+        "window.csd.ldq-frameless-csd #webview-box:backdrop,"
+        "window.csd.ldq-frameless-csd decoration,"
+        "window.csd.ldq-frameless-csd decoration:backdrop {"
+        "  background-color: transparent;"
+        "  background-image: none;"
+        "  box-shadow: none;"
+        "  border: none;"
+        "  margin: 0;"
+        "  padding: 0;"
+        "  border-radius: 10px;"
+        "}"
+        "window.csd.ldq-frameless-csd.maximized,"
+        "window.csd.ldq-frameless-csd.maximized decoration,"
+        "window.csd.ldq-frameless-csd.maximized decoration:backdrop,"
+        "window.csd.ldq-frameless-csd.fullscreen,"
+        "window.csd.ldq-frameless-csd.fullscreen decoration {"
+        "  border-radius: 0;"
+        "}";
+    g_ldq_frameless_provider = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(g_ldq_frameless_provider, kFramelessCss, -1, NULL);
+    gtk_style_context_add_provider_for_screen(
+        screen,
+        GTK_STYLE_PROVIDER(g_ldq_frameless_provider),
+        GTK_STYLE_PROVIDER_PRIORITY_USER + 2);
+}
+
+// On Wayland compositors that default to Server-Side Decorations (e.g. KWin), GTK3 ignores
+// gtk_window_set_decorated(FALSE) alone and still lets the compositor attach an SSD frame.
+// Attaching a hidden zero-height titlebar before realize forces GTK3 into CSD mode so the
+// compositor drops the outer titlebar while CSS strips GTK's own border/shadow (Plan A).
+static void ldq_fix_window_geometry_hints(GtkWindow *win) {
+    if (!win) return;
+    // Wails v2.17.1 SetMinMaxSize() on Wayland computes decoratorWidth = alloc.w - win.w
+    // before the window is allocated (e.g. 1 - 1020 = -1019), clamping GDK_HINT_MAX_SIZE
+    // below min_width/min_height and breaking both drag-resize and maximize.
+    GdkGeometry geom;
+    memset(&geom, 0, sizeof(geom));
+    geom.min_width = 840;
+    geom.min_height = 560;
+    gtk_window_set_geometry_hints(win, NULL, &geom, GDK_HINT_MIN_SIZE);
+}
+
+static gboolean ldq_fix_hints_timeout(gpointer data) {
+    GtkWindow *win = GTK_WINDOW(data);
+    if (win && win == g_ldq_hooked_window) {
+        ldq_fix_window_geometry_hints(win);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void ldq_gtk_window_realize_hook(GtkWidget *widget) {
+    if (GTK_IS_WINDOW(widget)) {
+        GtkWindow *win = GTK_WINDOW(widget);
+        if (gtk_window_get_window_type(win) == GTK_WINDOW_TOPLEVEL &&
+            !gtk_window_get_decorated(win) &&
+            gtk_window_get_titlebar(win) == NULL) {
+            GtkWidget *empty_tb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+            gtk_widget_set_size_request(empty_tb, -1, 0);
+            gtk_widget_set_no_show_all(empty_tb, TRUE);
+            gtk_widget_hide(empty_tb);
+            gtk_window_set_titlebar(win, empty_tb);
+            gtk_window_set_decorated(win, TRUE);
+            gtk_style_context_add_class(gtk_widget_get_style_context(widget), "ldq-frameless-csd");
+            ldq_install_frameless_css_once(gtk_widget_get_screen(widget));
+            ldq_fix_window_geometry_hints(win);
+        }
+    }
+    if (g_ldq_orig_window_realize) {
+        g_ldq_orig_window_realize(widget);
+    }
+}
+
+static void ldq_install_csd_frameless_hook(void) {
+    if (g_ldq_frameless_hook_installed) return;
+    if (!gtk_init_check(NULL, NULL)) return;
+    GtkWidgetClass *wcls = GTK_WIDGET_CLASS(g_type_class_ref(GTK_TYPE_WINDOW));
+    if (wcls && wcls->realize) {
+        g_ldq_orig_window_realize = wcls->realize;
+        wcls->realize = ldq_gtk_window_realize_hook;
+        g_ldq_frameless_hook_installed = TRUE;
+    }
+}
 
 static GtkWidget *ldq_find_widget_by_name(GtkWidget *root, const char *name) {
     if (!root || !name) return NULL;
@@ -75,11 +169,66 @@ static int ldq_is_window_rounded_state(GtkWindow *win) {
     return 1;
 }
 
+// Clear only the 4 tiny outer 10px corner wedges to alpha=0 after WebKit draws so stale opaque
+// pixels can never linger outside the rounded border after unmaximize under Wayland/WebKitGTK.
+static gboolean ldq_on_webview_draw_clear_corners(GtkWidget *w, cairo_t *cr, gpointer data) {
+    (void)data;
+    if (!g_ldq_rounded_active || !g_ldq_hooked_window) return FALSE;
+    if (!gtk_style_context_has_class(gtk_widget_get_style_context(GTK_WIDGET(g_ldq_hooked_window)), "ldq-frameless-csd")) {
+        return FALSE;
+    }
+    const double width = (double)gtk_widget_get_allocated_width(w);
+    const double height = (double)gtk_widget_get_allocated_height(w);
+    const double r = 10.0;
+    if (width <= 24.0 || height <= 24.0) return FALSE;
+
+    cairo_save(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_new_path(cr);
+    // Top-left
+    cairo_move_to(cr, 0.0, 0.0);
+    cairo_line_to(cr, r, 0.0);
+    cairo_arc_negative(cr, r, r, r, -G_PI_2, G_PI);
+    cairo_close_path(cr);
+    // Top-right
+    cairo_move_to(cr, width, 0.0);
+    cairo_line_to(cr, width, r);
+    cairo_arc_negative(cr, width - r, r, r, 0.0, -G_PI_2);
+    cairo_close_path(cr);
+    // Bottom-right
+    cairo_move_to(cr, width, height);
+    cairo_line_to(cr, width - r, height);
+    cairo_arc_negative(cr, width - r, height - r, r, G_PI_2, 0.0);
+    cairo_close_path(cr);
+    // Bottom-left
+    cairo_move_to(cr, 0.0, height);
+    cairo_line_to(cr, 0.0, height - r);
+    cairo_arc_negative(cr, r, height - r, r, G_PI, G_PI_2);
+    cairo_close_path(cr);
+    cairo_fill(cr);
+    cairo_restore(cr);
+    return FALSE;
+}
+
+static gboolean ldq_redraw_after_state_timeout(gpointer data) {
+    GtkWindow *win = GTK_WINDOW(data);
+    if (win && win == g_ldq_hooked_window) {
+        if (g_ldq_clipped_webview) gtk_widget_queue_draw(g_ldq_clipped_webview);
+        gtk_widget_queue_draw(GTK_WIDGET(win));
+    }
+    return G_SOURCE_REMOVE;
+}
+
 // Render WebKitWebView into an offscreen Cairo group and composite it back through a
 // bottom-rounded mask so WebKit cannot reset the clip or overwrite GTK3's CSD border/shadow.
 static gboolean ldq_on_webview_draw_clip(GtkWidget *w, cairo_t *cr, gpointer data) {
     (void)data;
     if (!g_ldq_rounded_active || g_ldq_in_wv_draw) return FALSE;
+    if (g_ldq_hooked_window &&
+        gtk_style_context_has_class(gtk_widget_get_style_context(GTK_WIDGET(g_ldq_hooked_window)), "ldq-frameless-csd")) {
+        // Frameless CSD mode renders crisp 4-corner rounding directly in transparent HTML/CSS.
+        return FALSE;
+    }
     const int width = gtk_widget_get_allocated_width(w);
     const int height = gtk_widget_get_allocated_height(w);
     const double r = 10.0;
@@ -146,11 +295,21 @@ static void ldq_on_window_style_updated(GtkWidget *widget, gpointer data) {
 }
 
 static gboolean ldq_on_window_state_event(GtkWidget *widget, GdkEventWindowState *ev, gpointer data) {
-    (void)ev;
     (void)data;
     if (GTK_IS_WINDOW(widget)) {
         GtkWindow *win = GTK_WINDOW(widget);
+        if (gtk_style_context_has_class(gtk_widget_get_style_context(widget), "ldq-frameless-csd")) {
+            ldq_fix_window_geometry_hints(win);
+        }
         ldq_apply_rounded_classes(win, ldq_is_window_rounded_state(win));
+        if (ev && (ev->changed_mask & (GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN |
+                                       GDK_WINDOW_STATE_TILED | GDK_WINDOW_STATE_TOP_TILED |
+                                       GDK_WINDOW_STATE_BOTTOM_TILED | GDK_WINDOW_STATE_LEFT_TILED |
+                                       GDK_WINDOW_STATE_RIGHT_TILED)) != 0) {
+            if (g_ldq_clipped_webview) gtk_widget_queue_draw(g_ldq_clipped_webview);
+            gtk_widget_queue_draw(widget);
+            g_timeout_add(120, ldq_redraw_after_state_timeout, win);
+        }
     }
     return FALSE;
 }
@@ -159,6 +318,9 @@ static gboolean ldq_on_window_composited_changed(GtkWidget *widget, gpointer dat
     (void)data;
     if (GTK_IS_WINDOW(widget)) {
         GtkWindow *win = GTK_WINDOW(widget);
+        if (gtk_style_context_has_class(gtk_widget_get_style_context(widget), "ldq-frameless-csd")) {
+            ldq_fix_window_geometry_hints(win);
+        }
         ldq_apply_rounded_classes(win, ldq_is_window_rounded_state(win));
     }
     return FALSE;
@@ -249,6 +411,7 @@ static gboolean ldq_sync_rounded_corners_idle(gpointer data) {
             if (wv != g_ldq_clipped_webview) {
                 g_ldq_clipped_webview = wv;
                 g_signal_connect(wv, "draw", G_CALLBACK(ldq_on_webview_draw_clip), NULL);
+                g_signal_connect_after(wv, "draw", G_CALLBACK(ldq_on_webview_draw_clear_corners), NULL);
             }
         }
         if (children) g_list_free(children);
@@ -260,6 +423,10 @@ static gboolean ldq_sync_rounded_corners_idle(gpointer data) {
         g_signal_connect(w, "window-state-event", G_CALLBACK(ldq_on_window_state_event), NULL);
         g_signal_connect(w, "composited-changed", G_CALLBACK(ldq_on_window_composited_changed), NULL);
         g_signal_connect(w, "style-updated", G_CALLBACK(ldq_on_window_style_updated), NULL);
+    }
+    if (gtk_style_context_has_class(gtk_widget_get_style_context(w), "ldq-frameless-csd")) {
+        ldq_fix_window_geometry_hints(target);
+        g_timeout_add(300, ldq_fix_hints_timeout, target);
     }
     ldq_apply_rounded_classes(target, ldq_is_window_rounded_state(target));
     return G_SOURCE_REMOVE;
@@ -284,6 +451,10 @@ var (
 
 func setLinuxAppIdentity() {
 	C.ldq_set_app_identity(linuxAppDisplayName)
+}
+
+func installLinuxFramelessCsdHook() {
+	C.ldq_install_csd_frameless_hook()
 }
 
 func syncLinuxWindowRoundedCorners() {
