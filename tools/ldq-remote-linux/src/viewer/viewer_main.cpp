@@ -275,10 +275,37 @@ class RemoteViewerApp {
     if (!mon && gdk_display_get_n_monitors(disp) > 0) mon = gdk_display_get_monitor(disp, 0);
     if (mon) {
       GdkRectangle work{};
+      GdkRectangle geom{};
       gdk_monitor_get_workarea(mon, &work);
+      gdk_monitor_get_geometry(mon, &geom);
       if (work.width > 0 && work.height > 0) {
         outW = work.width;
         outH = work.height;
+      } else if (geom.width > 0 && geom.height > 0) {
+        outW = geom.width;
+        outH = geom.height;
+      }
+    }
+  }
+
+  void queryMonitorMaxWindowArea(int& outW, int& outH) const {
+    queryMonitorWorkArea(outW, outH);
+    GdkDisplay* disp = gdk_display_get_default();
+    if (!disp) return;
+    GdkMonitor* mon = nullptr;
+    if (mainWin_ && gtk_widget_get_window(mainWin_)) {
+      mon = gdk_display_get_monitor_at_window(disp, gtk_widget_get_window(mainWin_));
+    }
+    if (!mon) mon = gdk_display_get_primary_monitor(disp);
+    if (!mon && gdk_display_get_n_monitors(disp) > 0) mon = gdk_display_get_monitor(disp, 0);
+    if (mon) {
+      GdkRectangle geom{};
+      gdk_monitor_get_geometry(mon, &geom);
+      // On KDE XWayland with fractional scaling (e.g. Scale=1.25), _NET_WORKAREA is reported
+      // in logical units (1638x878) while window sizes live in physical X11 pixels (2048x1152).
+      if (geom.width > 0 && geom.height > 0 && outH < static_cast<int>(geom.height * 0.85)) {
+        outW = geom.width;
+        outH = std::max(outH, static_cast<int>(std::lround(geom.height * 0.94)));
       }
     }
   }
@@ -329,6 +356,394 @@ class RemoteViewerApp {
     return stream::computeAspectFitRect(areaW, availH, sw, sh);
   }
 
+  int minClientWidthDip() const {
+    int minW = cfg_.isAndroidHost() ? 140 : 320;
+    if (headerBar_) {
+      int hbMinW = 0;
+      gtk_widget_get_preferred_width(headerBar_, &hbMinW, nullptr);
+      if (hbMinW > minW) minW = hbMinW;
+    }
+    return minW;
+  }
+
+  void computeMaxClientBoundsDip(int& outMaxW, int& outMaxH) const {
+    int workW = 1920, workH = 1080;
+    queryMonitorMaxWindowArea(workW, workH);
+    int headerH = 34;
+    if (headerBar_ && gtk_widget_get_visible(headerBar_)) {
+      const int ah = gtk_widget_get_allocated_height(headerBar_);
+      if (ah > 0) headerH = ah;
+    }
+    const int minW = minClientWidthDip();
+    outMaxW = std::max(minW, workW - 24);
+    outMaxH = std::max(240, workH - headerH - 12 - androidBottomNavHeightPx());
+  }
+
+  bool resolveLockedAndroidAspect(int& outAspectW, int& outAspectH) const {
+    if (!cfg_.isAndroidHost()) return false;
+    if (hasVideoInfo_) {
+      if (isAdaptingResolution_ && videoInfo_.captureWidth > 0 && videoInfo_.captureHeight > 0) {
+        outAspectW = static_cast<int>(videoInfo_.captureWidth);
+        outAspectH = static_cast<int>(videoInfo_.captureHeight);
+        return true;
+      }
+      if (lastVideoW_ > 0 && lastVideoH_ > 0) {
+        outAspectW = lastVideoW_;
+        outAspectH = lastVideoH_;
+        return true;
+      }
+      if (videoInfo_.captureWidth > 0 && videoInfo_.captureHeight > 0) {
+        outAspectW = static_cast<int>(videoInfo_.captureWidth);
+        outAspectH = static_cast<int>(videoInfo_.captureHeight);
+        return true;
+      }
+    }
+    if (cfg_.hostScreenWidth > 0 && cfg_.hostScreenHeight > 0) {
+      outAspectW = cfg_.hostScreenWidth;
+      outAspectH = cfg_.hostScreenHeight;
+      return true;
+    }
+    return false;
+  }
+
+  bool isWaylandDisplay() const {
+#ifdef GDK_WINDOWING_WAYLAND
+    if (GdkDisplay* disp = gdk_display_get_default()) {
+      return GDK_IS_WAYLAND_DISPLAY(disp);
+    }
+#endif
+    return false;
+  }
+
+  void syncAndroidBottomNavWindowLayout(int prevNavH, bool forceAspectSnap = false) {
+    const int nextNavH = androidBottomNavHeightPx();
+    if (!fullscreen_ && !isMaximized_ && !isFloating_ && mainWin_ &&
+        (nextNavH != prevNavH || forceAspectSnap)) {
+      const int curVideoW = canvasW_ > 0 ? canvasW_ : normalW_;
+      const int curVideoH = std::max(1, (canvasH_ > 0 ? canvasH_ : normalH_) - prevNavH);
+      int maxClientW = 1880, maxClientH = 1000;
+      computeMaxClientBoundsDip(maxClientW, maxClientH);
+      int nextVideoW = curVideoW;
+      int nextVideoH = curVideoH;
+      int aw = curVideoW, ah = curVideoH;
+      const bool hasAspect = resolveLockedAndroidAspect(aw, ah);
+      if (hasAspect && (forceAspectSnap || curVideoW > maxClientW || curVideoH > maxClientH)) {
+        if (stream::shouldSnapWindowToHostAspect(curVideoW, curVideoH, aw, ah) ||
+            curVideoW > maxClientW || curVideoH > maxClientH) {
+          stream::computeProportionalDragClientSize(
+              curVideoW, curVideoH, lastStableCanvasW_, lastStableCanvasH_,
+              aw, ah, maxClientW, maxClientH, nextVideoW, nextVideoH,
+              minClientWidthDip(), 240);
+        }
+      } else if (curVideoW > maxClientW || curVideoH > maxClientH) {
+        stream::fitClientSizeToAspectInBounds(
+            curVideoW, curVideoH, aw, ah, maxClientW, maxClientH,
+            nextVideoW, nextVideoH, minClientWidthDip(), 240);
+      }
+      const int targetW = nextVideoW;
+      const int targetH = nextVideoH + nextNavH;
+      lastStableCanvasW_ = nextVideoW;
+      lastStableCanvasH_ = nextVideoH;
+      if (targetW != canvasW_ || targetH != canvasH_) {
+        pendingSnapW_ = targetW;
+        pendingSnapH_ = targetH;
+        syncX11AspectHints(true);
+        gtk_window_resize(GTK_WINDOW(mainWin_), targetW, targetH);
+        return;
+      }
+    }
+    syncX11AspectHints(true);
+  }
+
+  // ---------- Client-Side X11 Aspect-Locked 8-Edge Resize (matches Win32 WM_SIZING) ----------
+
+  static void onRawGdkEvent(GdkEvent* ev, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (self && self->handleRawGdkEventForAspectResize(ev)) {
+      return;
+    }
+    gtk_main_do_event(ev);
+  }
+
+  bool isEventOnMainWindowTree(GdkEvent* ev) const {
+    if (!ev || !ev->any.window || !mainWin_) return false;
+    GdkWindow* mainGdk = gtk_widget_get_window(mainWin_);
+    if (!mainGdk) return false;
+    return gdk_window_get_toplevel(ev->any.window) == mainGdk;
+  }
+
+  int hitTestAndroidResizeEdgeRoot(double xRoot, double yRoot) const {
+    if (!cfg_.isAndroidHost() || isWaylandDisplay() || fullscreen_ || isMaximized_ || isFloating_ ||
+        !mainWin_ || !canvasArea_ || !gtk_widget_get_realized(mainWin_)) {
+      return 0;
+    }
+    int aw = 0, ah = 0;
+    if (!resolveLockedAndroidAspect(aw, ah) || aw <= 0 || ah <= 0) return 0;
+
+    int winX = 0, winY = 0;
+    gtk_window_get_position(GTK_WINDOW(mainWin_), &winX, &winY);
+    const int headerH = (headerBar_ && gtk_widget_get_visible(headerBar_) && gtk_widget_get_allocated_height(headerBar_) > 0)
+                            ? gtk_widget_get_allocated_height(headerBar_)
+                            : 32;
+    const int visW = canvasW_ > 0 ? canvasW_ : normalW_;
+    const int visH = headerH + (canvasH_ > 0 ? canvasH_ : normalH_);
+    if (visW <= 0 || visH <= 0) return 0;
+
+    const double rx = xRoot - static_cast<double>(winX);
+    const double ry = yRoot - static_cast<double>(winY);
+
+    constexpr double kOuter = 14.0;
+    constexpr double kInner = 6.0;
+    constexpr double kInnerTop = 4.0;
+    constexpr double kCorner = 16.0;
+
+    if (rx < -kOuter || rx > visW + kOuter || ry < -kOuter || ry > visH + kOuter) return 0;
+
+    const bool nearL = (rx <= kInner);
+    const bool nearR = (rx >= visW - kInner);
+    const bool nearT = (ry <= kInnerTop);
+    const bool nearB = (ry >= visH - kInner);
+    const bool inCornerL = (rx <= kCorner);
+    const bool inCornerR = (rx >= visW - kCorner);
+    const bool inCornerT = (ry <= kCorner);
+    const bool inCornerB = (ry >= visH - kCorner);
+
+    if ((nearL && inCornerT) || (nearT && inCornerL)) return 4;  // TL
+    if ((nearR && inCornerT) || (nearT && inCornerR)) return 5;  // TR
+    if ((nearL && inCornerB) || (nearB && inCornerL)) return 7;  // BL
+    if ((nearR && inCornerB) || (nearB && inCornerR)) return 8;  // BR
+    if (nearL) return 1;  // LEFT
+    if (nearR) return 2;  // RIGHT
+    if (nearT) return 3;  // TOP
+    if (nearB) return 6;  // BOTTOM
+    return 0;
+  }
+
+  bool handleRawGdkEventForAspectResize(GdkEvent* ev) {
+    if (!ev || shuttingDown_ || !cfg_.isAndroidHost() || isWaylandDisplay()) return false;
+    if (sizingEdge_ != 0) {
+      if (ev->type == GDK_MOTION_NOTIFY) {
+        handleActiveAspectResizeMotion(&ev->motion);
+        return true;
+      }
+      if (ev->type == GDK_BUTTON_RELEASE && ev->button.button == 1) {
+        finishActiveAspectResize();
+        return true;
+      }
+      return false;
+    }
+    if (!isEventOnMainWindowTree(ev)) return false;
+
+    if (ev->type == GDK_MOTION_NOTIFY) {
+      const int edge = hitTestAndroidResizeEdgeRoot(ev->motion.x_root, ev->motion.y_root);
+      if (edge != 0 || hoverResizeEdge_ != 0) {
+        updateResizeHoverCursor(ev->motion.window, edge);
+      }
+      return edge != 0;
+    }
+    if (ev->type == GDK_BUTTON_PRESS && ev->button.button == 1) {
+      return tryBeginAspectResizeRoot(&ev->button);
+    }
+    return false;
+  }
+
+  static const char* cursorNameForResizeEdge(int edge) {
+    switch (edge) {
+      case 1: return "w-resize";
+      case 2: return "e-resize";
+      case 3: return "n-resize";
+      case 4: return "nw-resize";
+      case 5: return "ne-resize";
+      case 6: return "s-resize";
+      case 7: return "sw-resize";
+      case 8: return "se-resize";
+      default: return nullptr;
+    }
+  }
+
+  void updateResizeHoverCursor(GdkWindow* targetWin, int edge) {
+    if (edge == hoverResizeEdge_ && targetWin == hoverResizeWin_) return;
+    if (hoverResizeWin_ && hoverResizeWin_ != targetWin && hoverResizeEdge_ != 0) {
+      gdk_window_set_cursor(hoverResizeWin_, nullptr);
+    }
+    hoverResizeEdge_ = edge;
+    hoverResizeWin_ = targetWin;
+    if (!targetWin) return;
+    if (edge == 0) {
+      gdk_window_set_cursor(targetWin, nullptr);
+      return;
+    }
+    GdkDisplay* disp = gdk_window_get_display(targetWin);
+    if (!disp) return;
+    if (GdkCursor* cur = gdk_cursor_new_from_name(disp, cursorNameForResizeEdge(edge))) {
+      gdk_window_set_cursor(targetWin, cur);
+      g_object_unref(cur);
+    }
+  }
+
+  bool tryBeginAspectResizeRoot(GdkEventButton* ev) {
+    if (!ev || ev->button != 1) return false;
+    const int edge = hitTestAndroidResizeEdgeRoot(ev->x_root, ev->y_root);
+    if (edge == 0) return false;
+    GdkWindow* gw = gtk_widget_get_window(mainWin_);
+    if (!gw) return false;
+    int aw = 0, ah = 0;
+    if (!resolveLockedAndroidAspect(aw, ah)) return false;
+
+    int winX = 0, winY = 0, winW = 0, winH = 0;
+    gtk_window_get_position(GTK_WINDOW(mainWin_), &winX, &winY);
+    gtk_window_get_size(GTK_WINDOW(mainWin_), &winW, &winH);
+    const int headerH = (headerBar_ && gtk_widget_get_visible(headerBar_) && gtk_widget_get_allocated_height(headerBar_) > 0)
+                            ? gtk_widget_get_allocated_height(headerBar_)
+                            : 32;
+    const int navH = androidBottomNavHeightPx();
+    const int caW = canvasW_ > 0 ? canvasW_ : winW;
+    const int caH = canvasH_ > 0 ? canvasH_ : winH;
+
+    sizingEdge_ = edge;
+    sizingCornerAxis_ = -1;
+    sizingStartRootX_ = ev->x_root;
+    sizingStartRootY_ = ev->y_root;
+    sizingStartL_ = winX;
+    sizingStartT_ = winY;
+    sizingStartR_ = winX + caW;
+    sizingStartB_ = winY + headerH + caH;
+    sizingFW_ = 0;
+    sizingFH_ = headerH + navH;
+    sizingNavH_ = navH;
+    sizingStartCW_ = caW;
+    sizingStartCH_ = std::max(1, caH - navH);
+    sizingAW_ = aw;
+    sizingAH_ = ah;
+    lastAppliedMoveL_ = winX;
+    lastAppliedMoveT_ = winY;
+
+    if (resizeTimerId_ != 0) {
+      g_source_remove(resizeTimerId_);
+      resizeTimerId_ = 0;
+    }
+
+    if (GdkDisplay* disp = gdk_window_get_display(gw)) {
+      if (GdkSeat* seat = gdk_display_get_default_seat(disp)) {
+        GdkCursor* cur = gdk_cursor_new_from_name(disp, cursorNameForResizeEdge(edge));
+        gdk_seat_grab(seat, gw, GDK_SEAT_CAPABILITY_POINTER, FALSE, cur,
+                      reinterpret_cast<GdkEvent*>(ev), nullptr, nullptr);
+        if (cur) g_object_unref(cur);
+      }
+    }
+    return true;
+  }
+
+  void handleActiveAspectResizeMotion(GdkEventMotion* ev) {
+    const long dx = static_cast<long>(std::lround(ev->x_root - sizingStartRootX_));
+    const long dy = static_cast<long>(std::lround(ev->y_root - sizingStartRootY_));
+    long l = sizingStartL_;
+    long t = sizingStartT_;
+    long r = sizingStartR_;
+    long b = sizingStartB_;
+    if (sizingEdge_ == 1 || sizingEdge_ == 4 || sizingEdge_ == 7) l += dx;
+    if (sizingEdge_ == 2 || sizingEdge_ == 5 || sizingEdge_ == 8) r += dx;
+    if (sizingEdge_ == 3 || sizingEdge_ == 4 || sizingEdge_ == 5) t += dy;
+    if (sizingEdge_ == 6 || sizingEdge_ == 7 || sizingEdge_ == 8) b += dy;
+
+    int maxWorkW = 1920, maxWorkH = 1080;
+    queryMonitorMaxWindowArea(maxWorkW, maxWorkH);
+    stream::adjustWindowRectForAspectRatio(
+        sizingEdge_, l, t, r, b,
+        sizingAW_, sizingAH_,
+        sizingFW_, sizingFH_,
+        sizingStartCW_, sizingStartCH_,
+        sizingCornerAxis_,
+        maxWorkW, maxWorkH,
+        minClientWidthDip(), 240);
+
+    const int newCW = std::max(1, static_cast<int>((r - l) - sizingFW_));
+    const int newCH = std::max(1, static_cast<int>((b - t) - sizingFH_));
+    const int newWinH = newCH + sizingNavH_;
+    pendingSnapW_ = newCW;
+    pendingSnapH_ = newWinH;
+    lastStableCanvasW_ = newCW;
+    lastStableCanvasH_ = newCH;
+    if (l != lastAppliedMoveL_ || t != lastAppliedMoveT_) {
+      gtk_window_move(GTK_WINDOW(mainWin_), static_cast<gint>(l), static_cast<gint>(t));
+      lastAppliedMoveL_ = static_cast<int>(l);
+      lastAppliedMoveT_ = static_cast<int>(t);
+    }
+    gtk_window_resize(GTK_WINDOW(mainWin_), newCW, newWinH);
+  }
+
+  void finishActiveAspectResize() {
+    if (sizingEdge_ == 0) return;
+    sizingEdge_ = 0;
+    sizingCornerAxis_ = -1;
+    if (mainWin_ && gtk_widget_get_window(mainWin_)) {
+      if (GdkDisplay* disp = gdk_window_get_display(gtk_widget_get_window(mainWin_))) {
+        if (GdkSeat* seat = gdk_display_get_default_seat(disp)) {
+          gdk_seat_ungrab(seat);
+        }
+      }
+    }
+    updateResizeHoverCursor(hoverResizeWin_, 0);
+    if (!shuttingDown_) {
+      scheduleDynamicResize(true);
+    }
+  }
+
+  void syncX11AspectHints(bool force = false) {
+    if (!mainWin_ || !canvasArea_) return;
+    const bool isWayland = isWaylandDisplay();
+    const int minW = minClientWidthDip();
+    const int navH = androidBottomNavHeightPx();
+    int aw = 0, ah = 0;
+    const bool lockAspect = !isWayland && !fullscreen_ && !isMaximized_ && !isFloating_ &&
+                            resolveLockedAndroidAspect(aw, ah) && aw > 0 && ah > 0;
+    GdkWindow* gw = gtk_widget_get_window(mainWin_);
+    if (!isWayland && gw && gtk_widget_get_realized(canvasArea_)) {
+      const int caW = gtk_widget_get_allocated_width(canvasArea_);
+      const int caH = gtk_widget_get_allocated_height(canvasArea_);
+      const int gwW = gdk_window_get_width(gw);
+      const int gwH = gdk_window_get_height(gw);
+      if (caW > 0 && caH > 0 && gwW >= caW && gwH >= caH) {
+        const int fw = gwW - caW;
+        const int fh = gwH - caH;
+        if (!force &&
+            lastHintLocked_ == lockAspect &&
+            lastHintFW_ == fw && lastHintFH_ == fh &&
+            lastHintNavH_ == navH && lastHintAW_ == aw &&
+            lastHintAH_ == ah && lastHintMinW_ == minW) {
+          return;
+        }
+        lastHintLocked_ = lockAspect;
+        lastHintFW_ = fw;
+        lastHintFH_ = fh;
+        lastHintNavH_ = navH;
+        lastHintAW_ = aw;
+        lastHintAH_ = ah;
+        lastHintMinW_ = minW;
+
+        GdkGeometry geom{};
+        geom.min_width = fw + minW;
+        geom.min_height = fh + 240 + navH;
+        GdkWindowHints hints = GDK_HINT_MIN_SIZE;
+        if (lockAspect) {
+          const double ratio = static_cast<double>(aw) / static_cast<double>(ah);
+          geom.base_width = fw;
+          geom.base_height = fh + navH;
+          geom.min_aspect = ratio;
+          geom.max_aspect = ratio;
+          geom.min_height = fh + navH + std::max(240, static_cast<int>(std::ceil(static_cast<double>(minW) / ratio)));
+          hints = static_cast<GdkWindowHints>(hints | GDK_HINT_BASE_SIZE | GDK_HINT_ASPECT);
+        }
+        gdk_window_set_geometry_hints(gw, &geom, hints);
+        return;
+      }
+    }
+    GdkGeometry geom{};
+    geom.min_width = minW;
+    geom.min_height = 240 + navH;
+    gtk_window_set_geometry_hints(GTK_WINDOW(mainWin_), canvasArea_, &geom, GDK_HINT_MIN_SIZE);
+  }
+
   // ---------- Window Construction & Lifecycle ----------
 
   void createMainWindow() {
@@ -370,13 +785,14 @@ class RemoteViewerApp {
 
     int workW = 1920, workH = 1080;
     queryMonitorWorkArea(workW, workH);
-    const int maxClientW = std::max(320, workW - 40);
-    const int maxClientH = std::max(240, workH - 80);
+    const int minClientW = minClientWidthDip();
+    const int maxClientW = std::max(minClientW, workW - 40);
+    const int maxClientH = std::max(240, workH - 56);
 
     SavedWindowGeom saved{};
     const std::string prefKey = makeWindowPrefsKey(cfg_.profileId, cfg_.isAndroidHost());
     if (loadViewerWindowGeom(prefKey, saved)) {
-      normalW_ = std::clamp(saved.widthDip, cfg_.isAndroidHost() ? 180 : 320, maxClientW);
+      normalW_ = std::clamp(saved.widthDip, minClientW, maxClientW);
       normalH_ = std::clamp(saved.heightDip, 240, maxClientH);
       initialMaximized_ = saved.maximized;
     } else {
@@ -388,10 +804,12 @@ class RemoteViewerApp {
           normalW_, normalH_);
       normalH_ += androidBottomNavHeightPx();
     }
+    lastStableCanvasW_ = normalW_;
+    lastStableCanvasH_ = std::max(1, normalH_ - androidBottomNavHeightPx());
 
     gtk_window_set_default_size(GTK_WINDOW(mainWin_), normalW_, normalH_);
     gtk_window_set_position(GTK_WINDOW(mainWin_), GTK_WIN_POS_CENTER);
-    gtk_widget_set_size_request(mainWin_, cfg_.isAndroidHost() ? 220 : 320, 240);
+    gtk_widget_set_size_request(mainWin_, minClientW, 240);
 
     overlay_ = gtk_overlay_new();
     gtk_container_add(GTK_CONTAINER(mainWin_), overlay_);
@@ -422,7 +840,7 @@ class RemoteViewerApp {
     }
 
     // Attach HUD Control Panel & Wait Modal onto overlay
-    hudPanel_.attachToOverlay(GTK_OVERLAY(overlay_), GTK_WINDOW(mainWin_), buildHudCallbacks());
+    hudPanel_.attachToOverlay(GTK_OVERLAY(overlay_), GTK_WINDOW(mainWin_), canvasArea_, buildHudCallbacks());
     hudPanel_.applyTheme(cfg_.lightTheme, cfg_.uiFont);
 
     // Local GTK IMContext (active when controlling Android hosts)
@@ -444,6 +862,7 @@ class RemoteViewerApp {
     }
 
     // Window & canvas signals
+    gtk_widget_add_events(mainWin_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
     g_signal_connect(mainWin_, "delete-event", G_CALLBACK(onMainDeleteEvent), this);
     g_signal_connect(mainWin_, "window-state-event", G_CALLBACK(onWindowStateEvent), this);
     g_signal_connect(mainWin_, "composited-changed", G_CALLBACK(onCompositedChanged), this);
@@ -452,6 +871,10 @@ class RemoteViewerApp {
     g_signal_connect(mainWin_, "configure-event", G_CALLBACK(onMainConfigure), this);
     g_signal_connect(mainWin_, "key-press-event", G_CALLBACK(onKeyPress), this);
     g_signal_connect(mainWin_, "key-release-event", G_CALLBACK(onKeyRelease), this);
+    if (cfg_.isAndroidHost() && !isWaylandDisplay()) {
+      // Intercept resize-edge clicks before GtkWindow's capture-phase GtkGesture sends _NET_WM_MOVERESIZE.
+      gdk_event_handler_set(onRawGdkEvent, this, nullptr);
+    }
 
     g_signal_connect(canvasArea_, "draw", G_CALLBACK(onCanvasDraw), this);
     g_signal_connect(canvasArea_, "size-allocate", G_CALLBACK(onCanvasSizeAllocate), this);
@@ -478,6 +901,7 @@ class RemoteViewerApp {
       gtk_window_maximize(GTK_WINDOW(mainWin_));
     }
     syncWindowRoundedState();
+    syncX11AspectHints();
 
     showConnectingModal();
   }
@@ -1059,35 +1483,56 @@ class RemoteViewerApp {
     reconnecting_ = false;
     hostUpdating_ = false;
     awaitingConsent_ = false;
-    isAdaptingResolution_ = false;
+    clearAdaptingResolution();
     lastVideoW_ = static_cast<int>(info.streamWidth);
     lastVideoH_ = static_cast<int>(info.streamHeight);
     if (info.cursorRefHeightPx > 0) remoteCursorRefHeightPx_ = info.cursorRefHeightPx;
     if (info.hostScalePercent > 0) remoteHostScalePercent_ = info.hostScalePercent;
     cursorCache_.resetSeq();
 
-    // Aspect snap for discrete resolutions / physical display / Android when windowed
-    if (!fullscreen_ && !isMaximized_ && !isFloating_ && mainWin_ &&
+    // Aspect snap for discrete resolutions / physical display / Android when windowed.
+    // On Android with bottom nav enabled, defer snapping while the connecting wait modal hides
+    // the nav bar so we never shrink by 40px and trigger left/right black bars on the first frame.
+    const bool deferAndroidSnapForWaitModal =
+        cfg_.isAndroidHost() && cfg_.androidBottomNav && hudPanel_.isWaitModalVisible();
+    if (!fullscreen_ && !isMaximized_ && !isFloating_ && mainWin_ && !deferAndroidSnapForWaitModal &&
         (info.discreteResolution || cfg_.isAndroidHost() || isActiveDisplayPhysical() || (cfg_.width > 0 && cfg_.height > 0))) {
       const int aw = static_cast<int>(info.captureWidth > 0 ? info.captureWidth : info.streamWidth);
       const int ah = static_cast<int>(info.captureHeight > 0 ? info.captureHeight : info.streamHeight);
-      const int availH = std::max(1, canvasH_ - androidBottomNavHeightPx());
+      const int navH = androidBottomNavHeightPx();
+      const int availH = std::max(1, canvasH_ - navH);
       if (canvasW_ > 0 && availH > 0 && stream::shouldSnapWindowToHostAspect(canvasW_, availH, aw, ah)) {
-        int workW = 1920, workH = 1080;
-        queryMonitorWorkArea(workW, workH);
+        int maxClientW = 1880, maxClientH = 1000;
+        computeMaxClientBoundsDip(maxClientW, maxClientH);
         int snapW = canvasW_, snapH = availH;
-        stream::computeSnapClientSizeForHostStream(
-            canvasW_, availH,
-            static_cast<int>(info.streamWidth), static_cast<int>(info.streamHeight),
-            aw, ah,
-            std::max(320, workW - 40), std::max(240, workH - 80 - androidBottomNavHeightPx()),
-            snapW, snapH);
-        const int scale = std::max(1, gtk_widget_get_scale_factor(mainWin_));
-        lastRequestedDynW_ = static_cast<uint32_t>(snapW * scale);
-        lastRequestedDynH_ = static_cast<uint32_t>(snapH * scale);
-        gtk_window_resize(GTK_WINDOW(mainWin_), snapW, snapH + androidBottomNavHeightPx());
+        if (cfg_.isAndroidHost()) {
+          // On Android, info.streamWidth/Height are physical pixels (often HiDPI or min-clamped),
+          // so never snap back to raw streamW x streamH; scale proportionally from the current window size.
+          stream::computeProportionalDragClientSize(
+              canvasW_, availH, lastStableCanvasW_, lastStableCanvasH_,
+              aw, ah, maxClientW, maxClientH, snapW, snapH,
+              minClientWidthDip(), 240);
+        } else {
+          stream::computeSnapClientSizeForHostStream(
+              canvasW_, availH,
+              static_cast<int>(info.streamWidth), static_cast<int>(info.streamHeight),
+              aw, ah, maxClientW, maxClientH, snapW, snapH);
+        }
+        lastStableCanvasW_ = snapW;
+        lastStableCanvasH_ = snapH;
+        if (snapW != canvasW_ || snapH != availH) {
+          pendingSnapW_ = snapW;
+          pendingSnapH_ = snapH + navH;
+          if (!cfg_.isAndroidHost()) {
+            const int scale = std::max(1, gtk_widget_get_scale_factor(mainWin_));
+            lastRequestedDynW_ = static_cast<uint32_t>(snapW * scale);
+            lastRequestedDynH_ = static_cast<uint32_t>(snapH * scale);
+          }
+          gtk_window_resize(GTK_WINDOW(mainWin_), snapW, snapH + navH);
+        }
       }
     }
+    syncX11AspectHints();
 
     refreshHudSnapshot();
     queueCanvasRedraw();
@@ -1098,15 +1543,19 @@ class RemoteViewerApp {
       lastVideoW_ = uiFrame_.width;
       lastVideoH_ = uiFrame_.height;
       if (hudPanel_.isWaitModalVisible() && !sessionEnded_) {
+        const int prevNavH = androidBottomNavHeightPx();
         reconnecting_ = false;
         hostUpdating_ = false;
         awaitingConsent_ = false;
         waitStartMs_ = 0;
         hudPanel_.hideWaitModal();
         updateShortcutInterceptState();
+        if (cfg_.isAndroidHost()) {
+          syncAndroidBottomNavWindowLayout(prevNavH, true);
+        }
         if (testOpenPanelOnReady_) {
           testOpenPanelOnReady_ = false;
-          hudPanel_.open(HudPage::Home, buildHudSnapshot(), canvasW_, canvasH_);
+          hudPanel_.open(HudPage::Home, buildHudSnapshot(), canvasW_, canvasH_, capsuleFraction_);
           reapplyCurrentCursor();
         }
       }
@@ -1169,6 +1618,7 @@ class RemoteViewerApp {
     if (!disp) return;
 
     if (hoveringHudChrome_ || hudPanel_.isOpen() || hudPanel_.isWaitModalVisible() || cfg_.isAndroidHost()) {
+      if (hoverResizeEdge_ != 0) return;
       gdk_window_set_cursor(gwin, nullptr);
       nativeCursorApplied_ = true;
       return;
@@ -1295,7 +1745,8 @@ class RemoteViewerApp {
   // ---------- Dynamic Resize & Video Config Sync ----------
 
   void scheduleDynamicResize(bool immediate) {
-    if (!isDynamicViewportSyncEnabled()) return;
+    const bool androidSnapNeeded = cfg_.isAndroidHost() && !fullscreen_ && !isMaximized_ && !isFloating_;
+    if (!isDynamicViewportSyncEnabled() && !androidSnapNeeded) return;
     if (resizeTimerId_ != 0) {
       g_source_remove(resizeTimerId_);
       resizeTimerId_ = 0;
@@ -1313,6 +1764,37 @@ class RemoteViewerApp {
   }
 
   void applyDynamicResizeNow() {
+    if (sizingEdge_ != 0) return;
+    int snappedAndroidW = 0;
+    int snappedAndroidH = 0;
+    if (cfg_.isAndroidHost() && !fullscreen_ && !isMaximized_ && !isFloating_ && mainWin_) {
+      int aw = 0, ah = 0;
+      const int navH = androidBottomNavHeightPx();
+      const int curCW = canvasW_ > 0 ? canvasW_ : normalW_;
+      const int curCH = std::max(1, (canvasH_ > 0 ? canvasH_ : normalH_) - navH);
+      if (resolveLockedAndroidAspect(aw, ah) && stream::shouldSnapWindowToHostAspect(curCW, curCH, aw, ah)) {
+        int maxClientW = 1880, maxClientH = 1000;
+        computeMaxClientBoundsDip(maxClientW, maxClientH);
+        int snapW = curCW, snapH = curCH;
+        stream::computeProportionalDragClientSize(
+            curCW, curCH, lastStableCanvasW_, lastStableCanvasH_,
+            aw, ah, maxClientW, maxClientH, snapW, snapH,
+            minClientWidthDip(), 240);
+        snappedAndroidW = snapW;
+        snappedAndroidH = snapH;
+        lastStableCanvasW_ = snapW;
+        lastStableCanvasH_ = snapH;
+        if (snapW != curCW || snapH != curCH) {
+          pendingSnapW_ = snapW;
+          pendingSnapH_ = snapH + navH;
+          gtk_window_resize(GTK_WINDOW(mainWin_), snapW, snapH + navH);
+        }
+      } else if (curCW > 0 && curCH > 0) {
+        lastStableCanvasW_ = curCW;
+        lastStableCanvasH_ = curCH;
+      }
+    }
+
     if (!isDynamicViewportSyncEnabled() || !hasVideoInfo_) return;
     if (isActivePhysicalDisplayFollowWindow()) {
       std::string did = !cfg_.selectedDisplayId.empty() ? cfg_.selectedDisplayId : displays_.activeDisplayId;
@@ -1332,7 +1814,13 @@ class RemoteViewerApp {
       return;
     }
     uint32_t wantW = 0, wantH = 0;
-    computeDesiredStreamDims(wantW, wantH);
+    if (cfg_.isAndroidHost() && snappedAndroidW > 0 && snappedAndroidH > 0) {
+      const int scale = mainWin_ ? std::max(1, gtk_widget_get_scale_factor(mainWin_)) : 1;
+      wantW = static_cast<uint32_t>(std::clamp((snappedAndroidW * scale) & ~1, 256, 3840));
+      wantH = static_cast<uint32_t>(std::clamp((snappedAndroidH * scale) & ~1, 256, 3840));
+    } else {
+      computeDesiredStreamDims(wantW, wantH);
+    }
     if (cfg_.isAndroidHost()) {
       int dw = std::abs(static_cast<int>(wantW) - static_cast<int>(lastRequestedDynW_));
       int dh = std::abs(static_cast<int>(wantH) - static_cast<int>(lastRequestedDynH_));
@@ -1346,14 +1834,26 @@ class RemoteViewerApp {
     }
     lastRequestedDynW_ = wantW;
     lastRequestedDynH_ = wantH;
-    isAdaptingResolution_ = true;
-    pushVideoConfigToRemote(false);
+    beginAdaptingResolution(4000);
+    pushVideoConfigToRemote(false, wantW, wantH);
     queueCanvasRedraw();
   }
 
-  void pushVideoConfigToRemote(bool persist) {
-    uint32_t wantW = 0, wantH = 0;
-    computeDesiredStreamDims(wantW, wantH);
+  void beginAdaptingResolution(int64_t timeoutMs = 4000) {
+    isAdaptingResolution_ = true;
+    adaptingClearAtMs_ = nowMs() + timeoutMs;
+  }
+
+  void clearAdaptingResolution() {
+    isAdaptingResolution_ = false;
+    adaptingClearAtMs_ = 0;
+  }
+
+  void pushVideoConfigToRemote(bool persist, uint32_t overrideW = 0, uint32_t overrideH = 0) {
+    uint32_t wantW = overrideW, wantH = overrideH;
+    if (wantW == 0 || wantH == 0) {
+      computeDesiredStreamDims(wantW, wantH);
+    }
     int androidCode = cfg_.isAndroidHost()
                           ? stream::wireCodeForAndroidResolutionMode(cfg_.androidResolutionMode)
                           : stream::ANDROID_RES_MODE_NONE;
@@ -1459,7 +1959,7 @@ class RemoteViewerApp {
 
   void refreshHudSnapshot() {
     if (hudPanel_.isOpen()) {
-      hudPanel_.updateSnapshot(buildHudSnapshot(), canvasW_, canvasH_);
+      hudPanel_.updateSnapshot(buildHudSnapshot(), canvasW_, canvasH_, capsuleFraction_);
     }
   }
 
@@ -1548,7 +2048,7 @@ class RemoteViewerApp {
       stream::computeRotatedStreamDimensions(curW, curH, wantPortrait, nw, nh);
       cfg_.width = nw;
       cfg_.height = nh;
-      isAdaptingResolution_ = true;
+      beginAdaptingResolution(8000);
       pushVideoConfigToRemote(true);
       refreshHudSnapshot();
       queueCanvasRedraw();
@@ -1586,7 +2086,9 @@ class RemoteViewerApp {
       refreshHudSnapshot();
     };
     cb.onToggleAndroidBottomNav = [this](bool en) {
+      const int prevNavH = androidBottomNavHeightPx();
       cfg_.androidBottomNav = en;
+      syncAndroidBottomNavWindowLayout(prevNavH, false);
       ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
       refreshHudSnapshot();
       queueCanvasRedraw();
@@ -1600,7 +2102,7 @@ class RemoteViewerApp {
         cfg_.privacyScreen = false;
         if (cfg_.selectedDisplayId == "vdd") cfg_.selectedDisplayId.clear();
       }
-      isAdaptingResolution_ = true;
+      beginAdaptingResolution(8000);
       pushVideoConfigToRemote(true);
       if (!cfg_.selectedDisplayId.empty()) {
         auto ov = cfg_.overrideForDisplay(cfg_.selectedDisplayId);
@@ -1621,7 +2123,7 @@ class RemoteViewerApp {
       cfg_.useVirtualDisplay = (did == "vdd");
       if (!cfg_.useVirtualDisplay) cfg_.privacyScreen = false;
       auto ov = cfg_.overrideForDisplay(did);
-      isAdaptingResolution_ = true;
+      beginAdaptingResolution(8000);
       if (ov.followWindow) {
         uint32_t vw = 1920, vh = 1080;
         computeCurrentViewportDims(vw, vh);
@@ -1655,14 +2157,14 @@ class RemoteViewerApp {
       } else {
         cfg_.width = w;
         cfg_.height = h;
-        isAdaptingResolution_ = true;
+        beginAdaptingResolution(8000);
         pushVideoConfigToRemote(true);
       }
       refreshHudSnapshot();
     };
     cb.onSetAndroidResolutionMode = [this](const std::string& mode) {
       cfg_.androidResolutionMode = stream::normalizeAndroidResolutionMode(mode);
-      isAdaptingResolution_ = true;
+      beginAdaptingResolution(8000);
       pushVideoConfigToRemote(true);
       refreshHudSnapshot();
     };
@@ -2401,10 +2903,16 @@ class RemoteViewerApp {
     self->fullscreen_ = (ev->new_window_state & GDK_WINDOW_STATE_FULLSCREEN) != 0;
     self->isTiled_ = (ev->new_window_state & tiledMask) != 0;
     self->syncWindowRoundedState();
+    self->syncX11AspectHints();
     self->streamClient_.setMinimized(self->isMinimized_);
     self->syncLocalAudioMuteState();
     self->updateShortcutInterceptState();
-    if (self->isMinimized_) self->releaseAllHeldKeys();
+    if (self->isMinimized_) {
+      self->releaseAllHeldKeys();
+      if (self->hudPanel_.isDockedOutside() && self->hudPanel_.isOpen()) {
+        self->hudPanel_.close();
+      }
+    }
     if (wasMax != self->isMaximized_) {
       self->scheduleDynamicResize(true);
     }
@@ -2448,11 +2956,15 @@ class RemoteViewerApp {
     if (!self->fullscreen_ && !self->isMaximized_ && !self->isFloating_) {
       int ww = 0, wh = 0;
       gtk_window_get_size(GTK_WINDOW(w), &ww, &wh);
-      if (ww >= 200 && wh >= 200) {
+      if (ww >= self->minClientWidthDip() && wh >= 200) {
         self->normalW_ = ww;
         self->normalH_ = wh;
       }
     }
+    if (self->hudPanel_.isOpen() && self->hudPanel_.isDockedOutside()) {
+      self->hudPanel_.repositionIfDocked(self->canvasW_, self->canvasH_, self->capsuleFraction_);
+    }
+    self->syncX11AspectHints();
     return FALSE;
   }
 
@@ -2461,9 +2973,20 @@ class RemoteViewerApp {
     if (alloc->width == self->canvasW_ && alloc->height == self->canvasH_) return;
     self->canvasW_ = alloc->width;
     self->canvasH_ = alloc->height;
-    self->scheduleDynamicResize(false);
+    self->syncX11AspectHints();
+    const bool isPendingSnap = (self->pendingSnapW_ > 0 &&
+                                std::abs(alloc->width - self->pendingSnapW_) <= 2 &&
+                                std::abs(alloc->height - self->pendingSnapH_) <= 2);
+    if (isPendingSnap) {
+      self->pendingSnapW_ = 0;
+      self->pendingSnapH_ = 0;
+      self->lastStableCanvasW_ = alloc->width;
+      self->lastStableCanvasH_ = std::max(1, alloc->height - self->androidBottomNavHeightPx());
+    } else {
+      self->scheduleDynamicResize(false);
+    }
     if (self->hudPanel_.isOpen()) {
-      self->hudPanel_.updateSnapshot(self->buildHudSnapshot(), self->canvasW_, self->canvasH_);
+      self->hudPanel_.updateSnapshot(self->buildHudSnapshot(), self->canvasW_, self->canvasH_, self->capsuleFraction_);
     }
   }
 
@@ -2579,7 +3102,23 @@ class RemoteViewerApp {
 
   gboolean handleCanvasButton(GdkEventButton* ev, bool isDown) {
     if (ev->type == GDK_2BUTTON_PRESS || ev->type == GDK_3BUTTON_PRESS) return TRUE;
-    if (hudPanel_.isOpen() || hudPanel_.isWaitModalVisible()) return FALSE;
+    if (hudPanel_.isWaitModalVisible()) return FALSE;
+    if (hudPanel_.isOpen()) {
+      if (isDown && hudPanel_.isDockedOutside()) {
+        suppressNextCanvasRelease_ = true;
+        hudPanel_.close();
+        gtk_widget_grab_focus(canvasArea_);
+        reapplyCurrentCursor();
+        updateShortcutInterceptState();
+        queueCanvasRedraw();
+        return TRUE;
+      }
+      return FALSE;
+    }
+    if (!isDown && suppressNextCanvasRelease_) {
+      suppressNextCanvasRelease_ = false;
+      return TRUE;
+    }
 
     if (isDown) {
       gtk_widget_grab_focus(canvasArea_);
@@ -2602,7 +3141,7 @@ class RemoteViewerApp {
       draggingCapsule_ = false;
       if (!capsuleDidDrag_) {
         releaseAllHeldKeys();
-        hudPanel_.open(HudPage::Home, buildHudSnapshot(), canvasW_, canvasH_);
+        hudPanel_.open(HudPage::Home, buildHudSnapshot(), canvasW_, canvasH_, capsuleFraction_);
         reapplyCurrentCursor();
         updateShortcutInterceptState();
         queueCanvasRedraw();
@@ -2783,7 +3322,7 @@ class RemoteViewerApp {
       }
       if (ev->keyval == GDK_KEY_Home) {
         releaseAllHeldKeys();
-        hudPanel_.open(HudPage::Home, buildHudSnapshot(), canvasW_, canvasH_);
+        hudPanel_.open(HudPage::Home, buildHudSnapshot(), canvasW_, canvasH_, capsuleFraction_);
         reapplyCurrentCursor();
         updateShortcutInterceptState();
         queueCanvasRedraw();
@@ -2851,6 +3390,11 @@ class RemoteViewerApp {
         }
       }
     }
+    if (isAdaptingResolution_ && adaptingClearAtMs_ > 0 && now >= adaptingClearAtMs_) {
+      clearAdaptingResolution();
+      refreshHudSnapshot();
+      queueCanvasRedraw();
+    }
     if (!toastText_.empty() && now >= toastExpireMs_) {
       toastText_.clear();
       queueCanvasRedraw();
@@ -2872,6 +3416,8 @@ class RemoteViewerApp {
 
     if (tickTimerId_ != 0) { g_source_remove(tickTimerId_); tickTimerId_ = 0; }
     if (resizeTimerId_ != 0) { g_source_remove(resizeTimerId_); resizeTimerId_ = 0; }
+    if (sizingEdge_ != 0) finishActiveAspectResize();
+    gdk_event_handler_set(+[](GdkEvent* ev, gpointer) { gtk_main_do_event(ev); }, nullptr, nullptr);
     if (clipboard_ && clipSignalId_ != 0) {
       g_signal_handler_disconnect(clipboard_, clipSignalId_);
       clipSignalId_ = 0;
@@ -2941,6 +3487,36 @@ class RemoteViewerApp {
   int normalH_ = 800;
   int canvasW_ = 1280;
   int canvasH_ = 800;
+  int lastStableCanvasW_ = 0;
+  int lastStableCanvasH_ = 0;
+  int pendingSnapW_ = 0;
+  int pendingSnapH_ = 0;
+  bool lastHintLocked_ = false;
+  int lastHintFW_ = -1;
+  int lastHintFH_ = -1;
+  int lastHintNavH_ = -1;
+  int lastHintAW_ = -1;
+  int lastHintAH_ = -1;
+  int lastHintMinW_ = -1;
+  int sizingEdge_ = 0;
+  int sizingCornerAxis_ = -1;
+  double sizingStartRootX_ = 0.0;
+  double sizingStartRootY_ = 0.0;
+  long sizingStartL_ = 0;
+  long sizingStartT_ = 0;
+  long sizingStartR_ = 0;
+  long sizingStartB_ = 0;
+  int sizingFW_ = 0;
+  int sizingFH_ = 0;
+  int sizingNavH_ = 0;
+  int sizingStartCW_ = 0;
+  int sizingStartCH_ = 0;
+  int sizingAW_ = 0;
+  int sizingAH_ = 0;
+  int lastAppliedMoveL_ = -99999;
+  int lastAppliedMoveT_ = -99999;
+  int hoverResizeEdge_ = 0;
+  GdkWindow* hoverResizeWin_ = nullptr;
   int lastVideoW_ = 0;
   int lastVideoH_ = 0;
   bool initialMaximized_ = false;
@@ -2957,6 +3533,7 @@ class RemoteViewerApp {
   bool showStatsHud_ = true;
   bool hasVideoInfo_ = false;
   bool isAdaptingResolution_ = false;
+  int64_t adaptingClearAtMs_ = 0;
   bool interceptPaused_ = false;
   bool ctrlAltChordArmed_ = false;
   bool x11KbdGrabbed_ = false;
@@ -2994,6 +3571,7 @@ class RemoteViewerApp {
   bool hoveringHudChrome_ = false;
   bool draggingCapsule_ = false;
   bool capsuleDidDrag_ = false;
+  bool suppressNextCanvasRelease_ = false;
   double capsuleDragStartY_ = 0.0;
   double capsuleDragOriginY_ = 0.0;
 
@@ -3042,6 +3620,46 @@ class RemoteViewerApp {
 };
 
 }  // namespace ldq_viewer
+
+namespace {
+
+bool fileReadable(const std::string& p) {
+  return !p.empty() && ::access(p.c_str(), R_OK) == 0;
+}
+
+bool ensureX11BackendReadyForAndroid() {
+  const char* disp = std::getenv("DISPLAY");
+  if (!disp || disp[0] == '\0') return false;
+  const char* curAuth = std::getenv("XAUTHORITY");
+  if (curAuth && curAuth[0] != '\0' && fileReadable(curAuth)) return true;
+  if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+    std::string p = std::string(home) + "/.Xauthority";
+    if (fileReadable(p)) return true;
+  }
+  const char* runDir = std::getenv("XDG_RUNTIME_DIR");
+  if (!runDir || runDir[0] == '\0') return false;
+  DIR* dir = ::opendir(runDir);
+  if (!dir) return false;
+  std::string found;
+  while (dirent* ent = ::readdir(dir)) {
+    std::string name = ent->d_name;
+    if (name.rfind("xauth_", 0) == 0 || name.rfind(".mutter-Xwaylandauth.", 0) == 0) {
+      std::string cand = std::string(runDir) + "/" + name;
+      if (fileReadable(cand)) {
+        found = cand;
+        break;
+      }
+    }
+  }
+  ::closedir(dir);
+  if (!found.empty()) {
+    g_setenv("XAUTHORITY", found.c_str(), TRUE);
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
   std::signal(SIGPIPE, SIG_IGN);
@@ -3096,6 +3714,11 @@ int main(int argc, char** argv) {
 
   g_set_prgname("ldq-remote-viewer");
   g_set_application_name("LDQ远程串流");
+  if (cfg.isAndroidHost() && ensureX11BackendReadyForAndroid()) {
+    // Wayland xdg_toplevel lacks an aspect-ratio lock protocol, so Android viewer windows
+    // prefer X11/XWayland when available for real-time ICCCM PAspect resize locking.
+    g_setenv("GDK_BACKEND", "x11,wayland", TRUE);
+  }
   gtk_init(&argc, &argv);
 
   ldq_viewer::RemoteViewerApp app(std::move(cfg), testOpenPanel);

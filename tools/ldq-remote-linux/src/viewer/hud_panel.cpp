@@ -375,6 +375,7 @@ std::string buildPanelCss(bool isLight, const std::string& uiFont) {
   std::string css;
   css.reserve(6144);
   css += ".ldq-panel-scrim { background: transparent; }\n";
+  css += "window.ldq-panel-popup, window.ldq-panel-popup:backdrop { background-color: transparent; background-image: none; border: none; box-shadow: none; }\n";
   css += ".ldq-wait-scrim { background-color: " + std::string(scrimBg) + "; }\n";
   css += ".ldq-panel-shell { " + fontRule + " background-color: " + panelBg + "; border: 1px solid " + panelBd + "; border-radius: 16px; box-shadow: " + shadow + "; color: " + txtPri + "; }\n";
   css += ".ldq-wait-card { " + fontRule + " background-color: " + panelBg + "; border: 1px solid " + panelBd + "; border-radius: 16px; box-shadow: " + shadow + "; color: " + txtPri + "; padding: 20px 22px; }\n";
@@ -510,14 +511,19 @@ std::string buildPanelCss(bool isLight, const std::string& uiFont) {
 }  // namespace
 
 HudPanel::~HudPanel() {
+  if (panelPopup_) {
+    gtk_widget_destroy(panelPopup_);
+    panelPopup_ = nullptr;
+  }
   if (cssProvider_) {
     g_object_unref(cssProvider_);
     cssProvider_ = nullptr;
   }
 }
 
-void HudPanel::attachToOverlay(GtkOverlay* overlay, GtkWindow* parentWin, HudCallbacks cb) {
+void HudPanel::attachToOverlay(GtkOverlay* overlay, GtkWindow* parentWin, GtkWidget* anchorWidget, HudCallbacks cb) {
   parentWin_ = parentWin;
+  anchorWidget_ = anchorWidget;
   cb_ = std::move(cb);
 
   cssProvider_ = gtk_css_provider_new();
@@ -554,12 +560,12 @@ void HudPanel::attachToOverlay(GtkOverlay* overlay, GtkWindow* parentWin, HudCal
     return FALSE;
   }), this);
 
-  GtkWidget* alignWrap = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_container_add(GTK_CONTAINER(panelScrim_), alignWrap);
+  alignWrap_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_container_add(GTK_CONTAINER(panelScrim_), alignWrap_);
 
   GtkWidget* leftSpacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_set_hexpand(leftSpacer, TRUE);
-  gtk_box_pack_start(GTK_BOX(alignWrap), leftSpacer, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(alignWrap_), leftSpacer, TRUE, TRUE, 0);
 
   panelShell_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_style_context_add_class(gtk_widget_get_style_context(panelShell_), "ldq-panel-shell");
@@ -571,7 +577,7 @@ void HudPanel::attachToOverlay(GtkOverlay* overlay, GtkWindow* parentWin, HudCal
   gtk_widget_set_margin_bottom(panelShell_, 12);
   gtk_widget_set_margin_end(panelShell_, 12);
   gtk_widget_set_size_request(panelShell_, panelWidthPx_, -1);
-  gtk_box_pack_end(GTK_BOX(alignWrap), panelShell_, FALSE, FALSE, 0);
+  gtk_box_pack_end(GTK_BOX(alignWrap_), panelShell_, FALSE, FALSE, 0);
 
   // Dynamic header container (rebuilt cleanly for Home 2-line header vs Subpage centered header)
   headerContainer_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -686,36 +692,248 @@ void HudPanel::applyTheme(bool isLight, const std::string& uiFont) {
   }
 }
 
-void HudPanel::open(HudPage page, const HudSnapshot& snap, int winW, int winH) {
+void HudPanel::queryMonitorWorkArea(int& outW, int& outH) const {
+  outW = 1920;
+  outH = 1080;
+  GdkDisplay* disp = gdk_display_get_default();
+  if (!disp) return;
+  GdkMonitor* mon = nullptr;
+  if (parentWin_ && gtk_widget_get_window(GTK_WIDGET(parentWin_))) {
+    mon = gdk_display_get_monitor_at_window(disp, gtk_widget_get_window(GTK_WIDGET(parentWin_)));
+  }
+  if (!mon) mon = gdk_display_get_primary_monitor(disp);
+  if (!mon && gdk_display_get_n_monitors(disp) > 0) mon = gdk_display_get_monitor(disp, 0);
+  if (mon) {
+    GdkRectangle work{};
+    gdk_monitor_get_workarea(mon, &work);
+    if (work.width > 0 && work.height > 0) {
+      outW = work.width;
+      outH = work.height;
+    }
+  }
+}
+
+bool HudPanel::shouldDockOutside(int winW) const {
+  return hud_fmt::shouldDockControlPanelOutsideRight(
+      snap_.cfg.isAndroidHost(),
+      snap_.fullscreen,
+      snap_.isFloating,
+      winW,
+      hud_fmt::kDefaultControlPanelWidthDp);
+}
+
+void HudPanel::ensureExternalPopup() {
+  if (panelPopup_) return;
+  panelPopup_ = gtk_window_new(GTK_WINDOW_POPUP);
+  gtk_window_set_transient_for(GTK_WINDOW(panelPopup_), parentWin_);
+  gtk_window_set_type_hint(GTK_WINDOW(panelPopup_), GDK_WINDOW_TYPE_HINT_POPUP_MENU);
+  gtk_window_set_decorated(GTK_WINDOW(panelPopup_), FALSE);
+  gtk_window_set_resizable(GTK_WINDOW(panelPopup_), FALSE);
+  gtk_window_set_skip_taskbar_hint(GTK_WINDOW(panelPopup_), TRUE);
+  gtk_window_set_skip_pager_hint(GTK_WINDOW(panelPopup_), TRUE);
+  gtk_widget_set_app_paintable(panelPopup_, TRUE);
+  if (GdkScreen* scr = gtk_widget_get_screen(panelPopup_)) {
+    if (GdkVisual* rgba = gdk_screen_get_rgba_visual(scr)) {
+      gtk_widget_set_visual(panelPopup_, rgba);
+    }
+  }
+  gtk_style_context_add_class(gtk_widget_get_style_context(panelPopup_), "ldq-panel-popup");
+  g_signal_connect(panelPopup_, "key-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventKey* ev, gpointer data) -> gboolean {
+    auto* self = static_cast<HudPanel*>(data);
+    if (self && self->open_ && ev->keyval == GDK_KEY_Escape) {
+      self->close();
+      if (self->cb_.onClosePanel) self->cb_.onClosePanel();
+      return TRUE;
+    }
+    return FALSE;
+  }), this);
+}
+
+void HudPanel::syncDockContainer(bool dockOutside) {
+  if (!panelShell_ || !alignWrap_) return;
+  if (dockOutside == dockedOutside_) return;
+  if (dockOutside) {
+    ensureExternalPopup();
+  }
+  g_object_ref(panelShell_);
+  if (GtkWidget* curParent = gtk_widget_get_parent(panelShell_)) {
+    gtk_container_remove(GTK_CONTAINER(curParent), panelShell_);
+  }
+  dockedOutside_ = dockOutside;
+  lastAnchorX_ = -1;
+  lastAnchorY_ = -1;
+  lastParentRootX_ = -99999;
+  lastParentRootY_ = -99999;
+  lastPopupH_ = 0;
+  if (dockOutside) {
+    gtk_widget_set_halign(panelShell_, GTK_ALIGN_FILL);
+    gtk_widget_set_valign(panelShell_, GTK_ALIGN_FILL);
+    gtk_widget_set_margin_start(panelShell_, 12);
+    gtk_widget_set_margin_end(panelShell_, 12);
+    gtk_widget_set_margin_top(panelShell_, 12);
+    gtk_widget_set_margin_bottom(panelShell_, 12);
+    gtk_container_add(GTK_CONTAINER(panelPopup_), panelShell_);
+    gtk_widget_show(panelShell_);
+    if (panelScrim_) gtk_widget_hide(panelScrim_);
+  } else {
+    gtk_widget_set_halign(panelShell_, GTK_ALIGN_END);
+    gtk_widget_set_valign(panelShell_, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_start(panelShell_, 0);
+    gtk_widget_set_margin_end(panelShell_, 12);
+    gtk_widget_set_margin_top(panelShell_, 12);
+    gtk_widget_set_margin_bottom(panelShell_, 12);
+    gtk_box_pack_end(GTK_BOX(alignWrap_), panelShell_, FALSE, FALSE, 0);
+    gtk_widget_show(panelShell_);
+    if (panelPopup_) gtk_widget_hide(panelPopup_);
+  }
+  g_object_unref(panelShell_);
+}
+
+void HudPanel::updatePanelGeometry(int winW, int winH) {
+  int workW = 1920, workH = 1080;
+  queryMonitorWorkArea(workW, workH);
+  panelWidthPx_ = hud_fmt::computeControlPanelWidth(dockedOutside_, winW, workW);
+  const int maxH = dockedOutside_
+      ? std::max(260, workH - 20 - 24)
+      : std::max(240, winH - 24);
+  gtk_widget_set_size_request(panelShell_, panelWidthPx_, -1);
+  gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scrollWin_), std::max(160, maxH - 72));
+}
+
+void HudPanel::showOrRepositionExternalPopup(bool forceReanchor) {
+  if (!dockedOutside_ || !open_) return;
+  ensureExternalPopup();
+  if (!panelPopup_ || !parentWin_ || !anchorWidget_) return;
+  if (!gtk_widget_get_realized(GTK_WIDGET(parentWin_)) || !gtk_widget_get_realized(anchorWidget_)) return;
+  if (!gtk_widget_get_window(GTK_WIDGET(parentWin_))) return;
+
+  const int aw = std::max(1, gtk_widget_get_allocated_width(anchorWidget_));
+  const int ah = std::max(1, gtk_widget_get_allocated_height(anchorWidget_));
+  const double frac = std::clamp(anchorFraction_, 0.0, 1.0);
+  const double capH = 40.0;
+  const double minY = 8.0;
+  const double maxY = std::max(minY, static_cast<double>(ah) - capH - 8.0);
+  const int anchorLocalY = static_cast<int>(std::lround(minY + (maxY - minY) * frac + capH * 0.5));
+
+  gint lx = 0;
+  gint ly = anchorLocalY;
+  if (!gtk_widget_translate_coordinates(anchorWidget_, GTK_WIDGET(parentWin_), 0, anchorLocalY, &lx, &ly)) {
+    GtkAllocation ca{};
+    gtk_widget_get_allocation(anchorWidget_, &ca);
+    lx = ca.x;
+    ly = ca.y + anchorLocalY;
+  }
+
+  gtk_widget_show(panelShell_);
+  if (!gtk_widget_get_realized(panelPopup_)) {
+    gtk_widget_realize(panelPopup_);
+  }
+  GdkWindow* popGdk = gtk_widget_get_window(panelPopup_);
+  if (!popGdk) return;
+
+  GtkRequisition nat{};
+  gtk_widget_get_preferred_size(panelShell_, nullptr, &nat);
+  const int natH = nat.height;
+  const int rx = lx + aw;
+  int prx = 0, pry = 0;
+  gdk_window_get_origin(gtk_widget_get_window(GTK_WIDGET(parentWin_)), &prx, &pry);
+  const bool mapped = gtk_widget_get_mapped(panelPopup_);
+  const bool anchorChanged = (std::abs(rx - lastAnchorX_) >= 2 || std::abs(ly - lastAnchorY_) >= 2 ||
+                              prx != lastParentRootX_ || pry != lastParentRootY_);
+  const bool heightChanged = (std::abs(natH - lastPopupH_) >= 4);
+  const bool pageChanged = (page_ != lastPopupPage_);
+  if (mapped && !forceReanchor && !anchorChanged && !heightChanged && !pageChanged) {
+    return;
+  }
+
+  lastAnchorX_ = rx;
+  lastAnchorY_ = ly;
+  lastParentRootX_ = prx;
+  lastParentRootY_ = pry;
+  lastPopupH_ = natH;
+  lastPopupPage_ = page_;
+
+  if (mapped) {
+    gtk_widget_hide(panelPopup_);
+  }
+
+  // Span the full canvas width so GDK_ANCHOR_FLIP_X flips cleanly to the window's left edge
+  // instead of overlapping the remote screen. panelShell_ has symmetric 12px transparent margins
+  // for box-shadow inside panelPopup_; rect_anchor_dx = -4 yields an 8px visible gap.
+  GdkRectangle rect{};
+  rect.x = lx;
+  rect.y = ly;
+  rect.width = aw;
+  rect.height = 1;
+  gdk_window_move_to_rect(
+      popGdk,
+      &rect,
+      GDK_GRAVITY_EAST,
+      GDK_GRAVITY_WEST,
+      static_cast<GdkAnchorHints>(GDK_ANCHOR_FLIP_X | GDK_ANCHOR_SLIDE_Y),
+      -4,
+      0);
+  gtk_widget_show(panelPopup_);
+}
+
+void HudPanel::open(HudPage page, const HudSnapshot& snap, int winW, int winH, double anchorFraction) {
   snap_ = snap;
   page_ = page;
+  anchorFraction_ = anchorFraction;
   open_ = true;
   heroScrollX_ = 0.0;
   applyTheme(snap.isLightTheme, snap.uiFont);
 
-  panelWidthPx_ = std::clamp(372, std::min(300, std::max(260, winW - 24)), std::max(300, std::min(372, winW - 24)));
-  const int maxH = std::max(240, winH - 24);
-  gtk_widget_set_size_request(panelShell_, panelWidthPx_, -1);
-  gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scrollWin_), std::max(160, maxH - 64));
+  syncDockContainer(shouldDockOutside(winW));
+  updatePanelGeometry(winW, winH);
 
   rebuildCurrentPage(false);
-  gtk_widget_show(panelScrim_);
+  if (dockedOutside_) {
+    if (panelScrim_) gtk_widget_hide(panelScrim_);
+    showOrRepositionExternalPopup(true);
+  } else {
+    if (panelPopup_) gtk_widget_hide(panelPopup_);
+    gtk_widget_show(panelScrim_);
+  }
 }
 
 void HudPanel::close() {
   open_ = false;
+  lastAnchorX_ = -1;
+  lastAnchorY_ = -1;
+  lastParentRootX_ = -99999;
+  lastParentRootY_ = -99999;
+  lastPopupH_ = 0;
+  if (panelPopup_) gtk_widget_hide(panelPopup_);
   if (panelScrim_) gtk_widget_hide(panelScrim_);
 }
 
-void HudPanel::updateSnapshot(const HudSnapshot& snap, int winW, int winH) {
+void HudPanel::updateSnapshot(const HudSnapshot& snap, int winW, int winH, double anchorFraction) {
   snap_ = snap;
+  anchorFraction_ = anchorFraction;
   applyTheme(snap.isLightTheme, snap.uiFont);
   if (!open_) return;
-  panelWidthPx_ = std::clamp(372, std::min(300, std::max(260, winW - 24)), std::max(300, std::min(372, winW - 24)));
-  const int maxH = std::max(240, winH - 24);
-  gtk_widget_set_size_request(panelShell_, panelWidthPx_, -1);
-  gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scrollWin_), std::max(160, maxH - 64));
+  const bool wantDock = shouldDockOutside(winW);
+  const bool dockChanged = (wantDock != dockedOutside_);
+  if (dockChanged) {
+    syncDockContainer(wantDock);
+  }
+  updatePanelGeometry(winW, winH);
   rebuildCurrentPage(true);
+  if (dockedOutside_) {
+    if (panelScrim_) gtk_widget_hide(panelScrim_);
+    showOrRepositionExternalPopup(dockChanged);
+  } else {
+    if (panelPopup_) gtk_widget_hide(panelPopup_);
+    gtk_widget_show(panelScrim_);
+  }
+}
+
+void HudPanel::repositionIfDocked(int winW, int winH, double anchorFraction) {
+  anchorFraction_ = anchorFraction;
+  if (!open_ || !dockedOutside_) return;
+  updatePanelGeometry(winW, winH);
+  showOrRepositionExternalPopup(false);
 }
 
 void HudPanel::updateLiveHomeHeader() {
@@ -1426,6 +1644,10 @@ void HudPanel::rebuildCurrentPage(bool preserveScroll) {
   }
 
   gtk_widget_show_all(contentBox_);
+
+  if (open_ && dockedOutside_ && panelPopup_ && gtk_widget_get_mapped(panelPopup_)) {
+    showOrRepositionExternalPopup(false);
+  }
 
   if (scrollWin_ && gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scrollWin_)) != nullptr) {
       const double targetY = preserveScroll ? savedScrollY : 0.0;

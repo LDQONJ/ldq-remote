@@ -32,7 +32,37 @@ struct QuickTransportSwitch {
 
 namespace hud_fmt {
 
+constexpr int kDefaultControlPanelWidthDp = 380;
 constexpr int kMaxStreamBitrateMbps = 200;
+
+inline bool shouldDockControlPanelOutsideRight(
+    bool isAndroidHost,
+    bool isFullscreen,
+    bool isFloating,
+    int clientW,
+    int desiredPanelW) {
+  if (isFullscreen || isFloating) return false;
+  if (isAndroidHost) return true;
+  return clientW > 0 && clientW < desiredPanelW + 48;
+}
+
+inline int computeControlPanelWidth(
+    bool dockOutsideRight,
+    int clientW,
+    int workW) {
+  const int desiredW = kDefaultControlPanelWidthDp;
+  if (dockOutsideRight) {
+    if (workW > 0) {
+      const int maxWorkW = std::max(280, workW - 20);
+      return std::min(desiredW, maxWorkW);
+    }
+    return desiredW;
+  }
+  const int safeClientW = (clientW > 0) ? clientW : 1280;
+  const int minW = std::min(300, std::max(260, safeClientW - 24));
+  const int maxW = std::max(300, std::min(desiredW, safeClientW - 24));
+  return std::clamp(desiredW, minW, maxW);
+}
 
 inline float bitrateMbpsToSliderFrac(int mbps) {
   const int clamped = std::clamp(mbps, 1, kMaxStreamBitrateMbps);

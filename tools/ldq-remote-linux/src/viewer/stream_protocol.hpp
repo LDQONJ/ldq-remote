@@ -372,10 +372,12 @@ inline void computeSnapClientSizeForHostStream(
     int maxClientW,
     int maxClientH,
     int& outClientW,
-    int& outClientH) {
+    int& outClientH,
+    int minClientW = 320,
+    int minClientH = 240) {
   const int aw = (capW > 0 && capH > 0) ? capW : streamW;
   const int ah = (capW > 0 && capH > 0) ? capH : streamH;
-  if (streamW >= 320 && streamH >= 240 &&
+  if (streamW >= minClientW && streamH >= minClientH &&
       streamW <= maxClientW && streamH <= maxClientH &&
       ((streamW == curClientW && std::abs(streamH - curClientH) > 2 && streamH <= curClientH) ||
        (streamH == curClientH && std::abs(streamW - curClientW) > 2 && streamW <= curClientW))) {
@@ -385,7 +387,123 @@ inline void computeSnapClientSizeForHostStream(
   }
   const double ratio = static_cast<double>(aw) / static_cast<double>(ah);
   const int desiredCW = static_cast<int>(std::lround(std::sqrt(static_cast<double>(curClientW) * curClientH * ratio)));
-  fitClientSizeToAspectInBounds(desiredCW, 0, aw, ah, maxClientW, maxClientH, outClientW, outClientH);
+  fitClientSizeToAspectInBounds(desiredCW, 0, aw, ah, maxClientW, maxClientH, outClientW, outClientH, minClientW, minClientH);
+}
+
+inline void computeProportionalDragClientSize(
+    int curClientW,
+    int curClientH,
+    int prevClientW,
+    int prevClientH,
+    int aspectW,
+    int aspectH,
+    int maxClientW,
+    int maxClientH,
+    int& outClientW,
+    int& outClientH,
+    int minClientW = 320,
+    int minClientH = 240) {
+  if (aspectW <= 0 || aspectH <= 0) {
+    outClientW = std::clamp(curClientW, minClientW, std::max(minClientW, maxClientW));
+    outClientH = std::clamp(curClientH, minClientH, std::max(minClientH, maxClientH));
+    return;
+  }
+  const double ratio = static_cast<double>(aspectW) / static_cast<double>(aspectH);
+  const bool orientationChanged =
+      prevClientW <= 0 || prevClientH <= 0 ||
+      ((prevClientW > prevClientH) != (aspectW > aspectH) && prevClientW != prevClientH && aspectW != aspectH);
+  if (orientationChanged) {
+    const int desiredCW = static_cast<int>(std::lround(std::sqrt(static_cast<double>(std::max(1, curClientW)) * std::max(1, curClientH) * ratio)));
+    fitClientSizeToAspectInBounds(desiredCW, 0, aspectW, aspectH, maxClientW, maxClientH, outClientW, outClientH, minClientW, minClientH);
+    return;
+  }
+  const int64_t dW = std::abs(static_cast<int64_t>(curClientW) - static_cast<int64_t>(prevClientW));
+  const int64_t dH = std::abs(static_cast<int64_t>(curClientH) - static_cast<int64_t>(prevClientH));
+  const bool widthDrives = (dW * static_cast<int64_t>(prevClientH) >= dH * static_cast<int64_t>(prevClientW));
+  if (widthDrives) {
+    fitClientSizeToAspectInBounds(curClientW, 0, aspectW, aspectH, maxClientW, maxClientH, outClientW, outClientH, minClientW, minClientH);
+  } else {
+    fitClientSizeToAspectInBounds(0, curClientH, aspectW, aspectH, maxClientW, maxClientH, outClientW, outClientH, minClientW, minClientH);
+  }
+}
+
+// Adjust outer window RECT during interactive aspect-locked resize (edge=1..8, matching Win32 WMSZ_*).
+inline void adjustWindowRectForAspectRatio(
+    int wmszEdge,
+    long& left,
+    long& top,
+    long& right,
+    long& bottom,
+    int aspectW,
+    int aspectH,
+    int frameW,
+    int frameH,
+    int startClientW,
+    int startClientH,
+    int& inOutCornerWidthDrives,
+    int maxWorkW,
+    int maxWorkH,
+    int minClientW = 320,
+    int minClientH = 240) {
+  if (aspectW <= 0 || aspectH <= 0) return;
+
+  const long fw = std::max<int>(0, frameW);
+  const long fh = std::max<int>(0, frameH);
+  const long dragCW = std::max<long>(1, (right - left) - fw);
+  const long dragCH = std::max<long>(1, (bottom - top) - fh);
+  const double ratio = static_cast<double>(aspectW) / static_cast<double>(aspectH);
+
+  long effMinCW = std::max<long>(minClientW, static_cast<long>(std::ceil(static_cast<double>(minClientH) * ratio)));
+  long effMinCH = std::max<long>(minClientH, static_cast<long>(std::ceil(static_cast<double>(minClientW) / ratio)));
+  long maxCW = 16384;
+  long maxCH = 16384;
+  if (maxWorkW > fw && maxWorkH > fh) {
+    const long availCW = std::max<long>(1, maxWorkW - fw);
+    const long availCH = std::max<long>(1, maxWorkH - fh);
+    effMinCW = std::min<long>(effMinCW, availCW);
+    effMinCH = std::min<long>(effMinCH, availCH);
+    maxCW = std::max<long>(effMinCW, std::min<long>(availCW, static_cast<long>(std::floor(static_cast<double>(availCH) * ratio))));
+    maxCH = std::max<long>(effMinCH, std::min<long>(availCH, static_cast<long>(std::floor(static_cast<double>(availCW) / ratio))));
+  }
+
+  bool widthDrives = true;
+  if (wmszEdge == 1 || wmszEdge == 2) {
+    widthDrives = true;
+  } else if (wmszEdge == 3 || wmszEdge == 6) {
+    widthDrives = false;
+  } else {
+    if (inOutCornerWidthDrives == 1) {
+      widthDrives = true;
+    } else if (inOutCornerWidthDrives == 0) {
+      widthDrives = false;
+    } else if (startClientW > 0 && startClientH > 0) {
+      const long dW = std::abs(dragCW - static_cast<long>(startClientW));
+      const long dH = std::abs(dragCH - static_cast<long>(startClientH));
+      widthDrives = (static_cast<long long>(dW) * startClientH >= static_cast<long long>(dH) * startClientW);
+      if (dW >= 4 || dH >= 4) {
+        inOutCornerWidthDrives = widthDrives ? 1 : 0;
+      }
+    }
+  }
+
+  long newCW = dragCW;
+  long newCH = dragCH;
+  if (widthDrives) {
+    newCW = std::clamp<long>(dragCW, effMinCW, maxCW);
+    newCH = std::max<long>(1, static_cast<long>(std::lround(static_cast<double>(newCW) / ratio)));
+  } else {
+    newCH = std::clamp<long>(dragCH, effMinCH, maxCH);
+    newCW = std::max<long>(1, static_cast<long>(std::lround(static_cast<double>(newCH) * ratio)));
+  }
+
+  const long outWinW = newCW + fw;
+  const long outWinH = newCH + fh;
+  const bool anchorRight = (wmszEdge == 1 || wmszEdge == 4 || wmszEdge == 7);
+  const bool anchorBottom = (wmszEdge == 3 || wmszEdge == 4 || wmszEdge == 5);
+  if (anchorRight) left = right - outWinW;
+  else right = left + outWinW;
+  if (anchorBottom) top = bottom - outWinH;
+  else bottom = top + outWinH;
 }
 
 inline void computeInitialViewerClientSize(

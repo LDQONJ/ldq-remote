@@ -105,15 +105,17 @@ class HudPanel {
   HudPanel() = default;
   ~HudPanel();
 
-  void attachToOverlay(GtkOverlay* overlay, GtkWindow* parentWin, HudCallbacks cb);
+  void attachToOverlay(GtkOverlay* overlay, GtkWindow* parentWin, GtkWidget* anchorWidget, HudCallbacks cb);
   void applyTheme(bool isLight, const std::string& uiFont);
 
-  void open(HudPage page, const HudSnapshot& snap, int winW, int winH);
+  void open(HudPage page, const HudSnapshot& snap, int winW, int winH, double anchorFraction = 0.5);
   void close();
   bool isOpen() const { return open_; }
+  bool isDockedOutside() const { return dockedOutside_; }
   HudPage currentPage() const { return page_; }
 
-  void updateSnapshot(const HudSnapshot& snap, int winW, int winH);
+  void updateSnapshot(const HudSnapshot& snap, int winW, int winH, double anchorFraction = 0.5);
+  void repositionIfDocked(int winW, int winH, double anchorFraction);
   void updateLiveTelemetryOnly(const HudSnapshot& snap);
 
   // Wait / Reconnecting / Session Ended centered modal
@@ -186,12 +188,22 @@ class HudPanel {
   GtkWidget* makeCard(const char* styleClass = "ldq-card", int spacing = 0);
   void addDividedRows(GtkBox* container, const std::vector<GtkWidget*>& rows);
 
+  void queryMonitorWorkArea(int& outW, int& outH) const;
+  bool shouldDockOutside(int winW) const;
+  void ensureExternalPopup();
+  void syncDockContainer(bool dockOutside);
+  void updatePanelGeometry(int winW, int winH);
+  void showOrRepositionExternalPopup(bool forceReanchor);
+
   GtkWindow* parentWin_ = nullptr;
+  GtkWidget* anchorWidget_ = nullptr;
   GtkCssProvider* cssProvider_ = nullptr;
   HudCallbacks cb_;
 
   // Control drawer widgets
   GtkWidget* panelScrim_ = nullptr;
+  GtkWidget* alignWrap_ = nullptr;
+  GtkWidget* panelPopup_ = nullptr;
   GtkWidget* panelShell_ = nullptr;
   GtkWidget* headerContainer_ = nullptr;
   GtkWidget* headerDivider_ = nullptr;
@@ -235,12 +247,20 @@ class HudPanel {
 
   // Panel interactive state
   bool open_ = false;
+  bool dockedOutside_ = false;
+  double anchorFraction_ = 0.5;
+  int lastAnchorX_ = -1;
+  int lastAnchorY_ = -1;
+  int lastParentRootX_ = -99999;
+  int lastParentRootY_ = -99999;
+  int lastPopupH_ = 0;
+  HudPage lastPopupPage_ = HudPage::Home;
   HudPage page_ = HudPage::Home;
   HudSnapshot snap_{};
   bool themeApplied_ = false;
   bool lastThemeLight_ = false;
   std::string lastUiFont_;
-  int panelWidthPx_ = 372;
+  int panelWidthPx_ = hud_fmt::kDefaultControlPanelWidthDp;
   double heroScrollX_ = 0.0;
 
   // Accordion & draft states
