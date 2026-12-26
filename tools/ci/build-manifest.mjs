@@ -68,6 +68,7 @@ export function mergeUpdateManifest({
     windows: prev.windows && typeof prev.windows === "object" ? structuredClone(prev.windows) : {},
     darwin: prev.darwin && typeof prev.darwin === "object" ? structuredClone(prev.darwin) : {},
     linux: prev.linux && typeof prev.linux === "object" ? structuredClone(prev.linux) : {},
+    linuxHeadless: prev.linuxHeadless && typeof prev.linuxHeadless === "object" ? structuredClone(prev.linuxHeadless) : {},
     android: prev.android && typeof prev.android === "object" ? structuredClone(prev.android) : {},
     relay: prev.relay && typeof prev.relay === "object" ? structuredClone(prev.relay) : null,
   };
@@ -148,16 +149,16 @@ export function mergeUpdateManifest({
   if (includesLinux) {
     for (const arch of ["amd64", "arm64"]) {
       const debFile = [...allFileNames].find((n) =>
-        new RegExp(`-linux-${arch}\\.deb$`, "i").test(n)
+        new RegExp(`-linux-${arch}\\.deb$`, "i").test(n) && !/-headless-/i.test(n)
       );
       const rpmFile = [...allFileNames].find((n) =>
-        new RegExp(`-linux-${arch}\\.rpm$`, "i").test(n)
+        new RegExp(`-linux-${arch}\\.rpm$`, "i").test(n) && !/-headless-/i.test(n)
       );
       const tarFile = [...allFileNames].find((n) =>
-        new RegExp(`-linux-${arch}-portable\\.tar\\.gz$`, "i").test(n)
+        new RegExp(`-linux-${arch}-portable\\.tar\\.gz$`, "i").test(n) && !/-headless-/i.test(n)
       );
       const zipFile = [...allFileNames].find((n) =>
-        new RegExp(`-linux-${arch}-portable\\.zip$`, "i").test(n)
+        new RegExp(`-linux-${arch}-portable\\.zip$`, "i").test(n) && !/-headless-/i.test(n)
       );
       const portableFile = tarFile || zipFile;
       if (debFile || rpmFile || portableFile) {
@@ -177,6 +178,21 @@ export function mergeUpdateManifest({
           entry.portable = buildAssetEntry({ fileName: portableFile, repo, tag, shaMap, sizeMap });
         }
         next.linux[arch] = entry;
+      }
+    }
+
+    for (const arch of ["amd64", "arm64", "armv7"]) {
+      const headlessTar = [...allFileNames].find((n) =>
+        new RegExp(`^ldq-remote-headless-.+-linux-${arch}\\.tar\\.gz$`, "i").test(n)
+      );
+      if (headlessTar) {
+        next.linuxHeadless[arch] = {
+          version: cleanVer,
+          tag,
+          publishedAt,
+          notes,
+          archive: buildAssetEntry({ fileName: headlessTar, repo, tag, shaMap, sizeMap }),
+        };
       }
     }
   }

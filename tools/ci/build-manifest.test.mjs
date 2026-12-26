@@ -137,10 +137,16 @@ test("single-component releases update only target platform and preserve others"
       "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1  ldq-remote-v0.1.2-linux-amd64-portable.tar.gz",
       "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2  ldq-remote-v0.1.2-linux-amd64.deb",
       "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3  ldq-remote-v0.1.2-linux-amd64.rpm",
+      "a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4  ldq-remote-headless-v0.1.2-linux-amd64.tar.gz",
+      "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5  ldq-remote-headless-v0.1.2-linux-arm64.tar.gz",
+      "a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6a6  ldq-remote-headless-v0.1.2-linux-armv7.tar.gz",
     ].join("\n"),
     assetSizes: {
       "ldq-remote-v0.1.2-linux-amd64-portable.tar.gz": 18234567,
       "ldq-remote-v0.1.2-linux-amd64.rpm": 29123456,
+      "ldq-remote-headless-v0.1.2-linux-amd64.tar.gz": 8123456,
+      "ldq-remote-headless-v0.1.2-linux-arm64.tar.gz": 7823456,
+      "ldq-remote-headless-v0.1.2-linux-armv7.tar.gz": 7423456,
     },
   });
   assert.equal(afterLinux.linux.amd64.version, "0.1.2");
@@ -150,6 +156,13 @@ test("single-component releases update only target platform and preserve others"
   assert.equal(afterLinux.linux.amd64.setup.name, "ldq-remote-v0.1.2-linux-amd64.deb");
   assert.equal(afterLinux.linux.amd64.rpm.name, "ldq-remote-v0.1.2-linux-amd64.rpm");
   assert.equal(afterLinux.linux.amd64.rpm.size, 29123456);
+  assert.equal(afterLinux.linuxHeadless.amd64.version, "0.1.2");
+  assert.equal(afterLinux.linuxHeadless.amd64.archive.name, "ldq-remote-headless-v0.1.2-linux-amd64.tar.gz");
+  assert.equal(afterLinux.linuxHeadless.amd64.archive.size, 8123456);
+  assert.equal(afterLinux.linuxHeadless.arm64.archive.name, "ldq-remote-headless-v0.1.2-linux-arm64.tar.gz");
+  assert.equal(afterLinux.linuxHeadless.arm64.archive.size, 7823456);
+  assert.equal(afterLinux.linuxHeadless.armv7.archive.name, "ldq-remote-headless-v0.1.2-linux-armv7.tar.gz");
+  assert.equal(afterLinux.linuxHeadless.armv7.archive.size, 7423456);
   assert.equal(afterLinux.darwin.arm64.version, "0.2.4");
   assert.equal(afterLinux.windows.amd64.version, "0.2.3");
   assert.equal(afterLinux.android.arm64.version, "0.2.1");

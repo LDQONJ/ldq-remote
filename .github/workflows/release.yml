@@ -323,8 +323,13 @@ jobs:
             --version "$RELEASE_SEMVER" \
             --tag "$ARTIFACT_TAG" \
             --out-dir dist
+          bash tools/ci/package-linux-headless.sh \
+            --all-arches \
+            --version "$RELEASE_SEMVER" \
+            --tag "$ARTIFACT_TAG" \
+            --out-dir dist
 
-      - name: Upload Linux desktop artifact
+      - name: Upload Linux desktop & headless artifacts
         uses: actions/upload-artifact@v4
         with:
           name: linux-amd64-packages
@@ -332,6 +337,9 @@ jobs:
             dist/ldq-remote-*-linux-amd64-portable.tar.gz
             dist/ldq-remote-*-linux-amd64.deb
             dist/ldq-remote-*-linux-amd64.rpm
+            dist/ldq-remote-headless-*-linux-amd64.tar.gz
+            dist/ldq-remote-headless-*-linux-arm64.tar.gz
+            dist/ldq-remote-headless-*-linux-armv7.tar.gz
           if-no-files-found: error
 
   windows-build:
@@ -678,6 +686,9 @@ jobs:
             require_file "ldq-remote-${ARTIFACT_TAG}-linux-amd64-portable.tar.gz"
             require_file "ldq-remote-${ARTIFACT_TAG}-linux-amd64.deb"
             require_file "ldq-remote-${ARTIFACT_TAG}-linux-amd64.rpm"
+            require_file "ldq-remote-headless-${ARTIFACT_TAG}-linux-amd64.tar.gz"
+            require_file "ldq-remote-headless-${ARTIFACT_TAG}-linux-arm64.tar.gz"
+            require_file "ldq-remote-headless-${ARTIFACT_TAG}-linux-armv7.tar.gz"
           fi
           if [[ "$COMPONENT" == "all" || "$COMPONENT" == "android" ]]; then
             if [[ ! -f "ldq-remote-${ARTIFACT_TAG}-android-arm64.apk" && ! -f "ldq-remote-${ARTIFACT_TAG}-android-arm64-debug.apk" ]]; then
