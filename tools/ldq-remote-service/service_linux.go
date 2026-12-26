@@ -750,6 +750,8 @@ func RunService(hostArgs []string) error {
 			TargetAddr:              curCfg.TargetAddr,
 			StreamTargetAddr:        curCfg.StreamTargetAddr,
 			DisableAutoStreamer:     curCfg.DisableAutoStreamer,
+			Headless:                curCfg.Headless,
+			DefaultLoginUser:        curCfg.DefaultLoginUser,
 			DisableOverlayDiscovery: curCfg.DisableOverlayDiscovery,
 			BindIP:                  curCfg.BindIP,
 			UseUPnP:                 curCfg.UseUPnP,

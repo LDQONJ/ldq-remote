@@ -19,6 +19,8 @@ const (
 	ServiceDisplayName   = "LDQ Remote Service"
 	ServiceDescription   = "LDQ 低延迟远程桌面与串流服务 (SYSTEM 会话托管，支持锁屏与 UAC 安全桌面控制)"
 	LinuxSystemdUnitName = "ldq-remote.service"
+	LinuxSystemStateDir  = "/var/lib/ldq-remote"
+	LinuxSystemRunDir    = "/run/ldq-remote"
 )
 
 type ServiceInstallOptions struct {
@@ -31,6 +33,7 @@ type ServiceInstallOptions struct {
 	TargetAddr          string
 	StreamTargetAddr    string
 	DisableAutoStreamer     bool
+	Headless                bool
 	DisableOverlayDiscovery bool
 	BindIP                  string
 	UseUPnP             bool
@@ -164,6 +167,19 @@ func ResolveServiceStateDir(explicitDir string) (string, error) {
 		}
 		return filepath.Abs(def)
 	}
+	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
+		// Prefer the canonical FHS system state dir for headless/root daemons unless
+		// a legacy root config dir already holds service_config.json and the new dir does not.
+		if _, err := os.Stat(ServiceConfigPath(LinuxSystemStateDir)); err == nil {
+			return filepath.Abs(LinuxSystemStateDir)
+		}
+		if def != "" && filepath.Clean(def) != filepath.Clean(LinuxSystemStateDir) {
+			if _, err := os.Stat(ServiceConfigPath(def)); err == nil {
+				return filepath.Abs(def)
+			}
+		}
+		return filepath.Abs(LinuxSystemStateDir)
+	}
 	lowerDef := strings.ToLower(def)
 	if def != "" && !strings.Contains(lowerDef, "systemprofile") {
 		return filepath.Abs(def)
@@ -252,6 +268,9 @@ func BuildServiceRunArgs(opts ServiceInstallOptions) ([]string, error) {
 	}
 	if appExeDir := strings.TrimSpace(opts.DarwinAppExeDir); appExeDir != "" {
 		args = append(args, "-app-exe-dir="+appExeDir)
+	}
+	if opts.Headless {
+		args = append(args, "-headless=true")
 	}
 	if opts.DisableOverlayDiscovery {
 		args = append(args, "-disable-overlay-discovery=true")
@@ -386,6 +405,7 @@ func buildInitiatorHostDescriptorFromService(cfg ServiceConfig, activeHost *Host
 		HostName:        hostName,
 		HostFingerprint: id.Fingerprint,
 		HostOS:          CurrentHostOS(),
+		Headless:        cfg.Headless,
 		ServerAddr:      effServerStr,
 		ServerAddrs:     splitServerSpecs(effServerStr),
 		RelayServers:    effRelays,
@@ -544,6 +564,9 @@ func executeServicePairOutbound(cfg ServiceConfig, activeHost *HostService, req 
 			res.HostFingerprint,
 			pairReq.AllowPeerControlMe,
 		)
+		if cfg.Headless && pairReq.AllowPeerControlMe {
+			_ = store.SetIdleTerminalAllowed(bClientFP, true)
+		}
 		if activeHost != nil {
 			activeHost.SyncTrustedClients()
 		}

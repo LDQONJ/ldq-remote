@@ -47,6 +47,7 @@ type PeerHostDescriptor struct {
 	HostName        string             `json:"hostName,omitempty"`
 	HostFingerprint string             `json:"hostFingerprint,omitempty"`
 	HostOS          string             `json:"hostOs,omitempty"`
+	Headless        bool               `json:"headless,omitempty"`
 	DeviceType      string             `json:"deviceType,omitempty"`
 	ServerAddr      string             `json:"serverAddr,omitempty"`
 	ServerAddrs     []string           `json:"serverAddrs,omitempty"`
@@ -110,6 +111,7 @@ func NormalizePeerHostDescriptor(d *PeerHostDescriptor) *PeerHostDescriptor {
 		HostName:        SanitizeDeviceName(d.HostName),
 		HostFingerprint: hostFP,
 		HostOS:          NormalizeHostOS(d.HostOS),
+		Headless:        d.Headless,
 		DeviceType:      NormalizeDeviceType(d.DeviceType),
 		ServerAddr:      serverAddr,
 		ServerAddrs:     allSpecs,
@@ -209,6 +211,7 @@ type PairEnrollResponse struct {
 	WallpaperBase64 string             `json:"wallpaperBase64,omitempty"`
 	WallpaperHash   string             `json:"wallpaperHash,omitempty"`
 	HostOS                string                    `json:"hostOs,omitempty"`
+	Headless              bool                      `json:"headless,omitempty"`
 	ScreenWidth           int                       `json:"screenWidth,omitempty"`
 	ScreenHeight          int                       `json:"screenHeight,omitempty"`
 	VideoEncoders         *VideoEncoderCapabilities `json:"videoEncoders,omitempty"`

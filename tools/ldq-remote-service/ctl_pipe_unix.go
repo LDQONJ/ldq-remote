@@ -51,6 +51,19 @@ func isDarwinSystemSocketActive(trimmedPipe string) bool {
 	return false
 }
 
+func isLinuxSystemSocketActive(trimmedPipe string) bool {
+	if runtime.GOOS != "linux" || !isDarwinCanonicalPipeName(trimmedPipe) {
+		return false
+	}
+	if os.Geteuid() == 0 {
+		return true
+	}
+	if _, err := os.Stat(filepath.Join(LinuxSystemRunDir, "status.sock")); err == nil {
+		return true
+	}
+	return false
+}
+
 func resolveUnixControlSocketPath(pipeName string) string {
 	trimmed := strings.TrimSpace(pipeName)
 	if strings.HasPrefix(trimmed, "/") {
@@ -88,6 +101,9 @@ func resolveUnixControlSocketPath(pipeName string) string {
 
 	if isDarwinSystemSocketActive(trimmed) {
 		return filepath.Join(DarwinSystemRunDir, sockName)
+	}
+	if isLinuxSystemSocketActive(trimmed) {
+		return filepath.Join(LinuxSystemRunDir, sockName)
 	}
 
 	cand := filepath.Join(DefaultStateDir(), "run", sockName)
@@ -129,7 +145,9 @@ func startUnixControlPipeServer(ctx context.Context, pipeName string, readOnlySt
 	}
 
 	trimmed := strings.TrimSpace(pipeName)
-	isSysDaemonSock := isDarwinSystemSocketActive(trimmed)
+	isDarwinSysSock := isDarwinSystemSocketActive(trimmed)
+	isLinuxSysSock := isLinuxSystemSocketActive(trimmed)
+	isSysDaemonSock := isDarwinSysSock || isLinuxSysSock
 	sockPath := resolveUnixControlSocketPath(pipeName)
 	sockDir := filepath.Dir(sockPath)
 	dirPerm := os.FileMode(0o700)
@@ -156,12 +174,18 @@ func startUnixControlPipeServer(ctx context.Context, pipeName string, readOnlySt
 	if err != nil {
 		return nil, fmt.Errorf("监听 Unix Socket 失败 (%s): %w", sockPath, err)
 	}
-	if isSysDaemonSock && os.Geteuid() == 0 {
+	if isDarwinSysSock && os.Geteuid() == 0 {
 		if readOnlyStatus {
 			_ = os.Chmod(sockPath, 0o666)
 		} else {
 			_ = os.Chown(sockPath, 0, macAdminGroupID)
 			_ = os.Chmod(sockPath, 0o660)
+		}
+	} else if isLinuxSysSock && os.Geteuid() == 0 {
+		if readOnlyStatus {
+			_ = os.Chmod(sockPath, 0o666)
+		} else {
+			_ = os.Chmod(sockPath, 0o600)
 		}
 	} else {
 		_ = os.Chmod(sockPath, 0o600)

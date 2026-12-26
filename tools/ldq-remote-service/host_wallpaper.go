@@ -103,6 +103,9 @@ func (h *HostService) currentWallpaperSnapshot() WallpaperSnapshot {
 	if h == nil {
 		return WallpaperSnapshot{}
 	}
+	if h.isHeadlessMode() && h.cfg.WallpaperProvider == nil {
+		return WallpaperSnapshot{}
+	}
 	now := time.Now()
 	h.wallpaperMu.Lock()
 	if !h.wallpaperCheckedAt.IsZero() && now.Sub(h.wallpaperCheckedAt) < wallpaperCacheTTL {
@@ -184,6 +187,9 @@ func (h *HostService) currentWallpaperSnapshot() WallpaperSnapshot {
 
 func (h *HostService) cachedWallpaperSnapshotNonBlocking() WallpaperSnapshot {
 	if h == nil {
+		return WallpaperSnapshot{}
+	}
+	if h.isHeadlessMode() && h.cfg.WallpaperProvider == nil {
 		return WallpaperSnapshot{}
 	}
 	if h.cfg.WallpaperProvider != nil {

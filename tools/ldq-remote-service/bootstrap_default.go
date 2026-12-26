@@ -21,6 +21,7 @@ type BootstrapDefaultOptions struct {
 	DefaultLoginUser string
 	DarwinAppExeDir  string
 	UserAgentOnly    bool
+	Headless         bool
 	ServiceExePath   string
 }
 
@@ -160,9 +161,19 @@ func bootstrapDefaultServiceWithDeps(
 			UseUPnP:              true,
 			StrictMTLS:           true,
 			AutoPinClients:       false,
-			DisableAutoStreamer:  false,
+			DisableAutoStreamer:  opts.Headless,
+			Headless:             opts.Headless,
 			DisableBootAutostart: false,
 		}
+		if opts.Headless {
+			cfg.TargetAddr = "off"
+			cfg.StreamTargetAddr = "off"
+		}
+	} else if opts.Headless {
+		cfg.Headless = true
+		cfg.TargetAddr = "off"
+		cfg.StreamTargetAddr = "off"
+		cfg.DisableAutoStreamer = true
 	}
 
 	var res BootstrapDefaultResult

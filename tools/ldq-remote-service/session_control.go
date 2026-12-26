@@ -40,6 +40,7 @@ type hostControlStatusWire struct {
 	V  uint8                  `json:"v"`
 	G  uint64                 `json:"g"`
 	H  string                 `json:"hos,omitempty"`
+	HD bool                   `json:"hd,omitempty"`
 	U  bool                   `json:"u,omitempty"`
 	SW int                    `json:"sw,omitempty"`
 	SH int                    `json:"sh,omitempty"`
@@ -153,6 +154,10 @@ func SealHostControlStatusFullWithEncodersAndTerminal(room, hostFP, roomToken st
 }
 
 func sealHostControlStatusWithLimit(room, hostFP, roomToken string, gen uint64, hostOS string, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, idleTerminalAllowedShortFPs []string, revoked []RevokedClientRecord, encCaps VideoEncoderCapabilities, maxBlobLen int) string {
+	return sealHostControlStatusWithCapabilitiesLimit(room, hostFP, roomToken, gen, hostOS, false, updating, screenW, screenH, controllers, deniedShortFPs, idleDeniedShortFPs, idleTerminalAllowedShortFPs, revoked, encCaps, maxBlobLen)
+}
+
+func sealHostControlStatusWithCapabilitiesLimit(room, hostFP, roomToken string, gen uint64, hostOS string, headless bool, updating bool, screenW, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, idleTerminalAllowedShortFPs []string, revoked []RevokedClientRecord, encCaps VideoEncoderCapabilities, maxBlobLen int) string {
 	if maxBlobLen <= 0 {
 		return ""
 	}
@@ -267,6 +272,7 @@ func sealHostControlStatusWithLimit(room, hostFP, roomToken string, gen uint64, 
 			V:  1,
 			G:  gen,
 			H:  normHostOS,
+			HD: headless,
 			U:  updating,
 			SW: screenW,
 			SH: screenH,
@@ -414,28 +420,34 @@ func OpenHostControlStatusFullWithEncoders(room, hostFP, roomToken, blob string)
 
 // OpenHostControlStatusFullWithEncodersAndTerminal decrypts an opaque CtrlStatusBlob including encoder caps and idle terminal allowlist.
 func OpenHostControlStatusFullWithEncodersAndTerminal(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, updating bool, screenW int, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, idleTerminalAllowedShortFPs []string, revoked []RevokedClientRecord, encCaps VideoEncoderCapabilities, ok bool) {
+	g, hos, _, upd, sw, sh, ctrls, denied, idleDenied, idleTerm, rev, caps, decOk := OpenHostControlStatusFullWithCapabilities(room, hostFP, roomToken, blob)
+	return g, hos, upd, sw, sh, ctrls, denied, idleDenied, idleTerm, rev, caps, decOk
+}
+
+// OpenHostControlStatusFullWithCapabilities decrypts an opaque CtrlStatusBlob including headless capability, encoder caps, and idle terminal allowlist.
+func OpenHostControlStatusFullWithCapabilities(room, hostFP, roomToken, blob string) (gen uint64, hostOS string, headless bool, updating bool, screenW int, screenH int, controllers []RemoteControllerInfo, deniedShortFPs []string, idleDeniedShortFPs []string, idleTerminalAllowedShortFPs []string, revoked []RevokedClientRecord, encCaps VideoEncoderCapabilities, ok bool) {
 	if len(blob) == 0 || len(blob) > maxCtrlStatusBlobLen {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
+		return 0, "", false, false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	aead, aad, err := deriveCtrlStatusAEAD(room, hostFP, roomToken)
 	if err != nil {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
+		return 0, "", false, false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	wire, err := base64.RawStdEncoding.Strict().DecodeString(blob)
 	if err != nil || len(wire) <= ctrlStatusAEADNonceLen+aead.Overhead() {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
+		return 0, "", false, false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	padded, err := aead.Open(nil, wire[:ctrlStatusAEADNonceLen], wire[ctrlStatusAEADNonceLen:], aad)
 	if err != nil || len(padded) < 2 {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
+		return 0, "", false, false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	plainLen := int(binary.BigEndian.Uint16(padded[0:2]))
 	if plainLen < 2 || 2+plainLen > len(padded) {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
+		return 0, "", false, false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	var payload hostControlStatusWire
 	if err := json.Unmarshal(padded[2:2+plainLen], &payload); err != nil || payload.V != 1 {
-		return 0, "", false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
+		return 0, "", false, false, 0, 0, nil, nil, nil, nil, nil, VideoEncoderCapabilities{}, false
 	}
 	out := make([]RemoteControllerInfo, 0, minInt(len(payload.S), maxReportedControllers))
 	for _, c := range payload.S {
@@ -502,7 +514,7 @@ func OpenHostControlStatusFullWithEncodersAndTerminal(room, hostFP, roomToken, b
 	}
 	normOS := NormalizeHostOS(payload.H)
 	decodedEnc := decodeCtrlStatusEncoders(payload.ED, payload.HE, normOS)
-	return payload.G, normOS, payload.U, sw, sh, out, deniedOut, idleDeniedOut, idleTermAllowedOut, revokedOut, decodedEnc, true
+	return payload.G, normOS, payload.HD, payload.U, sw, sh, out, deniedOut, idleDeniedOut, idleTermAllowedOut, revokedOut, decodedEnc, true
 }
 
 func minInt(a, b int) int {

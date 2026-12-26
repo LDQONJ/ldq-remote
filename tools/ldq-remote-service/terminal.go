@@ -113,16 +113,17 @@ type TerminalOpenResponse struct {
 }
 
 type terminalSpawnSpec struct {
-	SessionID  string
-	Title      string
-	Shell      string
-	Cols       uint16
-	Rows       uint16
-	Elevated   bool
-	Username   string
-	Password   string
-	Domain     string
-	ForceLogon bool
+	SessionID        string
+	Title            string
+	Shell            string
+	Cols             uint16
+	Rows             uint16
+	Elevated         bool
+	Username         string
+	DefaultLoginUser string
+	Password         string
+	Domain           string
+	ForceLogon       bool
 }
 
 var errTermHostUnavailable = errors.New("ldq-term-host unavailable")
@@ -938,6 +939,7 @@ type TerminalHub struct {
 	sessions          map[string]*TerminalSession
 	closed            bool
 	useExternalDaemon bool
+	defaultLoginUser  string
 	spawnFn           func(spec terminalSpawnSpec) (terminalProcessBackend, error)
 	shellsFn          func() []TerminalShellOption
 	onChange          func()
@@ -950,6 +952,15 @@ func NewTerminalHub() *TerminalHub {
 		spawnFn:           spawnPlatformTerminalBackend,
 		shellsFn:          discoverPlatformShells,
 	}
+}
+
+func (h *TerminalHub) SetDefaultLoginUser(username string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.defaultLoginUser = strings.TrimSpace(username)
+	h.mu.Unlock()
 }
 
 // SyncExternalSessions discovers surviving or locally-created ldq-term-host.exe sessions
@@ -1318,6 +1329,7 @@ func (h *TerminalHub) createSession(req TerminalOpenRequest, clientFP, clientNam
 		h.mu.Unlock()
 		return nil, &terminalSpawnError{Code: TerminalErrCodeSpawnFailed, Message: "终端服务已关闭"}
 	}
+	defaultLoginUser := h.defaultLoginUser
 	runningCount := 0
 	for _, s := range h.sessions {
 		s.mu.Lock()
@@ -1345,16 +1357,17 @@ func (h *TerminalHub) createSession(req TerminalOpenRequest, clientFP, clientNam
 		ownerName = SanitizeDeviceName(clientName)
 	}
 	spec := terminalSpawnSpec{
-		SessionID:  sessID,
-		Title:      sanitizeTerminalTitle(req.Title),
-		Shell:      strings.TrimSpace(req.Shell),
-		Cols:       cols,
-		Rows:       rows,
-		Elevated:   elevated,
-		Username:   strings.TrimSpace(req.Username),
-		Password:   req.Password,
-		Domain:     strings.TrimSpace(req.Domain),
-		ForceLogon: req.ForceLogon,
+		SessionID:        sessID,
+		Title:            sanitizeTerminalTitle(req.Title),
+		Shell:            strings.TrimSpace(req.Shell),
+		Cols:             cols,
+		Rows:             rows,
+		Elevated:         elevated,
+		Username:         strings.TrimSpace(req.Username),
+		DefaultLoginUser: defaultLoginUser,
+		Password:         req.Password,
+		Domain:           strings.TrimSpace(req.Domain),
+		ForceLogon:       req.ForceLogon,
 	}
 	var (
 		backend terminalProcessBackend

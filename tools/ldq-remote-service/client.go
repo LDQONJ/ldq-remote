@@ -98,6 +98,7 @@ type TunnelStatus struct {
 	LocalFingerprint string               `json:"localFingerprint"`
 	PeerFingerprint  string               `json:"peerFingerprint"`
 	PeerHostOS       string               `json:"peerHostOs,omitempty"`
+	PeerHeadless     bool                 `json:"peerHeadless,omitempty"`
 	PeerScreenWidth  int                  `json:"peerScreenWidth,omitempty"`
 	PeerScreenHeight int                  `json:"peerScreenHeight,omitempty"`
 	ServerAddrs      []string             `json:"serverAddrs,omitempty"`
@@ -191,6 +192,7 @@ type ClientSession struct {
 	peerPublic     string
 	hostFP         string
 	peerHostOS     string
+	peerHeadless   bool
 	peerScreenW    int
 	peerScreenH    int
 	serverAddrs    []string
@@ -2849,6 +2851,7 @@ havePeer:
 		peerPublic:         qConn.RemoteAddr().String(),
 		hostFP:             verifiedHostFP,
 		peerHostOS:         peerMeta.hostOS,
+		peerHeadless:       peerMeta.headless,
 		peerScreenW:        peerMeta.screenW,
 		peerScreenH:        peerMeta.screenH,
 		serverAddrs:        allSrvNames,
@@ -3660,9 +3663,10 @@ func verifyMutualAuthOverQUIC(
 }
 
 type clientPeerMetaResult struct {
-	hostOS  string
-	screenW int
-	screenH int
+	hostOS   string
+	headless bool
+	screenW  int
+	screenH  int
 }
 
 func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceName, deviceType string) clientPeerMetaResult {
@@ -3725,9 +3729,10 @@ func sendClientMetadataOverQUIC(ctx context.Context, qConn *quic.Conn, deviceNam
 		sw, sh = 0, 0
 	}
 	return clientPeerMetaResult{
-		hostOS:  NormalizeHostOS(reply.HostOS),
-		screenW: sw,
-		screenH: sh,
+		hostOS:   NormalizeHostOS(reply.HostOS),
+		headless: reply.Headless,
+		screenW:  sw,
+		screenH:  sh,
 	}
 }
 
@@ -4380,6 +4385,7 @@ func (s *ClientSession) Status() TunnelStatus {
 		LocalFingerprint: localFP,
 		PeerFingerprint:  s.hostFP,
 		PeerHostOS:       s.peerHostOS,
+		PeerHeadless:     s.peerHeadless,
 		PeerScreenWidth:  s.peerScreenW,
 		PeerScreenHeight: s.peerScreenH,
 		ServerAddrs:      append([]string(nil), s.serverAddrs...),
@@ -4770,6 +4776,7 @@ func finishPrePunchedSession(
 		peerPublic:         qc.RemoteAddr().String(),
 		hostFP:             verifiedHostFP,
 		peerHostOS:         peerMeta.hostOS,
+		peerHeadless:       peerMeta.headless,
 		peerScreenW:        peerMeta.screenW,
 		peerScreenH:        peerMeta.screenH,
 		serverAddrs:        append([]string(nil), allSrvNames...),

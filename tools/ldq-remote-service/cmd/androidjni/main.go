@@ -80,6 +80,7 @@ type jniStartResponse struct {
 	LocalFingerprint string                    `json:"localFingerprint,omitempty"`
 	PeerFingerprint  string                    `json:"peerFingerprint,omitempty"`
 	PeerHostOS       string                    `json:"peerHostOs,omitempty"`
+	PeerHeadless     bool                      `json:"peerHeadless,omitempty"`
 	PeerScreenWidth  int                       `json:"peerScreenWidth,omitempty"`
 	PeerScreenHeight int                       `json:"peerScreenHeight,omitempty"`
 	ServerAddrs      []string                  `json:"serverAddrs,omitempty"`
@@ -140,6 +141,7 @@ type jniPairResponse struct {
 	WallpaperBase64       string                    `json:"wallpaperBase64,omitempty"`
 	WallpaperHash         string                    `json:"wallpaperHash,omitempty"`
 	HostOS                string                           `json:"hostOs,omitempty"`
+	Headless              bool                             `json:"headless,omitempty"`
 	ScreenWidth           int                              `json:"screenWidth,omitempty"`
 	ScreenHeight          int                              `json:"screenHeight,omitempty"`
 	VideoEncoders         *tunnel.VideoEncoderCapabilities `json:"videoEncoders,omitempty"`
@@ -288,6 +290,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativePairHostJson(env *C.JNIEnv, cls 
 		WallpaperBase64:       res.WallpaperBase64,
 		WallpaperHash:         res.WallpaperHash,
 		HostOS:                res.HostOS,
+		Headless:              res.Headless,
 		ScreenWidth:           res.ScreenWidth,
 		ScreenHeight:          res.ScreenHeight,
 		VideoEncoders:         res.VideoEncoders,
@@ -459,6 +462,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 			LocalFingerprint: st.LocalFingerprint,
 			PeerFingerprint:  st.PeerFingerprint,
 			PeerHostOS:       st.PeerHostOS,
+			PeerHeadless:     st.PeerHeadless,
 			PeerScreenWidth:  st.PeerScreenWidth,
 			PeerScreenHeight: st.PeerScreenHeight,
 			ServerAddrs:      st.ServerAddrs,
@@ -551,6 +555,7 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeStartJson(env *C.JNIEnv, cls C.j
 		LocalFingerprint: st.LocalFingerprint,
 		PeerFingerprint:  st.PeerFingerprint,
 		PeerHostOS:       st.PeerHostOS,
+		PeerHeadless:     st.PeerHeadless,
 		PeerScreenWidth:  st.PeerScreenWidth,
 		PeerScreenHeight: st.PeerScreenHeight,
 		ServerAddrs:      st.ServerAddrs,

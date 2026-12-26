@@ -34,6 +34,7 @@ type ServiceConfig struct {
 	TargetAddr           string             `json:"targetAddr"`
 	StreamTargetAddr     string             `json:"streamTargetAddr"`
 	DisableAutoStreamer     bool               `json:"disableAutoStreamer"`
+	Headless                bool               `json:"headless,omitempty"`
 	DisableOverlayDiscovery bool               `json:"disableOverlayDiscovery,omitempty"`
 	BindIP                  string             `json:"bindIP"`
 	UseUPnP              bool               `json:"useUPnP"`
@@ -67,6 +68,7 @@ func ServiceConfigFromInstallOptions(opts ServiceInstallOptions) ServiceConfig {
 		TargetAddr:          strings.TrimSpace(opts.TargetAddr),
 		StreamTargetAddr:    strings.TrimSpace(opts.StreamTargetAddr),
 		DisableAutoStreamer:     opts.DisableAutoStreamer,
+		Headless:                opts.Headless,
 		DisableOverlayDiscovery: opts.DisableOverlayDiscovery,
 		BindIP:                  strings.TrimSpace(opts.BindIP),
 		UseUPnP:             opts.UseUPnP,
@@ -126,6 +128,7 @@ func (c ServiceConfig) ToInstallOptions(startNow bool) ServiceInstallOptions {
 		TargetAddr:          norm.TargetAddr,
 		StreamTargetAddr:    norm.StreamTargetAddr,
 		DisableAutoStreamer:     norm.DisableAutoStreamer,
+		Headless:                norm.Headless,
 		DisableOverlayDiscovery: norm.DisableOverlayDiscovery,
 		BindIP:                  norm.BindIP,
 		UseUPnP:             norm.UseUPnP,
@@ -217,6 +220,7 @@ func ParseServiceRunArgs(args []string) ServiceInstallOptions {
 	target := fs.String("target", "127.0.0.1:3389", "")
 	streamTarget := fs.String("stream-target", "127.0.0.1:34890", "")
 	noAutoStreamer := fs.Bool("no-auto-streamer", false, "")
+	headless := fs.Bool("headless", false, "")
 	disableOverlay := fs.Bool("disable-overlay-discovery", false, "")
 	bind := fs.String("bind", "auto", "")
 	upnp := fs.Bool("upnp", true, "")
@@ -237,6 +241,7 @@ func ParseServiceRunArgs(args []string) ServiceInstallOptions {
 		TargetAddr:          strings.TrimSpace(*target),
 		StreamTargetAddr:    strings.TrimSpace(*streamTarget),
 		DisableAutoStreamer:     *noAutoStreamer,
+		Headless:                *headless,
 		DisableOverlayDiscovery: *disableOverlay,
 		BindIP:                  strings.TrimSpace(*bind),
 		UseUPnP:             *upnp,
@@ -344,13 +349,19 @@ func applyServiceConfigDefaults(cfg ServiceConfig) ServiceConfig {
 		}
 	}
 	cfg.Room = sanitizePersistedRoom(cfg.Room)
-	cfg.TargetAddr = strings.TrimSpace(cfg.TargetAddr)
-	if cfg.TargetAddr == "" {
-		cfg.TargetAddr = "127.0.0.1:3389"
-	}
-	cfg.StreamTargetAddr = strings.TrimSpace(cfg.StreamTargetAddr)
-	if cfg.StreamTargetAddr == "" {
-		cfg.StreamTargetAddr = "127.0.0.1:34890"
+	if cfg.Headless {
+		cfg.TargetAddr = "off"
+		cfg.StreamTargetAddr = "off"
+		cfg.DisableAutoStreamer = true
+	} else {
+		cfg.TargetAddr = strings.TrimSpace(cfg.TargetAddr)
+		if cfg.TargetAddr == "" {
+			cfg.TargetAddr = "127.0.0.1:3389"
+		}
+		cfg.StreamTargetAddr = strings.TrimSpace(cfg.StreamTargetAddr)
+		if cfg.StreamTargetAddr == "" {
+			cfg.StreamTargetAddr = "127.0.0.1:34890"
+		}
 	}
 	cfg.BindIP = strings.TrimSpace(cfg.BindIP)
 	if cfg.BindIP == "" {

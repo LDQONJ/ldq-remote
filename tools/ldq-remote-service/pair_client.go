@@ -66,6 +66,7 @@ type PairHostResult struct {
 	WallpaperBase64 string             `json:"wallpaperBase64,omitempty"`
 	WallpaperHash   string             `json:"wallpaperHash,omitempty"`
 	HostOS          string             `json:"hostOs,omitempty"`
+	Headless        bool               `json:"headless,omitempty"`
 	ScreenWidth           int                       `json:"screenWidth,omitempty"`
 	ScreenHeight          int                       `json:"screenHeight,omitempty"`
 	VideoEncoders         *VideoEncoderCapabilities `json:"videoEncoders,omitempty"`
@@ -1251,6 +1252,7 @@ func PairHost(parentCtx context.Context, req PairHostRequest) (*PairHostResult, 
 			WallpaperBase64: resp.WallpaperBase64,
 			WallpaperHash:   resp.WallpaperHash,
 			HostOS:          NormalizeHostOS(resp.HostOS),
+			Headless:        resp.Headless,
 			ScreenWidth:     resp.ScreenWidth,
 			ScreenHeight:    resp.ScreenHeight,
 			VideoEncoders:   resp.VideoEncoders,

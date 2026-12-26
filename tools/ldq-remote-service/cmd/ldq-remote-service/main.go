@@ -38,6 +38,18 @@ func main() {
 		runHost(ctx, os.Args[2:])
 	case "service":
 		runServiceCmd(os.Args[2:])
+	case "status":
+		runStatusCmd(os.Args[2:])
+	case "pair":
+		runPairCmd(ctx, os.Args[2:])
+	case "pair-join":
+		runPairJoinCmd(ctx, os.Args[2:])
+	case "clients":
+		runClientsCmd(os.Args[2:])
+	case "relay":
+		runRelayCmd(os.Args[2:])
+	case "config":
+		runConfigCmd(os.Args[2:])
 	case "vdd":
 		runVddCmd(os.Args[2:])
 	case "session-agent":
@@ -66,6 +78,8 @@ type hostFlagValues struct {
 	target         *string
 	streamTarget   *string
 	noAutoStreamer *bool
+	headless       *bool
+	loginUser      *string
 	disableOverlay *bool
 	bind           *string
 	upnp           *bool
@@ -84,6 +98,8 @@ func registerHostFlags(fs *flag.FlagSet) *hostFlagValues {
 		target:         fs.String("target", "127.0.0.1:3389", "本地 RDP 服务地址 (仅 Windows)"),
 		streamTarget:   fs.String("stream-target", "127.0.0.1:34890", "本地串流捕获端地址 (off 禁用)"),
 		noAutoStreamer: fs.Bool("no-auto-streamer", false, "禁用按需自动启动同目录 ldq-remote-streamer"),
+		headless:       fs.Bool("headless", false, "无桌面仅被控模式（禁用桌面串流与 RDP，配对后默认允许远程终端、文件传输与端口映射）"),
+		loginUser:      fs.String("login-user", "", "Linux root 运行时非提权远程终端的默认目标用户（如 ubuntu）"),
 		disableOverlay: fs.Bool("disable-overlay-discovery", false, "禁用虚拟组网（EasyTier/WireGuard/Tailscale）自动发现"),
 		bind:           fs.String("bind", "auto", "绑定物理网卡 IPv4/IPv6 (auto 自动跳过 Clash/TUN 虚拟网卡)"),
 		upnp:           fs.Bool("upnp", true, "自动申请路由器 UPnP UDP 端口映射并定时续租"),
@@ -241,6 +257,8 @@ func runHost(ctx context.Context, args []string) {
 		TargetAddr:          *hf.target,
 		StreamTargetAddr:    *hf.streamTarget,
 		DisableAutoStreamer:     *hf.noAutoStreamer,
+		Headless:                *hf.headless,
+		DefaultLoginUser:        strings.TrimSpace(*hf.loginUser),
 		DisableOverlayDiscovery: *hf.disableOverlay,
 		BindIP:                  *hf.bind,
 		UseUPnP:             *hf.upnp,
@@ -308,6 +326,8 @@ func runServiceCmd(args []string) {
 		runServiceInstall(args[1:])
 	case "bootstrap-default":
 		runServiceBootstrapDefault(args[1:])
+	case "init-config":
+		runServiceInitConfig(args[1:])
 	case "uninstall", "remove":
 		if err := tunnel.UninstallService(); err != nil {
 			log.Fatalf("%s: %v", formatServiceActionMessage("卸载", "失败", goos), err)
@@ -375,9 +395,10 @@ func runServiceBootstrapDefault(args []string) {
 	timeoutSec := fs.Int("timeout-sec", 10, "拉取云端免费 P2P 节点超时（秒）")
 	freeNodesURL := fs.String("free-nodes-url", "", "可选覆盖免费 P2P 节点清单 URL")
 	stateDir := fs.String("state-dir", "", "可选显式状态目录")
-	loginUser := fs.String("login-user", "", "macOS 目标登录用户名")
+	loginUser := fs.String("login-user", "", "目标登录用户名（macOS 登录态 / Linux 终端默认用户）")
 	appExeDir := fs.String("app-exe-dir", "", "macOS 应用二进制目录 (Contents/MacOS)")
 	userAgentOnly := fs.Bool("user-agent", false, "macOS 仅安装当前用户登录态 LaunchAgent")
+	headless := fs.Bool("headless", false, "无桌面仅被控模式（禁用桌面串流与 RDP，配对后默认允许远程终端）")
 	_ = fs.Parse(args)
 
 	timeout := time.Duration(*timeoutSec) * time.Second
@@ -393,6 +414,7 @@ func runServiceBootstrapDefault(args []string) {
 		DefaultLoginUser: *loginUser,
 		DarwinAppExeDir:  *appExeDir,
 		UserAgentOnly:    *userAgentOnly,
+		Headless:         *headless,
 	})
 	if err != nil {
 		log.Fatalf("%s: %v", formatServiceActionMessage("初始化默认", "失败", runtime.GOOS), err)
@@ -658,6 +680,8 @@ func runServiceInstall(args []string) {
 		TargetAddr:          *hf.target,
 		StreamTargetAddr:    *hf.streamTarget,
 		DisableAutoStreamer:     *hf.noAutoStreamer,
+		Headless:                *hf.headless,
+		DefaultLoginUser:        strings.TrimSpace(*hf.loginUser),
 		DisableOverlayDiscovery: *hf.disableOverlay,
 		BindIP:                  *hf.bind,
 		UseUPnP:             *hf.upnp,
@@ -748,8 +772,27 @@ func formatServiceUsageForOS(goos string) string {
     ldq-remote-service.exe service stop            停止服务
     ldq-remote-service.exe service restart         重启服务
     ldq-remote-service.exe service uninstall       停止并卸载服务`
+	case "linux":
+		return `LDQ Linux 后台服务管理 (systemd / 无桌面服务器与桌面端通用)
+
+用法:
+  自动初始化无桌面仅被控配置并安装服务 (随机密钥 + 免费 P2P 节点，系统级需 sudo):
+    sudo ldq-remote-service service bootstrap-default -headless
+
+  仅初始化配置文件不注册 systemd（适合 OpenRC / SysVinit / OpenWrt / Docker）:
+    sudo ldq-remote-service service init-config -headless
+
+  手动指定节点安装并启动服务:
+    sudo ldq-remote-service service install -headless -server 203.0.113.10:34880 -server-token <服务端密钥>
+
+  管理命令:
+    ldq-remote-service status                  查看实时状态、房间、指纹与活跃终端
+    ldq-remote-service pair                    生成终端二维码与配对码等待绑定
+    ldq-remote-service clients                 查看与管理已授权主控设备权限
+    ldq-remote-service relay                   查看或热切换信令/中继节点
+    ldq-remote-service service status|logs|start|stop|restart|uninstall`
 	default:
-		return `LDQ 后台服务管理 (仅支持在 Windows 和 macOS 平台运行服务管理命令)
+		return `LDQ 后台服务管理
 
 管理命令:
   ldq-remote-service service bootstrap-default 初始化默认配置并安装服务
@@ -993,10 +1036,17 @@ func formatMainUsageForOS(goos string) string {
      # 仅协助 P2P 打洞与信令/配对/副屏（高并发扩容参数示例）:
      ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥> -p2p-only -max-rooms 8192 -max-replay-cache 524288
 
-  2. 被控端启动 (默认自动绕过 TUN + UPnP + 双向 mTLS):
-     ldq-remote-service host -server 203.0.113.10:34880 -room my-host -token <房间密钥>
+  2. 被控端启动 (默认自动绕过 TUN + UPnP + 双向 mTLS；无桌面服务器可加 -headless):
+     ldq-remote-service host -headless -server 203.0.113.10:34880 -room my-server -token <房间密钥>
 
-  3. 桌面客户端命令行调试:
+  3. 后台服务与无桌面运维命令:
+     ldq-remote-service service bootstrap-default -headless   初始化配置并注册开机自启服务
+     ldq-remote-service status                                查看实时运行状态与主机指纹
+     ldq-remote-service pair                                  生成配对码与终端二维码
+     ldq-remote-service clients                               管理已授权设备及终端/文件/端口权限
+     ldq-remote-service relay                                 管理信令/中继节点
+
+  4. 桌面客户端命令行调试:
      ldq-remote-service client -server 203.0.113.10:34880 -room my-host -token <房间密钥> -mode p2p`
 	}
 }

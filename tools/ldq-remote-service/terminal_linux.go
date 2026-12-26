@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/user"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -71,6 +72,17 @@ func resolveLinuxTargetIdentity(spec terminalSpawnSpec) (linuxTargetIdentity, er
 				username: username,
 				homeDir:  homeDir,
 				elevated: true,
+			}, nil
+		}
+		if preferredUser := strings.TrimSpace(spec.DefaultLoginUser); preferredUser != "" {
+			uid, gid, groups, username, homeDir := termhostproto.ResolveLinuxSpawnUser(-1, -1, preferredUser)
+			return linuxTargetIdentity{
+				uid:      uid,
+				gid:      gid,
+				groups:   groups,
+				username: username,
+				homeDir:  homeDir,
+				elevated: uid == 0,
 			}, nil
 		}
 		if targetUID := termhostproto.LookupLinuxActiveUID(); targetUID > 0 {

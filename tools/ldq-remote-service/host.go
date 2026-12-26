@@ -46,6 +46,8 @@ type HostConfig struct {
 	StreamTargetAddr           string // Local DirectStream encoder TCP target (defaults to 127.0.0.1:34890; "off" disables; "pending" awaits on-demand consent)
 	StreamAuthToken            string // Optional auth token sent via MSG_AUTH when DisableAutoStreamer is true
 	DisableAutoStreamer        bool   // Disable auto-launching sibling ldq-remote-streamer.exe when StreamTargetAddr is offline
+	Headless                   bool   // Headless / server-only mode: disables desktop stream/RDP/wallpaper, enables idle terminal by default
+	DefaultLoginUser           string // Optional default target username for Linux root-run remote terminals
 	OnDemandStream             bool   // Hold incoming stream handshake until Android confirms MediaProjection consent
 	RegisterIntervalSec        int    // Active registration heartbeat interval in seconds (defaults to 12s)
 	StandbyRegisterIntervalSec int    // Low-power registration heartbeat interval while streamTarget=="pending" (defaults to 25s)
@@ -274,6 +276,11 @@ type HostService struct {
 }
 
 func StartHost(cfg HostConfig) (*HostService, error) {
+	if cfg.Headless {
+		cfg.TargetAddr = "off"
+		cfg.StreamTargetAddr = "off"
+		cfg.DisableAutoStreamer = true
+	}
 	if cfg.TargetAddr == "" {
 		cfg.TargetAddr = "127.0.0.1:3389"
 	}
@@ -499,6 +506,9 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		closeCh:            make(chan struct{}),
 	}
 	svc.hostClientFP.Store(normalizeFullFingerprintOrEmpty(cfg.HostClientFingerprint))
+	if strings.TrimSpace(cfg.DefaultLoginUser) != "" {
+		svc.hostTerminalHub.SetDefaultLoginUser(cfg.DefaultLoginUser)
+	}
 	go svc.hostTerminalHub.SyncExternalSessions()
 	if deferRestorePhysical {
 		go svc.scheduleDeferredDisplayRestore(updateRestartRestoreGrace)
@@ -1554,6 +1564,7 @@ func (h *HostService) BuildLocalPeerHostDescriptor() *PeerHostDescriptor {
 		HostName:        h.hostName,
 		HostFingerprint: h.identity.Fingerprint,
 		HostOS:          h.effectiveHostOS(),
+		Headless:        h.isHeadlessMode(),
 		ServerAddr:      effServerStr,
 		ServerAddrs:     splitServerSpecs(effServerStr),
 		RelayServers:    effRelays,
@@ -1704,6 +1715,13 @@ func (h *HostService) isUpdating() bool {
 	return until > 0 && time.Now().UnixNano() < until
 }
 
+func (h *HostService) isHeadlessMode() bool {
+	if h == nil {
+		return false
+	}
+	return h.cfg.Headless
+}
+
 func (h *HostService) effectiveHostOS() string {
 	if h != nil {
 		if hos := NormalizeHostOS(h.cfg.HostOS); hos != "" {
@@ -1790,6 +1808,7 @@ type hostClientMeta struct {
 
 type hostClientMetaReply struct {
 	HostOS       string `json:"hostOs,omitempty"`
+	Headless     bool   `json:"headless,omitempty"`
 	ScreenWidth  int    `json:"screenWidth,omitempty"`
 	ScreenHeight int    `json:"screenHeight,omitempty"`
 }
@@ -1960,6 +1979,7 @@ func (h *HostService) handleClientMetaStream(stream *quic.Stream, clientFP strin
 	sw, sh := h.currentScreenSize()
 	if replyJSON, jErr := json.Marshal(hostClientMetaReply{
 		HostOS:       h.effectiveHostOS(),
+		Headless:     h.isHeadlessMode(),
 		ScreenWidth:  sw,
 		ScreenHeight: sh,
 	}); jErr == nil && len(replyJSON) > 0 && len(replyJSON) <= 512 {
@@ -2156,12 +2176,13 @@ func (h *HostService) sealedControlStatusBlobWithLimit(maxBlobLen int) string {
 		h.ctrlStatusGen.Add(1)
 	}
 	sw, sh := h.currentScreenSize()
-	return sealHostControlStatusWithLimit(
+	return sealHostControlStatusWithCapabilitiesLimit(
 		h.cfg.Room,
 		h.identity.Fingerprint,
 		h.cfg.Token,
 		h.ctrlStatusGen.Load(),
 		h.effectiveHostOS(),
+		h.isHeadlessMode(),
 		h.isUpdating(),
 		sw,
 		sh,
@@ -6693,6 +6714,22 @@ func (h *HostService) handleStream(conn *quic.Conn, mux *mediaMuxPacketConn, str
 		if h.rejectStreamIfControlDenied(conn, stream, clientFP, true, stype == streamTypeStreamCtrlMedia) {
 			return
 		}
+		if h.isHeadlessMode() {
+			log.Printf("[host] ℹ️ 当前为无桌面仅被控模式，已拒绝桌面串流请求 (fp=%s)", ShortFingerprint(clientFP))
+			if stype == streamTypeStreamCtrlMedia {
+				var mediaReq [2]byte
+				_ = stream.SetReadDeadline(time.Now().Add(400 * time.Millisecond))
+				_, _ = io.ReadFull(stream, mediaReq[:])
+				_ = stream.SetReadDeadline(time.Time{})
+				_, _ = stream.Write([]byte{0})
+			}
+			_ = stream.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+			_ = writeFramedPacket(stream, streamMsgSessionEnded, encodeSessionEndedPayload(SessionEndedReasonHostHeadless, h.hostName))
+			_ = stream.SetWriteDeadline(time.Time{})
+			time.Sleep(50 * time.Millisecond)
+			_ = stream.Close()
+			return
+		}
 		releaseSvc := h.acquireServiceConnActive(conn)
 		defer releaseSvc()
 		var initLossHintPct float64
@@ -7185,6 +7222,11 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		peerHostFP = peerHost.HostFingerprint
 	}
 	h.trusted.PinOrUpdatePeer(clientFP, cleanName, cleanType, peerHostFP, true)
+	if h.isHeadlessMode() {
+		// Headless servers have no desktop GUI to toggle per-peer idle terminal access,
+		// so paired controllers receive remote terminal permission immediately.
+		h.trusted.SetIdleTerminalAllowed(clientFP, true)
+	}
 	pairedAtMs := h.trusted.PairedAtMs(clientFP)
 	if peerHost != nil {
 		h.pairing.SetConsumedPeerHost(clientFP, peerHost, req.AllowPeerControl)
@@ -7229,6 +7271,7 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 		WallpaperBase64:       wpB64,
 		WallpaperHash:         wp.Hash,
 		HostOS:                h.effectiveHostOS(),
+		Headless:              h.isHeadlessMode(),
 		ScreenWidth:           func() int { sw, _ := h.currentScreenSize(); return sw }(),
 		ScreenHeight:          func() int { _, sh := h.currentScreenSize(); return sh }(),
 		VideoEncoders:         func() *VideoEncoderCapabilities { c := h.currentVideoEncoderCaps(); if !c.Detected { return nil }; return &c }(),

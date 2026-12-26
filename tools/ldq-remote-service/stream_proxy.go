@@ -35,6 +35,7 @@ const (
 	SessionEndedReasonPeerUnpaired      = "peer_unpaired"
 	SessionEndedReasonIdleAccessDenied  = "idle_access_denied"
 	SessionEndedReasonTerminalDenied    = "terminal_denied"
+	SessionEndedReasonHostHeadless      = "host_headless"
 
 	streamTypeTCP             byte = 1
 	streamTypeAuthPing        byte = 2
@@ -134,6 +135,8 @@ func normalizeSessionEndedReason(reason string) string {
 		return SessionEndedReasonIdleAccessDenied
 	case SessionEndedReasonTerminalDenied:
 		return SessionEndedReasonTerminalDenied
+	case SessionEndedReasonHostHeadless:
+		return SessionEndedReasonHostHeadless
 	case SessionEndedReasonKicked:
 		return SessionEndedReasonKicked
 	default:
