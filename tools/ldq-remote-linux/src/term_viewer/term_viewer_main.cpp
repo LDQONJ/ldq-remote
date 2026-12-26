@@ -164,6 +164,48 @@ int gdkStateToVtermMod(guint state) {
   return mod;
 }
 
+bool drawBrailleGlyph(cairo_t* cr, uint32_t cp,
+                      double x0, double y0, double x1, double y1,
+                      uint32_t fg) {
+  if (cp < 0x2800u || cp > 0x28FFu) return false;
+  uint8_t bits = static_cast<uint8_t>(cp - 0x2800u);
+  if (bits == 0) return true;  // U+2800 blank Braille pattern
+  double w = x1 - x0;
+  double h = y1 - y0;
+  if (w < 2.0 || h < 4.0) return false;
+
+  // Standard Unicode 2x4 Braille dot mapping:
+  // col 0: bits 0,1,2,6 (rows 0..3)   col 1: bits 3,4,5,7 (rows 0..3)
+  static constexpr uint8_t kBit[4][2] = {
+      {0x01u, 0x08u},
+      {0x02u, 0x10u},
+      {0x04u, 0x20u},
+      {0x40u, 0x80u},
+  };
+  // Draw uniform anti-aliased round dots centered in a 2x4 grid (constant radius across all
+  // rows and columns, matching Windows Braille glyph appearance).
+  double step_x = w * 0.5;
+  double step_y = h * 0.25;
+  double r = std::max(0.8, std::min(step_x, step_y) * 0.35);
+
+  cairo_save(cr);
+  cairo_set_antialias(cr, CAIRO_ANTIALIAS_DEFAULT);
+  cairoSetRgb(cr, fg, 1.0);
+  for (int row = 0; row < 4; ++row) {
+    double cy = y0 + (row + 0.5) * step_y;
+    for (int col = 0; col < 2; ++col) {
+      if ((bits & kBit[row][col]) != 0) {
+        double cx = x0 + (col + 0.5) * step_x;
+        cairo_new_sub_path(cr);
+        cairo_arc(cr, cx, cy, r, 0.0, M_PI * 2.0);
+      }
+    }
+  }
+  cairo_fill(cr);
+  cairo_restore(cr);
+  return true;
+}
+
 bool drawBoxOrBlockGlyph(cairo_t* cr, uint32_t cp,
                          double x0, double y0, double x1, double y1,
                          uint32_t fg) {
@@ -357,25 +399,43 @@ void drawIconTerminalPrompt(cairo_t* cr, double w, double h, uint32_t fg) {
 }
 
 void drawIconHudSlidersMonitor(cairo_t* cr, double w, double h, uint32_t fg) {
-  double cx = w * 0.5, cy = h * 0.5;
-  double rw = 16.0, rh = 12.2;
-  double x = cx - rw * 0.5, y = cy - rh * 0.5 - 1.2;
-  cairo_set_line_width(cr, 1.45);
+  // Exact geometry from tools/ldq-remote-viewer/svg_icons_data.hpp (kSvgIconControlPanel on 1024x1024 grid).
+  const double icon_sz = 20.0;
+  const double s = icon_sz / 1024.0;
+  const double ox = (w - icon_sz) * 0.5;
+  const double oy = (h - icon_sz) * 0.5;
+  cairo_save(cr);
+  cairo_translate(cr, ox, oy);
+  cairo_scale(cr, s, s);
+  cairo_set_line_width(cr, 70.83);
   cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
   cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-  cairoSetRgb(cr, fg, 0.95);
-  drawRoundedRect(cr, x, y, rw, rh, 2.6);
+  cairoSetRgb(cr, fg, 1.0);
+  // Monitor frame & stand base
+  drawRoundedRect(cr, 106.7, 119.5, 810.6, 614.4, 93.9);
   cairo_stroke(cr);
-  // Stand base
-  cairo_move_to(cr, cx - 3.6, y + rh + 2.6);
-  cairo_line_to(cr, cx + 3.6, y + rh + 2.6);
+  cairo_move_to(cr, 320.0, 887.5);
+  cairo_line_to(cr, 704.0, 887.5);
   cairo_stroke(cr);
-  // 2 horizontal slider tracks + knobs inside monitor
-  double sy1 = y + rh * 0.36, sy2 = y + rh * 0.68;
-  cairo_move_to(cr, x + 3.0, sy1); cairo_line_to(cr, x + rw - 3.0, sy1); cairo_stroke(cr);
-  cairo_move_to(cr, x + 3.0, sy2); cairo_line_to(cr, x + rw - 3.0, sy2); cairo_stroke(cr);
-  cairo_arc(cr, x + rw * 0.36, sy1, 1.5, 0, M_PI * 2); cairo_fill(cr);
-  cairo_arc(cr, x + rw * 0.66, sy2, 1.5, 0, M_PI * 2); cairo_fill(cr);
+  // Top slider track + pill knob
+  cairo_move_to(cr, 247.5, 320.0);
+  cairo_line_to(cr, 520.5, 320.0);
+  cairo_stroke(cr);
+  drawRoundedRect(cr, 520.5, 251.7, 145.1, 136.6, 38.4);
+  cairo_stroke(cr);
+  cairo_move_to(cr, 665.6, 320.0);
+  cairo_line_to(cr, 776.5, 320.0);
+  cairo_stroke(cr);
+  // Bottom slider track + pill knob
+  cairo_move_to(cr, 247.5, 533.3);
+  cairo_line_to(cr, 358.4, 533.3);
+  cairo_stroke(cr);
+  drawRoundedRect(cr, 358.4, 465.1, 145.1, 136.5, 38.4);
+  cairo_stroke(cr);
+  cairo_move_to(cr, 503.5, 533.3);
+  cairo_line_to(cr, 776.5, 533.3);
+  cairo_stroke(cr);
+  cairo_restore(cr);
 }
 
 void drawIconPower(cairo_t* cr, double w, double h, uint32_t fg) {
@@ -436,6 +496,46 @@ void drawIconChevron(cairo_t* cr, double w, double h, uint32_t fg, bool left) {
   cairo_line_to(cr, cx + 2.2 * dir, cy);
   cairo_line_to(cr, cx - 2.0 * dir, cy + 4.2);
   cairo_stroke(cr);
+}
+
+void drawIconSearch(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5 - 1.0, cy = h * 0.5 - 1.0;
+  cairo_set_line_width(cr, 1.35);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairoSetRgb(cr, fg);
+  cairo_arc(cr, cx, cy, 4.2, 0.0, M_PI * 2.0);
+  cairo_stroke(cr);
+  cairo_move_to(cr, cx + 3.0, cy + 3.0);
+  cairo_line_to(cr, cx + 6.0, cy + 6.0);
+  cairo_stroke(cr);
+}
+
+void drawIconCloseX(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5, cy = h * 0.5;
+  cairo_set_line_width(cr, 1.35);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairoSetRgb(cr, fg);
+  cairo_move_to(cr, cx - 3.6, cy - 3.6);
+  cairo_line_to(cr, cx + 3.6, cy + 3.6);
+  cairo_move_to(cr, cx + 3.6, cy - 3.6);
+  cairo_line_to(cr, cx - 3.6, cy + 3.6);
+  cairo_stroke(cr);
+}
+
+std::string trimUtf8Casefold(const std::string& s) {
+  if (s.empty()) return {};
+  gchar* dup = g_strdup(s.c_str());
+  g_strstrip(dup);
+  std::string out;
+  if (dup[0] != '\0') {
+    gchar* folded = g_utf8_casefold(dup, -1);
+    if (folded) {
+      out.assign(folded);
+      g_free(folded);
+    }
+  }
+  g_free(dup);
+  return out;
 }
 
 void drawIconMonitor(cairo_t* cr, double w, double h, uint32_t fg) {
@@ -575,7 +675,7 @@ class TermViewerApp {
   bool init() {
     has_jetbrains_font_ = registerBundledJetBrainsFonts(selfExeDir());
     prefs_ = loadTermPrefs();
-    latin_fonts_ = listMonospaceFonts();
+    listSystemFontLists(latin_font_items_, cjk_font_items_);
     cjk_fonts_ = listCjkFonts();
     resolveEffectiveTheme();
 
@@ -659,7 +759,8 @@ class TermViewerApp {
 
   TermPrefs prefs_{};
   bool has_jetbrains_font_ = false;
-  std::vector<std::string> latin_fonts_;
+  std::vector<SystemFontItem> latin_font_items_;
+  std::vector<SystemFontItem> cjk_font_items_;
   std::vector<std::string> cjk_fonts_;
   const ColorScheme* scheme_ = nullptr;
   HudPalette hud_{};
@@ -688,12 +789,20 @@ class TermViewerApp {
   bool cred_dialog_open_ = false;
   bool shutting_down_ = false;
   bool hud_open_ = false;
-  std::string hud_page_ = "main"; // "main" | "display" | "account"
+  std::string hud_page_ = "main"; // "main" | "display" | "account" | "font-latin" | "font-cjk"
+  std::string hud_font_search_;
+  bool hud_search_focused_ = false;
   bool win_maximized_ = false;
   bool close_hover_ = false;
   bool min_hover_ = false;
   bool max_hover_ = false;
+  bool fab_hover_ = false;
   bool fab_dragging_ = false;
+  bool spacer_pressed_ = false;
+  bool spacer_drag_started_ = false;
+  double spacer_press_root_x_ = 0.0;
+  double spacer_press_root_y_ = 0.0;
+  guint32 spacer_press_time_ = 0;
   bool fab_moved_ = false;
   double fab_press_root_x_ = 0.0;
   double fab_press_root_y_ = 0.0;
@@ -763,6 +872,11 @@ class TermViewerApp {
   GtkWidget* hud_card_ = nullptr;
   GtkWidget* hud_body_ = nullptr;
   GtkWidget* hud_scroll_ = nullptr;
+  GtkWidget* hud_search_box_ = nullptr;
+  GtkWidget* hud_search_icon_ = nullptr;
+  GtkWidget* hud_search_entry_ = nullptr;
+  GtkWidget* hud_search_clear_btn_ = nullptr;
+  GtkWidget* hud_font_list_box_ = nullptr;
   double hud_scroll_y_ = 0.0;
   std::string hud_last_built_page_;
   bool hud_scroll_pending_restore_ = false;
@@ -1142,30 +1256,70 @@ class TermViewerApp {
     gtk_box_pack_start(GTK_BOX(split_box), shell_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(title_bar_), split_box, FALSE, FALSE, 0);
 
-    // Center draggable spacer (only empty titlebar area moves or maximizes the window)
+    // Center draggable spacer (only empty titlebar area moves or maximizes the window).
+    // Defer gtk_window_begin_move_drag() until pointer drags >= 4px so a double-click never
+    // enters an active Wayland xdg_toplevel.move grab right before gtk_window_maximize().
     GtkWidget* spacer_ev = gtk_event_box_new();
     gtk_style_context_add_class(gtk_widget_get_style_context(spacer_ev), "ldq-tab-ev");
     gtk_event_box_set_visible_window(GTK_EVENT_BOX(spacer_ev), TRUE);
     gtk_event_box_set_above_child(GTK_EVENT_BOX(spacer_ev), TRUE);
     gtk_widget_set_hexpand(spacer_ev, TRUE);
     gtk_widget_set_vexpand(spacer_ev, FALSE);
-    gtk_widget_add_events(spacer_ev, GDK_BUTTON_PRESS_MASK);
-    auto dragCb = +[](GtkWidget*, GdkEventButton* ev, gpointer data) -> gboolean {
+    gtk_widget_add_events(spacer_ev, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                                     GDK_POINTER_MOTION_MASK | GDK_BUTTON1_MOTION_MASK);
+    auto spacerPressCb = +[](GtkWidget*, GdkEventButton* ev, gpointer data) -> gboolean {
       auto* self = static_cast<TermViewerApp*>(data);
-      if (ev->button == 1 && ev->type == GDK_2BUTTON_PRESS) {
-        if (self->win_maximized_) gtk_window_unmaximize(GTK_WINDOW(self->window_));
+      if (ev->button != 1) return FALSE;
+      if (ev->type == GDK_2BUTTON_PRESS) {
+        self->spacer_pressed_ = false;
+        self->spacer_drag_started_ = false;
+        GdkWindow* gw = self->window_ ? gtk_widget_get_window(self->window_) : nullptr;
+        bool is_max = gw ? ((gdk_window_get_state(gw) & GDK_WINDOW_STATE_MAXIMIZED) != 0) : self->win_maximized_;
+        if (is_max) gtk_window_unmaximize(GTK_WINDOW(self->window_));
         else gtk_window_maximize(GTK_WINDOW(self->window_));
         return TRUE;
       }
-      if (ev->button == 1 && ev->type == GDK_BUTTON_PRESS) {
-        gtk_window_begin_move_drag(
-            GTK_WINDOW(self->window_), static_cast<gint>(ev->button),
-            static_cast<gint>(ev->x_root), static_cast<gint>(ev->y_root), ev->time);
+      if (ev->type == GDK_BUTTON_PRESS) {
+        self->spacer_pressed_ = true;
+        self->spacer_drag_started_ = false;
+        self->spacer_press_root_x_ = ev->x_root;
+        self->spacer_press_root_y_ = ev->y_root;
+        self->spacer_press_time_ = ev->time;
         return TRUE;
       }
       return FALSE;
     };
-    g_signal_connect(spacer_ev, "button-press-event", G_CALLBACK(dragCb), this);
+    auto spacerMotionCb = +[](GtkWidget*, GdkEventMotion* ev, gpointer data) -> gboolean {
+      auto* self = static_cast<TermViewerApp*>(data);
+      if (!self->spacer_pressed_ || self->spacer_drag_started_) return FALSE;
+      if ((ev->state & GDK_BUTTON1_MASK) == 0) {
+        self->spacer_pressed_ = false;
+        return FALSE;
+      }
+      if (std::hypot(ev->x_root - self->spacer_press_root_x_,
+                     ev->y_root - self->spacer_press_root_y_) >= 4.0) {
+        self->spacer_drag_started_ = true;
+        self->spacer_pressed_ = false;
+        gtk_window_begin_move_drag(
+            GTK_WINDOW(self->window_), 1,
+            static_cast<gint>(self->spacer_press_root_x_),
+            static_cast<gint>(self->spacer_press_root_y_),
+            self->spacer_press_time_ ? self->spacer_press_time_ : ev->time);
+      }
+      return TRUE;
+    };
+    auto spacerReleaseCb = +[](GtkWidget*, GdkEventButton* ev, gpointer data) -> gboolean {
+      auto* self = static_cast<TermViewerApp*>(data);
+      if (ev->button == 1) {
+        self->spacer_pressed_ = false;
+        self->spacer_drag_started_ = false;
+        return TRUE;
+      }
+      return FALSE;
+    };
+    g_signal_connect(spacer_ev, "button-press-event", G_CALLBACK(spacerPressCb), this);
+    g_signal_connect(spacer_ev, "motion-notify-event", G_CALLBACK(spacerMotionCb), this);
+    g_signal_connect(spacer_ev, "button-release-event", G_CALLBACK(spacerReleaseCb), this);
     GtkWidget* spacer = gtk_label_new("");
     gtk_widget_set_hexpand(spacer, TRUE);
     gtk_container_add(GTK_CONTAINER(spacer_ev), spacer);
@@ -1257,20 +1411,51 @@ class TermViewerApp {
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay_), scrollbar_);
 
     // Floating circular HUD button (draggable vertically and left/right edge!)
+    // Drawn directly with Cairo to match Windows/macOS/Linux remote viewer orb identically in all themes.
     fab_box_ = gtk_event_box_new();
     gtk_widget_set_name(fab_box_, "ldq-fab");
     gtk_widget_set_size_request(fab_box_, kFabSize, kFabSize);
-    gtk_widget_add_events(fab_box_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
+    gtk_widget_add_events(fab_box_, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                                    GDK_POINTER_MOTION_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
     GtkWidget* fab_icon = gtk_drawing_area_new();
     gtk_widget_set_size_request(fab_icon, kFabSize, kFabSize);
     g_signal_connect(fab_icon, "draw", G_CALLBACK(+[](GtkWidget* w, cairo_t* cr, gpointer data) -> gboolean {
       auto* self = static_cast<TermViewerApp*>(data);
-      drawIconHudSlidersMonitor(cr, gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w), self->hud_.textPrimary);
+      const double aw = gtk_widget_get_allocated_width(w);
+      const double ah = gtk_widget_get_allocated_height(w);
+      const double cx = aw * 0.5;
+      const double cy = ah * 0.5;
+      const double rad = std::min(aw, ah) * 0.5;
+      const bool hovered = self->fab_hover_ || self->hud_open_;
+
+      cairo_new_path(cr);
+      cairo_arc(cr, cx, cy, rad, 0.0, M_PI * 2.0);
+      cairoSetRgb(cr, hovered ? 0x4C4C56u : 0x3A3A42u, hovered ? 0.86 : 0.62);
+      cairo_fill(cr);
+
+      cairo_new_path(cr);
+      cairo_arc(cr, cx, cy, rad - 0.5, 0.0, M_PI * 2.0);
+      cairoSetRgb(cr, self->route_connected_ ? 0xFFFFFFu : 0xF59E0Bu,
+                  self->route_connected_ ? (hovered ? 0.45 : 0.28) : 0.72);
+      cairo_set_line_width(cr, 1.0);
+      cairo_stroke(cr);
+
+      drawIconHudSlidersMonitor(cr, aw, ah, self->route_connected_ ? 0xF4F4F5u : 0xF59E0Bu);
       return TRUE;
     }), this);
     gtk_container_add(GTK_CONTAINER(fab_box_), fab_icon);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay_), fab_box_);
 
+    g_signal_connect(fab_box_, "enter-notify-event", G_CALLBACK(+[](GtkWidget* w, GdkEventCrossing*, gpointer data) -> gboolean {
+      static_cast<TermViewerApp*>(data)->fab_hover_ = true;
+      gtk_widget_queue_draw(w);
+      return FALSE;
+    }), this);
+    g_signal_connect(fab_box_, "leave-notify-event", G_CALLBACK(+[](GtkWidget* w, GdkEventCrossing*, gpointer data) -> gboolean {
+      static_cast<TermViewerApp*>(data)->fab_hover_ = false;
+      gtk_widget_queue_draw(w);
+      return FALSE;
+    }), this);
     g_signal_connect(fab_box_, "button-press-event", G_CALLBACK(&TermViewerApp::onFabPress), this);
     g_signal_connect(fab_box_, "motion-notify-event", G_CALLBACK(&TermViewerApp::onFabMotion), this);
     g_signal_connect(fab_box_, "button-release-event", G_CALLBACK(&TermViewerApp::onFabRelease), this);
@@ -1312,7 +1497,17 @@ class TermViewerApp {
     }), this);
     auto winCfgCb = +[](GtkWidget* w, GdkEventConfigure*, gpointer data) -> gboolean {
       auto* self = static_cast<TermViewerApp*>(data);
-      if (!self->win_maximized_) {
+      GdkWindow* gw = gtk_widget_get_window(w);
+      GdkWindowState st = gw ? gdk_window_get_state(gw) : static_cast<GdkWindowState>(0);
+      const GdkWindowState nonNormal = static_cast<GdkWindowState>(
+          GDK_WINDOW_STATE_MAXIMIZED |
+          GDK_WINDOW_STATE_FULLSCREEN |
+          GDK_WINDOW_STATE_TILED |
+          GDK_WINDOW_STATE_TOP_TILED |
+          GDK_WINDOW_STATE_BOTTOM_TILED |
+          GDK_WINDOW_STATE_LEFT_TILED |
+          GDK_WINDOW_STATE_RIGHT_TILED);
+      if (!self->win_maximized_ && (st & nonNormal) == 0) {
         int ww = 0, wh = 0;
         gtk_window_get_size(GTK_WINDOW(w), &ww, &wh);
         if (ww >= 520 && wh >= 320) {
@@ -1421,7 +1616,10 @@ class TermViewerApp {
   }
 
   void setHudOpen(bool open, const std::string& page = "") {
-    if (!page.empty()) hud_page_ = page;
+    if (!page.empty()) {
+      if (page != "font-latin" && page != "font-cjk") hud_font_search_.clear();
+      hud_page_ = page;
+    }
     hud_open_ = open;
     if (!hud_card_) return;
     if (hud_open_) {
@@ -1432,9 +1630,12 @@ class TermViewerApp {
       hud_scroll_y_ = 0.0;
       hud_scroll_pending_restore_ = false;
       hud_last_built_page_.clear();
+      hud_font_search_.clear();
+      hud_search_focused_ = false;
       gtk_widget_hide(hud_card_);
       if (canvas_) gtk_widget_grab_focus(canvas_);
     }
+    if (fab_box_) gtk_widget_queue_draw(fab_box_);
   }
 
   void applyCss() {
@@ -1487,8 +1688,7 @@ class TermViewerApp {
         << "scrollbar#ldq-scrollbar, #ldq-scrollbar contents, #ldq-scrollbar trough { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; min-width: 6px; }\n"
         << "#ldq-scrollbar slider { background: " << (is_light_ ? "rgba(0,0,0,0.22)" : "rgba(255,255,255,0.22)") << "; border: none; box-shadow: none; border-radius: 3px; min-width: 4px; min-height: 24px; margin: 2px 1px; }\n"
         << "#ldq-scrollbar slider:hover { background: " << (is_light_ ? "rgba(0,0,0,0.38)" : "rgba(255,255,255,0.36)") << "; }\n"
-        << "#ldq-fab { background: " << (is_light_ ? "rgba(255,255,255,0.88)" : "rgba(58,58,66,0.68)") << "; border: 1px solid " << (route_connected_ ? (is_light_ ? "rgba(15,23,42,0.22)" : "rgba(255,255,255,0.28)") : "rgba(245,158,11,0.75)") << "; border-radius: 20px; }\n"
-        << "#ldq-fab:hover { background: " << (is_light_ ? "rgba(241,243,246,0.98)" : "rgba(76,76,86,0.88)") << "; }\n"
+        << "#ldq-fab { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; }\n"
         << "#ldq-hud-card { background: " << hud_.panelSurfaceRgba << "; border: 1px solid " << hud_.panelBorderRgba << "; border-radius: 16px; padding-bottom: 2px; color: " << text_fg << "; box-shadow: 0 14px 36px rgba(0,0,0," << (is_light_ ? "0.14" : "0.52") << "); }\n"
         << "#ldq-hud-card button { background-image: none; outline: none; }\n"
         << "#ldq-hud-scroll, #ldq-hud-scroll viewport { background: transparent; border: none; box-shadow: none; border-radius: 0 0 15px 15px; }\n"
@@ -1541,7 +1741,23 @@ class TermViewerApp {
         << "#ldq-hud-switch { background: " << hexColor(hud_.appBg) << "; border: 1px solid " << border_strong << "; border-radius: 12px; min-width: 40px; min-height: 22px; padding: 0; color: transparent; box-shadow: none; }\n"
         << "#ldq-hud-switch:checked { background: " << accent_bg << "; border-color: " << accent_bg << "; }\n"
         << "#ldq-hud-switch slider { background: " << sec_fg << "; border: none; border-radius: 8px; min-width: 16px; min-height: 16px; margin: 2px; padding: 0; box-shadow: none; background-image: none; }\n"
-        << "#ldq-hud-switch:checked slider { background: " << accent_fg << "; }\n";
+        << "#ldq-hud-switch:checked slider { background: " << accent_fg << "; }\n"
+        << ".hud-search-box { background: " << hexColor(hud_.appBg) << "; border: 1px solid " << border << "; border-radius: 8px; padding: 0 5px 0 10px; min-height: 30px; }\n"
+        << ".hud-search-box-focused { border-color: " << accent_bg << "; }\n"
+        << "#ldq-hud-search-entry { background: transparent; background-image: none; border: none; box-shadow: none; outline: none; padding: 0 4px; margin: 0; min-height: 28px; color: " << text_fg << "; font-size: 12px; caret-color: " << text_fg << "; }\n"
+        << "#ldq-hud-search-entry selection { background: " << accent_bg << "; color: " << accent_fg << "; }\n"
+        << ".hud-search-clear { background: transparent; border: none; box-shadow: none; border-radius: 6px; min-width: 22px; min-height: 22px; padding: 0; margin: 0; }\n"
+        << ".hud-search-clear:hover { background: " << hexColor(hud_.surfaceElevated) << "; }\n"
+        << ".hud-font-list { padding: 4px; }\n"
+        << ".hud-font-row { background: transparent; border: none; box-shadow: none; border-radius: 8px; padding: 0 10px; margin: 2px 0; min-height: 32px; color: " << text_fg << "; }\n"
+        << ".hud-font-row:hover { background: " << hud_.rowHoverRgba << "; }\n"
+        << ".hud-font-row label { color: " << text_fg << "; font-size: 12.5px; }\n"
+        << ".hud-font-row .hud-font-tag { color: " << muted_fg << "; font-size: 10px; }\n"
+        << ".hud-font-row-active { background: " << accent_bg << "; border: none; box-shadow: none; border-radius: 8px; padding: 0 10px; margin: 2px 0; min-height: 32px; color: " << accent_fg << "; }\n"
+        << ".hud-font-row-active label { color: " << accent_fg << "; font-size: 12.5px; }\n"
+        << ".hud-font-row-active .hud-font-check { color: " << accent_fg << "; font-size: 12.5px; font-weight: 700; }\n"
+        << ".hud-font-divider { background: " << border << "; opacity: 0.7; min-height: 1px; margin: 0 8px; }\n"
+        << ".hud-font-empty { color: " << muted_fg << "; font-size: 11.5px; min-height: 68px; }\n";
 
     std::string s = css.str();
     gtk_css_provider_load_from_data(css_provider_, s.c_str(), static_cast<gssize>(s.size()), nullptr);
@@ -1573,7 +1789,12 @@ class TermViewerApp {
       gtk_container_add(GTK_CONTAINER(back), bh);
       g_signal_connect(back, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
         auto* s = static_cast<TermViewerApp*>(d);
-        s->hud_page_ = "main";
+        if (s->hud_page_ == "font-latin" || s->hud_page_ == "font-cjk") {
+          s->hud_font_search_.clear();
+          s->hud_page_ = "display";
+        } else {
+          s->hud_page_ = "main";
+        }
         s->rebuildHudPanel();
         gtk_widget_queue_resize(s->overlay_);
       }), this);
@@ -1630,6 +1851,12 @@ class TermViewerApp {
       hud_scroll_pending_restore_ = false;
     }
     hud_scroll_ = nullptr;
+    hud_search_box_ = nullptr;
+    hud_search_icon_ = nullptr;
+    hud_search_entry_ = nullptr;
+    hud_search_clear_btn_ = nullptr;
+    hud_font_list_box_ = nullptr;
+    hud_search_focused_ = false;
     hud_last_built_page_ = hud_page_;
     clearContainer(hud_body_);
     hud_summary_lbl_ = nullptr;
@@ -1638,10 +1865,17 @@ class TermViewerApp {
       buildHudDisplayPage();
     } else if (hud_page_ == "account") {
       buildHudAccountPage();
+    } else if (hud_page_ == "font-latin") {
+      buildHudFontPickerPage(true);
+    } else if (hud_page_ == "font-cjk") {
+      buildHudFontPickerPage(false);
     } else {
       buildHudMainPage();
     }
     gtk_widget_show_all(hud_body_);
+    if (hud_search_clear_btn_) {
+      gtk_widget_set_visible(hud_search_clear_btn_, !hud_font_search_.empty());
+    }
     if (overlay_ && hud_open_) gtk_widget_queue_resize(overlay_);
   }
 
@@ -2260,56 +2494,263 @@ class TermViewerApp {
     return box;
   }
 
-  static void onLatinFontMenuClicked(GtkWidget* btn, gpointer data) {
-    auto* self = static_cast<TermViewerApp*>(data);
-    GtkWidget* menu = gtk_menu_new();
-    auto addOpt = [&](const std::string& label, const std::string& val) {
-      GtkWidget* mi = gtk_check_menu_item_new_with_label(label.c_str());
-      gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(mi), self->prefs_.termFontLatin == val);
-      auto* ctx = new std::pair<TermViewerApp*, std::string>(self, val);
-      g_object_set_data_full(G_OBJECT(mi), "ldq-lf", ctx, +[](gpointer p) { delete static_cast<std::pair<TermViewerApp*, std::string>*>(p); });
-      auto cb = +[](GtkMenuItem* w, gpointer) {
-        auto* p = static_cast<std::pair<TermViewerApp*, std::string>*>(g_object_get_data(G_OBJECT(w), "ldq-lf"));
-        if (!p) return;
-        p->first->prefs_.termFontLatin = p->second;
-        saveTermPrefs(p->first->prefs_);
-        p->first->updateFontMetrics();
-        p->first->rebuildHudPanel();
-      };
-      g_signal_connect(mi, "activate", G_CALLBACK(cb), nullptr);
-      gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+  void buildHudFontPickerPage(bool is_latin) {
+    gtk_box_pack_start(GTK_BOX(hud_body_),
+                       makeHudHeader(is_latin ? "选择英文字体" : "选择中文字体", true),
+                       FALSE, FALSE, 0);
+
+    // Search box (matches Windows/macOS: rounded input with magnifier + placeholder + clear ×)
+    GtkWidget* search_wrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_margin_start(search_wrap, 10);
+    gtk_widget_set_margin_end(search_wrap, 10);
+    gtk_widget_set_margin_top(search_wrap, 10);
+    gtk_widget_set_margin_bottom(search_wrap, 8);
+
+    hud_search_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_style_context_add_class(gtk_widget_get_style_context(hud_search_box_), "hud-search-box");
+
+    hud_search_icon_ = gtk_drawing_area_new();
+    gtk_widget_set_size_request(hud_search_icon_, 16, 16);
+    gtk_widget_set_valign(hud_search_icon_, GTK_ALIGN_CENTER);
+    auto searchIcoCb = +[](GtkWidget* w, cairo_t* cr, gpointer d) -> gboolean {
+      auto* s = static_cast<TermViewerApp*>(d);
+      drawIconSearch(cr, gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w),
+                     s->hud_search_focused_ ? s->hud_.accentPrimary : s->hud_.textMuted);
+      return FALSE;
     };
-    addOpt(std::string("自动 (") + (self->has_jetbrains_font_ ? "JetBrains Mono" : "DejaVu Sans Mono") + ")", "");
-    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
-    for (const auto& f : self->latin_fonts_) addOpt(f, f);
-    gtk_widget_show_all(menu);
-    gtk_menu_popup_at_widget(GTK_MENU(menu), btn, GDK_GRAVITY_SOUTH_EAST, GDK_GRAVITY_NORTH_EAST, nullptr);
+    g_signal_connect(hud_search_icon_, "draw", G_CALLBACK(searchIcoCb), this);
+    gtk_box_pack_start(GTK_BOX(hud_search_box_), hud_search_icon_, FALSE, FALSE, 0);
+
+    hud_search_entry_ = gtk_entry_new();
+    gtk_widget_set_name(hud_search_entry_, "ldq-hud-search-entry");
+    gtk_entry_set_has_frame(GTK_ENTRY(hud_search_entry_), FALSE);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(hud_search_entry_), "搜索字体名称...");
+    gtk_widget_set_hexpand(hud_search_entry_, TRUE);
+    if (!hud_font_search_.empty()) {
+      gtk_entry_set_text(GTK_ENTRY(hud_search_entry_), hud_font_search_.c_str());
+    }
+    auto searchFocusInCb = +[](GtkWidget*, GdkEventFocus*, gpointer d) -> gboolean {
+      auto* s = static_cast<TermViewerApp*>(d);
+      s->hud_search_focused_ = true;
+      if (s->hud_search_box_) {
+        gtk_style_context_add_class(gtk_widget_get_style_context(s->hud_search_box_), "hud-search-box-focused");
+      }
+      if (s->hud_search_icon_) gtk_widget_queue_draw(s->hud_search_icon_);
+      return FALSE;
+    };
+    auto searchFocusOutCb = +[](GtkWidget*, GdkEventFocus*, gpointer d) -> gboolean {
+      auto* s = static_cast<TermViewerApp*>(d);
+      s->hud_search_focused_ = false;
+      if (s->hud_search_box_) {
+        gtk_style_context_remove_class(gtk_widget_get_style_context(s->hud_search_box_), "hud-search-box-focused");
+      }
+      if (s->hud_search_icon_) gtk_widget_queue_draw(s->hud_search_icon_);
+      return FALSE;
+    };
+    auto searchKeyCb = +[](GtkWidget*, GdkEventKey* ev, gpointer d) -> gboolean {
+      auto* s = static_cast<TermViewerApp*>(d);
+      if (ev->keyval == GDK_KEY_Escape) {
+        s->setHudOpen(false);
+        return TRUE;
+      }
+      return FALSE;
+    };
+    g_signal_connect(hud_search_entry_, "focus-in-event", G_CALLBACK(searchFocusInCb), this);
+    g_signal_connect(hud_search_entry_, "focus-out-event", G_CALLBACK(searchFocusOutCb), this);
+    g_signal_connect(hud_search_entry_, "key-press-event", G_CALLBACK(searchKeyCb), this);
+    gtk_box_pack_start(GTK_BOX(hud_search_box_), hud_search_entry_, TRUE, TRUE, 0);
+
+    hud_search_clear_btn_ = gtk_button_new();
+    gtk_style_context_add_class(gtk_widget_get_style_context(hud_search_clear_btn_), "hud-search-clear");
+    gtk_widget_set_valign(hud_search_clear_btn_, GTK_ALIGN_CENTER);
+    gtk_widget_set_no_show_all(hud_search_clear_btn_, TRUE);
+    GtkWidget* clear_ico = gtk_drawing_area_new();
+    gtk_widget_set_size_request(clear_ico, 14, 14);
+    auto clearIcoCb = +[](GtkWidget* w, cairo_t* cr, gpointer d) -> gboolean {
+      drawIconCloseX(cr, gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w),
+                     static_cast<TermViewerApp*>(d)->hud_.textMuted);
+      return FALSE;
+    };
+    g_signal_connect(clear_ico, "draw", G_CALLBACK(clearIcoCb), this);
+    gtk_container_add(GTK_CONTAINER(hud_search_clear_btn_), clear_ico);
+    gtk_widget_show(clear_ico);
+    auto clearClickCb = +[](GtkWidget*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      if (s->hud_search_entry_) {
+        gtk_entry_set_text(GTK_ENTRY(s->hud_search_entry_), "");
+        gtk_widget_grab_focus(s->hud_search_entry_);
+      }
+    };
+    g_signal_connect(hud_search_clear_btn_, "clicked", G_CALLBACK(clearClickCb), this);
+    gtk_box_pack_start(GTK_BOX(hud_search_box_), hud_search_clear_btn_, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(search_wrap), hud_search_box_, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(hud_body_), search_wrap, FALSE, FALSE, 0);
+
+    // Keep panel height steady around ~440px (matching Windows/macOS) while typing search queries
+    GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_widget_set_name(scroll, "ldq-hud-scroll");
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll), GTK_SHADOW_NONE);
+    int ov_h = overlay_ ? gtk_widget_get_allocated_height(overlay_) : 600;
+    int target_scroll_h = std::max(140, std::min(336, ov_h - 122));
+    gtk_scrolled_window_set_min_content_height(GTK_SCROLLED_WINDOW(scroll), target_scroll_h);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), target_scroll_h);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    hookHudScroll(scroll);
+    gtk_box_pack_start(GTK_BOX(hud_body_), scroll, TRUE, TRUE, 0);
+
+    hud_font_list_box_ = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_margin_start(hud_font_list_box_, 10);
+    gtk_widget_set_margin_end(hud_font_list_box_, 10);
+    gtk_widget_set_margin_bottom(hud_font_list_box_, 10);
+    gtk_container_add(GTK_CONTAINER(scroll), hud_font_list_box_);
+
+    auto searchChangedCb = +[](GtkEditable* ed, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      const char* txt = gtk_entry_get_text(GTK_ENTRY(ed));
+      s->hud_font_search_ = txt ? std::string(txt) : std::string();
+      if (s->hud_search_clear_btn_) {
+        gtk_widget_set_visible(s->hud_search_clear_btn_, !s->hud_font_search_.empty());
+      }
+      bool is_lat = (s->hud_page_ == "font-latin");
+      if (s->hud_scroll_) {
+        GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(s->hud_scroll_));
+        s->hud_scroll_y_ = 0.0;
+        s->hud_scroll_pending_restore_ = false;
+        gtk_adjustment_set_value(vadj, 0.0);
+      }
+      s->populateHudFontList(is_lat);
+    };
+    g_signal_connect(hud_search_entry_, "changed", G_CALLBACK(searchChangedCb), this);
+
+    populateHudFontList(is_latin);
   }
 
-  static void onCjkFontMenuClicked(GtkWidget* btn, gpointer data) {
-    auto* self = static_cast<TermViewerApp*>(data);
-    GtkWidget* menu = gtk_menu_new();
-    auto addOpt = [&](const std::string& label, const std::string& val) {
-      GtkWidget* mi = gtk_check_menu_item_new_with_label(label.c_str());
-      gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(mi), self->prefs_.termFontCjk == val);
-      auto* ctx = new std::pair<TermViewerApp*, std::string>(self, val);
-      g_object_set_data_full(G_OBJECT(mi), "ldq-cf", ctx, +[](gpointer p) { delete static_cast<std::pair<TermViewerApp*, std::string>*>(p); });
-      auto cb = +[](GtkMenuItem* w, gpointer) {
-        auto* p = static_cast<std::pair<TermViewerApp*, std::string>*>(g_object_get_data(G_OBJECT(w), "ldq-cf"));
-        if (!p) return;
-        p->first->prefs_.termFontCjk = p->second;
-        saveTermPrefs(p->first->prefs_);
-        p->first->updateFontMetrics();
-        p->first->rebuildHudPanel();
-      };
-      g_signal_connect(mi, "activate", G_CALLBACK(cb), nullptr);
-      gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+  void populateHudFontList(bool is_latin) {
+    if (!hud_font_list_box_) return;
+    clearContainer(hud_font_list_box_);
+
+    const auto& src = is_latin ? latin_font_items_ : cjk_font_items_;
+    const std::string& selected = is_latin ? prefs_.termFontLatin : prefs_.termFontCjk;
+    const std::string needle = trimUtf8Casefold(hud_font_search_);
+    const std::string monoTagFold = trimUtf8Casefold("等宽");
+
+    std::vector<const SystemFontItem*> filtered;
+    filtered.reserve(src.size());
+    for (const auto& fi : src) {
+      if (needle.empty()) {
+        filtered.push_back(&fi);
+      } else {
+        std::string dLow = trimUtf8Casefold(fi.displayName);
+        std::string fLow = trimUtf8Casefold(fi.family);
+        bool matchMonoTag = (is_latin && fi.isMono && !fi.family.empty() && needle == monoTagFold);
+        if (dLow.find(needle) != std::string::npos ||
+            fLow.find(needle) != std::string::npos ||
+            matchMonoTag) {
+          filtered.push_back(&fi);
+        }
+      }
+    }
+
+    if (filtered.empty()) {
+      GtkWidget* empty_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+      gtk_style_context_add_class(gtk_widget_get_style_context(empty_card), "hud-group");
+      GtkWidget* empty_lbl = gtk_label_new("未找到匹配的字体");
+      gtk_style_context_add_class(gtk_widget_get_style_context(empty_lbl), "hud-font-empty");
+      gtk_widget_set_halign(empty_lbl, GTK_ALIGN_CENTER);
+      gtk_widget_set_valign(empty_lbl, GTK_ALIGN_CENTER);
+      gtk_box_pack_start(GTK_BOX(empty_card), empty_lbl, TRUE, TRUE, 0);
+      gtk_box_pack_start(GTK_BOX(hud_font_list_box_), empty_card, FALSE, FALSE, 0);
+      gtk_widget_show_all(hud_font_list_box_);
+      return;
+    }
+
+    GtkWidget* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(card), "hud-group");
+    gtk_style_context_add_class(gtk_widget_get_style_context(card), "hud-font-list");
+
+    struct FontPickCtx {
+      TermViewerApp* app;
+      bool is_latin;
+      std::string family;
     };
-    addOpt("自动 (系统回退)", "");
-    gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
-    for (const auto& f : self->cjk_fonts_) addOpt(f, f);
-    gtk_widget_show_all(menu);
-    gtk_menu_popup_at_widget(GTK_MENU(menu), btn, GDK_GRAVITY_SOUTH_EAST, GDK_GRAVITY_NORTH_EAST, nullptr);
+
+    for (size_t i = 0; i < filtered.size(); ++i) {
+      const auto& fi = *filtered[i];
+      bool sel = (fi.family == selected);
+
+      GtkWidget* btn = gtk_button_new();
+      gtk_style_context_add_class(gtk_widget_get_style_context(btn),
+                                  sel ? "hud-font-row-active" : "hud-font-row");
+
+      GtkWidget* hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+      GtkWidget* name_lbl = gtk_label_new(fi.displayName.c_str());
+      gtk_label_set_xalign(GTK_LABEL(name_lbl), 0.0f);
+      gtk_label_set_ellipsize(GTK_LABEL(name_lbl), PANGO_ELLIPSIZE_END);
+      gtk_widget_set_hexpand(name_lbl, TRUE);
+      if (!fi.family.empty()) {
+        PangoAttrList* attrs = pango_attr_list_new();
+        pango_attr_list_insert(attrs, pango_attr_family_new(fi.family.c_str()));
+        gtk_label_set_attributes(GTK_LABEL(name_lbl), attrs);
+        pango_attr_list_unref(attrs);
+      }
+      gtk_box_pack_start(GTK_BOX(hbox), name_lbl, TRUE, TRUE, 0);
+
+      if (sel) {
+        GtkWidget* chk = gtk_label_new("✓");
+        gtk_style_context_add_class(gtk_widget_get_style_context(chk), "hud-font-check");
+        gtk_box_pack_start(GTK_BOX(hbox), chk, FALSE, FALSE, 0);
+      } else if (is_latin && fi.isMono && !fi.family.empty()) {
+        GtkWidget* tag = gtk_label_new("等宽");
+        gtk_style_context_add_class(gtk_widget_get_style_context(tag), "hud-font-tag");
+        gtk_box_pack_start(GTK_BOX(hbox), tag, FALSE, FALSE, 0);
+      }
+
+      gtk_container_add(GTK_CONTAINER(btn), hbox);
+
+      auto* ctx = new FontPickCtx{this, is_latin, fi.family};
+      g_object_set_data_full(G_OBJECT(btn), "ldq-fp", ctx, +[](gpointer p) {
+        delete static_cast<FontPickCtx*>(p);
+      });
+      auto pickCb = +[](GtkWidget* w, gpointer) {
+        auto* c = static_cast<FontPickCtx*>(g_object_get_data(G_OBJECT(w), "ldq-fp"));
+        if (!c) return;
+        if (c->is_latin) c->app->prefs_.termFontLatin = c->family;
+        else c->app->prefs_.termFontCjk = c->family;
+        saveTermPrefs(c->app->prefs_);
+        c->app->updateFontMetrics();
+        c->app->hud_font_search_.clear();
+        c->app->hud_page_ = "display";
+        c->app->rebuildHudPanel();
+      };
+      g_signal_connect(btn, "clicked", G_CALLBACK(pickCb), nullptr);
+      gtk_box_pack_start(GTK_BOX(card), btn, FALSE, FALSE, 0);
+
+      if (i + 1 < filtered.size() && !sel && filtered[i + 1]->family != selected) {
+        GtkWidget* div = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_style_context_add_class(gtk_widget_get_style_context(div), "hud-font-divider");
+        gtk_box_pack_start(GTK_BOX(card), div, FALSE, FALSE, 0);
+      }
+    }
+
+    gtk_box_pack_start(GTK_BOX(hud_font_list_box_), card, FALSE, FALSE, 0);
+    gtk_widget_show_all(hud_font_list_box_);
+  }
+
+  static void onLatinFontMenuClicked(GtkWidget*, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    self->hud_font_search_.clear();
+    self->hud_page_ = "font-latin";
+    self->rebuildHudPanel();
+  }
+
+  static void onCjkFontMenuClicked(GtkWidget*, gpointer data) {
+    auto* self = static_cast<TermViewerApp*>(data);
+    self->hud_font_search_.clear();
+    self->hud_page_ = "font-cjk";
+    self->rebuildHudPanel();
   }
 
   void applyThemeAndSchemeChange() {
@@ -2349,7 +2790,9 @@ class TermViewerApp {
 
     cell_w_ = (prefs_.cellWidth > 0.01) ? std::max(4.5, font_px * prefs_.cellWidth) : std::max(5.0, measured_w);
     cell_h_ = (prefs_.lineHeight > 0.01) ? std::max(10.0, std::round(font_px * prefs_.lineHeight)) : natural_h;
-    glyph_y_offset_ = std::max(0.0, (cell_h_ - (asc + des)) * 0.5);
+    // Allow negative centering offset when explicit lineHeight is tighter than asc + des
+    // (matches Windows TermRenderer::measureCellMetrics) so text and cursor stay vertically aligned.
+    glyph_y_offset_ = (cell_h_ - (asc + des)) * 0.5;
     baseline_ = asc + glyph_y_offset_;
 
     pango_font_metrics_unref(metrics);
@@ -3501,6 +3944,7 @@ class TermViewerApp {
       }
 
       c = 0;
+      PangoFontDescription* last_desc = nullptr;
       while (c < cols) {
         const auto& cell = row_cells[static_cast<size_t>(c)];
         if (cell.width == 0 || cell.charCount == 0 || cell.chars[0] == 0 || cell.chars[0] == ' ' || cell.conceal) {
@@ -3509,45 +3953,73 @@ class TermViewerApp {
         }
         uint32_t fg = cell.reverse ? cell.bg : cell.fg;
         if (cell.selected) fg = is_light_ ? 0x0F172A : 0xFFFFFF;
-        if (cell.charCount == 1 && cell.chars[0] >= 0x2500u && cell.chars[0] <= 0x259Fu) {
+        const int cell_span = std::max<int>(1, cell.width);
+        if (cell.charCount == 1 &&
+            ((cell.chars[0] >= 0x2500u && cell.chars[0] <= 0x259Fu) ||
+             (cell.chars[0] >= 0x2800u && cell.chars[0] <= 0x28FFu))) {
           double gx0 = std::round(kPadX + c * cell_w_);
-          double gx1 = std::round(kPadX + (c + std::max<int>(1, cell.width)) * cell_w_);
-          if (drawBoxOrBlockGlyph(cr, cell.chars[0], gx0, y0, gx1, y1, fg)) {
-            c += std::max<int>(1, cell.width);
+          double gx1 = std::round(kPadX + (c + cell_span) * cell_w_);
+          if (drawBoxOrBlockGlyph(cr, cell.chars[0], gx0, y0, gx1, y1, fg) ||
+              drawBrailleGlyph(cr, cell.chars[0], gx0, y0, gx1, y1, fg)) {
+            c += cell_span;
             continue;
           }
         }
         bool is_narrow_ascii = (cell.width == 1 && cell.charCount == 1 && cell.chars[0] >= 0x21 && cell.chars[0] <= 0x7E);
 
-        int run_end = c + std::max<int>(1, cell.width);
+        // Render strictly per cell so glyphs always stay locked to the cell grid (cursor/selection)
+        // even when custom cellWidth differs from Pango's integer-hinted glyph advance width.
         std::string text;
         if (is_narrow_ascii) {
           text.push_back(static_cast<char>(cell.chars[0]));
-          while (run_end < cols) {
-            const auto& nxt = row_cells[static_cast<size_t>(run_end)];
-            if (nxt.width != 1 || nxt.charCount != 1 || nxt.chars[0] < 0x21 || nxt.chars[0] > 0x7E || nxt.conceal) break;
-            uint32_t nfg = nxt.reverse ? nxt.bg : nxt.fg;
-            if (nxt.selected) nfg = is_light_ ? 0x0F172A : 0xFFFFFF;
-            if (nfg != fg || nxt.bold != cell.bold || nxt.italic != cell.italic ||
-                nxt.underline != cell.underline || nxt.strike != cell.strike) break;
-            text.push_back(static_cast<char>(nxt.chars[0]));
-            run_end++;
-          }
         } else {
           for (uint8_t k = 0; k < cell.charCount; ++k) text += codepointToUtf8(cell.chars[k]);
         }
 
         double x = kPadX + c * cell_w_;
-        double run_w = (run_end - c) * cell_w_;
+        double run_w = cell_span * cell_w_;
         PangoFontDescription* d = (cell.bold && cell.italic) ? desc_bi
                                 : cell.bold ? desc_bold
                                 : cell.italic ? desc_ital : desc_norm;
-        pango_layout_set_font_description(layout, d);
+        if (d != last_desc) {
+          pango_layout_set_font_description(layout, d);
+          last_desc = d;
+        }
         pango_layout_set_text(layout, text.data(), static_cast<gint>(text.size()));
 
+        double x_off = 0.0;
+        double g_scale = 1.0;
+        double layout_baseline = static_cast<double>(pango_layout_get_baseline(layout)) / PANGO_SCALE;
+        if (is_narrow_ascii) {
+          PangoRectangle logical{};
+          pango_layout_get_extents(layout, nullptr, &logical);
+          double adv = static_cast<double>(logical.width) / PANGO_SCALE;
+          if (adv > 0.0) x_off = (cell_w_ - adv) * 0.5;
+        } else if (!cell.italic) {
+          // Fit overflowing non-ASCII glyphs (e.g., regional-indicator flags KR, wide fallback
+          // symbols, emoji) inside their cell span so they never spill onto the next cell or cursor.
+          PangoRectangle ink{};
+          pango_layout_get_extents(layout, &ink, nullptr);
+          double ink_x = static_cast<double>(ink.x) / PANGO_SCALE;
+          double ink_w = static_cast<double>(ink.width) / PANGO_SCALE;
+          if (ink_w > 0.0 && (ink_x < -0.5 || ink_x + ink_w > run_w + 0.5)) {
+            g_scale = std::min(1.0, run_w / ink_w);
+            x_off = (run_w - ink_w * g_scale) * 0.5 - ink_x * g_scale;
+          }
+        }
+
         cairoSetRgb(cr, fg);
-        cairo_move_to(cr, x, y + glyph_y_offset_);
-        pango_cairo_show_layout(cr, layout);
+        if (g_scale < 0.999) {
+          cairo_save(cr);
+          cairo_translate(cr, x + x_off, y + baseline_ - layout_baseline * g_scale);
+          cairo_scale(cr, g_scale, g_scale);
+          cairo_move_to(cr, 0.0, 0.0);
+          pango_cairo_show_layout(cr, layout);
+          cairo_restore(cr);
+        } else {
+          cairo_move_to(cr, x + x_off, y + baseline_ - layout_baseline);
+          pango_cairo_show_layout(cr, layout);
+        }
 
         if (cell.underline > 0) {
           cairo_set_line_width(cr, 1.0);
@@ -3561,36 +4033,70 @@ class TermViewerApp {
           cairo_move_to(cr, x, sy); cairo_line_to(cr, x + run_w, sy);
           cairo_stroke(cr);
         }
-        c = run_end;
+        c += cell_span;
       }
     }
 
-    // Cursor ("bar" | "block" | "underline") + IME preedit
+    // Cursor ("bar" | "block" | "underline") + IME preedit (exact match to Windows TermRenderer)
     if (buf.scrollOffset() == 0 && buf.cursorVisible()) {
       VTermPos cp = buf.cursorPos();
       if (cp.row >= 0 && cp.row < rows && cp.col >= 0 && cp.col < cols) {
+        RenderCell under{};
+        buf.getViewportCell(cp.row, cp.col, under);
         double cx = kPadX + cp.col * cell_w_;
         double cy = kPadY + cp.row * cell_h_;
-        if (canvas_focused_) {
-          if (cursor_blink_on_) {
-            cairoSetRgb(cr, scheme_->cursor, 0.92);
-            if (prefs_.cursorStyle == "bar") {
-              cairo_rectangle(cr, cx, cy + 1.5, 2.0, std::max(4.0, cell_h_ - 3.0));
+        double cur_w = cell_w_ * static_cast<double>(std::max<uint8_t>(1, under.width));
+        double cur_x0 = std::round(cx);
+        double cur_y0 = std::round(cy);
+        double cur_y1 = std::round(cy + cell_h_);
+        double cur_h = std::max(4.0, cur_y1 - cur_y0);
+
+        bool draw_solid = canvas_focused_ ? cursor_blink_on_ : true;
+        if (draw_solid || !preedit_text_.empty()) {
+          cairo_save(cr);
+          cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+          cairoSetRgb(cr, scheme_->cursor, 1.0);
+          if (prefs_.cursorStyle == "block") {
+            if (canvas_focused_ || hud_open_) {
+              cairo_rectangle(cr, cur_x0, cur_y0, cur_w, cur_h);
               cairo_fill(cr);
-            } else if (prefs_.cursorStyle == "underline") {
-              cairo_rectangle(cr, cx, cy + cell_h_ - 2.5, cell_w_, 2.0);
-              cairo_fill(cr);
+              if (under.charCount > 0 && under.chars[0] != 0 && under.chars[0] != ' ' &&
+                  under.chars[0] != TerminalBuffer::kWideTailSentinel) {
+                cairo_restore(cr);
+                cairo_save(cr);
+                cairo_rectangle(cr, cur_x0, cur_y0, cur_w, cur_h);
+                cairo_clip(cr);
+                std::string gtxt;
+                bool narrow = (under.width == 1 && under.charCount == 1 && under.chars[0] >= 0x21 && under.chars[0] <= 0x7E);
+                if (narrow) gtxt.push_back(static_cast<char>(under.chars[0]));
+                else for (uint8_t k = 0; k < under.charCount; ++k) gtxt += codepointToUtf8(under.chars[k]);
+                pango_layout_set_font_description(layout, desc_norm);
+                pango_layout_set_text(layout, gtxt.data(), static_cast<gint>(gtxt.size()));
+                double x_off = 0.0;
+                if (narrow) {
+                  PangoRectangle logical{};
+                  pango_layout_get_extents(layout, nullptr, &logical);
+                  double adv = static_cast<double>(logical.width) / PANGO_SCALE;
+                  if (adv > 0.0) x_off = (cell_w_ - adv) * 0.5;
+                }
+                cairoSetRgb(cr, scheme_->cursorAccent, 1.0);
+                double gbl = static_cast<double>(pango_layout_get_baseline(layout)) / PANGO_SCALE;
+                cairo_move_to(cr, cx + x_off, cy + baseline_ - gbl);
+                pango_cairo_show_layout(cr, layout);
+              }
             } else {
-              cairoSetRgb(cr, scheme_->cursor, 0.82);
-              cairo_rectangle(cr, cx, cy, cell_w_, cell_h_);
-              cairo_fill(cr);
+              cairo_set_line_width(cr, 1.0);
+              cairo_rectangle(cr, cur_x0 + 0.5, cur_y0 + 0.5, cur_w - 1.0, cur_h - 1.0);
+              cairo_stroke(cr);
             }
+          } else if (prefs_.cursorStyle == "underline") {
+            cairo_rectangle(cr, cur_x0, cur_y1 - 2.5, cur_w, 2.5);
+            cairo_fill(cr);
+          } else {
+            cairo_rectangle(cr, cur_x0, cur_y0, 2.0, cur_h);
+            cairo_fill(cr);
           }
-        } else {
-          cairoSetRgb(cr, scheme_->cursor, 0.65);
-          cairo_set_line_width(cr, 1.0);
-          cairo_rectangle(cr, cx + 0.5, cy + 0.5, cell_w_ - 1.0, cell_h_ - 1.0);
-          cairo_stroke(cr);
+          cairo_restore(cr);
         }
         if (im_ctx_) {
           GdkRectangle rect{static_cast<int>(cx), static_cast<int>(cy),
@@ -3606,7 +4112,8 @@ class TermViewerApp {
           cairo_rectangle(cr, cx, cy, std::max<double>(pw + 4, cell_w_), cell_h_);
           cairo_fill(cr);
           cairoSetRgb(cr, scheme_->fg);
-          cairo_move_to(cr, cx + 2, cy + glyph_y_offset_);
+          double pre_baseline = static_cast<double>(pango_layout_get_baseline(layout)) / PANGO_SCALE;
+          cairo_move_to(cr, cx + 2, cy + baseline_ - pre_baseline);
           pango_cairo_show_layout(cr, layout);
           cairo_set_line_width(cr, 1.2);
           cairo_move_to(cr, cx + 2, cy + cell_h_ - 1.5);
@@ -3974,6 +4481,9 @@ int main(int argc, char** argv) {
     else if (arg == "--theme" && i + 1 < argc) app.app_theme = argv[++i];
     else if (arg == "--focus-session" && i + 1 < argc) app.focus_session_id = argv[++i];
     else if (arg == "--version" || arg == "-v") { std::puts("ldq-term-viewer linux"); return 0; }
+  }
+  if (!app.local_mode && app.sock_path.empty()) {
+    app.local_mode = true;
   }
 
   if (!app.init()) { app.shutdown(); return 0; }

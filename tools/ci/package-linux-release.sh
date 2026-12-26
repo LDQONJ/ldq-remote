@@ -173,7 +173,7 @@ cat > "${STAGE_DIR}/ldq-term-viewer.desktop" <<'DESKTOP'
 [Desktop Entry]
 Name=LDQ远程终端
 Comment=LDQ Remote Terminal
-Exec=ldq-term-viewer
+Exec=ldq-term-viewer --local
 Icon=ldq-term-viewer
 Terminal=false
 Type=Application
@@ -438,7 +438,7 @@ DESKTOP
 [Desktop Entry]
 Name=LDQ远程终端
 Comment=LDQ Remote Terminal
-Exec=${INSTALL_PREFIX}/ldq-term-viewer
+Exec=${INSTALL_PREFIX}/ldq-term-viewer --local
 Icon=ldq-term-viewer
 Terminal=false
 Type=Application

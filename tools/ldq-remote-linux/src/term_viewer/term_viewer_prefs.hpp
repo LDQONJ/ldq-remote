@@ -8,10 +8,13 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -274,6 +277,171 @@ inline bool registerBundledJetBrainsFonts(const std::string& exeDir) {
     if (dirFound) break;
   }
   return loadedAny;
+}
+
+struct SystemFontItem {
+  std::string family;
+  std::string displayName;
+  bool isMono = false;
+  bool hasCjk = false;
+};
+
+inline bool asciiCaseInsensitiveLess(const std::string& a, const std::string& b) {
+  size_t n = std::min(a.size(), b.size());
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    int la = (ca < 128) ? std::tolower(ca) : static_cast<int>(ca);
+    int lb = (cb < 128) ? std::tolower(cb) : static_cast<int>(cb);
+    if (la != lb) return la < lb;
+  }
+  return a.size() < b.size();
+}
+
+inline std::string pickFontDisplayName(FcPattern* font, const std::string& canon) {
+  if (!font) return canon;
+  std::string fallbackZh;
+  for (int i = 0;; ++i) {
+    FcChar8* fam = nullptr;
+    if (FcPatternGetString(font, FC_FAMILY, i, &fam) != FcResultMatch || !fam) break;
+    FcChar8* lang = nullptr;
+    if (FcPatternGetString(font, FC_FAMILYLANG, i, &lang) == FcResultMatch && lang) {
+      std::string l(reinterpret_cast<const char*>(lang));
+      std::transform(l.begin(), l.end(), l.begin(), [](unsigned char c) {
+        return c < 128 ? static_cast<char>(std::tolower(c)) : static_cast<char>(c);
+      });
+      if (l == "zh-cn" || l == "zh-hans" || l == "zh-hans-cn") {
+        std::string disp(reinterpret_cast<const char*>(fam));
+        if (!disp.empty()) return disp;
+      }
+      if (fallbackZh.empty() && (l == "zh" || l.rfind("zh-", 0) == 0)) {
+        std::string disp(reinterpret_cast<const char*>(fam));
+        if (!disp.empty()) fallbackZh = disp;
+      }
+    }
+  }
+  return fallbackZh.empty() ? canon : fallbackZh;
+}
+
+inline std::string pickFontCanonicalName(FcPattern* font) {
+  if (!font) return {};
+  std::string first;
+  for (int i = 0;; ++i) {
+    FcChar8* fam = nullptr;
+    if (FcPatternGetString(font, FC_FAMILY, i, &fam) != FcResultMatch || !fam) break;
+    std::string name(reinterpret_cast<const char*>(fam));
+    if (first.empty()) first = name;
+    FcChar8* lang = nullptr;
+    if (FcPatternGetString(font, FC_FAMILYLANG, i, &lang) == FcResultMatch && lang) {
+      std::string l(reinterpret_cast<const char*>(lang));
+      std::transform(l.begin(), l.end(), l.begin(), [](unsigned char c) {
+        return c < 128 ? static_cast<char>(std::tolower(c)) : static_cast<char>(c);
+      });
+      if (l == "en" || l == "en-us") return name;
+    }
+  }
+  return first;
+}
+
+inline void listSystemFontLists(std::vector<SystemFontItem>& latinOut,
+                                std::vector<SystemFontItem>& cjkOut) {
+  latinOut.clear();
+  cjkOut.clear();
+  latinOut.push_back({"", "自动（默认）", true, true});
+  cjkOut.push_back({"", "自动（默认）", false, true});
+
+  std::set<std::string> monoSet;
+  for (int spacing : {FC_MONO, FC_DUAL, FC_CHARCELL}) {
+    FcPattern* mpat = FcPatternCreate();
+    FcPatternAddInteger(mpat, FC_SPACING, spacing);
+    FcObjectSet* mos = FcObjectSetBuild(FC_FAMILY, FC_FAMILYLANG, nullptr);
+    if (FcFontSet* fs = FcFontList(nullptr, mpat, mos)) {
+      for (int i = 0; i < fs->nfont; ++i) {
+        std::string canon = pickFontCanonicalName(fs->fonts[i]);
+        if (!canon.empty()) monoSet.insert(canon);
+      }
+      FcFontSetDestroy(fs);
+    }
+    FcObjectSetDestroy(mos);
+    FcPatternDestroy(mpat);
+  }
+
+  std::set<std::string> cjkSet;
+  {
+    FcPattern* cpat = FcPatternCreate();
+    FcCharSet* cs = FcCharSetCreate();
+    FcCharSetAddChar(cs, 0x4E2Du);  // '中' (matches Windows HasCharacter(0x4E2D))
+    FcPatternAddCharSet(cpat, FC_CHARSET, cs);
+    FcObjectSet* cos = FcObjectSetBuild(FC_FAMILY, FC_FAMILYLANG, nullptr);
+    if (FcFontSet* fs = FcFontList(nullptr, cpat, cos)) {
+      for (int i = 0; i < fs->nfont; ++i) {
+        std::string canon = pickFontCanonicalName(fs->fonts[i]);
+        if (!canon.empty()) cjkSet.insert(canon);
+      }
+      FcFontSetDestroy(fs);
+    }
+    FcObjectSetDestroy(cos);
+    FcCharSetDestroy(cs);
+    FcPatternDestroy(cpat);
+  }
+
+  std::map<std::string, SystemFontItem> byFamily;
+  {
+    FcPattern* apat = FcPatternCreate();
+    FcObjectSet* aos = FcObjectSetBuild(FC_FAMILY, FC_FAMILYLANG, FC_SPACING, nullptr);
+    if (FcFontSet* fs = FcFontList(nullptr, apat, aos)) {
+      for (int i = 0; i < fs->nfont; ++i) {
+        std::string canon = pickFontCanonicalName(fs->fonts[i]);
+        if (canon.empty() || canon[0] == '@') continue;
+        std::string disp = pickFontDisplayName(fs->fonts[i], canon);
+        bool isMono = (monoSet.count(canon) != 0);
+        int sp = 0;
+        if (FcPatternGetInteger(fs->fonts[i], FC_SPACING, 0, &sp) == FcResultMatch &&
+            (sp == FC_MONO || sp == FC_DUAL || sp == FC_CHARCELL)) {
+          isMono = true;
+        }
+        bool hasCjk = (cjkSet.count(canon) != 0);
+        auto it = byFamily.find(canon);
+        if (it == byFamily.end()) {
+          byFamily.emplace(canon, SystemFontItem{canon, disp, isMono, hasCjk});
+        } else {
+          if (isMono) it->second.isMono = true;
+          if (hasCjk) it->second.hasCjk = true;
+          if (it->second.displayName == canon && disp != canon) {
+            it->second.displayName = disp;
+          }
+        }
+      }
+      FcFontSetDestroy(fs);
+    }
+    FcObjectSetDestroy(aos);
+    FcPatternDestroy(apat);
+  }
+
+  for (const auto& [_, item] : byFamily) {
+    latinOut.push_back(item);
+    if (item.hasCjk) cjkOut.push_back(item);
+  }
+
+  if (latinOut.size() > 1) {
+    std::sort(latinOut.begin() + 1, latinOut.end(),
+              [](const SystemFontItem& a, const SystemFontItem& b) {
+                if (a.isMono != b.isMono) return a.isMono;
+                if (a.displayName != b.displayName) {
+                  return asciiCaseInsensitiveLess(a.displayName, b.displayName);
+                }
+                return asciiCaseInsensitiveLess(a.family, b.family);
+              });
+  }
+  if (cjkOut.size() > 1) {
+    std::sort(cjkOut.begin() + 1, cjkOut.end(),
+              [](const SystemFontItem& a, const SystemFontItem& b) {
+                if (a.displayName != b.displayName) {
+                  return asciiCaseInsensitiveLess(a.displayName, b.displayName);
+                }
+                return asciiCaseInsensitiveLess(a.family, b.family);
+              });
+  }
 }
 
 inline std::vector<std::string> listMonospaceFonts() {
