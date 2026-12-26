@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -208,15 +209,34 @@ func normalizeLegacyDefaultCursorSeq(data []byte) []byte {
 func resolveRemoteTerminalSessionID(sessions []tunnel.TerminalSessionInfo, selector string) (string, error) {
 	sel := strings.TrimSpace(selector)
 	if sel == "" {
-		return "", errors.New("请指定远端终端会话 ID")
+		return "", errors.New("请指定终端会话序号、ID 或标题")
 	}
-	var matches []string
-	lowerSel := strings.ToLower(sel)
+	if idx, err := strconv.Atoi(sel); err == nil && idx >= 1 && idx <= len(sessions) {
+		return sessions[idx-1].SessionID, nil
+	}
 	for _, s := range sessions {
 		if strings.EqualFold(s.SessionID, sel) {
 			return s.SessionID, nil
 		}
-		if strings.HasPrefix(strings.ToLower(s.SessionID), lowerSel) {
+	}
+	var exactTitle []string
+	for _, s := range sessions {
+		if strings.EqualFold(strings.TrimSpace(s.Title), sel) {
+			exactTitle = append(exactTitle, s.SessionID)
+		}
+	}
+	if len(exactTitle) == 1 {
+		return exactTitle[0], nil
+	}
+	if len(exactTitle) > 1 {
+		return "", fmt.Errorf("匹配到多个同名会话 (%s)，请使用序号或会话 ID 前缀", strings.Join(exactTitle, ", "))
+	}
+
+	var matches []string
+	lowerSel := strings.ToLower(sel)
+	for _, s := range sessions {
+		if strings.HasPrefix(strings.ToLower(s.SessionID), lowerSel) ||
+			strings.HasPrefix(strings.ToLower(strings.TrimSpace(s.Title)), lowerSel) {
 			matches = append(matches, s.SessionID)
 		}
 	}
@@ -224,9 +244,9 @@ func resolveRemoteTerminalSessionID(sessions []tunnel.TerminalSessionInfo, selec
 		return matches[0], nil
 	}
 	if len(matches) > 1 {
-		return "", fmt.Errorf("匹配到多个会话 ID (%s)，请提供更长前缀", strings.Join(matches, ", "))
+		return "", fmt.Errorf("匹配到多个会话 (%s)，请使用序号或更长前缀", strings.Join(matches, ", "))
 	}
-	return "", fmt.Errorf("未找到匹配的远端终端会话: %q", sel)
+	return "", fmt.Errorf("未找到匹配的终端会话: %q", sel)
 }
 
 func runTermCmd(ctx context.Context, args []string) {

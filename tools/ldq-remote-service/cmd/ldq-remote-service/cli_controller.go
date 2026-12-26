@@ -465,6 +465,22 @@ func runPeersCmd(ctx context.Context, args []string) {
 			}
 			fmt.Printf("           %d. [%s][%s] %s%s  id=%s\n", i+1, dirLbl, enLbl, formatRuleEndpoint(r), namePart, r.ID)
 		}
+		fmt.Printf("远程挂载 : %d 条规则\n", len(s.Mounts))
+		for i, m := range s.Mounts {
+			perm := "读写"
+			if m.ReadOnly {
+				perm = "只读"
+			}
+			auto := "不自启"
+			if m.AutoStart && m.Enabled {
+				auto = "开机自启"
+			}
+			remoteShow := m.RemotePath
+			if remoteShow == "" {
+				remoteShow = "全部"
+			}
+			fmt.Printf("           %d. [%s][%s] %s -> %s  id=%s\n", i+1, perm, auto, remoteShow, m.MountPoint, m.ID)
+		}
 
 	case "rename":
 		if len(rest) < 2 {

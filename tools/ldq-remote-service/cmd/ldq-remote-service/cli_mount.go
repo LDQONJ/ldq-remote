@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -133,6 +134,12 @@ func runMountListCmd(args []string) {
 				})
 			}
 		}
+		sort.Slice(mounts, func(i, j int) bool {
+			if mounts[i].PeerName != mounts[j].PeerName {
+				return mounts[i].PeerName < mounts[j].PeerName
+			}
+			return mounts[i].MountPoint < mounts[j].MountPoint
+		})
 	}
 
 	if *asJSON {

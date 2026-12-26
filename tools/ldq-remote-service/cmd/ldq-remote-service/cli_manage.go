@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -569,20 +570,45 @@ func runPairJoinCmd(ctx context.Context, args []string) {
 func resolveAuthorizedClientTarget(clients []tunnel.AuthorizedClientInfo, selector string) (tunnel.AuthorizedClientInfo, error) {
 	sel := strings.TrimSpace(selector)
 	if sel == "" {
-		return tunnel.AuthorizedClientInfo{}, errors.New("请指定设备指纹前缀或设备名称")
+		return tunnel.AuthorizedClientInfo{}, errors.New("请指定设备序号、名称或指纹前缀")
+	}
+	if idx, err := strconv.Atoi(sel); err == nil && idx >= 1 && idx <= len(clients) {
+		return clients[idx-1], nil
 	}
 	normHex := tunnel.NormalizeFingerprint(sel)
+	if len(normHex) == 64 {
+		for _, c := range clients {
+			if tunnel.NormalizeFingerprint(c.Fingerprint) == normHex {
+				return c, nil
+			}
+		}
+	}
+	var exactName []tunnel.AuthorizedClientInfo
+	for _, c := range clients {
+		if strings.EqualFold(strings.TrimSpace(c.Name), sel) {
+			exactName = append(exactName, c)
+		}
+	}
+	if len(exactName) == 1 {
+		return exactName[0], nil
+	}
+	if len(exactName) > 1 {
+		var hints []string
+		for _, m := range exactName {
+			hints = append(hints, fmt.Sprintf("%s (%s)", m.Name, tunnel.ShortFingerprint(m.Fingerprint)))
+		}
+		return tunnel.AuthorizedClientInfo{}, fmt.Errorf("匹配到多个同名设备，请使用序号或更长的指纹前缀: %s", strings.Join(hints, ", "))
+	}
+
+	lowerSel := strings.ToLower(sel)
 	var matches []tunnel.AuthorizedClientInfo
 	for _, c := range clients {
 		fp := tunnel.NormalizeFingerprint(c.Fingerprint)
-		if len(normHex) == 64 && fp == normHex {
-			return c, nil
-		}
 		if len(normHex) >= 6 && strings.HasPrefix(fp, normHex) {
 			matches = append(matches, c)
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(c.Name), sel) {
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Name)), lowerSel) {
 			matches = append(matches, c)
 		}
 	}
@@ -596,7 +622,7 @@ func resolveAuthorizedClientTarget(clients []tunnel.AuthorizedClientInfo, select
 	for _, m := range matches {
 		hints = append(hints, fmt.Sprintf("%s (%s)", m.Name, tunnel.ShortFingerprint(m.Fingerprint)))
 	}
-	return tunnel.AuthorizedClientInfo{}, fmt.Errorf("匹配到多个设备，请提供更长的指纹前缀: %s", strings.Join(hints, ", "))
+	return tunnel.AuthorizedClientInfo{}, fmt.Errorf("匹配到多个设备，请使用序号或更长的指纹前缀: %s", strings.Join(hints, ", "))
 }
 
 func parseOnOffBool(raw string) (bool, error) {
@@ -614,12 +640,12 @@ func printClientsUsage() {
 	fmt.Println(`LDQ 已授权主控设备管理
 
 用法:
-  clients [list] [-json]                      列出所有已授权设备与权限
-  clients terminal <fp|name> <on|off>         开关未远控时远程终端权限
-  clients file <fp|name> <on|off>             开关未远控时文件/端口权限
-  clients control <fp|name> <on|off>          开关允许该设备控制本机
-  clients rename <fp|name> <new-name>         重命名已授权设备
-  clients unpair <fp|name>                    解除设备绑定`)
+  clients [list] [-json]                          列出所有已授权设备与权限
+  clients terminal <序号|name|fp> <on|off>        开关未远控时远程终端权限
+  clients file <序号|name|fp> <on|off>            开关未远控时文件/端口权限
+  clients control <序号|name|fp> <on|off>         开关允许该设备控制本机
+  clients rename <序号|name|fp> <new-name>        重命名已授权设备
+  clients unpair <序号|name|fp>                   解除设备绑定`)
 }
 
 func runClientsCmd(args []string) {

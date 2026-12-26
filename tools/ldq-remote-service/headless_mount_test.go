@@ -319,4 +319,25 @@ func TestResolveSavedMountRulePriorityAndPrefixes(t *testing.T) {
 	if _, _, err := resolveSavedMountRule(peers, "", "HUA"); err == nil {
 		t.Fatalf("expected ambiguous prefix error for HUA")
 	}
+
+	// Verify 1-based numeric index aligns with HeadlessMountManager.Statuses() sorted order
+	// even when JSON peer order is unsorted ("HUAWEI" before "104deMac-mini.local").
+	unsorted := []HeadlessPeerProfile{
+		{
+			ID:     "peer-win",
+			Name:   "HUAWEI",
+			Mounts: []MountRule{{ID: "mnt-win", MountPoint: "/mnt/ldq/HUAWEI", Enabled: true}},
+		},
+		{
+			ID:     "peer-mac",
+			Name:   "104deMac-mini.local",
+			Mounts: []MountRule{{ID: "mnt-mac", MountPoint: "/mnt/ldq/104deMac-mini.local", Enabled: true}},
+		},
+	}
+	if pi, ri, err := resolveSavedMountRule(unsorted, "", "1"); err != nil || unsorted[pi].Mounts[ri].ID != "mnt-mac" {
+		t.Fatalf("index 1 should resolve to sorted first mount (104deMac-mini.local), got pi=%d ri=%d err=%v", pi, ri, err)
+	}
+	if pi, ri, err := resolveSavedMountRule(unsorted, "", "2"); err != nil || unsorted[pi].Mounts[ri].ID != "mnt-win" {
+		t.Fatalf("index 2 should resolve to sorted second mount (HUAWEI), got pi=%d ri=%d err=%v", pi, ri, err)
+	}
 }

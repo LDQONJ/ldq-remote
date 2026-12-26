@@ -700,6 +700,14 @@ func resolveSavedMountRule(peers []HeadlessPeerProfile, peerSel, sel string) (pe
 	if len(flat) == 0 {
 		return -1, -1, errors.New("当前没有已保存的远程挂载规则")
 	}
+	// Match HeadlessMountManager.Statuses() display order so 1-based index always aligns with `mount list`.
+	sort.Slice(flat, func(i, j int) bool {
+		pi, pj := peers[flat[i].pi], peers[flat[j].pi]
+		if pi.Name != pj.Name {
+			return pi.Name < pj.Name
+		}
+		return pi.Mounts[flat[i].ri].MountPoint < pj.Mounts[flat[j].ri].MountPoint
+	})
 
 	if cleanSel == "" {
 		if len(flat) == 1 {

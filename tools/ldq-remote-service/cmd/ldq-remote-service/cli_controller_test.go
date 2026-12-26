@@ -60,8 +60,17 @@ func TestTermEscapeFilter(t *testing.T) {
 
 func TestResolveRemoteTerminalSessionID(t *testing.T) {
 	sessions := []tunnel.TerminalSessionInfo{
-		{SessionID: "term-aaaa1111"},
-		{SessionID: "term-bbbb2222"},
+		{SessionID: "term-aaaa1111", Title: "Bash"},
+		{SessionID: "term-bbbb2222", Title: "PowerShell 7"},
+	}
+	if got, err := resolveRemoteTerminalSessionID(sessions, "1"); err != nil || got != "term-aaaa1111" {
+		t.Fatalf("1-based index match failed: got=%q err=%v", got, err)
+	}
+	if got, err := resolveRemoteTerminalSessionID(sessions, "2"); err != nil || got != "term-bbbb2222" {
+		t.Fatalf("1-based index 2 match failed: got=%q err=%v", got, err)
+	}
+	if got, err := resolveRemoteTerminalSessionID(sessions, "Power"); err != nil || got != "term-bbbb2222" {
+		t.Fatalf("title prefix match failed: got=%q err=%v", got, err)
 	}
 	if got, err := resolveRemoteTerminalSessionID(sessions, "term-aaaa"); err != nil || got != "term-aaaa1111" {
 		t.Fatalf("prefix match failed: got=%q err=%v", got, err)

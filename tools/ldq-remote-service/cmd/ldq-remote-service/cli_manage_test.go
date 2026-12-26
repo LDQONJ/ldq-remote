@@ -48,6 +48,18 @@ func TestResolveAuthorizedClientTarget(t *testing.T) {
 	if got, err := resolveAuthorizedClientTarget(clients, "thinkpad"); err != nil || got.Fingerprint != fp2 {
 		t.Fatalf("case-insensitive name match failed: got=%+v err=%v", got, err)
 	}
+	if got, err := resolveAuthorizedClientTarget(clients, "1"); err != nil || got.Fingerprint != fp1 {
+		t.Fatalf("1-based index match failed: got=%+v err=%v", got, err)
+	}
+	if got, err := resolveAuthorizedClientTarget(clients, "3"); err != nil || got.Fingerprint != fp3 {
+		t.Fatalf("1-based index 3 match failed: got=%+v err=%v", got, err)
+	}
+	if got, err := resolveAuthorizedClientTarget(clients, "Mac"); err != nil || got.Fingerprint != fp1 {
+		t.Fatalf("unique name prefix match failed: got=%+v err=%v", got, err)
+	}
+	if _, err := resolveAuthorizedClientTarget(clients, "9"); err == nil {
+		t.Fatalf("expected out-of-range index to fail")
+	}
 	if _, err := resolveAuthorizedClientTarget(clients, "111111"); err == nil || !strings.Contains(err.Error(), "多个设备") {
 		t.Fatalf("expected ambiguity error for shared 6-char prefix, got %v", err)
 	}
