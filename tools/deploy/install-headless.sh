@@ -558,26 +558,32 @@ install_cli_and_manage_script() {
 
 show_help() {
   cat <<'HELP_EOF'
-LDQ Remote 无桌面仅被控端管理工具 (ldq-agent)
+LDQ Remote 无桌面端管理工具 (ldq-agent)
 
 用法:
   ldq-agent <命令> [参数...]
 
 常用命令:
-  pair [--no-qr] [--invert-qr]   生成终端二维码与配对码，等待主控端配对
-  pair-join <pin>                主动配对
+  pair [--no-qr] [--invert-qr]   生成终端二维码与配对码，等待对方配对
+  pair-join <pin>                主动输入配对码发起双向配对
   status [--json]                查看服务运行状态
-  clients [subcmd ...]           管理已配对设备的权限
+  peers [subcmd ...]             管理可连接的远端设备与在线状态
+  term [peer] [options]          打开本机或远端设备的多标签持久化终端
+  forward [subcmd ...]           管理前台或后台持久化 TCP 端口映射
+  clients [subcmd ...]           管理已授权本机访问的设备权限
   relay [list|set|sync-free]     查看或配置中继节点
   config [show|set ...]          查看或修改服务配置
   start | stop | restart         启动 / 停止 / 重启后台服务
   logs [-f | -n <lines>]         查看运行日志
-  upgrade [options...]           在线升级
+  upgrade [options...]           在线升级（保持运行中的终端会话不断线）
   uninstall [--purge]            卸载服务（--purge 同时移除证书、配置与日志）
   version                        查看当前版本
   help | -h | --help             显示帮助信息
 
 子命令:
+  peers:   list | show | rename | transport | remove（执行 ldq-agent peers help 查看详情）
+  term:    [local|<peer>] | list | attach | kill（执行 ldq-agent term help 查看详情）
+  forward: list | run | add | remove | enable | disable | start | stop（执行 ldq-agent forward help）
   clients: list | terminal | file | control | rename | unpair（执行 ldq-agent clients help 查看详情）
 HELP_EOF
 }
@@ -667,6 +673,27 @@ case "$cmd" in
       *) require_root_cli "clients $*" ;;
     esac
     exec "$BIN_PATH" clients "$@"
+    ;;
+  peers)
+    case "${1:-list}" in
+      list|ls|show|info|-h|--help|help) ;;
+      *) require_root_cli "peers $*" ;;
+    esac
+    exec "$BIN_PATH" peers "$@"
+    ;;
+  term|terminal)
+    case "${1:-help}" in
+      -h|--help|help) ;;
+      *) require_root_cli "term $*" ;;
+    esac
+    exec "$BIN_PATH" term "$@"
+    ;;
+  forward|fwd)
+    case "${1:-list}" in
+      list|ls|status|-h|--help|help) ;;
+      *) require_root_cli "forward $*" ;;
+    esac
+    exec "$BIN_PATH" forward "$@"
     ;;
   relay)
     case "${1:-list}" in
@@ -969,13 +996,13 @@ run_install() {
   ver="$("$BIN_PATH" version 2>/dev/null || echo 'LDQ Remote Service')"
   printf '\n'
   printf '============================================================\n'
-  printf '  ✅ LDQ Remote 无桌面仅被控端部署完成！\n'
+  printf '  ✅ LDQ Remote 无桌面端部署完成！\n'
   printf '============================================================\n'
   printf '  版本信息 : %s (linux/%s)\n' "$ver" "$arch"
-  printf '  支持功能 : 远程终端（持久化） / 双向文件传输 / TCP 端口映射\n'
+  printf '  支持功能 : 远程终端（被控+控制） / 双向文件传输 / TCP 端口映射\n'
   printf '  开机自启 : %s\n' "$init_sys"
   printf '  状态目录 : %s\n' "$STATE_DIR"
-  printf '  管理命令 : ldq-agent pair | status | clients | relay | logs | upgrade\n'
+  printf '  管理命令 : ldq-agent pair | peers | term | forward | status | upgrade\n'
   printf '============================================================\n'
 
   if [ "$NO_PAIR" = "0" ] && [ "$NON_INTERACTIVE" = "0" ] && [ -t 0 ] && [ "$init_sys" != "none" ]; then

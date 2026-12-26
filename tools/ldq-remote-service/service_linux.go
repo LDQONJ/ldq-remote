@@ -294,6 +294,7 @@ type linuxSvcHandler struct {
 	hostRunning   bool
 	activeHost    *HostService
 	reloadCh      chan struct{}
+	fwdMgr        *HeadlessForwardManager
 }
 
 func (h *linuxSvcHandler) currentConfig() (ServiceConfig, string) {
@@ -408,6 +409,20 @@ func (h *linuxSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		activeTerminals = host.ActiveTerminalSessions()
 	}
 
+	var headlessPeers []HeadlessPeerSummary
+	var headlessForwards []HeadlessForwardPeerStatus
+	if cfg.Headless {
+		if list, lErr := LoadHeadlessPeers(cfg.StateDir); lErr == nil && len(list) > 0 {
+			headlessPeers = make([]HeadlessPeerSummary, 0, len(list))
+			for _, p := range list {
+				headlessPeers = append(headlessPeers, RedactHeadlessPeerSummary(p))
+			}
+		}
+		if h.fwdMgr != nil {
+			headlessForwards = h.fwdMgr.Statuses()
+		}
+	}
+
 	return PipeStatusReply{
 		PipeReachable:          true,
 		ServiceRunning:         true,
@@ -430,6 +445,8 @@ func (h *linuxSvcHandler) buildStatusReply(logLines int) PipeStatusReply {
 		ExtendDisplay:          extendStatus,
 		ActiveFilePeers:        activeFilePeers,
 		ActiveTerminalSessions: activeTerminals,
+		HeadlessPeers:          headlessPeers,
+		HeadlessForwards:       headlessForwards,
 		RecentLogs:             lines,
 		UpdatedAtUnixMs:        time.Now().UnixMilli(),
 	}
@@ -663,6 +680,147 @@ func (h *linuxSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse
 		reply := h.buildStatusReply(req.LogLines)
 		return PipeResponse{OK: true, Status: &reply}
 
+	case PipeActionHeadlessPeersList:
+		curCfg, _ := h.currentConfig()
+		list, err := LoadHeadlessPeers(curCfg.StateDir)
+		if err != nil {
+			return PipeResponse{OK: false, Error: err.Error()}
+		}
+		summaries := make([]HeadlessPeerSummary, 0, len(list))
+		for _, p := range list {
+			summaries = append(summaries, RedactHeadlessPeerSummary(p))
+		}
+		return PipeResponse{OK: true, HeadlessPeers: summaries}
+
+	case PipeActionHeadlessPeerCreds:
+		curCfg, _ := h.currentConfig()
+		list, err := LoadHeadlessPeers(curCfg.StateDir)
+		if err != nil {
+			return PipeResponse{OK: false, Error: err.Error()}
+		}
+		target, _, err := ResolveHeadlessPeer(list, req.PeerSelector)
+		if err != nil {
+			return PipeResponse{OK: false, Error: err.Error()}
+		}
+		return PipeResponse{OK: true, HeadlessPeer: &target}
+
+	case PipeActionHeadlessPeerManage:
+		if req.HeadlessPeerManage == nil {
+			return PipeResponse{OK: false, Error: "缺少 headlessPeerManage 参数"}
+		}
+		curCfg, _ := h.currentConfig()
+		mreq := *req.HeadlessPeerManage
+		var removedPeer *HeadlessPeerProfile
+		var updatedPeer *HeadlessPeerProfile
+		var transportChanged bool
+		nextList, err := MutateHeadlessPeers(curCfg.StateDir, func(peers []HeadlessPeerProfile) ([]HeadlessPeerProfile, bool, error) {
+			p, idx, rErr := ResolveHeadlessPeer(peers, mreq.Selector)
+			if rErr != nil {
+				return peers, false, rErr
+			}
+			switch strings.ToLower(strings.TrimSpace(mreq.Op)) {
+			case "rename":
+				clean := SanitizeDeviceName(mreq.NewName)
+				if clean == "" {
+					return peers, false, errors.New("新设备名称不能为空")
+				}
+				p.Name = clean
+				p.UpdatedAtMs = time.Now().UnixMilli()
+				peers[idx] = p
+				cp := p
+				updatedPeer = &cp
+				return peers, true, nil
+			case "set_transport":
+				if strings.TrimSpace(mreq.TransportMode) != "" {
+					p.TransportMode = normalizeHeadlessTransportMode(mreq.TransportMode)
+				}
+				if mreq.AutoSwitchRelay != nil {
+					p.AutoSwitchRelay = *mreq.AutoSwitchRelay
+				}
+				if strings.TrimSpace(mreq.PunchStrength) != "" {
+					p.PunchStrength = normalizeHeadlessPunchStrength(mreq.PunchStrength)
+				}
+				p.UpdatedAtMs = time.Now().UnixMilli()
+				peers[idx] = p
+				cp := p
+				updatedPeer = &cp
+				transportChanged = true
+				return peers, true, nil
+			case "remove":
+				cp := p
+				removedPeer = &cp
+				out := append([]HeadlessPeerProfile(nil), peers[:idx]...)
+				out = append(out, peers[idx+1:]...)
+				return out, true, nil
+			default:
+				return peers, false, fmt.Errorf("未知远端设备操作: %s", mreq.Op)
+			}
+		})
+		if err != nil {
+			return PipeResponse{OK: false, Error: err.Error()}
+		}
+		if removedPeer != nil {
+			if h.fwdMgr != nil {
+				_ = h.fwdMgr.StopPeer(removedPeer.ID, false)
+			}
+			go func(rem HeadlessPeerProfile, stateDir string, hostFP string) {
+				if rem.TunnelRoom == "" || rem.TunnelToken == "" || len(rem.PeerCertFingerprint) != 64 {
+					return
+				}
+				relays := ResolveEffectiveRelayEntries(rem.RelayServers, rem.TunnelServer, rem.TunnelServerToken, rem.TunnelToken, rem.TunnelPort)
+				uCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+				defer cancel()
+				_, _ = UnpairRemotePeer(uCtx, UnpairRemotePeerRequest{
+					ServerAddr:           RelayServerAddrsString(relays, rem.TunnelPort),
+					RelayServers:         relays,
+					Room:                 rem.TunnelRoom,
+					Token:                rem.TunnelToken,
+					ServerToken:          rem.TunnelServerToken,
+					PeerFingerprint:      rem.PeerCertFingerprint,
+					IdentityDir:          stateDir,
+					LocalHostFingerprint: hostFP,
+					DeviceName:           DefaultHostDisplayName(),
+					UnpairedAtMs:         time.Now().UnixMilli(),
+				})
+			}(*removedPeer, curCfg.StateDir, func() string {
+				if host := h.getActiveHost(); host != nil {
+					return host.Fingerprint()
+				}
+				return ""
+			}())
+		} else if updatedPeer != nil && h.fwdMgr != nil {
+			if transportChanged && updatedPeer.PortForwardAutoStart && hasEnabledPortForwardRule(updatedPeer.PortForwards) {
+				_ = h.fwdMgr.StopPeer(updatedPeer.ID, false)
+				_, _ = h.fwdMgr.StartPeer(updatedPeer.ID)
+			} else {
+				h.fwdMgr.SyncPeer(*updatedPeer)
+			}
+		}
+		summaries := make([]HeadlessPeerSummary, 0, len(nextList))
+		for _, p := range nextList {
+			summaries = append(summaries, RedactHeadlessPeerSummary(p))
+		}
+		return PipeResponse{OK: true, HeadlessPeers: summaries}
+
+	case PipeActionHeadlessForwardStatus:
+		if h.fwdMgr == nil {
+			return PipeResponse{OK: true}
+		}
+		return PipeResponse{OK: true, HeadlessForwards: h.fwdMgr.Statuses()}
+
+	case PipeActionHeadlessForwardOp:
+		if req.HeadlessForwardOp == nil {
+			return PipeResponse{OK: false, Error: "缺少 headlessForwardOp 参数"}
+		}
+		if h.fwdMgr == nil {
+			return PipeResponse{OK: false, Error: "后台端口映射管理器未就绪"}
+		}
+		statuses, err := h.fwdMgr.HandleForwardOp(*req.HeadlessForwardOp)
+		if err != nil {
+			return PipeResponse{OK: false, Error: err.Error()}
+		}
+		return PipeResponse{OK: true, HeadlessForwards: statuses}
+
 	case PipeActionSyncClients, PipeActionHostUpdating,
 		PipeActionExtendStatus, PipeActionExtendConnect, PipeActionExtendUpdate, PipeActionExtendDisconnect,
 		PipeActionFilePeers, PipeActionFileRoots, PipeActionFileList,
@@ -707,6 +865,14 @@ func RunService(hostArgs []string) error {
 	if err != nil {
 		return err
 	}
+	if norm.Headless && strings.TrimSpace(norm.LocalClientFingerprint) == "" {
+		if cliFP, cErr := EnsureHeadlessClientIdentity(norm.StateDir); cErr == nil && cliFP != "" {
+			norm.LocalClientFingerprint = cliFP
+			_ = SaveServiceConfigAtomic(cfgPath, norm)
+		} else if cErr != nil {
+			log.Printf("[service] ⚠️ 初始化控制端客户端证书失败: %v", cErr)
+		}
+	}
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -716,6 +882,11 @@ func RunService(hostArgs []string) error {
 		configPath: cfgPath,
 		reloadCh:   make(chan struct{}, 4),
 	}
+	handler.fwdMgr = NewHeadlessForwardManager(norm.StateDir, handler.getActiveHost, func() ServiceConfig {
+		c, _ := handler.currentConfig()
+		return c
+	})
+	defer handler.fwdMgr.Close()
 
 	stopCtl, ctlErr := StartControlPipeServer(ctx, ControlPipeName, handler)
 	if ctlErr != nil {
@@ -734,6 +905,10 @@ func RunService(hostArgs []string) error {
 	})
 
 	log.Printf("[service] 🚀 Linux 后台服务已启动: room=%s stateDir=%s userMode=%v", norm.Room, norm.StateDir, !isLinuxSystemMode())
+
+	if norm.Headless {
+		go handler.fwdMgr.StartAutoForwardPeers()
+	}
 
 	for {
 		if ctx.Err() != nil {
@@ -761,6 +936,16 @@ func RunService(hostArgs []string) error {
 			AutoPinClients:          curCfg.AutoPinClients,
 			HostClientFingerprint:   curCfg.LocalClientFingerprint,
 			InServiceMode:           true,
+			OnPairedPeerHost: func(peerClientFP string, peerHost *PeerHostDescriptor, _ bool) {
+				if !curCfg.Headless || peerHost == nil {
+					return
+				}
+				if saved, uErr := UpsertHeadlessPeerFromDescriptor(curCfg.StateDir, peerHost, peerClientFP); uErr == nil {
+					log.Printf("[service] 🔗 双向配对已保存远端设备档案: %s (%s)", saved.Name, ShortFingerprint(saved.PeerCertFingerprint))
+				} else {
+					log.Printf("[service] ⚠️ 保存远端设备档案失败: %v", uErr)
+				}
+			},
 		})
 		if hErr != nil {
 			hostCancel()

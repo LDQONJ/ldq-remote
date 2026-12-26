@@ -50,6 +50,7 @@ var (
 	modTermKernel32                = windows.NewLazySystemDLL("kernel32.dll")
 	procUpdateProcThreadAttribute  = modTermKernel32.NewProc("UpdateProcThreadAttribute")
 	procCancelIoExTerm             = modTermKernel32.NewProc("CancelIoEx")
+	procSetConsoleCtrlHandlerTerm  = modTermKernel32.NewProc("SetConsoleCtrlHandler")
 	modTermAdvapi32                = windows.NewLazySystemDLL("advapi32.dll")
 	procLogonUserW                 = modTermAdvapi32.NewProc("LogonUserW")
 	modTermUserenv                 = windows.NewLazySystemDLL("userenv.dll")
@@ -469,6 +470,9 @@ type directConPTYBackend struct {
 
 func startDirectConPTY(shell TerminalShellOption, args []string, cwd string, cols, rows uint16, envOverrides map[string]string) (*directConPTYBackend, error) {
 	cols, rows = clampTerminalSize(cols, rows)
+	// Ensure Ctrl+C is not ignored by child ConPTY processes even if the parent process
+	// inherited SetConsoleCtrlHandler(NULL, TRUE).
+	_, _, _ = procSetConsoleCtrlHandlerTerm.Call(0, 0)
 
 	var ptyInRead, ptyInWrite windows.Handle
 	if err := windows.CreatePipe(&ptyInRead, &ptyInWrite, nil, 0); err != nil {

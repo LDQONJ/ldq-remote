@@ -175,15 +175,23 @@ type termHostBackend struct {
 }
 
 func attachExternalTermHost(sessionID string) (terminalProcessBackend, termhostproto.SessionMeta, error) {
+	return attachExternalTermHostSized(sessionID, 0, 0)
+}
+
+func attachExternalTermHostSized(sessionID string, cols, rows uint16) (terminalProcessBackend, termhostproto.SessionMeta, error) {
 	conn, err := dialTermHostSocket(sessionID, 4*time.Second)
 	if err != nil {
 		return nil, termhostproto.SessionMeta{}, err
 	}
-	if err := termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, termhostproto.HelloRequest{
+	req := termhostproto.HelloRequest{
 		Action:     "attach",
 		RenderMode: "vt",
 		LastSeq:    0,
-	}); err != nil {
+	}
+	if cols > 0 && rows > 0 {
+		req.Cols, req.Rows = termhostproto.ClampSize(cols, rows)
+	}
+	if err := termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, req); err != nil {
 		_ = conn.Close()
 		return nil, termhostproto.SessionMeta{}, err
 	}

@@ -116,6 +116,7 @@ type terminalSpawnSpec struct {
 	SessionID        string
 	Title            string
 	Shell            string
+	Cwd              string
 	Cols             uint16
 	Rows             uint16
 	Elevated         bool

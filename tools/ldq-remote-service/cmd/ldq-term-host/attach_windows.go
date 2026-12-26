@@ -96,6 +96,7 @@ func runAttach(args []string) error {
 		if modeTracker.CursorHidden() {
 			cleanup.WriteString("\x1b[?25h")
 		}
+		cleanup.WriteString("\x1b[0 q")
 		if cleanup.Len() > 0 {
 			_, _ = os.Stdout.WriteString(cleanup.String())
 		}
@@ -306,10 +307,12 @@ func spawnDetachedDaemonSelf(sid, shellReq, title string, cols, rows uint16, cwd
 	var pi windows.ProcessInformation
 
 	// Try breaking away from Windows Terminal's KillOnJobClose job object first.
-	flags := uint32(windows.CREATE_NO_WINDOW | winCreateBreakawayJob | winDetachedProcess | winCreateNewProcGroup)
+	// Deliberately omit CREATE_NEW_PROCESS_GROUP because Windows sets an inherited
+	// SetConsoleCtrlHandler(NULL, TRUE) flag that breaks Ctrl+C in child ConPTY sessions.
+	flags := uint32(windows.CREATE_NO_WINDOW | winCreateBreakawayJob | winDetachedProcess)
 	err = windows.CreateProcess(appPtr, cmdPtr, nil, nil, false, flags, nil, cwdPtr, &si, &pi)
 	if err != nil {
-		flags = uint32(windows.CREATE_NO_WINDOW | winDetachedProcess | winCreateNewProcGroup)
+		flags = uint32(windows.CREATE_NO_WINDOW | winDetachedProcess)
 		err = windows.CreateProcess(appPtr, cmdPtr, nil, nil, false, flags, nil, cwdPtr, &si, &pi)
 		if err != nil {
 			return err

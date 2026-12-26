@@ -46,6 +46,12 @@ func main() {
 		runPairJoinCmd(ctx, os.Args[2:])
 	case "clients":
 		runClientsCmd(os.Args[2:])
+	case "peers":
+		runPeersCmd(ctx, os.Args[2:])
+	case "term", "terminal":
+		runTermCmd(ctx, os.Args[2:])
+	case "forward", "fwd":
+		runForwardCmd(ctx, os.Args[2:])
 	case "relay":
 		runRelayCmd(os.Args[2:])
 	case "config":
@@ -1044,6 +1050,9 @@ func formatMainUsageForOS(goos string) string {
      ldq-remote-service status                                查看实时运行状态与主机指纹
      ldq-remote-service pair                                  生成配对码与终端二维码
      ldq-remote-service clients                               管理已授权设备及终端/文件/端口权限
+     ldq-remote-service peers                                 管理可连接的远端设备
+     ldq-remote-service term [peer]                           打开本机或远端设备的多标签持久化终端
+     ldq-remote-service forward                               管理前台或后台持久化 TCP 端口映射
      ldq-remote-service relay                                 管理信令/中继节点
 
   4. 桌面客户端命令行调试:

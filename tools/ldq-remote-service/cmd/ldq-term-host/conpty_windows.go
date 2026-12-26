@@ -37,6 +37,7 @@ var (
 	modKernel32                   = windows.NewLazySystemDLL("kernel32.dll")
 	procUpdateProcThreadAttribute = modKernel32.NewProc("UpdateProcThreadAttribute")
 	procCancelIoEx                = modKernel32.NewProc("CancelIoEx")
+	procSetConsoleCtrlHandler     = modKernel32.NewProc("SetConsoleCtrlHandler")
 )
 
 type shellOption struct {
@@ -331,6 +332,9 @@ type conptyProc struct {
 
 func startConPTY(shell shellOption, args []string, cwd, sessionID string, cols, rows uint16) (*conptyProc, error) {
 	cols, rows = termhostproto.ClampSize(cols, rows)
+	// Clear any inherited IGNORE_CTRL_C attribute (e.g. from CREATE_NEW_PROCESS_GROUP or a parent
+	// service) so the shell and child commands like ping.exe receive CTRL_C_EVENT normally.
+	_, _, _ = procSetConsoleCtrlHandler.Call(0, 0)
 
 	var inRead, inWrite, outRead, outWrite windows.Handle
 	if err := windows.CreatePipe(&inRead, &inWrite, nil, 0); err != nil {

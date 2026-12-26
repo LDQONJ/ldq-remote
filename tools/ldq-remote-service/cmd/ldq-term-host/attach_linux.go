@@ -48,6 +48,9 @@ func runAttach(args []string) error {
 	if sid == "" {
 		return errors.New("sessionId 不能为空")
 	}
+	if cur := strings.TrimSpace(os.Getenv("LDQ_TERM_SESSION")); cur != "" && strings.EqualFold(cur, sid) {
+		return fmt.Errorf("当前已处于终端会话 %s 内部，禁止自嵌套接入（请先按 Ctrl+B d 分离后再接入）", sid)
+	}
 	conn, err := dialSessionSocket(sid, 8*time.Second)
 	if err != nil {
 		return err
@@ -79,6 +82,7 @@ func runAttach(args []string) error {
 		if modeTracker.CursorHidden() {
 			cleanup.WriteString("\x1b[?25h")
 		}
+		cleanup.WriteString("\x1b[0 q")
 		if cleanup.Len() > 0 {
 			_, _ = os.Stdout.WriteString(cleanup.String())
 		}

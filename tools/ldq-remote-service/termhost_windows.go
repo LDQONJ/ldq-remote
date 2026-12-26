@@ -301,15 +301,23 @@ type termHostBackend struct {
 }
 
 func attachExternalTermHost(sessionID string) (terminalProcessBackend, termhostproto.SessionMeta, error) {
+	return attachExternalTermHostSized(sessionID, 0, 0)
+}
+
+func attachExternalTermHostSized(sessionID string, cols, rows uint16) (terminalProcessBackend, termhostproto.SessionMeta, error) {
 	p, err := dialTermHostPipe(sessionID, 4*time.Second)
 	if err != nil {
 		return nil, termhostproto.SessionMeta{}, err
 	}
-	if err := termhostproto.WriteJSONFrame(p, termhostproto.MsgHello, termhostproto.HelloRequest{
+	req := termhostproto.HelloRequest{
 		Action:     "attach",
 		RenderMode: "vt",
 		LastSeq:    0,
-	}); err != nil {
+	}
+	if cols > 0 && rows > 0 {
+		req.Cols, req.Rows = termhostproto.ClampSize(cols, rows)
+	}
+	if err := termhostproto.WriteJSONFrame(p, termhostproto.MsgHello, req); err != nil {
 		_ = p.Close()
 		return nil, termhostproto.SessionMeta{}, err
 	}
@@ -694,7 +702,9 @@ func trySpawnTermHostBackend(spec terminalSpawnSpec, clientFP, clientName string
 	si.ShowWindow = windows.SW_HIDE
 	var pi windows.ProcessInformation
 
-	flags := uint32(windows.CREATE_NO_WINDOW | thCreateBreakawayJob | thDetachedProcess | thCreateNewProcGroup | windows.CREATE_UNICODE_ENVIRONMENT)
+	// Omit CREATE_NEW_PROCESS_GROUP because it sets an inherited IGNORE_CTRL_C flag
+	// that causes child ConPTY processes (e.g. ping.exe) to ignore Ctrl+C.
+	flags := uint32(windows.CREATE_NO_WINDOW | thCreateBreakawayJob | thDetachedProcess | windows.CREATE_UNICODE_ENVIRONMENT)
 	if useUser {
 		err = windows.CreateProcessAsUser(spawnTok, appPtr, cmdPtr, nil, nil, false, flags, envPtr, cwdPtr, &si, &pi)
 		if err != nil {

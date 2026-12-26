@@ -149,6 +149,13 @@ func OpenRemoteTerminal(ctx context.Context, conn *quic.Conn, req TerminalOpenRe
 	return cli, resp, nil
 }
 
+func (c *RemoteTerminalClient) SessionInfo() TerminalSessionInfo {
+	if c == nil {
+		return TerminalSessionInfo{}
+	}
+	return c.Info
+}
+
 func (c *RemoteTerminalClient) Events() <-chan RemoteTerminalEvent {
 	return c.events
 }

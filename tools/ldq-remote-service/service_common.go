@@ -571,5 +571,10 @@ func executeServicePairOutbound(cfg ServiceConfig, activeHost *HostService, req 
 			activeHost.SyncTrustedClients()
 		}
 	}
+	if cfg.Headless && strings.TrimSpace(cfg.StateDir) != "" {
+		if _, uErr := UpsertHeadlessPeerFromPairResult(cfg.StateDir, res); uErr != nil {
+			log.Printf("[service] ⚠️ 保存配对远端设备档案失败: %v", uErr)
+		}
+	}
 	return PipeResponse{OK: true, PairResult: res}
 }

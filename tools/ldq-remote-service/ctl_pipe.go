@@ -57,6 +57,11 @@ const (
 	PipeActionKickController             PipeAction = "kick_controller"
 	PipeActionForwardSyncClientListeners PipeAction = "forward_sync_client_listeners"
 	PipeActionForwardLoopTrace           PipeAction = "forward_loop_trace"
+	PipeActionHeadlessPeersList          PipeAction = "headless_peers_list"
+	PipeActionHeadlessPeerCreds          PipeAction = "headless_peer_creds"
+	PipeActionHeadlessPeerManage         PipeAction = "headless_peer_manage"
+	PipeActionHeadlessForwardStatus      PipeAction = "headless_forward_status"
+	PipeActionHeadlessForwardOp          PipeAction = "headless_forward_op"
 )
 
 type ExtendDeviceInfo struct {
@@ -126,17 +131,23 @@ type PipeRequest struct {
 	Title                    string                        `json:"title,omitempty"`
 	FwdSync                  *ForwardSyncListenersRequest  `json:"fwdSync,omitempty"`
 	FwdTrace                 *ForwardLoopTraceRequest      `json:"fwdTrace,omitempty"`
+	PeerSelector             string                        `json:"peerSelector,omitempty"`
+	HeadlessPeerManage       *HeadlessPeerManageRequest    `json:"headlessPeerManage,omitempty"`
+	HeadlessForwardOp        *HeadlessForwardOpRequest     `json:"headlessForwardOp,omitempty"`
 }
 
 type PipeResponse struct {
-	OK         bool                      `json:"ok"`
-	Error      string                    `json:"error,omitempty"`
-	Status     *PipeStatusReply          `json:"status,omitempty"`
-	Pairing    *PairingStatusReply       `json:"pairing,omitempty"`
-	PairResult *PairHostResult           `json:"pairResult,omitempty"`
-	Extend     *ExtendDisplayStatusReply `json:"extend,omitempty"`
-	FileResp   *FilePipeResponse         `json:"fileResp,omitempty"`
-	FwdResp    *ForwardLoopPipeResponse  `json:"fwdResp,omitempty"`
+	OK               bool                        `json:"ok"`
+	Error            string                      `json:"error,omitempty"`
+	Status           *PipeStatusReply            `json:"status,omitempty"`
+	Pairing          *PairingStatusReply         `json:"pairing,omitempty"`
+	PairResult       *PairHostResult             `json:"pairResult,omitempty"`
+	Extend           *ExtendDisplayStatusReply   `json:"extend,omitempty"`
+	FileResp         *FilePipeResponse           `json:"fileResp,omitempty"`
+	FwdResp          *ForwardLoopPipeResponse    `json:"fwdResp,omitempty"`
+	HeadlessPeers    []HeadlessPeerSummary       `json:"headlessPeers,omitempty"`
+	HeadlessPeer     *HeadlessPeerProfile        `json:"headlessPeer,omitempty"`
+	HeadlessForwards []HeadlessForwardPeerStatus `json:"headlessForwards,omitempty"`
 }
 
 type AuthorizedClientInfo struct {
@@ -177,9 +188,11 @@ type PipeStatusReply struct {
 	PendingUnpairs        []PendingUnpairRecord     `json:"pendingUnpairs,omitempty"`
 	Pairing               *PairingStatusReply       `json:"pairing,omitempty"`
 	ExtendDisplay         *ExtendDisplayStatusReply `json:"extendDisplay,omitempty"`
-	ActiveFilePeers        []FilePeerSummary         `json:"activeFilePeers,omitempty"`
-	ActiveTerminalSessions []TerminalSessionInfo     `json:"activeTerminalSessions,omitempty"`
-	RecentLogs             []string                  `json:"recentLogs"`
+	ActiveFilePeers        []FilePeerSummary           `json:"activeFilePeers,omitempty"`
+	ActiveTerminalSessions []TerminalSessionInfo       `json:"activeTerminalSessions,omitempty"`
+	HeadlessPeers          []HeadlessPeerSummary       `json:"headlessPeers,omitempty"`
+	HeadlessForwards       []HeadlessForwardPeerStatus `json:"headlessForwards,omitempty"`
+	RecentLogs             []string                    `json:"recentLogs"`
 	LastHostExitCode      uint32                    `json:"lastHostExitCode"`
 	UpdatedAtUnixMs       int64                     `json:"updatedAtUnixMs"`
 }
@@ -396,7 +409,8 @@ func (r *redactedStatusPipeHandler) HandleControlPipeRequest(req PipeRequest) Pi
 		PipeActionTerminalKill,
 		PipeActionTerminalRename,
 		PipeActionTerminalReorder,
-		PipeActionForwardSyncClientListeners, PipeActionForwardLoopTrace:
+		PipeActionForwardSyncClientListeners, PipeActionForwardLoopTrace,
+		PipeActionHeadlessPeersList, PipeActionHeadlessForwardStatus:
 	default:
 		return PipeResponse{OK: false, Error: "需要管理员权限"}
 	}

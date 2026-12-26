@@ -149,6 +149,9 @@ func newSessionDaemon(id, goos string, proc daemonPTYProc, titleFlag, ownerFP, o
 		DisableMode: func(mode ansi.Mode) {
 			d.modes.set(mode, false)
 		},
+		CursorStyle: func(_ cvt.CursorStyle, _ bool) {
+			d.modes.cursorStyleExplicit = true
+		},
 	})
 	return d
 }
@@ -304,7 +307,7 @@ func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserve
 			}
 		} else {
 			other.framedPrev = nil
-			frame, next := renderFramedFrame(d.emu, int(other.viewCols), int(other.viewRows), nil)
+			frame, next := renderFramedFrame(d.emu, int(other.viewCols), int(other.viewRows), nil, d.modes.cursorStyleExplicit)
 			other.framedPrev = next
 			if len(frame) > 0 && !d.enqueueBytesLocked(other, frame, seqNow) {
 				dropped = append(dropped, other)
@@ -403,7 +406,7 @@ func (d *sessionDaemon) flushFramedSubs() {
 			continue
 		}
 		sub.framedDirty = false
-		frame, next := renderFramedFrame(d.emu, int(sub.viewCols), int(sub.viewRows), sub.framedPrev)
+		frame, next := renderFramedFrame(d.emu, int(sub.viewCols), int(sub.viewRows), sub.framedPrev, d.modes.cursorStyleExplicit)
 		sub.framedPrev = next
 		if len(frame) > 0 && !d.enqueueBytesLocked(sub, frame, seqNow) {
 			dropped = append(dropped, sub)

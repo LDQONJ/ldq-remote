@@ -267,7 +267,7 @@ func runStatusCmd(args []string) {
 
 	modeLabel := "桌面完整模式"
 	if st.Config.Headless {
-		modeLabel = "无桌面仅被控模式 (远程终端 / 文件传输 / 端口映射)"
+		modeLabel = "无桌面模式 (被控 + 控制：远程终端 / 文件传输 / 端口映射)"
 	}
 	fmt.Printf("运行模式 : %s\n", modeLabel)
 	fmt.Printf("主机状态 : 运行中=%v | 正在被控=%v\n", st.HostRunning, st.RemoteControlled)
@@ -293,6 +293,22 @@ func runStatusCmd(args []string) {
 			fmt.Printf("           - [%s] %s (%s, user=%s, state=%s)\n",
 				ts.SessionID, ts.Title, ts.ShellLabel, ts.Username, ts.State)
 		}
+	}
+	if st.Config.Headless {
+		runningPeers := 0
+		activeRules := 0
+		for _, fw := range st.HeadlessForwards {
+			if fw.Running {
+				runningPeers++
+				for _, rs := range fw.Statuses {
+					if rs.Active {
+						activeRules++
+					}
+				}
+			}
+		}
+		fmt.Printf("远端设备 : %d 台 | 后台端口映射: %d 台运行中 (%d 条活跃规则)\n",
+			len(st.HeadlessPeers), runningPeers, activeRules)
 	}
 }
 
@@ -428,6 +444,13 @@ func runPairCmd(ctx context.Context, args []string) {
 				fmt.Printf("\n✅ 配对成功！已授权设备: %s (%s)\n", devName, tunnel.ShortFingerprint(cur.PairedFingerprint))
 				if isHeadless {
 					fmt.Println("   现在可在主控端直接打开本机的「远程终端」「文件传输」或「端口映射」。")
+					if cur.PairedPeerHost != nil {
+						peerName := strings.TrimSpace(cur.PairedPeerHost.HostName)
+						if peerName == "" {
+							peerName = devName
+						}
+						fmt.Printf("   已同步添加远端设备「%s」，可执行 `ldq-agent term %s` 或 `ldq-agent forward` 连接对方。\n", peerName, peerName)
+					}
 				}
 				return
 			}
@@ -513,8 +536,12 @@ func runPairJoinCmd(ctx context.Context, args []string) {
 		log.Fatalf("反向配对失败: %v", err)
 	}
 	if resp.PairResult != nil {
-		fmt.Printf("✅ 已与「%s」(%s) 完成配对并授予本机访问权限！\n",
+		fmt.Printf("✅ 已与「%s」(%s) 完成双向配对！\n",
 			resp.PairResult.HostName, tunnel.ShortFingerprint(resp.PairResult.HostFingerprint))
+		if st.Config.Headless {
+			fmt.Printf("   已保存为远端设备，可执行 `ldq-agent term %s` 或 `ldq-agent forward add %s -L ...` 连接对方。\n",
+				resp.PairResult.HostName, resp.PairResult.HostName)
+		}
 	} else {
 		fmt.Println("✅ 反向配对完成！")
 	}

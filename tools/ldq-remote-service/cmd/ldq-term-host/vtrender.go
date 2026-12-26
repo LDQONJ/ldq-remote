@@ -15,12 +15,13 @@ import (
 )
 
 type trackedDECModes struct {
-	cursorKeys     bool
-	mouse1000      bool
-	mouse1002      bool
-	mouse1003      bool
-	mouse1006      bool
-	bracketedPaste bool
+	cursorKeys          bool
+	mouse1000           bool
+	mouse1002           bool
+	mouse1003           bool
+	mouse1006           bool
+	bracketedPaste      bool
+	cursorStyleExplicit bool
 }
 
 func (m *trackedDECModes) set(mode ansi.Mode, enabled bool) {
@@ -84,7 +85,11 @@ func (m trackedDECModes) writeTo(buf *bytes.Buffer) {
 	writeToggle(m.mouse1006, ansi.SetModeMouseExtSgr, ansi.ResetModeMouseExtSgr)
 }
 
-func cursorStyleSeq(style cvt.CursorStyle, blink bool) string {
+func cursorStyleSeq(style cvt.CursorStyle, blink bool, explicit bool) string {
+	if !explicit {
+		// Preserve the attached terminal emulator's configured default cursor shape (e.g. bar in Windows Terminal).
+		return "\x1b[0 q"
+	}
 	switch style {
 	case cvt.CursorUnderline:
 		if blink {
@@ -114,16 +119,20 @@ func isCellPlainBlank(c uv.Cell) bool {
 	return c.Style.IsZero() && c.Link.IsZero()
 }
 
-func writeCellSlice(buf *bytes.Buffer, line []uv.Cell, trimTrailing bool) {
+func writeCellSlice(buf *bytes.Buffer, line []uv.Cell, trimTrailing bool) int {
 	end := len(line)
 	if trimTrailing {
 		for end > 0 && isCellPlainBlank(line[end-1]) {
+			if line[end-1].Width == 0 && line[end-1].Content == "" && end >= 2 && line[end-2].Width > 1 {
+				break
+			}
 			end--
 		}
 	}
 	var pen uv.Style
 	var link uv.Link
-	for x := 0; x < end; {
+	x := 0
+	for x < end {
 		c := line[x]
 		if c.Width == 0 && c.Content == "" {
 			if x > 0 && line[x-1].Width > 1 {
@@ -162,6 +171,7 @@ func writeCellSlice(buf *bytes.Buffer, line []uv.Cell, trimTrailing bool) {
 	if !pen.IsZero() {
 		buf.WriteString("\x1b[0m")
 	}
+	return x
 }
 
 func snapshotEmulatorRow(emu *cvt.Emulator, y, w int) []uv.Cell {
@@ -251,7 +261,7 @@ func renderMatchedSnapshot(emu *cvt.Emulator, modes trackedDECModes) []byte {
 	}
 	fmt.Fprintf(&buf, "\x1b[%d;%dH", cy+1, cx+1)
 	buf.WriteString("\x1b[?7h")
-	buf.WriteString(cursorStyleSeq(curStyle, curBlink))
+	buf.WriteString(cursorStyleSeq(curStyle, curBlink, modes.cursorStyleExplicit))
 	modes.writeTo(&buf)
 	if !curHidden {
 		buf.WriteString("\x1b[?25h")
@@ -296,8 +306,9 @@ type framedScreenState struct {
 	curX        int
 	curY        int
 	curVisible  bool
-	cursorStyle cvt.CursorStyle
-	cursorBlink bool
+	cursorStyle         cvt.CursorStyle
+	cursorBlink         bool
+	cursorStyleExplicit bool
 }
 
 var (
@@ -341,7 +352,7 @@ func buildStatusRow(w int, text string) []uv.Cell {
 // ptyW x ptyH screen, drawing subtle tmux-style borders when larger, cropping around
 // the cursor (safely neutralizing split CJK wide chars) when smaller, and adding a
 // compact bottom status bar whenever pty size differs from viewport size.
-func buildFramedGrid(emu *cvt.Emulator, viewW, viewH int) *framedScreenState {
+func buildFramedGrid(emu *cvt.Emulator, viewW, viewH int, cursorStyleExplicit bool) *framedScreenState {
 	ptyW, ptyH := emu.Width(), emu.Height()
 	cur := emu.CursorPosition()
 	curHidden := emu.CursorHidden()
@@ -410,25 +421,26 @@ func buildFramedGrid(emu *cvt.Emulator, viewW, viewH int) *framedScreenState {
 	}
 
 	return &framedScreenState{
-		w:           viewW,
-		h:           viewH,
-		rows:        rows,
-		curX:        visCurX,
-		curY:        visCurY,
-		curVisible:  curVis,
-		cursorStyle: curStyle,
-		cursorBlink: curBlink,
+		w:                   viewW,
+		h:                   viewH,
+		rows:                rows,
+		curX:                visCurX,
+		curY:                visCurY,
+		curVisible:          curVis,
+		cursorStyle:         curStyle,
+		cursorBlink:         curBlink,
+		cursorStyleExplicit: cursorStyleExplicit,
 	}
 }
 
 // renderFramedFrame emits either a full framed alt-screen paint (when prev is nil or resized)
 // or minimal changed-row diffs against prev. Mouse tracking is kept off on passive clients so
 // Windows Terminal QuickEdit selection stays usable while observing another client's layout.
-func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenState) ([]byte, *framedScreenState) {
+func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenState, cursorStyleExplicit bool) ([]byte, *framedScreenState) {
 	if viewW <= 0 || viewH <= 0 {
 		return nil, prev
 	}
-	next := buildFramedGrid(emu, viewW, viewH)
+	next := buildFramedGrid(emu, viewW, viewH, cursorStyleExplicit)
 	fullPaint := prev == nil || prev.w != viewW || prev.h != viewH
 
 	var changedRows []int
@@ -442,7 +454,8 @@ func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenSt
 			prev.curY == next.curY &&
 			prev.curVisible == next.curVisible &&
 			prev.cursorStyle == next.cursorStyle &&
-			prev.cursorBlink == next.cursorBlink
+			prev.cursorBlink == next.cursorBlink &&
+			prev.cursorStyleExplicit == next.cursorStyleExplicit
 		if len(changedRows) == 0 && cursorUnchanged {
 			return nil, next
 		}
@@ -459,14 +472,16 @@ func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenSt
 		buf.WriteString("\x1b[?7l\x1b[?25l")
 		for _, y := range changedRows {
 			fmt.Fprintf(&buf, "\x1b[%d;1H", y+1)
-			writeCellSlice(&buf, next.rows[y], true)
-			buf.WriteString("\x1b[0m\x1b[K")
+			written := writeCellSlice(&buf, next.rows[y], true)
+			if written < len(next.rows[y]) {
+				buf.WriteString("\x1b[0m\x1b[K")
+			}
 		}
 	}
 
 	fmt.Fprintf(&buf, "\x1b[%d;%dH", next.curY+1, next.curX+1)
 	buf.WriteString("\x1b[?7h")
-	buf.WriteString(cursorStyleSeq(next.cursorStyle, next.cursorBlink))
+	buf.WriteString(cursorStyleSeq(next.cursorStyle, next.cursorBlink, next.cursorStyleExplicit))
 	if next.curVisible {
 		buf.WriteString("\x1b[?25h")
 	}

@@ -70,6 +70,7 @@ type HostConfig struct {
 	HostOS              string                     // Optional override host OS tag for tests; defaults to CurrentHostOS()
 	MeteredNetwork          bool                                                 // True when running on cellular or metered hotspot (caps aggressive spray)
 	OnPeerPunchStrengthSync func(peerClientFP, strength string, updatedAtMs int64) // Optional hook invoked when a paired peer syncs a newer punch capability
+	OnPairedPeerHost        func(peerClientFP string, peerHost *PeerHostDescriptor, peerAllowControl bool) // Optional hook invoked when inbound pairing carries a reverse host descriptor
 	StopEventHandle     uint64
 	SASEventHandle      uint64
 	SessionEventHandle  uint64
@@ -7230,6 +7231,9 @@ func (h *HostService) handlePairEnrollStream(conn *quic.Conn, stream *quic.Strea
 	pairedAtMs := h.trusted.PairedAtMs(clientFP)
 	if peerHost != nil {
 		h.pairing.SetConsumedPeerHost(clientFP, peerHost, req.AllowPeerControl)
+		if h.cfg.OnPairedPeerHost != nil {
+			h.cfg.OnPairedPeerHost(clientFP, peerHost, req.AllowPeerControl)
+		}
 	}
 	h.ctrlStatusGen.Add(1)
 	h.notifyRegisterStatusUpdate()

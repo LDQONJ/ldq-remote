@@ -79,6 +79,7 @@ func runAttach(args []string) error {
 		if modeTracker.CursorHidden() {
 			cleanup.WriteString("\x1b[?25h")
 		}
+		cleanup.WriteString("\x1b[0 q")
 		if cleanup.Len() > 0 {
 			_, _ = os.Stdout.WriteString(cleanup.String())
 		}

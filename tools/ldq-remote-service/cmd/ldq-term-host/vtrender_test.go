@@ -39,7 +39,7 @@ func TestFramedRenderBorderCropAndCJKBoundary(t *testing.T) {
 	_, _ = emu.Write([]byte("你好世界\r\nABCDEFGH\x1b[2;5H"))
 
 	// Larger passive viewport draws tmux-style border and bottom status bar.
-	outLarge, stLarge := renderFramedFrame(emu, 20, 8, nil)
+	outLarge, stLarge := renderFramedFrame(emu, 20, 8, nil, false)
 	sLarge := string(outLarge)
 	if !strings.Contains(sLarge, "│") || !strings.Contains(sLarge, "─") || !strings.Contains(sLarge, "┘") {
 		t.Fatalf("expected tmux-style border in larger viewport, got %q", sLarge)
@@ -48,14 +48,14 @@ func TestFramedRenderBorderCropAndCJKBoundary(t *testing.T) {
 		t.Fatalf("expected remote size hint in status bar, got %q", sLarge)
 	}
 	// Diff render with no changes emits 0 bytes.
-	diffEmpty, _ := renderFramedFrame(emu, 20, 8, stLarge)
+	diffEmpty, _ := renderFramedFrame(emu, 20, 8, stLarge, false)
 	if len(diffEmpty) != 0 {
 		t.Fatalf("expected empty diff frame, got %d bytes", len(diffEmpty))
 	}
 
 	// Smaller viewport crops safely and splits wide CJK char cleanly without panic or column shift.
 	_, _ = emu.Write([]byte("\x1b[1;4H")) // cursor inside wide char column
-	outSmall, stSmall := renderFramedFrame(emu, 6, 5, nil)
+	outSmall, stSmall := renderFramedFrame(emu, 6, 5, nil, false)
 	if len(outSmall) == 0 || stSmall == nil {
 		t.Fatalf("expected non-empty small crop frame")
 	}
@@ -75,10 +75,13 @@ func TestMatchedSnapshotIncludesScrollbackAndModes(t *testing.T) {
 	modes.set(ansi.ModeBracketedPaste, true)
 
 	snap := renderMatchedSnapshot(emu, modes)
-	for _, want := range []string{"line1", "line5", ansi.SetModeMouseNormal, ansi.SetModeMouseExtSgr, ansi.SetModeBracketedPaste, "\x1b[?25h"} {
+	for _, want := range []string{"line1", "line5", ansi.SetModeMouseNormal, ansi.SetModeMouseExtSgr, ansi.SetModeBracketedPaste, "\x1b[?25h", "\x1b[0 q"} {
 		if !bytes.Contains(snap, []byte(want)) {
 			t.Fatalf("snapshot missing %q: %q", want, string(snap))
 		}
+	}
+	if bytes.Contains(snap, []byte("\x1b[1 q")) || bytes.Contains(snap, []byte("\x1b[2 q")) {
+		t.Fatalf("default cursor style should emit DECSCUSR 0 instead of forcing block cursor: %q", string(snap))
 	}
 	if !bytes.Contains(snap, []byte("\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")) {
 		t.Fatalf("snapshot missing clean main screen reset")
@@ -137,5 +140,27 @@ func TestActivateSubResizePreservesAlreadyMatchedClient(t *testing.T) {
 	}
 	if len(passive.ch) == 0 {
 		t.Fatalf("expected passive framed client to receive refreshed frame")
+	}
+}
+
+func TestFramedDiffPreservesRightmostColumn(t *testing.T) {
+	emu := cvt.NewEmulator(12, 4)
+	defer emu.Close()
+	_, _ = emu.Write([]byte("123456789012\r\nABCDEFGHIJKL"))
+
+	full, st := renderFramedFrame(emu, 10, 4, nil, false)
+	outer := cvt.NewEmulator(10, 4)
+	defer outer.Close()
+	_, _ = outer.Write(full)
+
+	// Update row 0 so all 10 visible columns are occupied (cursor at col 1 keeps crop origin = 0), then diff-render.
+	_, _ = emu.Write([]byte("\x1b[1;1Habcdefghij\x1b[1;1H"))
+	diff, _ := renderFramedFrame(emu, 10, 4, st, false)
+	if bytes.Contains(diff, []byte("abcdefghij\x1b[0m\x1b[K")) {
+		t.Fatalf("framed diff must not emit EL0 after full-width row: %q", string(diff))
+	}
+	_, _ = outer.Write(diff)
+	if c := outer.CellAt(9, 0); c == nil || c.Content != "j" {
+		t.Fatalf("framed diff erased rightmost column char: %#v", c)
 	}
 }
