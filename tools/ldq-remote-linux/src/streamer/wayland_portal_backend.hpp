@@ -319,6 +319,7 @@ class WaylandPortalBackend final : public IDisplayBackend {
   std::set<int32_t> held_buttons_;
   int scroll_accum_x_ = 0;
   int scroll_accum_y_ = 0;
+  bool kde_fake_input_scroll_bug_ = false;
 
   // Portal Clipboard state (with native Wayland ext-data-control-v1 fallback when Portal clipboard=0).
   bool clipboard_enabled_ = false;

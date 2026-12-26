@@ -73,6 +73,86 @@ uint32_t fnv1a_cursor_hash(
   return hash == 0 ? 1U : hash;
 }
 
+bool contains_ascii_case_insensitive(const std::string& haystack, const char* needle) {
+  if (!needle || needle[0] == '\0') return false;
+  const size_t nlen = std::strlen(needle);
+  if (haystack.size() < nlen) return false;
+  for (size_t i = 0; i + nlen <= haystack.size(); ++i) {
+    bool match = true;
+    for (size_t j = 0; j < nlen; ++j) {
+      unsigned char a = static_cast<unsigned char>(haystack[i + j]);
+      unsigned char b = static_cast<unsigned char>(needle[j]);
+      if (std::tolower(a) != std::tolower(b)) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+bool file_contains_ascii_marker(const char* path, const char* marker) {
+  if (!path || !marker || marker[0] == '\0') return false;
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs) return false;
+  const size_t mlen = std::strlen(marker);
+  constexpr size_t kChunk = 65536;
+  constexpr size_t kMaxScan = 16U * 1024U * 1024U;
+  std::string buf;
+  buf.resize(kChunk + mlen);
+  size_t carry = 0;
+  size_t scanned = 0;
+  while (ifs && scanned < kMaxScan) {
+    ifs.read(&buf[carry], static_cast<std::streamsize>(kChunk));
+    const std::streamsize got = ifs.gcount();
+    if (got <= 0) break;
+    const size_t total = carry + static_cast<size_t>(got);
+    if (total >= mlen && buf.find(marker, 0, mlen) != std::string::npos &&
+        buf.find(marker, 0, mlen) + mlen <= total) {
+      return true;
+    }
+    scanned += static_cast<size_t>(got);
+    if (total >= mlen - 1) {
+      carry = mlen - 1;
+      std::memmove(&buf[0], &buf[total - carry], carry);
+    } else {
+      carry = total;
+    }
+  }
+  return false;
+}
+
+// xdg-desktop-portal-kde (FakeInput path, e.g. Plasma <= 6.5) passes NotifyPointerAxisDiscrete
+// steps directly to org_kde_kwin_fake_input::axis() without scaling to Wayland wheel degrees (15.0).
+// Newer builds using libei call ei_device_scroll_discrete(..., delta * 120) and must NOT be scaled.
+bool detect_kde_fake_input_discrete_scroll_bug() {
+  const char* desk = std::getenv("XDG_CURRENT_DESKTOP");
+  const char* kdeFull = std::getenv("KDE_FULL_SESSION");
+  const bool isKde =
+      (desk && (contains_ascii_case_insensitive(desk, "kde") ||
+                contains_ascii_case_insensitive(desk, "plasma"))) ||
+      (kdeFull && kdeFull[0] != '\0' && std::strcmp(kdeFull, "false") != 0 && std::strcmp(kdeFull, "0") != 0);
+  if (!isKde) return false;
+  static const char* const kCandidates[] = {
+      "/usr/libexec/xdg-desktop-portal-kde",
+      "/usr/lib/xdg-desktop-portal-kde",
+      "/usr/lib/x86_64-linux-gnu/libexec/xdg-desktop-portal-kde",
+      "/usr/lib/aarch64-linux-gnu/libexec/xdg-desktop-portal-kde",
+      "/usr/lib64/xdg-desktop-portal-kde",
+  };
+  for (const char* path : kCandidates) {
+    if (::access(path, R_OK) != 0) continue;
+    if (file_contains_ascii_marker(path, "ei_device_scroll_discrete")) {
+      return false;
+    }
+    if (file_contains_ascii_marker(path, "org_kde_kwin_fake_input")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 int32_t wire_button_to_evdev(uint8_t button) {
   switch (button) {
     case 1: return BTN_LEFT;
@@ -1361,11 +1441,12 @@ bool WaylandPortalBackend::start_portal_session_once(
         reinterpret_cast<void*>(clip_cb), this, nullptr);
   }
 
+  kde_fake_input_scroll_bug_ = detect_kde_fake_input_discrete_scroll_bug();
   session_started_ = true;
-  std::printf("[portal] session started: node=%u stream=%ux%u@(%d,%d) devices=0x%x clipboard=%d\n",
+  std::printf("[portal] session started: node=%u stream=%ux%u@(%d,%d) devices=0x%x clipboard=%d kde_fake_input_scroll=%d\n",
               active_stream_.node_id, active_stream_.width, active_stream_.height,
               active_stream_.pos_x, active_stream_.pos_y, approved_devices_,
-              clipboard_enabled_ ? 1 : 0);
+              clipboard_enabled_ ? 1 : 0, kde_fake_input_scroll_bug_ ? 1 : 0);
   std::fflush(stdout);
   return true;
 }
@@ -2547,34 +2628,45 @@ void WaylandPortalBackend::inject_mouse_scroll(int16_t dx, int16_t dy) {
   std::lock_guard<std::mutex> lk(inp_mu_);
   scroll_accum_y_ += dy;
   scroll_accum_x_ += dx;
-  constexpr int kStep = 120;
+  // On affected xdg-desktop-portal-kde (FakeInput path), steps maps 1:1 to wl_fixed_from_double()
+  // instead of wheel notches; 15 units per 120 WHEEL_DELTA (kStep=8) matches standard Wayland notch
+  // speed while preserving smooth sub-notch touchpad swipes.
+  const int kStep = kde_fake_input_scroll_bug_ ? 8 : 120;
+  const int kMaxSteps = kde_fake_input_scroll_bug_ ? 240 : 16;
 
   auto emit_discrete = [&](uint32_t axis, int32_t steps) {
+    GError* err = nullptr;
     GVariant* r = g_dbus_connection_call_sync(
         bus_, kPortalBus, kPortalPath, kPortalRemoteDesktopIface, "NotifyPointerAxisDiscrete",
         g_variant_new("(o@a{sv}ui)", session_handle_.c_str(), empty_options_dict(),
                       static_cast<guint32>(axis), static_cast<gint32>(steps)),
-        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, nullptr);
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &err);
+    if (err) {
+      std::fprintf(stderr, "[portal] NotifyPointerAxisDiscrete failed (axis=%u steps=%d): %s\n",
+                   axis, steps, err->message);
+      std::fflush(stderr);
+      g_error_free(err);
+    }
     if (r) g_variant_unref(r);
   };
 
   int steps_y = 0;
-  while (scroll_accum_y_ >= kStep && steps_y > -16) {
+  while (scroll_accum_y_ >= kStep && steps_y > -kMaxSteps) {
     --steps_y;
     scroll_accum_y_ -= kStep;
   }
-  while (scroll_accum_y_ <= -kStep && steps_y < 16) {
+  while (scroll_accum_y_ <= -kStep && steps_y < kMaxSteps) {
     ++steps_y;
     scroll_accum_y_ += kStep;
   }
   if (steps_y != 0) emit_discrete(0, steps_y);
 
   int steps_x = 0;
-  while (scroll_accum_x_ <= -kStep && steps_x > -16) {
+  while (scroll_accum_x_ <= -kStep && steps_x > -kMaxSteps) {
     --steps_x;
     scroll_accum_x_ += kStep;
   }
-  while (scroll_accum_x_ >= kStep && steps_x < 16) {
+  while (scroll_accum_x_ >= kStep && steps_x < kMaxSteps) {
     ++steps_x;
     scroll_accum_x_ -= kStep;
   }
