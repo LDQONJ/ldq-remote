@@ -123,7 +123,12 @@ bool RemoteAudioPlayer::setupAudio(const stream::AudioInfo& info) {
     aacCtx_ = avcodec_alloc_context3(codec);
     if (!aacCtx_) return false;
     aacCtx_->sample_rate = static_cast<int>(rate);
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
     av_channel_layout_default(&aacCtx_->ch_layout, ch);
+#else
+    aacCtx_->channels = ch;
+    aacCtx_->channel_layout = av_get_default_channel_layout(ch);
+#endif
 
     static const uint8_t kDefaultAsc[2] = {0x11, 0x90};
     const uint8_t* ascPtr = info.codecConfig.empty() ? kDefaultAsc : info.codecConfig.data();
@@ -195,8 +200,12 @@ bool RemoteAudioPlayer::decodeAacToS16(const std::vector<uint8_t>& data, std::ve
 
   const int targetRate = static_cast<int>(std::clamp<uint32_t>(activeInfo_.sampleRate, 8000, 192000));
   const int targetCh = (activeInfo_.channels == 1) ? 1 : 2;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100) && LIBSWRESAMPLE_VERSION_INT >= AV_VERSION_INT(4, 7, 100)
   AVChannelLayout outLayout{};
   av_channel_layout_default(&outLayout, targetCh);
+#else
+  const int64_t outChLayout = av_get_default_channel_layout(targetCh);
+#endif
 
   while (true) {
     int r = avcodec_receive_frame(aacCtx_, aacFrame_);
@@ -204,11 +213,16 @@ bool RemoteAudioPlayer::decodeAacToS16(const std::vector<uint8_t>& data, std::ve
     if (r < 0) break;
 
     const int srcRate = aacFrame_->sample_rate > 0 ? aacFrame_->sample_rate : targetRate;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100) && LIBSWRESAMPLE_VERSION_INT >= AV_VERSION_INT(4, 7, 100)
     const int srcCh = aacFrame_->ch_layout.nb_channels > 0 ? aacFrame_->ch_layout.nb_channels : targetCh;
+#else
+    const int srcCh = aacFrame_->channels > 0 ? aacFrame_->channels : targetCh;
+#endif
     const int srcFmt = aacFrame_->format;
 
     if (!swr_ || swrSrcRate_ != srcRate || swrSrcFmt_ != srcFmt || swrSrcCh_ != srcCh) {
       if (swr_) swr_free(&swr_);
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100) && LIBSWRESAMPLE_VERSION_INT >= AV_VERSION_INT(4, 7, 100)
       AVChannelLayout inLayout{};
       if (aacFrame_->ch_layout.nb_channels > 0) {
         av_channel_layout_copy(&inLayout, &aacFrame_->ch_layout);
@@ -226,6 +240,21 @@ bool RemoteAudioPlayer::decodeAacToS16(const std::vector<uint8_t>& data, std::ve
         break;
       }
       av_channel_layout_uninit(&inLayout);
+#else
+      const int64_t inChLayout = (aacFrame_->channel_layout != 0)
+                                     ? static_cast<int64_t>(aacFrame_->channel_layout)
+                                     : av_get_default_channel_layout(srcCh);
+      swr_ = swr_alloc_set_opts(
+          nullptr,
+          outChLayout, AV_SAMPLE_FMT_S16, targetRate,
+          inChLayout, static_cast<AVSampleFormat>(srcFmt), srcRate,
+          0, nullptr);
+      if (!swr_ || swr_init(swr_) < 0) {
+        if (swr_) swr_free(&swr_);
+        av_frame_unref(aacFrame_);
+        break;
+      }
+#endif
       swrSrcRate_ = srcRate;
       swrSrcFmt_ = srcFmt;
       swrSrcCh_ = srcCh;
@@ -252,7 +281,9 @@ bool RemoteAudioPlayer::decodeAacToS16(const std::vector<uint8_t>& data, std::ve
     av_frame_unref(aacFrame_);
   }
 
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100) && LIBSWRESAMPLE_VERSION_INT >= AV_VERSION_INT(4, 7, 100)
   av_channel_layout_uninit(&outLayout);
+#endif
   return !outPcm.empty();
 }
 

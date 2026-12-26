@@ -79,9 +79,6 @@ target_include_directories(ldq-remote-streamer PRIVATE
     ${AVUTIL_INCLUDE_DIRS}
     ${SWSCALE_INCLUDE_DIRS}
     ${PULSE_SIMPLE_INCLUDE_DIRS}
-    $<$<OR:$<BOOL:${LDQ_ENABLE_WAYLAND_MUTTER}>,$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>>:${PIPEWIRE_INCLUDE_DIRS}>
-    $<$<OR:$<BOOL:${LDQ_ENABLE_WAYLAND_MUTTER}>,$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>>:${GIO_INCLUDE_DIRS}>
-    $<$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>:${STREAMER_WL_CLIENT_INCLUDE_DIRS}>
 )
 
 target_compile_options(ldq-remote-streamer PRIVATE
@@ -96,8 +93,6 @@ target_compile_options(ldq-remote-streamer PRIVATE
     ${AVUTIL_CFLAGS_OTHER}
     ${SWSCALE_CFLAGS_OTHER}
     ${PULSE_SIMPLE_CFLAGS_OTHER}
-    $<$<OR:$<BOOL:${LDQ_ENABLE_WAYLAND_MUTTER}>,$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>>:${PIPEWIRE_CFLAGS_OTHER}>
-    $<$<OR:$<BOOL:${LDQ_ENABLE_WAYLAND_MUTTER}>,$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>>:${GIO_CFLAGS_OTHER}>
 )
 
 target_link_libraries(ldq-remote-streamer PRIVATE
@@ -112,9 +107,6 @@ target_link_libraries(ldq-remote-streamer PRIVATE
     ${AVUTIL_LIBRARIES}
     ${SWSCALE_LIBRARIES}
     ${PULSE_SIMPLE_LIBRARIES}
-    $<$<OR:$<BOOL:${LDQ_ENABLE_WAYLAND_MUTTER}>,$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>>:${PIPEWIRE_LIBRARIES}>
-    $<$<OR:$<BOOL:${LDQ_ENABLE_WAYLAND_MUTTER}>,$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>>:${GIO_LIBRARIES}>
-    $<$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>:${STREAMER_WL_CLIENT_LIBRARIES}>
 )
 
 target_link_directories(ldq-remote-streamer PRIVATE
@@ -128,10 +120,24 @@ target_link_directories(ldq-remote-streamer PRIVATE
     ${AVUTIL_LIBRARY_DIRS}
     ${SWSCALE_LIBRARY_DIRS}
     ${PULSE_SIMPLE_LIBRARY_DIRS}
-    $<$<OR:$<BOOL:${LDQ_ENABLE_WAYLAND_MUTTER}>,$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>>:${PIPEWIRE_LIBRARY_DIRS}>
-    $<$<OR:$<BOOL:${LDQ_ENABLE_WAYLAND_MUTTER}>,$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>>:${GIO_LIBRARY_DIRS}>
-    $<$<BOOL:${LDQ_ENABLE_WAYLAND_PORTAL}>:${STREAMER_WL_CLIENT_LIBRARY_DIRS}>
 )
+
+if(LDQ_ENABLE_WAYLAND_MUTTER OR LDQ_ENABLE_WAYLAND_PORTAL)
+    target_include_directories(ldq-remote-streamer PRIVATE ${PIPEWIRE_INCLUDE_DIRS} ${GIO_INCLUDE_DIRS})
+    target_compile_options(ldq-remote-streamer PRIVATE ${PIPEWIRE_CFLAGS_OTHER} ${GIO_CFLAGS_OTHER})
+    target_link_libraries(ldq-remote-streamer PRIVATE ${PIPEWIRE_LIBRARIES} ${GIO_LIBRARIES})
+    target_link_directories(ldq-remote-streamer PRIVATE ${PIPEWIRE_LIBRARY_DIRS} ${GIO_LIBRARY_DIRS})
+endif()
+if(LDQ_ENABLE_WAYLAND_PORTAL)
+    target_include_directories(ldq-remote-streamer PRIVATE ${STREAMER_WL_CLIENT_INCLUDE_DIRS})
+    target_link_libraries(ldq-remote-streamer PRIVATE ${STREAMER_WL_CLIENT_LIBRARIES})
+    target_link_directories(ldq-remote-streamer PRIVATE ${STREAMER_WL_CLIENT_LIBRARY_DIRS})
+endif()
+set_target_properties(ldq-remote-streamer PROPERTIES
+    BUILD_RPATH "$ORIGIN/lib"
+    INSTALL_RPATH "$ORIGIN/lib"
+)
+target_link_options(ldq-remote-streamer PRIVATE "-Wl,--disable-new-dtags")
 
 # Built-in Linux terminal viewer reusing shared libvterm + TerminalBuffer engine.
 set(LDQ_TERM_VIEWER_SHARED_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../ldq-term-viewer)
@@ -273,3 +279,8 @@ target_link_directories(ldq-remote-viewer PRIVATE
     ${SWRESAMPLE_LIBRARY_DIRS}
     ${PULSE_SIMPLE_LIBRARY_DIRS}
 )
+set_target_properties(ldq-remote-viewer PROPERTIES
+    BUILD_RPATH "$ORIGIN/lib"
+    INSTALL_RPATH "$ORIGIN/lib"
+)
+target_link_options(ldq-remote-viewer PRIVATE "-Wl,--disable-new-dtags")

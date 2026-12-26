@@ -124,7 +124,12 @@ void AudioCapture::run_loop() {
       ctx->bit_rate = 128000;
       ctx->sample_rate = static_cast<int>(kSampleRate);
       ctx->sample_fmt = AV_SAMPLE_FMT_FLTP;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
       av_channel_layout_default(&ctx->ch_layout, kChannels);
+#else
+      ctx->channels = kChannels;
+      ctx->channel_layout = av_get_default_channel_layout(kChannels);
+#endif
       ctx->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
       ctx->time_base = AVRational{1, static_cast<int>(kSampleRate)};
       av_opt_set(ctx->priv_data, "aac_coder", "twoloop", 0);
@@ -146,7 +151,12 @@ void AudioCapture::run_loop() {
         if (aframe && apkt) {
           aframe->nb_samples = kFrameSamples;
           aframe->format = ctx->sample_fmt;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(59, 37, 100)
           av_channel_layout_copy(&aframe->ch_layout, &ctx->ch_layout);
+#else
+          aframe->channels = ctx->channels;
+          aframe->channel_layout = ctx->channel_layout;
+#endif
           if (av_frame_get_buffer(aframe, 0) == 0) {
             use_aac = true;
           }

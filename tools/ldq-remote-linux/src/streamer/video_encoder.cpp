@@ -405,7 +405,11 @@ bool VideoEncoder::encode_bgra(
   force_next_idr_ = false;
   yuv_frame_->pts = next_pts_++;
   yuv_frame_->pict_type = do_idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+#ifdef AV_FRAME_FLAG_KEY
   yuv_frame_->flags = do_idr ? AV_FRAME_FLAG_KEY : 0;
+#else
+  yuv_frame_->key_frame = do_idr ? 1 : 0;
+#endif
 
   int rc = avcodec_send_frame(ctx_, yuv_frame_);
   if (rc < 0) {
