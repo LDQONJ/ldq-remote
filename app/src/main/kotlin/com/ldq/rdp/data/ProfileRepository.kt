@@ -357,6 +357,7 @@ class ProfileRepository(
               terminalPassword = terminalPassword,
               terminalDomain = obj.optString("terminalDomain", ""),
               hostOs = hostOs,
+              hostHeadless = obj.optBoolean("hostHeadless", false),
               hostScreenWidth = hostScreenW,
               hostScreenHeight = hostScreenH,
               androidResolutionMode = androidResMode,
@@ -498,6 +499,9 @@ class ProfileRepository(
             put("terminalDomain", profile.terminalDomain)
           }
           put("hostOs", profile.hostOs)
+          if (profile.hostHeadless) {
+            put("hostHeadless", true)
+          }
           if (profile.hostScreenWidth > 0 && profile.hostScreenHeight > 0) {
             put("hostScreenWidth", profile.hostScreenWidth)
             put("hostScreenHeight", profile.hostScreenHeight)
@@ -984,6 +988,7 @@ class ProfileRepository(
       wallpaperBase64 = peerHost.wallpaperBase64,
       wallpaperHash = peerHost.wallpaperHash,
       hostOs = peerHost.hostOs,
+      headless = peerHost.headless,
       screenWidth = peerHost.screenWidth,
       screenHeight = peerHost.screenHeight,
       pairedAtMs = peerHost.pairedAtMs,
@@ -1401,6 +1406,7 @@ class ProfileRepository(
           append("],")
         }
         append("\"hostOs\":").append(TunnelClientManager.quoteJson(st.hostOs)).append(',')
+        append("\"headless\":").append(st.headless).append(',')
         append("\"controlDenied\":").append(st.controlDenied).append(',')
         append("\"idleAccessDenied\":").append(st.controlDenied || st.idleAccessDenied).append(',')
         append("\"idleTerminalAllowed\":").append(!st.controlDenied && st.idleTerminalAllowed).append(',')
@@ -1453,6 +1459,7 @@ class ProfileRepository(
                 idleTerminalAllowed = !(obj["controlDenied"]?.toString()?.toBooleanStrictOrNull() ?: false) &&
                   (obj["idleTerminalAllowed"]?.toString()?.toBooleanStrictOrNull() ?: false),
                 hostOs = normalizeHostOs(obj["hostOs"]?.toString()),
+                headless = (obj["headless"]?.toString()?.toBooleanStrictOrNull() ?: false),
                 error = obj["error"]?.toString().orEmpty(),
               ),
             )
@@ -1585,6 +1592,7 @@ class ProfileRepository(
           host = preservedDirectHost,
           port = if (paired.targetPort > 0) paired.targetPort else prev.port,
           hostOs = resolvedHostOs,
+          hostHeadless = paired.headless || prev.hostHeadless,
           hostScreenWidth = effSW,
           hostScreenHeight = effSH,
           androidResolutionMode = effAndroidMode,
@@ -1633,6 +1641,7 @@ class ProfileRepository(
         host = "",
         port = if (paired.targetPort > 0) paired.targetPort else 3389,
         hostOs = pairedHostOs,
+        hostHeadless = paired.headless,
         hostScreenWidth = paired.screenWidth.coerceAtLeast(0),
         hostScreenHeight = paired.screenHeight.coerceAtLeast(0),
         androidResolutionMode = AndroidResolutionPolicy.MODE_AUTO,

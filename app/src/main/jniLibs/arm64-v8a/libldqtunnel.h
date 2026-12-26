@@ -162,6 +162,7 @@ extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostListTrustedClients
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostKickControllerJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jsessionId);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostInvalidateWallpaper(JNIEnv* env, jclass cls, jlong jhandle);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUpdateScreenSize(JNIEnv* env, jclass cls, jlong jhandle, jint jw, jint jh);
+extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUpdateRelayServersJson(JNIEnv* env, jclass cls, jlong jhandle, jstring jrelaysJson);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativePollHostStreamRequestJson(JNIEnv* env, jclass cls, jlong jhandle, jint jtimeoutMs);
 extern jstring Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostRespondStreamRequestJson(JNIEnv* env, jclass cls, jlong jhandle, jlong jreqId, jboolean jaccept, jstring jreason, jstring jtargetAddr, jstring jauthToken);
 extern void Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostSetStreamTarget(JNIEnv* env, jclass cls, jlong jhandle, jstring jtargetAddr, jstring jauthToken);

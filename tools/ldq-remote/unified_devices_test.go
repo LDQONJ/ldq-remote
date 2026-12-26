@@ -619,3 +619,69 @@ func TestProbeRemoteHostsAppliesPeerUnpairedPassiveCleanup(t *testing.T) {
 		t.Fatalf("expected passive probe cleanup NOT to invoke reverse unpairRemotePeerFn, got %d calls", unpairCalls)
 	}
 }
+
+func TestSaveRemoteProfilePreservesHostHeadless(t *testing.T) {
+	tmpDir := t.TempDir()
+	peerHostFP := strings.Repeat("a", 64)
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-headless-save-test-pipe`,
+		stateDirOverride: tmpDir,
+	}
+	saved, err := app.SaveRemoteProfile(RemoteHostProfile{
+		Name:                "ldq-sg-2",
+		HostOS:              "linux",
+		HostHeadless:        true,
+		SessionProtocol:     SessionProtocolDirectStream,
+		TransportMode:       TransportP2PFirst,
+		TunnelServer:        "203.0.113.10:34880",
+		TunnelRoom:          "ldq-sg-2-room",
+		TunnelToken:         "tok-headless",
+		PeerCertFingerprint: peerHostFP,
+	})
+	if err != nil {
+		t.Fatalf("initial SaveRemoteProfile: %v", err)
+	}
+	if len(saved.Profiles) != 1 || !saved.Profiles[0].HostHeadless {
+		t.Fatalf("expected HostHeadless=true on initial save, got %+v", saved.Profiles)
+	}
+
+	// Simulate an editor save that renames the profile without resending HostHeadless.
+	updated, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:                  saved.Profiles[0].ID,
+		Name:                "SG2-Server",
+		HostOS:              "linux",
+		HostHeadless:        false,
+		SessionProtocol:     SessionProtocolDirectStream,
+		TransportMode:       TransportRelayOnly,
+		TunnelServer:        "203.0.113.10:34880",
+		TunnelRoom:          "ldq-sg-2-room",
+		TunnelToken:         "tok-headless",
+		PeerCertFingerprint: peerHostFP,
+	})
+	if err != nil {
+		t.Fatalf("rename SaveRemoteProfile: %v", err)
+	}
+	if len(updated.Profiles) != 1 || !updated.Profiles[0].HostHeadless || updated.Profiles[0].Name != "SG2-Server" {
+		t.Fatalf("expected HostHeadless preserved across save, got %+v", updated.Profiles)
+	}
+
+	// Changing the target room should allow HostHeadless to reset.
+	retargeted, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:                  saved.Profiles[0].ID,
+		Name:                "Desktop-Host",
+		HostOS:              "linux",
+		HostHeadless:        false,
+		SessionProtocol:     SessionProtocolDirectStream,
+		TransportMode:       TransportP2PFirst,
+		TunnelServer:        "203.0.113.10:34880",
+		TunnelRoom:          "other-desktop-room",
+		TunnelToken:         "tok-other",
+		PeerCertFingerprint: strings.Repeat("b", 64),
+	})
+	if err != nil {
+		t.Fatalf("retarget SaveRemoteProfile: %v", err)
+	}
+	if len(retargeted.Profiles) != 1 || retargeted.Profiles[0].HostHeadless {
+		t.Fatalf("expected HostHeadless reset on endpoint change, got %+v", retargeted.Profiles)
+	}
+}

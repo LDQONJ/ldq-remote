@@ -807,6 +807,7 @@ data class ConnectionProfile(
   val terminalPassword: String = "",
   val terminalDomain: String = "",
   val hostOs: String = "",
+  val hostHeadless: Boolean = false,
   val hostScreenWidth: Int = 0,
   val hostScreenHeight: Int = 0,
   val androidResolutionMode: String = AndroidResolutionPolicy.MODE_AUTO,

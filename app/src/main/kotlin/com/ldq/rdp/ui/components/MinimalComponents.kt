@@ -1313,6 +1313,8 @@ fun DeviceWallpaperThumbnail(
   shape: Shape = RoundedCornerShape(10.dp),
   showBorder: Boolean = true,
   showOnlineBadge: Boolean = true,
+  isHeadless: Boolean = false,
+  headlessContentPadding: PaddingValues = PaddingValues(0.dp),
 ) {
   val isOffline = isProbed && !isOnline
   val matrix = androidx.compose.runtime.remember {
@@ -1323,7 +1325,7 @@ fun DeviceWallpaperThumbnail(
   val palette = LocalLdqPalette.current
   val styledModifier = modifier
     .clip(shape)
-    .background(Color(0xFF0D1426))
+    .background(if (isHeadless) Color.Transparent else Color(0xFF0D1426))
     .let { base ->
       if (showBorder) {
         base.border(
@@ -1345,7 +1347,18 @@ fun DeviceWallpaperThumbnail(
   BoxWithConstraints(
     modifier = styledModifier,
   ) {
-    if (bitmap != null) {
+    if (isHeadless) {
+      androidx.compose.foundation.Image(
+        painter = androidx.compose.ui.res.painterResource(id = R.drawable.ic_headless_linux_thumb),
+        contentDescription = null,
+        contentScale = androidx.compose.ui.layout.ContentScale.Fit,
+        colorFilter = offlineFilter,
+        alpha = if (isOffline) 0.52f else 1f,
+        modifier = Modifier
+          .matchParentSize()
+          .padding(headlessContentPadding),
+      )
+    } else if (bitmap != null) {
       if (isPortraitWallpaper(bitmap.width, bitmap.height)) {
         val blurredBg = androidx.compose.runtime.remember(bitmap) {
           createBlurredWallpaperImageBitmap(bitmap)
@@ -1438,7 +1451,7 @@ fun DeviceWallpaperThumbnail(
       }
     }
 
-    if (isOffline) {
+    if (isOffline && !isHeadless) {
       Box(
         modifier = Modifier
           .matchParentSize()

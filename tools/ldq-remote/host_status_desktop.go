@@ -31,6 +31,7 @@ type RemoteHostLiveStatus struct {
 	HostLastSeenMs    int64                         `json:"hostLastSeenMs,omitempty"`
 	WallpaperHash     string                        `json:"wallpaperHash,omitempty"`
 	HostOS            string                        `json:"hostOs,omitempty"`
+	Headless          bool                          `json:"headless,omitempty"`
 	ScreenWidth       int                              `json:"screenWidth,omitempty"`
 	ScreenHeight      int                              `json:"screenHeight,omitempty"`
 	HostVideoEncoders *tunnel.VideoEncoderCapabilities `json:"hostVideoEncoders,omitempty"`
@@ -303,7 +304,7 @@ func (a *App) ensureHostStatusesLoadedLocked(stateDir, localFingerprint string) 
 }
 
 func (a *App) updateProfileHostOS(profilesPath, profileID, hostOS string) {
-	a.updateProfileHostMetadata(profilesPath, profileID, hostOS, 0, 0, nil, nil)
+	a.updateProfileHostMetadata(profilesPath, profileID, hostOS, false, false, 0, 0, nil, nil)
 }
 
 func cloneVideoEncoderCapsPtr(src *tunnel.VideoEncoderCapabilities) *tunnel.VideoEncoderCapabilities {
@@ -336,11 +337,11 @@ func videoEncoderCapsPtrEqual(a, b *tunnel.VideoEncoderCapabilities) bool {
 	return true
 }
 
-func (a *App) updateProfileHostMetadata(profilesPath, profileID, hostOS string, screenW, screenH int, overlayIPs []string, videoEncoders *tunnel.VideoEncoderCapabilities) {
+func (a *App) updateProfileHostMetadata(profilesPath, profileID, hostOS string, headlessKnown bool, headless bool, screenW, screenH int, overlayIPs []string, videoEncoders *tunnel.VideoEncoderCapabilities) {
 	normOS := tunnel.NormalizeHostOS(hostOS)
 	hasScreen := screenW > 0 && screenH > 0
 	hasEnc := videoEncoders != nil && videoEncoders.Detected
-	if (normOS == "" && !hasScreen && len(overlayIPs) == 0 && !hasEnc) || strings.TrimSpace(profileID) == "" {
+	if (normOS == "" && !headlessKnown && !hasScreen && len(overlayIPs) == 0 && !hasEnc) || strings.TrimSpace(profileID) == "" {
 		return
 	}
 	a.clientMu.Lock()
@@ -354,6 +355,10 @@ func (a *App) updateProfileHostMetadata(profilesPath, profileID, hostOS string, 
 			changed := false
 			if normOS != "" && profiles[i].HostOS != normOS {
 				profiles[i].HostOS = normOS
+				changed = true
+			}
+			if headlessKnown && profiles[i].HostHeadless != headless {
+				profiles[i].HostHeadless = headless
 				changed = true
 			}
 			if hasScreen && (profiles[i].HostScreenWidth != screenW || profiles[i].HostScreenHeight != screenH) {
@@ -725,6 +730,8 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	var hostMetaUpdates []struct {
 		id            string
 		hostOS        string
+		headlessKnown bool
+		headless      bool
 		screenW       int
 		screenH       int
 		overlayIPs    []string
@@ -803,6 +810,7 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 			HostLastSeenMs:    r.HostLastSeenMs,
 			WallpaperHash:     r.WallpaperHash,
 			HostOS:            tunnel.NormalizeHostOS(r.HostOS),
+			Headless:          online && r.Headless,
 			ScreenWidth:       r.ScreenWidth,
 			ScreenHeight:      r.ScreenHeight,
 			HostVideoEncoders: cloneVideoEncoderCapsPtr(r.VideoEncoders),
@@ -822,16 +830,19 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 		if ok {
 			nextOS := st.HostOS
 			needOS := nextOS != "" && p.HostOS != nextOS
+			needHeadless := online && p.HostHeadless != st.Headless
 			needScreen := st.ScreenWidth > 0 && st.ScreenHeight > 0 &&
 				(p.HostScreenWidth != st.ScreenWidth || p.HostScreenHeight != st.ScreenHeight)
 			needOverlay := len(r.OverlayIPs) > 0 &&
 				!stringSlicesEqual(mergeOverlayHintIPLists(r.OverlayIPs, p.OverlayHintIPs), p.OverlayHintIPs)
 			needEnc := st.HostVideoEncoders != nil && st.HostVideoEncoders.Detected &&
 				!videoEncoderCapsPtrEqual(p.HostVideoEncoders, st.HostVideoEncoders)
-			if needOS || needScreen || needOverlay || needEnc {
+			if needOS || needHeadless || needScreen || needOverlay || needEnc {
 				hostMetaUpdates = append(hostMetaUpdates, struct {
 					id            string
 					hostOS        string
+					headlessKnown bool
+					headless      bool
 					screenW       int
 					screenH       int
 					overlayIPs    []string
@@ -839,6 +850,8 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 				}{
 					id:            p.ID,
 					hostOS:        nextOS,
+					headlessKnown: needHeadless,
+					headless:      st.Headless,
 					screenW:       st.ScreenWidth,
 					screenH:       st.ScreenHeight,
 					overlayIPs:    append([]string(nil), r.OverlayIPs...),
@@ -846,6 +859,9 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 				})
 				if needOS {
 					p.HostOS = nextOS
+				}
+				if needHeadless {
+					p.HostHeadless = st.Headless
 				}
 				if needScreen {
 					p.HostScreenWidth = st.ScreenWidth
@@ -859,7 +875,7 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 				}
 			}
 		}
-		if !ok || !online || isActive {
+		if !ok || !online || isActive || st.Headless || p.HostHeadless {
 			continue
 		}
 		if p.TunnelToken == "" || (p.TransportMode == TransportRelayOnly && p.TunnelServer == "" && len(p.RelayServers) == 0) {
@@ -895,7 +911,7 @@ func (a *App) probeRemoteHostsInternal(onlyProfileID string, bypassDebounce bool
 	_ = saveHostStatusesCacheAtomic(hostStatusesCacheFilePath(stateDir), persistStatuses, localFP)
 
 	for _, upd := range hostMetaUpdates {
-		a.updateProfileHostMetadata(profilesPath, upd.id, upd.hostOS, upd.screenW, upd.screenH, upd.overlayIPs, upd.videoEncoders)
+		a.updateProfileHostMetadata(profilesPath, upd.id, upd.hostOS, upd.headlessKnown, upd.headless, upd.screenW, upd.screenH, upd.overlayIPs, upd.videoEncoders)
 	}
 
 	if len(needWallpaper) > 0 {

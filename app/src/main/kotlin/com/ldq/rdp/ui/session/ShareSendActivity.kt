@@ -1121,8 +1121,9 @@ private fun QuickShareDeviceCard(
           .fillMaxHeight(),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        val isHeadlessShare = if (probeStatus?.online == true) probeStatus.headless else (profile.hostHeadless || probeStatus?.headless == true)
         DeviceWallpaperThumbnail(
-          bitmap = wallpaperBitmap,
+          bitmap = if (isHeadlessShare) null else wallpaperBitmap,
           isOnline = isOnline,
           isProbed = isProbed,
           modifier = Modifier
@@ -1131,6 +1132,7 @@ private fun QuickShareDeviceCard(
             .aspectRatio(16f / 9f),
           shape = thumbShape,
           showBorder = false,
+          isHeadless = isHeadlessShare,
         )
         Column(
           modifier = Modifier
@@ -1262,8 +1264,9 @@ private fun ShareTransferProgressCard(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
       ) {
+        val isHeadlessProgress = if (probeStatus?.online == true) probeStatus.headless else (profile.hostHeadless || probeStatus?.headless == true)
         DeviceWallpaperThumbnail(
-          bitmap = wallpaperBitmap,
+          bitmap = if (isHeadlessProgress) null else wallpaperBitmap,
           isOnline = true,
           isProbed = true,
           modifier = Modifier
@@ -1271,6 +1274,7 @@ private fun ShareTransferProgressCard(
             .height(42.dp),
           shape = RoundedCornerShape(8.dp),
           showBorder = true,
+          isHeadless = isHeadlessProgress,
         )
         Column(
           modifier = Modifier.weight(1f),

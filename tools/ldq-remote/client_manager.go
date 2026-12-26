@@ -115,6 +115,7 @@ type RemoteHostProfile struct {
 	TerminalDomain      string `json:"terminalDomain,omitempty"`
 	SessionProtocol     string `json:"sessionProtocol"` // RDP | DIRECT_STREAM
 	HostOS              string `json:"hostOs,omitempty"`
+	HostHeadless        bool   `json:"hostHeadless,omitempty"`
 	TransportMode       string `json:"transportMode"`   // P2P_FIRST | RELAY_ONLY | DIRECT_TCP
 	AutoSwitchRelay     bool   `json:"autoSwitchRelay"`
 	AggressivePunch          bool   `json:"aggressivePunch"`
@@ -517,7 +518,7 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 		p.ID = newRandomProfileID()
 	}
 	p.HostOS = tunnel.NormalizeHostOS(p.HostOS)
-	if p.HostOS == "darwin" || p.HostOS == "linux" || p.HostOS == "android" {
+	if p.HostOS == "darwin" || p.HostOS == "linux" || p.HostOS == "android" || p.HostHeadless {
 		p.SessionProtocol = SessionProtocolDirectStream
 	} else {
 		p.SessionProtocol = normalizeSessionProtocol(p.SessionProtocol)
@@ -669,6 +670,8 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 			p.Name = p.TunnelRoom
 		case p.HostOS == "darwin":
 			p.Name = "Mac 主机"
+		case p.HostOS == "linux":
+			p.Name = "Linux 主机"
 		case p.HostOS == "android":
 			p.Name = "Android 设备"
 		default:
@@ -899,6 +902,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			Port:                rdpPort,
 			StreamPort:          streamPort,
 			HostOS:              effOS,
+			HostHeadless:        paired.Headless || prev.HostHeadless,
 			Username:            prev.Username,
 			Password:            prev.Password,
 			Domain:              prev.Domain,
@@ -985,6 +989,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		Port:                rdpPort,
 		StreamPort:          streamPort,
 		HostOS:              pairedOS,
+		HostHeadless:        paired.Headless,
 		SessionProtocol:     initProto,
 		TransportMode:       TransportP2PFirst,
 		AutoSwitchRelay:     true,
@@ -1298,8 +1303,13 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 			if endpointChanged {
 				norm.WallpaperHash = ""
 				clearThumbForID = p.ID
-			} else if norm.WallpaperHash == "" && p.WallpaperHash != "" {
-				norm.WallpaperHash = p.WallpaperHash
+			} else {
+				if norm.WallpaperHash == "" && p.WallpaperHash != "" {
+					norm.WallpaperHash = p.WallpaperHash
+				}
+				if !raw.HostHeadless && p.HostHeadless {
+					norm.HostHeadless = true
+				}
 			}
 			// Preserve existing port forwarding rules when callers (e.g. legacy profile form) omit the field.
 			if raw.PortForwards == nil && len(p.PortForwards) > 0 {
@@ -2019,6 +2029,7 @@ func (a *App) upsertProfileFromPairedPeerHost(peerHost *tunnel.PeerHostDescripto
 		WallpaperBase64:       norm.WallpaperBase64,
 		WallpaperHash:         norm.WallpaperHash,
 		HostOS:                norm.HostOS,
+		Headless:              norm.Headless,
 		ScreenWidth:           norm.ScreenWidth,
 		ScreenHeight:          norm.ScreenHeight,
 		PairedAtMs:            norm.PairedAtMs,
@@ -2034,6 +2045,7 @@ func (a *App) upsertProfileFromPairedPeerHost(peerHost *tunnel.PeerHostDescripto
 	cur := a.hostStatuses[prof.ID]
 	cur.ProfileID = prof.ID
 	cur.HostOS = tunnel.NormalizeHostOS(norm.HostOS)
+	cur.Headless = norm.Headless
 	cur.ScreenWidth = norm.ScreenWidth
 	cur.ScreenHeight = norm.ScreenHeight
 	cur.WallpaperHash = firstNonEmptyStr(norm.WallpaperHash, cur.WallpaperHash)
@@ -2121,6 +2133,10 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 	if targetProfile == nil {
 		a.clientMu.Unlock()
 		return RemoteClientSnapshot{}, errors.New("未找到指定的远端设备配置")
+	}
+	if targetProfile.HostHeadless {
+		a.clientMu.Unlock()
+		return RemoteClientSnapshot{}, errors.New("该设备为无桌面模式，不支持远程桌面，请使用远程终端、文件传输或端口映射")
 	}
 	authCheckProfile := *targetProfile
 	a.clientMu.Unlock()
@@ -2241,6 +2257,10 @@ func (a *App) ConnectRemoteHost(id string) (RemoteClientSnapshot, error) {
 			if (peerOS == "darwin" || peerOS == "linux" || peerOS == "android") && profile.SessionProtocol != SessionProtocolDirectStream {
 				profile.SessionProtocol = SessionProtocolDirectStream
 			}
+			profileDirty = true
+		}
+		if st.PeerHeadless && !profile.HostHeadless {
+			profile.HostHeadless = true
 			profileDirty = true
 		}
 		if st.PeerScreenWidth > 0 && st.PeerScreenHeight > 0 &&
@@ -3863,6 +3883,8 @@ func normalizeDesktopSessionEndedReason(reason string) string {
 		return tunnel.SessionEndedReasonControlDenied
 	case tunnel.SessionEndedReasonIdleAccessDenied:
 		return tunnel.SessionEndedReasonIdleAccessDenied
+	case tunnel.SessionEndedReasonHostHeadless:
+		return tunnel.SessionEndedReasonHostHeadless
 	case tunnel.SessionEndedReasonPeerUnpaired:
 		return tunnel.SessionEndedReasonPeerUnpaired
 	default:
@@ -3902,6 +3924,11 @@ func formatDesktopSessionEndedNotice(reason, by string) string {
 		return "对方未开启“允许未远控本机时查看文件或转发端口”"
 	case tunnel.SessionEndedReasonTerminalDenied:
 		return "对方未开启“允许未远控本机时使用终端”"
+	case tunnel.SessionEndedReasonHostHeadless:
+		if cleanBy != "" {
+			return fmt.Sprintf("%s 当前为无桌面仅被控模式，请使用远程终端、文件传输或端口映射", cleanBy)
+		}
+		return "对方当前为无桌面仅被控模式，请使用远程终端、文件传输或端口映射"
 	case tunnel.SessionEndedReasonPeerUnpaired:
 		if cleanBy != "" {
 			return fmt.Sprintf("%s 已解除与本机的配对，连接已断开", cleanBy)

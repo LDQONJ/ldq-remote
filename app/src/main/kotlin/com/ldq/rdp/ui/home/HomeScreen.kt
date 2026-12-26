@@ -700,7 +700,9 @@ fun HomeScreen(
               p.overlayHintIps
             }
             val nextEncoders = if (st?.videoEncoders?.detected == true) st.videoEncoders else p.hostVideoEncoders
+            val nextHeadless = if (st?.online == true) st.headless else p.hostHeadless
             if (normalizeHostOs(p.hostOs) != nextOs ||
+              p.hostHeadless != nextHeadless ||
               p.sessionProtocol != nextProto ||
               p.hostScreenWidth != nextSW ||
               p.hostScreenHeight != nextSH ||
@@ -712,6 +714,7 @@ fun HomeScreen(
             ) {
               p.copy(
                 hostOs = nextOs,
+                hostHeadless = nextHeadless,
                 hostScreenWidth = nextSW,
                 hostScreenHeight = nextSH,
                 hostVideoEncoders = nextEncoders,
@@ -3508,14 +3511,21 @@ internal fun formatDeviceDetailResolutionAndFps(profile: ConnectionProfile): Pai
   else -> "目标分辨率" to "${profile.width}×${profile.height}"
 }
 
+internal fun isProfileHeadless(profile: ConnectionProfile, probeStatus: HostProbeStatus?): Boolean =
+  if (probeStatus?.online == true) probeStatus.headless else (profile.hostHeadless || probeStatus?.headless == true)
+
 internal fun formatDeviceDetailProtocolAndTransport(
   profile: ConnectionProfile,
   isOnline: Boolean,
   probeStatus: HostProbeStatus?,
 ): String {
-  val protoPart = when (profile.sessionProtocol) {
-    SessionProtocol.DIRECT_STREAM -> "串流"
-    SessionProtocol.RDP -> "RDP"
+  val protoPart = if (isProfileHeadless(profile, probeStatus)) {
+    "无桌面"
+  } else {
+    when (profile.sessionProtocol) {
+      SessionProtocol.DIRECT_STREAM -> "串流"
+      SessionProtocol.RDP -> "RDP"
+    }
   }
   val transportPart = resolveDeviceTransportLabel(
     profile = profile,
@@ -3564,6 +3574,7 @@ private fun ProfileCard(
   val isOnline = isLiveSession || (probeStatus?.online == true)
   val isOffline = isProbed && !isOnline
   val cardHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
+  val isHeadless = isProfileHeadless(profile, probeStatus)
   val activeControllers = if (isOnline) {
     visibleControllersForHost(probeStatus?.activeControllers.orEmpty(), localFingerprint, isLiveSession)
   } else {
@@ -3618,7 +3629,7 @@ private fun ProfileCard(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         DeviceWallpaperThumbnail(
-          bitmap = wallpaperBitmap,
+          bitmap = if (isHeadless) null else wallpaperBitmap,
           isOnline = isOnline,
           isProbed = isProbed,
           modifier = Modifier
@@ -3627,6 +3638,7 @@ private fun ProfileCard(
             .aspectRatio(16f / 9f),
           shape = thumbShape,
           showBorder = false,
+          isHeadless = isHeadless,
         )
         Column(
           modifier = Modifier
@@ -4002,7 +4014,13 @@ private fun DeviceDetailDialog(
   val peerControlDenied = !isLiveSession && isOnline && (probeStatus?.controlDenied == true)
   val peerIdleAccessDenied = !isLiveSession && isOnline && (probeStatus?.controlDenied == true || probeStatus?.idleAccessDenied == true)
   val cardHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
-  val heroConnectEnabled = (isLiveSession || isOnline) && !peerControlDenied
+  val isHeadless = isProfileHeadless(profile, probeStatus)
+  val peerIdleTerminalAllowedHero = isLiveSession || (isOnline && probeStatus?.controlDenied != true && probeStatus?.idleTerminalAllowed == true)
+  val heroConnectEnabled = if (isHeadless) {
+    isOnline && !peerControlDenied && peerIdleTerminalAllowedHero && canOpenStandaloneFileTransfer(profile)
+  } else {
+    (isLiveSession || isOnline) && !peerControlDenied
+  }
   val isProbingNow = isProbing && !isLiveSession
   val detailHostOs = normalizeHostOs(probeStatus?.hostOs).ifBlank { normalizeHostOs(profile.hostOs) }
   val isPaired = profile.transportMode != TransportMode.DIRECT_TCP && profile.peerCertFingerprint.isNotBlank()
@@ -4059,47 +4077,57 @@ private fun DeviceDetailDialog(
             .aspectRatio(16f / 9f)
             .heightIn(min = 144.dp, max = 200.dp)
             .clip(heroShape)
-            .clickable(enabled = heroConnectEnabled, onClick = onConnect),
+            .clickable(enabled = heroConnectEnabled, onClick = { if (isHeadless) onOpenTerminal() else onConnect() }),
         ) {
+          val heroPalette = LocalLdqPalette.current
           DeviceWallpaperThumbnail(
-            bitmap = wallpaperBitmap,
+            bitmap = if (isHeadless) null else wallpaperBitmap,
             isOnline = isOnline,
             isProbed = isProbed,
             modifier = Modifier.fillMaxSize(),
             shape = heroShape,
             showBorder = false,
             showOnlineBadge = false,
+            isHeadless = isHeadless,
+            headlessContentPadding = PaddingValues(top = 34.dp, bottom = 36.dp, start = 16.dp, end = 16.dp),
           )
-          Box(
-            modifier = Modifier
-              .align(Alignment.TopCenter)
-              .fillMaxWidth()
-              .fillMaxHeight(0.45f)
-              .background(
-                Brush.verticalGradient(
-                  colors = listOf(
-                    Color.Black.copy(alpha = 0.62f),
-                    Color.Black.copy(alpha = 0.26f),
-                    Color.Transparent,
+          if (!isHeadless) {
+            Box(
+              modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .fillMaxHeight(0.45f)
+                .background(
+                  Brush.verticalGradient(
+                    colors = listOf(
+                      Color.Black.copy(alpha = 0.62f),
+                      Color.Black.copy(alpha = 0.26f),
+                      Color.Transparent,
+                    ),
                   ),
                 ),
-              ),
-          )
-          Box(
-            modifier = Modifier
-              .align(Alignment.BottomCenter)
-              .fillMaxWidth()
-              .fillMaxHeight(0.55f)
-              .background(
-                Brush.verticalGradient(
-                  colors = listOf(
-                    Color.Transparent,
-                    Color.Black.copy(alpha = 0.42f),
-                    Color.Black.copy(alpha = 0.78f),
+            )
+            Box(
+              modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .fillMaxHeight(0.55f)
+                .background(
+                  Brush.verticalGradient(
+                    colors = listOf(
+                      Color.Transparent,
+                      Color.Black.copy(alpha = 0.42f),
+                      Color.Black.copy(alpha = 0.78f),
+                    ),
                   ),
                 ),
-              ),
-          )
+            )
+          } else {
+            HorizontalDivider(
+              color = HairlineBorder,
+              modifier = Modifier.align(Alignment.BottomCenter),
+            )
+          }
           Row(
             modifier = Modifier
               .align(Alignment.TopStart)
@@ -4112,7 +4140,7 @@ private fun DeviceDetailDialog(
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              HostOsBadge(hostOs = detailHostOs, online = !isOffline, onDarkOverlay = true)
+              HostOsBadge(hostOs = detailHostOs, online = !isOffline, onDarkOverlay = !isHeadless)
               Text(
                 text = profile.name.ifBlank {
                   when (detailHostOs) {
@@ -4122,15 +4150,23 @@ private fun DeviceDetailDialog(
                     else -> profile.fallbackDisplayName()
                   }
                 },
-                style = MaterialTheme.typography.titleSmall.copy(
-                  shadow = Shadow(
-                    color = Color.Black.copy(alpha = 0.72f),
-                    offset = Offset(0f, 1.5f),
-                    blurRadius = 4f,
-                  ),
-                ),
+                style = if (isHeadless) {
+                  MaterialTheme.typography.titleSmall
+                } else {
+                  MaterialTheme.typography.titleSmall.copy(
+                    shadow = Shadow(
+                      color = Color.Black.copy(alpha = 0.72f),
+                      offset = Offset(0f, 1.5f),
+                      blurRadius = 4f,
+                    ),
+                  )
+                },
                 fontWeight = FontWeight.SemiBold,
-                color = if (isOffline) Color.White.copy(alpha = 0.8f) else Color.White,
+                color = if (isHeadless) {
+                  if (isOffline) TextMuted else TextPrimary
+                } else {
+                  if (isOffline) Color.White.copy(alpha = 0.8f) else Color.White
+                },
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false),
@@ -4139,8 +4175,12 @@ private fun DeviceDetailDialog(
             ThumbnailStatusPill(
               text = displayStatusLabel,
               dotColor = statusColor,
-              textColor = Color(0xFFF4F4F5),
-              containerColor = Color(0xB8090B0F),
+              textColor = if (isHeadless) TextSecondary else Color(0xFFF4F4F5),
+              containerColor = if (isHeadless) {
+                if (heroPalette.isLight) Color(0x120F172A) else Color(0x14FFFFFF)
+              } else {
+                Color(0xB8090B0F)
+              },
               dotSize = 5.dp,
               fontSize = 10.5.sp,
               lineHeight = 12.sp,
@@ -4157,28 +4197,42 @@ private fun DeviceDetailDialog(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
           ) {
             val heroActionLabel = when {
+              isHeadless && peerControlDenied -> "对方未允许控制"
+              isHeadless && isOnline && peerIdleTerminalAllowedHero -> "打开远程终端"
+              isHeadless && isOnline -> "无桌面模式（终端未开启）"
+              isHeadless && isProbingNow -> "正在检测…"
+              isHeadless -> "设备离线"
               isLiveSession -> "回到远程桌面"
               peerControlDenied -> "对方未允许控制"
               isOnline -> "进入桌面"
               isProbingNow -> "正在检测…"
               else -> "设备离线"
             }
+            val heroActionColor = if (isHeadless) {
+              if (heroConnectEnabled) TextPrimary else TextMuted
+            } else {
+              if (heroConnectEnabled) Color.White else Color.White.copy(alpha = 0.62f)
+            }
             Text(
               text = heroActionLabel,
-              style = MaterialTheme.typography.titleSmall.copy(
-                shadow = Shadow(
-                  color = Color.Black.copy(alpha = 0.6f),
-                  offset = Offset(0f, 1.5f),
-                  blurRadius = 4f,
-                ),
-              ),
+              style = if (isHeadless) {
+                MaterialTheme.typography.titleSmall
+              } else {
+                MaterialTheme.typography.titleSmall.copy(
+                  shadow = Shadow(
+                    color = Color.Black.copy(alpha = 0.6f),
+                    offset = Offset(0f, 1.5f),
+                    blurRadius = 4f,
+                  ),
+                )
+              },
               fontWeight = if (heroConnectEnabled) FontWeight.SemiBold else FontWeight.Medium,
-              color = if (heroConnectEnabled) Color.White else Color.White.copy(alpha = 0.62f),
+              color = heroActionColor,
             )
             if (heroConnectEnabled) {
               MinimalVectorIcon(
                 glyph = MinimalGlyph.CHEVRON_RIGHT,
-                tint = Color.White,
+                tint = if (isHeadless) TextPrimary else Color.White,
                 modifier = Modifier.size(16.dp),
               )
             }
@@ -4317,16 +4371,18 @@ private fun DeviceDetailDialog(
               modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
               verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-              ) {
-                Text(resolutionRowLabel, style = MaterialTheme.typography.bodySmall, color = TextMuted)
-                Text(
-                  text = resolutionRowValue,
-                  style = MaterialTheme.typography.bodySmall,
-                  color = TextPrimary,
-                )
+              if (!isHeadless) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                  Text(resolutionRowLabel, style = MaterialTheme.typography.bodySmall, color = TextMuted)
+                  Text(
+                    text = resolutionRowValue,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextPrimary,
+                  )
+                }
               }
               Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -4409,7 +4465,11 @@ private fun DeviceDetailDialog(
             }
           }
 
-          val tileSpecs = remember { buildDeviceDetailTileSpecs() }
+          val tileSpecs = remember(isHeadless) {
+            buildDeviceDetailTileSpecs().filterNot { spec ->
+              isHeadless && (spec.kind == DeviceDetailTileKind.SETTING_DISPLAY || spec.kind == DeviceDetailTileKind.SETTING_INPUT)
+            }
+          }
           val tileScrollState = rememberScrollState()
           Row(
             modifier = Modifier
@@ -4789,8 +4849,10 @@ private class ProfileEditorFormState(
 ) {
   var name by mutableStateOf(initial.name)
   val isMacOsHost: Boolean = initial.isMacOsHost
+  val isLinuxHost: Boolean = initial.isLinuxHost
   val isAndroidHost: Boolean = initial.isAndroidHost
-  val isStreamOnlyHost: Boolean = initial.isStreamOnlyHost
+  val isHeadlessHost: Boolean = initial.hostHeadless
+  val isStreamOnlyHost: Boolean = initial.isStreamOnlyHost || initial.hostHeadless
   var sessionProtocol by mutableStateOf(
     if (initial.isStreamOnlyHost) SessionProtocol.DIRECT_STREAM else initial.sessionProtocol,
   )
@@ -5406,8 +5468,8 @@ private fun ProfileSectionEditorFields(
       val secContext = LocalContext.current
       MinimalSwitchRow(
         title = "连接前验证",
-        subtitle = if (onRequireAuthChangedImmediately != null) {
-          "新建连接（远控、终端、双向文件传输、独立端口映射）前验证指纹或锁屏密码"
+        subtitle = if (form.isHeadlessHost) {
+          "新建连接（远程终端、双向文件传输、独立端口映射）前验证指纹或锁屏密码"
         } else {
           "新建连接（远控、终端、双向文件传输、独立端口映射）前验证指纹或锁屏密码"
         },
@@ -5427,7 +5489,13 @@ private fun ProfileSectionEditorFields(
         },
       )
       HorizontalDivider(color = HairlineBorder)
-      if (form.isAndroidHost) {
+      if (form.isHeadlessHost) {
+        Text(
+          text = "无桌面仅被控模式不含远程桌面画面，隐私屏、自动解锁与断开锁屏仅桌面模式可用。",
+          style = MaterialTheme.typography.bodySmall,
+          color = TextMuted,
+        )
+      } else if (form.isAndroidHost) {
         Text(
           text = "Android 被控端的远程控制权限、仅共享模式及悬浮窗光圈由被控端本机的「设置 → 本机被控服务」统一控制。",
           style = MaterialTheme.typography.bodySmall,
@@ -5491,7 +5559,13 @@ private fun ProfileSectionEditorFields(
     }
 
     ProfileSettingsSection.NETWORK -> {
-      if (form.isStreamOnlyHost) {
+      if (form.isHeadlessHost) {
+        Text(
+          text = "无桌面仅被控模式（支持远程终端、文件传输、端口映射）",
+          style = MaterialTheme.typography.bodySmall,
+          color = TextMuted,
+        )
+      } else if (form.isStreamOnlyHost) {
         Text("会话模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)
         FlowRow(
           modifier = Modifier.fillMaxWidth(),
@@ -5505,7 +5579,11 @@ private fun ProfileSectionEditorFields(
           )
         }
         Text(
-          text = if (form.isAndroidHost) "Android 被控端使用原生低延迟视频串流" else "macOS 主机使用原生低延迟视频串流",
+          text = when {
+            form.isAndroidHost -> "Android 被控端使用原生低延迟视频串流"
+            form.isLinuxHost -> "Linux 主机使用原生低延迟视频串流"
+            else -> "macOS 主机使用原生低延迟视频串流"
+          },
           style = MaterialTheme.typography.bodySmall,
           color = TextMuted,
         )
@@ -5824,34 +5902,36 @@ private fun ProfileSectionEditorFields(
           modifier = Modifier.fillMaxWidth(),
         )
       }
-      MinimalSwitchRow(
-        title = "音频重定向",
-        subtitle = "远控时被控端自动静音，声音转发到本机播放",
-        checked = form.redirectAudio,
-        onCheckedChange = { form.redirectAudio = it },
-      )
-      MinimalSwitchRow(
-        title = "失焦时静音",
-        subtitle = if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
-          "多开窗口时仅聚焦/全屏窗口出声，其余未聚焦小窗自动静音"
-        } else {
-          "传统 RDP 模式无法单独静音单窗口，固定强制播放"
-        },
-        checked = form.muteWhenUnfocused && form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
-        enabled = form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
-        onCheckedChange = { form.muteWhenUnfocused = it },
-      )
-      MinimalSwitchRow(
-        title = "阻止被控端输入",
-        subtitle = if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
-          "开启后远控时不响应被控端物理键鼠输入"
-        } else {
-          "传统 RDP 模式暂不支持此功能"
-        },
-        checked = form.blockHostInput && form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
-        enabled = form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
-        onCheckedChange = { form.blockHostInput = it },
-      )
+      if (!form.isHeadlessHost) {
+        MinimalSwitchRow(
+          title = "音频重定向",
+          subtitle = "远控时被控端自动静音，声音转发到本机播放",
+          checked = form.redirectAudio,
+          onCheckedChange = { form.redirectAudio = it },
+        )
+        MinimalSwitchRow(
+          title = "失焦时静音",
+          subtitle = if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+            "多开窗口时仅聚焦/全屏窗口出声，其余未聚焦小窗自动静音"
+          } else {
+            "传统 RDP 模式无法单独静音单窗口，固定强制播放"
+          },
+          checked = form.muteWhenUnfocused && form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
+          enabled = form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
+          onCheckedChange = { form.muteWhenUnfocused = it },
+        )
+        MinimalSwitchRow(
+          title = "阻止被控端输入",
+          subtitle = if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
+            "开启后远控时不响应被控端物理键鼠输入"
+          } else {
+            "传统 RDP 模式暂不支持此功能"
+          },
+          checked = form.blockHostInput && form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
+          enabled = form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
+          onCheckedChange = { form.blockHostInput = it },
+        )
+      }
     }
   }
 }
@@ -6050,35 +6130,37 @@ private fun ProfileEditorDialog(
             onShowA11yGuide = { showA11yGuideInEditor = true },
           )
 
-          HorizontalDivider(color = HairlineBorder)
-          MinimalSectionTitle(ProfileSettingsSection.DISPLAY.dialogTitle)
-          ProfileSectionEditorFields(
-            section = ProfileSettingsSection.DISPLAY,
-            form = form,
-            resolutionPresets = resolutionPresets,
-            relayPool = relayPool,
-            accessibilityEnabled = accessibilityEnabled,
-            multiControlEnabled = multiControlEnabled,
-            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
-            onOpenPoolSettings = onOpenPoolSettings,
-            onDismissForSubAction = onDismiss,
-            onShowA11yGuide = { showA11yGuideInEditor = true },
-          )
+          if (!form.isHeadlessHost) {
+            HorizontalDivider(color = HairlineBorder)
+            MinimalSectionTitle(ProfileSettingsSection.DISPLAY.dialogTitle)
+            ProfileSectionEditorFields(
+              section = ProfileSettingsSection.DISPLAY,
+              form = form,
+              resolutionPresets = resolutionPresets,
+              relayPool = relayPool,
+              accessibilityEnabled = accessibilityEnabled,
+              multiControlEnabled = multiControlEnabled,
+              onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+              onOpenPoolSettings = onOpenPoolSettings,
+              onDismissForSubAction = onDismiss,
+              onShowA11yGuide = { showA11yGuideInEditor = true },
+            )
 
-          HorizontalDivider(color = HairlineBorder)
-          MinimalSectionTitle(ProfileSettingsSection.INPUT.dialogTitle)
-          ProfileSectionEditorFields(
-            section = ProfileSettingsSection.INPUT,
-            form = form,
-            resolutionPresets = resolutionPresets,
-            relayPool = relayPool,
-            accessibilityEnabled = accessibilityEnabled,
-            multiControlEnabled = multiControlEnabled,
-            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
-            onOpenPoolSettings = onOpenPoolSettings,
-            onDismissForSubAction = onDismiss,
-            onShowA11yGuide = { showA11yGuideInEditor = true },
-          )
+            HorizontalDivider(color = HairlineBorder)
+            MinimalSectionTitle(ProfileSettingsSection.INPUT.dialogTitle)
+            ProfileSectionEditorFields(
+              section = ProfileSettingsSection.INPUT,
+              form = form,
+              resolutionPresets = resolutionPresets,
+              relayPool = relayPool,
+              accessibilityEnabled = accessibilityEnabled,
+              multiControlEnabled = multiControlEnabled,
+              onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+              onOpenPoolSettings = onOpenPoolSettings,
+              onDismissForSubAction = onDismiss,
+              onShowA11yGuide = { showA11yGuideInEditor = true },
+            )
+          }
 
           HorizontalDivider(color = HairlineBorder)
           MinimalSectionTitle(ProfileSettingsSection.SECURITY.dialogTitle)
@@ -6110,21 +6192,23 @@ private fun ProfileEditorDialog(
             onShowA11yGuide = { showA11yGuideInEditor = true },
           )
 
-          HorizontalDivider(color = HairlineBorder)
-          MinimalSectionTitle(ProfileSettingsSection.MORE.dialogTitle)
-          ProfileSectionEditorFields(
-            section = ProfileSettingsSection.MORE,
-            form = form,
-            resolutionPresets = resolutionPresets,
-            relayPool = relayPool,
-            accessibilityEnabled = accessibilityEnabled,
-            multiControlEnabled = multiControlEnabled,
-            onOpenAccessibilitySettings = onOpenAccessibilitySettings,
-            onOpenPoolSettings = onOpenPoolSettings,
-            onDismissForSubAction = onDismiss,
-            onShowA11yGuide = { showA11yGuideInEditor = true },
-            includeRemarkInMore = false,
-          )
+          if (!form.isHeadlessHost) {
+            HorizontalDivider(color = HairlineBorder)
+            MinimalSectionTitle(ProfileSettingsSection.MORE.dialogTitle)
+            ProfileSectionEditorFields(
+              section = ProfileSettingsSection.MORE,
+              form = form,
+              resolutionPresets = resolutionPresets,
+              relayPool = relayPool,
+              accessibilityEnabled = accessibilityEnabled,
+              multiControlEnabled = multiControlEnabled,
+              onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+              onOpenPoolSettings = onOpenPoolSettings,
+              onDismissForSubAction = onDismiss,
+              onShowA11yGuide = { showA11yGuideInEditor = true },
+              includeRemarkInMore = false,
+            )
+          }
         }
         saveBlocker?.let { blocker ->
           Text(

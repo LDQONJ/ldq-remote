@@ -1974,6 +1974,19 @@ textarea.mono-input:focus {
   filter: blur(4px) grayscale(0.82) saturate(0.42) brightness(0.5);
 }
 
+.device-thumb-wrap.is-headless {
+  background: transparent;
+}
+
+.device-thumb-wrap.is-headless .device-thumb-img {
+  object-fit: contain;
+}
+
+.device-card.is-offline .device-thumb-wrap.is-headless .device-thumb-img {
+  filter: grayscale(0.78);
+  opacity: 0.52;
+}
+
 .device-status-pill {
   position: absolute;
   top: 6px;
@@ -3672,6 +3685,70 @@ select.file-toolbar-select:focus {
 .dd-hero-connect-chevron {
   transition: transform 0.15s ease;
   filter: drop-shadow(0 1.5px 3px rgba(0, 0, 0, 0.6));
+}
+
+.dd-hero.is-headless {
+  background: transparent;
+  border-bottom: 1px solid var(--border);
+}
+
+.dd-hero.is-headless .dd-hero-img {
+  object-fit: contain;
+  padding: 36px 20px 38px;
+}
+
+.device-detail-modal-card.is-offline .dd-hero.is-headless .dd-hero-img {
+  filter: grayscale(0.78);
+  opacity: 0.52;
+}
+
+.dd-hero.is-headless .dd-hero-grad-top,
+.dd-hero.is-headless .dd-hero-grad-bottom {
+  display: none;
+}
+
+.dd-hero.is-headless .dd-hero-name {
+  color: var(--text-primary);
+  text-shadow: none;
+}
+
+.device-detail-modal-card.is-offline .dd-hero.is-headless .dd-hero-name {
+  color: var(--text-muted);
+}
+
+.dd-hero.is-headless .dd-hero-status {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-secondary);
+}
+
+:root[data-theme="light"] .dd-hero.is-headless .dd-hero-status {
+  background: rgba(15, 23, 42, 0.07);
+  color: var(--text-secondary);
+}
+
+:root[data-theme="light"] .dd-hero.is-headless .dd-hero-status.is-controlled {
+  color: #1d4ed8;
+}
+
+:root[data-theme="light"] .dd-hero.is-headless .dd-hero-status.is-reconnecting {
+  color: #b45309;
+}
+
+:root[data-theme="light"] .dd-hero.is-headless .dd-hero-status.is-offline {
+  color: var(--text-muted);
+}
+
+.dd-hero.is-headless .dd-hero-connect-pill {
+  color: var(--text-primary);
+  text-shadow: none;
+}
+
+.dd-hero.is-headless.is-disabled .dd-hero-connect-pill {
+  color: var(--text-muted);
+}
+
+.dd-hero.is-headless .dd-hero-connect-chevron {
+  filter: none;
 }
 
 .dd-body {
