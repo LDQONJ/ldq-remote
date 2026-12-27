@@ -411,6 +411,7 @@ internal fun TerminalControlPanelCard(
   activeColsRows: Pair<Int, Int>,
   profile: ConnectionProfile,
   isDarwinHost: Boolean = false,
+  isLinuxHost: Boolean = false,
   settings: TerminalUiSettings,
   activeColorScheme: TerminalColorSchemePreset,
   fontCatalogVersion: Int = 0,
@@ -1619,7 +1620,11 @@ internal fun TerminalControlPanelCard(
             TerminalControlPanelPage.FONT_LATIN,
             TerminalControlPanelPage.FONT_CJK -> Unit
             TerminalControlPanelPage.SESSION -> {
-              val hostOsName = if (isDarwinHost) "macOS" else "Windows"
+              val hostOsName = when {
+                isDarwinHost -> "macOS"
+                isLinuxHost || profile.isLinuxHost -> "Linux"
+                else -> "Windows"
+              }
               PanelSectionCard(title = "$hostOsName 登录凭证与账号") {
                 PanelNavRow(
                   title = "管理加密登录凭证",

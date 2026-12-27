@@ -190,12 +190,15 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var hostOs: String = ""
 
     private var isDarwinHost: Bool { hostOs == "darwin" }
+    private var isLinuxHost: Bool { hostOs == "linux" }
+    private var isUnixHost: Bool { isDarwinHost || isLinuxHost }
+    private var hostOsLabel: String { isDarwinHost ? "macOS" : (isLinuxHost ? "Linux" : "Windows") }
     private var defaultElevated: Bool { localMode ? localElevated : !isDarwinHost }
     private var defaultShellLabel: String {
-        shells.first?.label ?? (isDarwinHost ? "Zsh" : "PowerShell")
+        shells.first?.label ?? (isDarwinHost ? "Zsh" : (isLinuxHost ? "Bash" : "PowerShell"))
     }
     private func formatDefaultTitle(label: String, elevated: Bool) -> String {
-        if isDarwinHost { return elevated ? "root:\(label)" : label }
+        if isUnixHost { return elevated ? "root:\(label)" : label }
         return elevated ? "管理员:\(label)" : label
     }
 
@@ -770,6 +773,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             gridRows: st?.rows ?? 24,
             credLabel: credSummaryLabel(),
             isDarwinHost: isDarwinHost,
+            isLinuxHost: isLinuxHost,
             resolvedLatinFamily: canvas.resolvedLatinFamily
         )
     }
@@ -1334,6 +1338,10 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             list = [TermShellOption(id: "zsh", label: "Zsh"),
                     TermShellOption(id: "bash", label: "Bash"),
                     TermShellOption(id: "sh", label: "sh")]
+        } else if isLinuxHost {
+            list = [TermShellOption(id: "bash", label: "Bash"),
+                    TermShellOption(id: "sh", label: "sh"),
+                    TermShellOption(id: "zsh", label: "Zsh")]
         } else {
             list = [TermShellOption(id: "pwsh", label: "PowerShell 7"),
                     TermShellOption(id: "powershell", label: "Windows PowerShell"),
@@ -1349,7 +1357,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
                 item.target = self
                 menu.addItem(item)
             }
-        } else if isDarwinHost {
+        } else if isUnixHost {
             for sh in list {
                 let item = NSMenuItem(title: "普通用户: \(sh.label)", action: #selector(menuNewNormalShell(_:)), keyEquivalent: "")
                 item.representedObject = sh.id
@@ -1364,7 +1372,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
                 menu.addItem(item)
             }
             menu.addItem(.separator())
-            let credItem = NSMenuItem(title: "使用指定 macOS 账号新建...", action: #selector(menuForceLogon), keyEquivalent: "")
+            let credItem = NSMenuItem(title: "使用指定 \(hostOsLabel) 账号新建...", action: #selector(menuForceLogon), keyEquivalent: "")
             credItem.target = self
             menu.addItem(credItem)
         } else {
@@ -1552,7 +1560,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func presentCredentialsDialog(forNewTabShell shell: String?, errorHint: String) {
         guard let window else { return }
         let alert = NSAlert()
-        let acctName = isDarwinHost ? "macOS" : "Windows"
+        let acctName = hostOsLabel
         alert.messageText = (shell == nil) ? "管理 \(acctName) 登录凭证" : "使用指定 \(acctName) 账号新建终端"
         alert.informativeText = errorHint.isEmpty
             ? "凭证会使用 AES-256-GCM 加密保存在本机，仅用于当前设备的远程终端登录。"
@@ -1586,7 +1594,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         var elevCheck: NSButton?
         var saveCheck: NSButton?
         if shell != nil {
-            let ec = NSButton(checkboxWithTitle: isDarwinHost ? "以 root 权限启动" : "以管理员权限启动", target: nil, action: nil)
+            let ec = NSButton(checkboxWithTitle: isUnixHost ? "以 root 权限启动" : "以管理员权限启动", target: nil, action: nil)
             ec.state = defaultElevated ? .on : .off
             ec.frame = NSRect(x: 72, y: 14, width: 140, height: 20)
             stack.addSubview(ec)

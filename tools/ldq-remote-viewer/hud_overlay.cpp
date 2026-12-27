@@ -2451,7 +2451,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           int w2 = (innerW - btnGap * 2) - w0 - w1;
           const int widths[3] = {w0, w1, w2};
           const struct { const wchar_t* label; HitItem::Action action; } chips[3] = {
-              {L"Win 键", HitItem::Action::SEND_WIN},
+              {cfg_.isLinuxHost() ? L"Super 键" : L"Win 键", HitItem::Action::SEND_WIN},
               {L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD},
               {L"同步剪贴板", HitItem::Action::SYNC_CLIPBOARD},
           };
@@ -2471,7 +2471,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       } else {
         int btnW = (innerW - btnGap) / 2;
         const struct { const wchar_t* label; HitItem::Action action; } chips[2] = {
-            {L"Win 键", HitItem::Action::SEND_WIN},
+            {cfg_.isLinuxHost() ? L"Super 键" : L"Win 键", HitItem::Action::SEND_WIN},
             {L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD},
         };
         for (int i = 0; i < 2; ++i) {
@@ -2589,7 +2589,8 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           pad + cardPadX, panelW_ - pad - cardPadX, vddY, scalePx(46, dpi),
           HitItem::Action::TOGGLE_STREAM_VDD,
           L"虚拟屏模式",
-          L"创建虚拟屏以 1:1 匹配本机分辨率",
+          cfg_.isLinuxHost() ? L"通过 Mutter RecordVirtual / XRandR 匹配本机分辨率"
+                             : L"创建虚拟屏以 1:1 匹配本机分辨率",
           cfg_.useVirtualDisplay);
       panelHits_.push_back(sw);
       vddY = sw.rc.bottom + scalePx(4, dpi);
@@ -2897,6 +2898,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         cfg_.requireAuthBeforeConnect);
 
     const bool isMacHost = cfg_.isMacHost();
+    const bool isLinuxHost = cfg_.isLinuxHost();
     const bool isAndroidHost = cfg_.isAndroidHost();
     if (isAndroidHost) {
       innerY += scalePx(6, dpi);
@@ -2909,7 +2911,8 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     } else if (isStream) {
       const wchar_t* privSub = cfg_.useVirtualDisplay
           ? (isMacHost ? L"连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
-                       : L"连接时熄灭电脑物理显示器，断开自动恢复")
+                       : (isLinuxHost ? L"Linux 隐私屏将在后续版本支持"
+                                      : L"连接时熄灭电脑物理显示器，断开自动恢复"))
           : L"需先开启「虚拟屏模式」后可用";
       addSwitchRow(
           L"隐私屏模式",
@@ -2919,7 +2922,9 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           cfg_.useVirtualDisplay);
       addSwitchRow(
           L"断开连接后自动锁屏",
-          isMacHost ? L"退出远控后恢复屏幕并锁定 Mac" : L"退出远控后恢复屏幕并锁定 Windows",
+          isMacHost ? L"退出远控后恢复屏幕并锁定 Mac"
+                    : (isLinuxHost ? L"退出远控后锁定 Linux 会话"
+                                   : L"退出远控后恢复屏幕并锁定 Windows"),
           HitItem::Action::TOGGLE_STREAM_LOCK,
           cfg_.lockOnDisconnect);
       innerY += scalePx(6, dpi);
@@ -3543,6 +3548,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     int rowH = scalePx(50, dpi);
 
     const bool isMacHost = cfg_.isMacHost();
+    const bool isLinuxHost = cfg_.isLinuxHost();
     const bool isAndroidHost = cfg_.isAndroidHost();
     const wchar_t* intSub = cfg_.interceptSystemKeys
         ? (isTempSuspended_
@@ -3552,9 +3558,11 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
                       : L"获焦自动拦截全部快捷键，失焦自动放行"))
         : (isMacHost
                ? L"仅发送普通按键，Cmd / 全局快捷键留在本机"
-               : (isAndroidHost
-                      ? L"仅发送普通按键，系统快捷键留在本机"
-                      : L"仅发送普通按键，Win / Alt+Tab / 全局快捷键留在本机"));
+               : (isLinuxHost
+                      ? L"仅发送普通按键，Super / Alt+Tab / 全局快捷键留在本机"
+                      : (isAndroidHost
+                             ? L"仅发送普通按键，系统快捷键留在本机"
+                             : L"仅发送普通按键，Win / Alt+Tab / 全局快捷键留在本机")));
 
     HitItem sw = buildSwitchHitItem(
         pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,

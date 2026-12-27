@@ -5433,6 +5433,7 @@ function applyRemoteEditorSectionScope(sectionKey, isStream, isHeadless = false)
   } else if (sectionKey === "INPUT") {
     allow(document.getElementById("reInterceptKeysCheck")?.closest(".switch-row"));
   } else if (sectionKey === "SECURITY") {
+    const isDirectTcp = !isStream && !isHeadless && editorState.transportMode === "DIRECT_TCP";
     allow(document.getElementById("reRequireAuthRow"));
     if (!isHeadless) {
       allow(document.getElementById("reStreamBehaviorSection"));
@@ -5448,6 +5449,9 @@ function applyRemoteEditorSectionScope(sectionKey, isStream, isHeadless = false)
         allow(rdpNotice);
       }
     }
+    if (!isDirectTcp) {
+      allow(document.getElementById("reTunnelSection"));
+    }
   } else if (sectionKey === "NETWORK") {
     if (!isHeadless) {
       allow(document.getElementById("reProtocolChips")?.closest(".field"));
@@ -5455,10 +5459,10 @@ function applyRemoteEditorSectionScope(sectionKey, isStream, isHeadless = false)
     }
     allow(document.getElementById("reTransportChips")?.closest(".field"));
     allow(document.getElementById("reAutoSwitchRow"));
-    allow(document.getElementById("reTunnelSection"));
     if (!isHeadless) {
       allow(document.getElementById("reDirectTcpSection"));
     }
+    allow(document.getElementById("reRelaySection"));
   } else if (sectionKey === "P2P") {
     if (editorState.transportMode !== "P2P_FIRST") {
       if (!p2pNotice) {
@@ -5555,7 +5559,7 @@ function syncRemoteEditorUI() {
     vddSub.textContent = isMacTarget
       ? "通过 macOS 原生虚拟显示器创建匹配目标比例的 HiDPI 桌面，断开自动销毁"
       : isLinuxTarget
-        ? "Linux 虚拟显示器将在后续版本支持"
+        ? "通过 Mutter RecordVirtual / XRandR 匹配目标分辨率与缩放，断开自动恢复"
         : "创建匹配目标分辨率的虚拟屏幕以 1:1 对齐画面";
   }
   const privSub = document.getElementById("rePrivacyScreenSub");
@@ -5631,6 +5635,7 @@ function syncRemoteEditorUI() {
     el.classList.toggle("active", el.dataset.val === curStrength);
   });
   document.getElementById("reTunnelSection").classList.toggle("hidden", isDirectTcp);
+  document.getElementById("reRelaySection")?.classList.toggle("hidden", isDirectTcp);
   document.getElementById("reDirectTcpSection").classList.toggle("hidden", isHeadless || !isDirectTcp);
   document.getElementById("rePortLabel").textContent = "RDP 端口 (默认 3389)";
 

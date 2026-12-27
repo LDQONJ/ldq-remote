@@ -1060,45 +1060,6 @@
           </label>
         </div>
 
-        <div id="reTunnelSection" class="form-section" style="padding:0; gap:10px;">
-          <div class="collapsed-cred-box">
-            <div>
-              <div id="reTunnelSummaryTitle" class="switch-title">隧道连接凭据</div>
-              <div class="switch-sub">房间名、密钥、多节点中转与 mTLS 指纹支持自动配对托管</div>
-            </div>
-            <button id="reTunnelToggleAdvBtn" type="button" class="btn btn-xs btn-outline">展开高级凭据</button>
-          </div>
-          <div id="reTunnelAdvancedFields" class="form-section hidden" style="padding:0; gap:10px;">
-            <div class="form-row two-col">
-              <label class="field">
-                <span>房间标识</span>
-                <input id="reTunnelRoomInput" type="text" placeholder="win-pc" />
-              </label>
-              <label class="field">
-                <span>房间密钥</span>
-                <input id="reTunnelTokenInput" type="password" placeholder="端到端房间密钥" />
-              </label>
-            </div>
-            <div class="relay-list-block">
-              <div class="utility-head">
-                <div>
-                  <div class="switch-title">连接使用的中转节点</div>
-                  <div class="switch-sub">从中转服务器列表按名称勾选；配对时自动匹配或加入全局列表</div>
-                </div>
-                <button id="reGoSettingsBtn" type="button" class="btn btn-xs btn-ghost">管理中转节点</button>
-              </div>
-              <div id="reRelayChips" class="relay-chip-grid"></div>
-            </div>
-            <div class="add-client-row" style="align-items:flex-end;">
-              <label class="field" style="flex:1;">
-                <span>被控设备证书指纹</span>
-                <input id="rePeerFpInput" type="text" class="mono-small" placeholder="留空将在首次安全连接后自动锁定" />
-              </label>
-              <button id="reClearFpBtn" type="button" class="btn btn-outline">清除</button>
-            </div>
-          </div>
-        </div>
-
         <div id="reDirectTcpSection" class="form-row two-col hidden">
           <label class="field">
             <span>被控设备 IP / 域名</span>
@@ -1108,6 +1069,19 @@
             <span id="rePortLabel">RDP 端口 (默认 3389)</span>
             <input id="rePortInput" type="text" value="3389" />
           </label>
+        </div>
+
+        <div id="reRelaySection" class="form-section" style="padding:0; gap:10px;">
+          <div class="relay-list-block">
+            <div class="utility-head">
+              <div>
+                <div class="switch-title">连接使用的中转节点</div>
+                <div class="switch-sub">从中转服务器列表按名称勾选；配对时自动匹配或加入全局列表</div>
+              </div>
+              <button id="reGoSettingsBtn" type="button" class="btn btn-xs btn-ghost">管理中转节点</button>
+            </div>
+            <div id="reRelayChips" class="relay-chip-grid"></div>
+          </div>
         </div>
 
         <div id="reDisplayDivider" class="divider"></div>
@@ -1273,6 +1247,34 @@
             <input id="reBlockHostInputCheck" type="checkbox" />
             <span class="slider-pill"></span>
           </label>
+        </div>
+        <div id="reTunnelSection" class="form-section" style="padding:0; gap:10px;">
+          <div class="collapsed-cred-box">
+            <div>
+              <div id="reTunnelSummaryTitle" class="switch-title">隧道连接凭据</div>
+              <div class="switch-sub">房间名、密钥与 mTLS 指纹支持自动配对托管</div>
+            </div>
+            <button id="reTunnelToggleAdvBtn" type="button" class="btn btn-xs btn-outline">展开高级凭据</button>
+          </div>
+          <div id="reTunnelAdvancedFields" class="form-section hidden" style="padding:0; gap:10px;">
+            <div class="form-row two-col">
+              <label class="field">
+                <span>房间标识</span>
+                <input id="reTunnelRoomInput" type="text" placeholder="win-pc" />
+              </label>
+              <label class="field">
+                <span>房间密钥</span>
+                <input id="reTunnelTokenInput" type="password" placeholder="端到端房间密钥" />
+              </label>
+            </div>
+            <div class="add-client-row" style="align-items:flex-end;">
+              <label class="field" style="flex:1;">
+                <span>被控设备证书指纹</span>
+                <input id="rePeerFpInput" type="text" class="mono-small" placeholder="留空将在首次安全连接后自动锁定" />
+              </label>
+              <button id="reClearFpBtn" type="button" class="btn btn-outline">清除</button>
+            </div>
+          </div>
         </div>
       </div>
 

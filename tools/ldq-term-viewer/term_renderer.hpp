@@ -139,6 +139,7 @@ struct RenderFrameState {
   std::wstring activeTabTitle;
   std::wstring credLabel;
   bool isDarwinHost = false;
+  bool isLinuxHost = false;
   bool tunnelConnected = false;
   bool showReconnectBanner = false;
   bool reconnectShowRetry = true;

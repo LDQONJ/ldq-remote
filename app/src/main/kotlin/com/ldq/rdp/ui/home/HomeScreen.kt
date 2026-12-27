@@ -5253,7 +5253,7 @@ private class ProfileEditorFormState(
   var physicalMouseSensitivity by mutableStateOf(initial.physicalMouseSensitivity.coerceIn(0.2f, 2.5f))
 
   val supportsWindowsNativeTouch: Boolean
-    get() = !isAndroidHost && !isMacOsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
+    get() = !isAndroidHost && !isMacOsHost && !isLinuxHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
 
   val hasLegacyFallbackRelay: Boolean = relayPool.isEmpty() && initial.resolvedRelayServers().isNotEmpty()
 
@@ -5392,10 +5392,10 @@ private fun ProfileSectionEditorFields(
       if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM && !form.isAndroidHost) {
         MinimalSwitchRow(
           title = "虚拟屏模式",
-          subtitle = if (form.isMacOsHost) {
-            "通过 macOS 原生虚拟显示器创建匹配比例的 HiDPI 桌面"
-          } else {
-            "按本机屏幕比例创建虚拟屏以 1:1 匹配画面"
+          subtitle = when {
+            form.isMacOsHost -> "通过 macOS 原生虚拟显示器创建匹配比例的 HiDPI 桌面"
+            form.isLinuxHost -> "通过 Mutter RecordVirtual / XRandR 匹配本机屏幕比例与分辨率"
+            else -> "按本机屏幕比例创建虚拟屏以 1:1 匹配画面"
           },
           checked = form.useVirtualDisplay,
           onCheckedChange = { form.useVirtualDisplay = it },
@@ -5714,12 +5714,11 @@ private fun ProfileSectionEditorFields(
       }
       MinimalSwitchRow(
         title = "全键盘按键拦截",
-        subtitle = if (form.isAndroidHost) {
-          "远控焦点下接管外接键盘系统快捷键（如 Esc 返回、Win 回桌面）"
-        } else if (form.isMacOsHost) {
-          "远控焦点下接管 Cmd / Option+Tab 组合键"
-        } else {
-          "远控焦点下接管 Win / Alt+Tab 组合键"
+        subtitle = when {
+          form.isAndroidHost -> "远控焦点下接管外接键盘系统快捷键（如 Esc 返回、Win 回桌面）"
+          form.isMacOsHost -> "远控焦点下接管 Cmd / Option+Tab 组合键"
+          form.isLinuxHost -> "远控焦点下接管 Super / Alt+Tab 组合键"
+          else -> "远控焦点下接管 Win / Alt+Tab 组合键"
         },
         checked = form.interceptSystemKeys,
         onCheckedChange = { enabled ->
@@ -5829,10 +5828,10 @@ private fun ProfileSectionEditorFields(
       } else if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
         MinimalSwitchRow(
           title = "隐私屏模式",
-          subtitle = if (form.isMacOsHost) {
-            "连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
-          } else {
-            "连接时熄灭电脑物理显示器，断开自动恢复"
+          subtitle = when {
+            form.isMacOsHost -> "连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
+            form.isLinuxHost -> "Linux 隐私屏将在后续版本支持"
+            else -> "连接时熄灭电脑物理显示器，断开自动恢复"
           },
           checked = form.privacyScreen && form.useVirtualDisplay,
           enabled = form.useVirtualDisplay,
@@ -5840,16 +5839,24 @@ private fun ProfileSectionEditorFields(
         )
         MinimalSwitchRow(
           title = "断开连接后自动锁屏",
-          subtitle = if (form.isMacOsHost) "主动断开或异常掉线后锁定 Mac" else "主动断开或异常掉线后恢复屏幕并锁定 Windows",
+          subtitle = when {
+            form.isMacOsHost -> "主动断开或异常掉线后锁定 Mac"
+            form.isLinuxHost -> "主动断开或异常掉线后锁定 Linux 会话"
+            else -> "主动断开或异常掉线后恢复屏幕并锁定 Windows"
+          },
           checked = form.lockOnDisconnect,
           onCheckedChange = { form.lockOnDisconnect = it },
         )
         MinimalSwitchRow(
-          title = if (form.isMacOsHost) "自动解锁 Mac" else "自动解锁 Windows",
-          subtitle = if (form.isMacOsHost) {
-            "检测到锁屏或未登录界面时自动输入下方的 Mac 密码"
-          } else {
-            "检测到锁屏界面时自动输入下方的锁屏 PIN / 密码"
+          title = when {
+            form.isMacOsHost -> "自动解锁 Mac"
+            form.isLinuxHost -> "自动解锁 Linux"
+            else -> "自动解锁 Windows"
+          },
+          subtitle = when {
+            form.isMacOsHost -> "检测到锁屏或未登录界面时自动输入下方的 Mac 密码"
+            form.isLinuxHost -> "Linux 自动解锁将在后续版本支持"
+            else -> "检测到锁屏界面时自动输入下方的锁屏 PIN / 密码"
           },
           checked = form.autoUnlockWindows,
           onCheckedChange = { form.autoUnlockWindows = it },
@@ -5858,7 +5865,15 @@ private fun ProfileSectionEditorFields(
           OutlinedTextField(
             value = form.unlockPassword,
             onValueChange = { form.unlockPassword = it },
-            label = { Text(if (form.isMacOsHost) "Mac 登录 / 锁屏密码" else "Windows 锁屏 PIN / 解锁密码") },
+            label = {
+              Text(
+                when {
+                  form.isMacOsHost -> "Mac 登录 / 锁屏密码"
+                  form.isLinuxHost -> "Linux 登录 / 锁屏密码"
+                  else -> "Windows 锁屏 PIN / 解锁密码"
+                },
+              )
+            },
             supportingText = {
               Text(
                 if (form.unlockPassword.isBlank()) {
@@ -5880,6 +5895,89 @@ private fun ProfileSectionEditorFields(
           style = MaterialTheme.typography.bodySmall,
           color = TextMuted,
         )
+      }
+      if (form.transportMode != TransportMode.DIRECT_TCP) {
+        HorizontalDivider(color = HairlineBorder)
+        Surface(
+          modifier = Modifier.fillMaxWidth(),
+          shape = RoundedCornerShape(10.dp),
+          color = SurfaceElevated,
+          border = BorderStroke(1.dp, HairlineBorder),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(
+              modifier = Modifier.weight(1f).padding(end = 8.dp),
+              verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+              Text(
+                text = if (form.peerCertFingerprint.isNotBlank()) "已自动绑定配对凭据与 mTLS 证书" else "隧道连接凭据",
+                style = MaterialTheme.typography.labelLarge,
+                color = TextPrimary,
+              )
+              Text(
+                text = if (form.peerCertFingerprint.isNotBlank()) {
+                  "房间名、密钥与 mTLS 证书指纹已保存"
+                } else {
+                  "房间名、密钥与 mTLS 指纹支持自动配对托管"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = TextMuted,
+              )
+            }
+            TextButton(onClick = { form.showAdvancedTunnel = !form.showAdvancedTunnel }) {
+              Text(
+                text = if (form.showAdvancedTunnel) "收起高级凭据" else "展开高级凭据",
+                style = MaterialTheme.typography.labelMedium,
+                color = TextSecondary,
+              )
+            }
+          }
+        }
+        if (form.showAdvancedTunnel) {
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+              value = form.tunnelRoom,
+              onValueChange = { form.tunnelRoom = it },
+              label = { Text("房间标识") },
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.weight(1f),
+            )
+            OutlinedTextField(
+              value = form.tunnelToken,
+              onValueChange = { form.tunnelToken = it },
+              label = { Text("房间密钥") },
+              visualTransformation = PasswordVisualTransformation(),
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.weight(1f),
+            )
+          }
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            OutlinedTextField(
+              value = form.peerCertFingerprint,
+              onValueChange = { form.peerCertFingerprint = it },
+              label = { Text("被控设备证书指纹（自动锁定）") },
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.weight(1f),
+            )
+            if (form.peerCertFingerprint.isNotBlank()) {
+              TextButton(onClick = { form.peerCertFingerprint = "" }) {
+                Text("清除", color = TextSecondary)
+              }
+            }
+          }
+        }
       }
     }
 
@@ -6008,127 +6106,46 @@ private fun ProfileSectionEditorFields(
       val effectiveTransport = form.effectiveTransport()
       val selectedNodeCount = form.selectedNodeCount()
       if (form.transportMode != TransportMode.DIRECT_TCP) {
-        Surface(
-          modifier = Modifier.fillMaxWidth(),
-          shape = RoundedCornerShape(10.dp),
-          color = SurfaceElevated,
-          border = BorderStroke(1.dp, HairlineBorder),
-        ) {
-          Row(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Column(
-              modifier = Modifier.weight(1f).padding(end = 8.dp),
-              verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-              Text(
-                text = if (form.peerCertFingerprint.isNotBlank()) "已自动绑定配对凭据与 mTLS 证书" else "隧道连接凭据",
-                style = MaterialTheme.typography.labelLarge,
-                color = TextPrimary,
-              )
-              Text(
-                text = when {
-                  form.isLanOnlySelection() -> "当前未选中转节点，仅能通过局域网直连（房间、密钥与证书已保存）"
-                  selectedNodeCount > 0 -> "已选 $selectedNodeCount 个中转节点 · 房间名、密钥与证书指纹已保存"
-                  form.hasLegacyFallbackRelay -> "沿用已保存中转节点 · 房间名、密钥与证书指纹已保存"
-                  else -> "未选择中转节点 · 请选择节点或填写配对密钥"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = TextMuted,
-              )
-            }
-            TextButton(onClick = { form.showAdvancedTunnel = !form.showAdvancedTunnel }) {
-              Text(
-                text = if (form.showAdvancedTunnel) "收起凭据与节点" else "选择节点与凭据",
-                style = MaterialTheme.typography.labelMedium,
-                color = TextSecondary,
-              )
-            }
+        RelayPoolChipSelector(
+          title = "中转节点",
+          subtitle = if (effectiveTransport == TransportMode.P2P_FIRST) {
+            "选择中转节点协助P2P打洞直连，未选择时仅能通过局域网连接"
+          } else {
+            "当前为中继模式，请至少勾选一个中转节点"
+          },
+          pool = relayPool,
+          selectedIds = form.selectedPoolIds,
+          onSelectionChange = { next ->
+            form.selectedPoolIds = next
+          },
+          onManagePool = {
+            onDismissForSubAction()
+            onOpenPoolSettings()
+          },
+          emptyHint = if (effectiveTransport == TransportMode.P2P_FIRST && form.tunnelToken.isNotBlank()) {
+            "暂无中转节点（已配对主机可直接以「仅局域网」保存，也可点击前往「设置」添加）"
+          } else {
+            "暂无可选节点，点击前往「设置」添加中转节点"
+          },
+        )
+        if (selectedNodeCount == 0 && !form.hasLegacyFallbackRelay) {
+          val nodeHintText = when {
+            effectiveTransport == TransportMode.RELAY_ONLY ->
+              "「中继模式」下至少选择一个中转节点"
+            form.tunnelToken.isNotBlank() ->
+              "当前未选择中转节点，仅能通过局域网连接本机"
+            else ->
+              "提示：未配对主机需至少选择一个中转节点，或在「安全隐私」的高级凭据中填写房间密钥后以「仅局域网」保存"
           }
-        }
-        if (form.showAdvancedTunnel) {
-          RelayPoolChipSelector(
-            title = "中转节点",
-            subtitle = if (effectiveTransport == TransportMode.P2P_FIRST) {
-              "选择中转节点协助P2P打洞直连，未选择时仅能通过局域网连接"
+          Text(
+            text = nodeHintText,
+            style = MaterialTheme.typography.bodySmall,
+            color = if (effectiveTransport == TransportMode.RELAY_ONLY || form.tunnelToken.isBlank()) {
+              LocalLdqPalette.current.bannerWarningText
             } else {
-              "当前为中继模式，请至少勾选一个中转节点"
-            },
-            pool = relayPool,
-            selectedIds = form.selectedPoolIds,
-            onSelectionChange = { next ->
-              form.selectedPoolIds = next
-            },
-            onManagePool = {
-              onDismissForSubAction()
-              onOpenPoolSettings()
-            },
-            emptyHint = if (effectiveTransport == TransportMode.P2P_FIRST && form.tunnelToken.isNotBlank()) {
-              "暂无中转节点（已配对主机可直接以「仅局域网」保存，也可点击前往「设置」添加）"
-            } else {
-              "暂无可选节点，点击前往「设置」添加中转节点"
+              TextSecondary
             },
           )
-          if (selectedNodeCount == 0 && !form.hasLegacyFallbackRelay) {
-            val nodeHintText = when {
-              effectiveTransport == TransportMode.RELAY_ONLY ->
-                "「中继模式」下至少选择一个中转节点"
-              form.tunnelToken.isNotBlank() ->
-                "当前未选择中转节点，仅能通过局域网连接本机"
-              else ->
-                "提示：未配对主机需至少选择一个中转节点，或填写下方房间密钥后以「仅局域网」保存"
-            }
-            Text(
-              text = nodeHintText,
-              style = MaterialTheme.typography.bodySmall,
-              color = if (effectiveTransport == TransportMode.RELAY_ONLY || form.tunnelToken.isBlank()) {
-                LocalLdqPalette.current.bannerWarningText
-              } else {
-                TextSecondary
-              },
-            )
-          }
-          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-              value = form.tunnelRoom,
-              onValueChange = { form.tunnelRoom = it },
-              label = { Text("房间标识") },
-              singleLine = true,
-              colors = textFieldColors,
-              modifier = Modifier.weight(1f),
-            )
-            OutlinedTextField(
-              value = form.tunnelToken,
-              onValueChange = { form.tunnelToken = it },
-              label = { Text("房间密钥") },
-              visualTransformation = PasswordVisualTransformation(),
-              singleLine = true,
-              colors = textFieldColors,
-              modifier = Modifier.weight(1f),
-            )
-          }
-          Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            OutlinedTextField(
-              value = form.peerCertFingerprint,
-              onValueChange = { form.peerCertFingerprint = it },
-              label = { Text("被控设备证书指纹（自动锁定）") },
-              singleLine = true,
-              colors = textFieldColors,
-              modifier = Modifier.weight(1f),
-            )
-            if (form.peerCertFingerprint.isNotBlank()) {
-              TextButton(onClick = { form.peerCertFingerprint = "" }) {
-                Text("清除", color = TextSecondary)
-              }
-            }
-          }
         }
       } else {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -6293,7 +6310,23 @@ private fun ProfileSectionEditorDialog(
     }
   }
 
-  val saveBlocker = if (section == ProfileSettingsSection.NETWORK) form.saveBlocker() else null
+  val saveBlocker = when (section) {
+    ProfileSettingsSection.NETWORK -> form.saveBlocker()
+    ProfileSettingsSection.SECURITY -> {
+      if (
+        form.effectiveTransport() == TransportMode.P2P_FIRST &&
+        form.selectedNodeCount() == 0 &&
+        !form.hasLegacyFallbackRelay &&
+        form.tunnelToken.isBlank() &&
+        initial.tunnelToken.isNotBlank()
+      ) {
+        "未配对主机需至少选择一个中转节点（或填写隧道密钥后以仅局域网保存）"
+      } else {
+        null
+      }
+    }
+    else -> null
+  }
 
   AlertDialog(
     onDismissRequest = onDismiss,

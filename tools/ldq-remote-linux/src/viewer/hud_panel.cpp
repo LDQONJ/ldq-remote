@@ -2166,7 +2166,8 @@ void HudPanel::rebuildDisplayPage(GtkBox* content) {
     GtkWidget* vddCard = makeCard("ldq-card-toggle", 0);
     gtk_box_pack_start(GTK_BOX(vddCard), makeToggleRow(
         "虚拟屏模式",
-        "创建虚拟屏以 1:1 匹配本机分辨率",
+        snap_.cfg.isLinuxHost() ? "通过 Mutter RecordVirtual / XRandR 匹配本机分辨率"
+                                : "创建虚拟屏以 1:1 匹配本机分辨率",
         snap_.cfg.useVirtualDisplay,
         true,
         [this](bool v) {
@@ -2541,7 +2542,7 @@ void HudPanel::rebuildSecurityPage(GtkBox* content) {
     const char* privSub = !snap_.cfg.useVirtualDisplay
                               ? "需先开启「虚拟屏模式」后可用"
                               : (snap_.cfg.isMacHost() ? "连接时黑色遮罩覆盖 Mac 物理屏幕，断开自动恢复"
-                                                       : (snap_.cfg.isLinuxHost() ? "远控期间遮蔽被控端物理屏幕（视被控端支持）"
+                                                       : (snap_.cfg.isLinuxHost() ? "Linux 隐私屏将在后续版本支持"
                                                                                   : "连接时熄灭电脑物理显示器，断开自动恢复"));
     rows.push_back(makeToggleRow(
         "隐私屏模式", privSub, snap_.cfg.privacyScreen && snap_.cfg.useVirtualDisplay, snap_.cfg.useVirtualDisplay,

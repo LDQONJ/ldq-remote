@@ -1162,7 +1162,7 @@ internal fun RemoteSessionControlPanelCard(
                         title = "虚拟屏模式",
                         subtitle = when {
                           profile.isMacOsHost -> "通过 macOS 原生虚拟显示器创建 HiDPI 虚拟桌面"
-                          profile.isLinuxHost -> "通过 XRandR 动态调整 Linux 桌面分辨率以匹配本机"
+                          profile.isLinuxHost -> "通过 Mutter RecordVirtual / XRandR 动态调整 Linux 分辨率以匹配本机"
                           else -> "创建虚拟屏以 1:1 匹配本机分辨率"
                         },
                         checked = pendingVirtualDisplay,
@@ -1754,23 +1754,22 @@ internal fun RemoteSessionControlPanelCard(
                   MinimalSwitchRow(
                     title = "全键盘按键拦截",
                     subtitle = when {
-                      !profile.interceptSystemKeys -> if (profile.isAndroidHost) {
-                        "仅发送普通按键，系统快捷键交由本机系统处理"
-                      } else if (profile.isMacOsHost) {
-                        "仅发送普通按键，Cmd / 系统快捷键交由本机系统处理"
-                      } else {
-                        "仅发送普通按键，Win / Alt+Tab 交由本机系统处理"
+                      !profile.interceptSystemKeys -> when {
+                        profile.isAndroidHost -> "仅发送普通按键，系统快捷键交由本机系统处理"
+                        profile.isMacOsHost -> "仅发送普通按键，Cmd / 系统快捷键交由本机系统处理"
+                        profile.isLinuxHost -> "仅发送普通按键，Super / Alt+Tab 交由本机系统处理"
+                        else -> "仅发送普通按键，Win / Alt+Tab 交由本机系统处理"
                       }
-                      !a11yEnabled -> if (profile.isAndroidHost) {
-                        "已开启，需启用无障碍服务以接管外接键盘系统快捷键"
-                      } else if (profile.isMacOsHost) {
-                        "已开启，需启用无障碍服务以接管 Cmd / 系统快捷键"
-                      } else {
-                        "已开启，需启用无障碍服务以接管 Win / Alt+Tab"
+                      !a11yEnabled -> when {
+                        profile.isAndroidHost -> "已开启，需启用无障碍服务以接管外接键盘系统快捷键"
+                        profile.isMacOsHost -> "已开启，需启用无障碍服务以接管 Cmd / 系统快捷键"
+                        profile.isLinuxHost -> "已开启，需启用无障碍服务以接管 Super / Alt+Tab"
+                        else -> "已开启，需启用无障碍服务以接管 Win / Alt+Tab"
                       }
                       a11yBypassed || multiControlEnabled -> "已开启，待无障碍服务恢复接管"
                       profile.isAndroidHost -> "远控焦点下接管外接键盘系统快捷键（如 Esc 返回、Win 回桌面）"
                       profile.isMacOsHost -> "远控焦点下接管 Cmd / Option+Tab 组合键"
+                      profile.isLinuxHost -> "远控焦点下接管 Super / Alt+Tab 组合键"
                       else -> "远控焦点下接管 Win / Alt+Tab 组合键"
                     },
                     checked = profile.interceptSystemKeys,
@@ -1856,16 +1855,16 @@ internal fun RemoteSessionControlPanelCard(
                     Text(
                       text = when {
                         !a11yEnabled -> if (shouldShowAccessibilityRestrictedSettingsGuide(accessibilityEnabled = false)) {
-                          if (profile.isMacOsHost) {
-                            "系统无障碍服务未开启：点击查看开启与解除「受限设置」引导，以启用「LDQ远程」接管 Cmd / 系统快捷键。"
-                          } else {
-                            "系统无障碍服务未开启：点击查看开启与解除「受限设置」引导，以启用「LDQ远程」接管 Win / Alt+Tab。"
+                          when {
+                            profile.isMacOsHost -> "系统无障碍服务未开启：点击查看开启与解除「受限设置」引导，以启用「LDQ远程」接管 Cmd / 系统快捷键。"
+                            profile.isLinuxHost -> "系统无障碍服务未开启：点击查看开启与解除「受限设置」引导，以启用「LDQ远程」接管 Super / Alt+Tab。"
+                            else -> "系统无障碍服务未开启：点击查看开启与解除「受限设置」引导，以启用「LDQ远程」接管 Win / Alt+Tab。"
                           }
                         } else {
-                          if (profile.isMacOsHost) {
-                            "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Cmd / 系统快捷键。"
-                          } else {
-                            "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Win / Alt+Tab。"
+                          when {
+                            profile.isMacOsHost -> "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Cmd / 系统快捷键。"
+                            profile.isLinuxHost -> "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Super / Alt+Tab。"
+                            else -> "系统无障碍服务未开启：点击前往 Android 无障碍设置启用「LDQ远程」以接管 Win / Alt+Tab。"
                           }
                         }
                         multiControlEnabled -> "检测到三星“多重控制”已开启，其输入过滤会抢占全局快捷键拦截。关闭“多重控制”后请重开全部无障碍服务或重启。"
@@ -1941,10 +1940,10 @@ internal fun RemoteSessionControlPanelCard(
                   } else if (pendingProtocol == SessionProtocol.DIRECT_STREAM) {
                     MinimalSwitchRow(
                       title = "隐私屏模式",
-                      subtitle = if (profile.isMacOsHost) {
-                        "连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
-                      } else {
-                        "连接时熄灭电脑物理显示器，断开自动恢复"
+                      subtitle = when {
+                        profile.isMacOsHost -> "连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
+                        profile.isLinuxHost -> "Linux 隐私屏将在后续版本支持"
+                        else -> "连接时熄灭电脑物理显示器，断开自动恢复"
                       },
                       checked = pendingPrivacyScreen && pendingVirtualDisplay,
                       enabled = pendingVirtualDisplay,
@@ -1973,7 +1972,7 @@ internal fun RemoteSessionControlPanelCard(
                       },
                       subtitle = when {
                         profile.isMacOsHost -> "锁屏或未登录时自动注入下方的 Mac 密码"
-                        profile.isLinuxHost -> "锁屏时自动注入下方的系统密码"
+                        profile.isLinuxHost -> "Linux 自动解锁将在后续版本支持"
                         else -> "锁屏时自动注入下方的锁屏 PIN / 密码"
                       },
                       checked = pendingAutoUnlockWindows,

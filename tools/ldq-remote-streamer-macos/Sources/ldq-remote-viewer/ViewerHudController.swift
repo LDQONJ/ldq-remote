@@ -2992,7 +2992,7 @@ final class ViewerHudController: NSObject {
                         row.addArrangedSubview($0)
                     }
                 } else {
-                    let winBtn = CallbackButton.pill("Win 键", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
+                    let winBtn = CallbackButton.pill(config.isHostLinux ? "Super 键" : "Win 键", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
                         self?.delegate?.hudDidRequestSpecialAction(SpecialAction.winTap)
                     }
                     let cadBtn = CallbackButton.pill("Ctrl+Alt+Del", palette: palette, isActionChip: true, fontSize: 11.5, minHeight: 32) { [weak self] in
@@ -3105,7 +3105,9 @@ final class ViewerHudController: NSObject {
             addCard(paddingH: 12, paddingV: 4) { stack in
                 let vddRow = HudUiFactory.makeToggleRow(
                     title: "虚拟屏模式",
-                    subtitle: "创建虚拟屏以 1:1 匹配本机分辨率",
+                    subtitle: config.isHostLinux
+                        ? "通过 Mutter RecordVirtual / XRandR 匹配本机分辨率"
+                        : "创建虚拟屏以 1:1 匹配本机分辨率",
                     isOn: config.useVirtualDisplay,
                     palette: palette
                 ) { [weak self] on in
@@ -3678,7 +3680,8 @@ final class ViewerHudController: NSObject {
 
             let privSub = config.useVirtualDisplay
                 ? (isMacHost ? "连接时黑色遮罩覆盖 Mac 物理屏幕并锁住光标，断开自动恢复"
-                             : "连接时熄灭电脑物理显示器，断开自动恢复")
+                             : (config.isHostLinux ? "Linux 隐私屏将在后续版本支持"
+                                                   : "连接时熄灭电脑物理显示器，断开自动恢复"))
                 : "需先开启「虚拟屏模式」后可用"
             let privRow = HudUiFactory.makeToggleRow(
                 title: "隐私屏模式",
@@ -3697,7 +3700,9 @@ final class ViewerHudController: NSObject {
 
             let lockRow = HudUiFactory.makeToggleRow(
                 title: "断开连接后自动锁屏",
-                subtitle: isMacHost ? "退出远控后恢复屏幕并锁定 Mac" : "退出远控后恢复屏幕并锁定 Windows",
+                subtitle: isMacHost ? "退出远控后恢复屏幕并锁定 Mac"
+                                    : (config.isHostLinux ? "退出远控后锁定 Linux 会话"
+                                                          : "退出远控后恢复屏幕并锁定 Windows"),
                 isOn: config.lockOnDisconnect,
                 palette: palette
             ) { [weak self] on in
@@ -5112,6 +5117,8 @@ final class ViewerHudController: NSObject {
                 }
             } else if config.isHostDarwin {
                 intSub = "仅发送普通按键，Cmd / 全局快捷键留在本机"
+            } else if config.isHostLinux {
+                intSub = "仅发送普通按键，Super / Alt+Tab / 全局快捷键留在本机"
             } else if config.isHostAndroid {
                 intSub = "仅发送普通按键，系统快捷键留在本机"
             } else {

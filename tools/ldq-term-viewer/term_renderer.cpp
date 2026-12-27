@@ -2466,7 +2466,10 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     D2D1_RECT_F rS1 = D2D1::RectF(ix0, cy, ix1, cy + 102.0f);
     fillRoundRect(rS1, 12.0f, th.surfaceSubtle);
     drawRoundRect(rS1, 12.0f, th.hairlineBorder, 1.0f);
-    drawText(st.isDarwinHost ? L"macOS 登录凭证与账号" : L"Windows 登录凭证与账号",
+    const wchar_t* hostOsLabel = st.isDarwinHost ? L"macOS" : (st.isLinuxHost ? L"Linux" : L"Windows");
+    std::wstring credTitle = std::wstring(hostOsLabel) + L" 登录凭证与账号";
+    std::wstring forceLogonTitle = std::wstring(L"使用指定 ") + hostOsLabel + L" 账号新建";
+    drawText(credTitle,
              D2D1::RectF(ix0 + 12, cy + 8, ix1 - 12, cy + 26), uiSmallFmt_.get(), th.textSecondary);
     auto drawSessRow = [&](float ry, float rh, const wchar_t* label, const std::wstring& val, HitKind hk) {
       D2D1_RECT_F rRow = D2D1::RectF(ix0 + 4.0f, ry, ix1 - 4.0f, ry + rh);
@@ -2480,9 +2483,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     };
     drawSessRow(cy + 28.0f, 34.0f, L"管理加密登录凭证", st.credLabel.empty() ? L"未配置" : st.credLabel, HitKind::CredManage);
     fillRect(D2D1::RectF(ix0 + 12.0f, cy + 63.0f, ix1 - 12.0f, cy + 64.0f), th.hairlineBorder);
-    drawSessRow(cy + 65.0f, 34.0f,
-                st.isDarwinHost ? L"使用指定 macOS 账号新建" : L"使用指定 Windows 账号新建",
-                L"新建标签", HitKind::ForceLogon);
+    drawSessRow(cy + 65.0f, 34.0f, forceLogonTitle.c_str(), L"新建标签", HitKind::ForceLogon);
     cy += 114.0f;
 
     D2D1_RECT_F rS2 = D2D1::RectF(ix0, cy, ix1, cy + 96.0f);

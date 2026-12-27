@@ -1002,11 +1002,16 @@ private:
   }
 
   bool isDarwinHost() const { return hostOs_ == "darwin"; }
+  bool isLinuxHost() const { return hostOs_ == "linux"; }
+  bool isUnixHost() const { return isDarwinHost() || isLinuxHost(); }
+  std::wstring hostOsLabelW() const {
+    return isDarwinHost() ? L"macOS" : (isLinuxHost() ? L"Linux" : L"Windows");
+  }
   std::string defaultShellLabel() const {
-    return shells_.empty() ? (isDarwinHost() ? "Zsh" : "PowerShell") : shells_[0].label;
+    return shells_.empty() ? (isDarwinHost() ? "Zsh" : (isLinuxHost() ? "Bash" : "PowerShell")) : shells_[0].label;
   }
   std::string formatDefaultTitle(const std::string& label, bool elevated) const {
-    if (isDarwinHost()) return elevated ? ("root:" + label) : label;
+    if (isUnixHost()) return elevated ? ("root:" + label) : label;
     return elevated ? ("管理员:" + label) : label;
   }
 
@@ -1342,8 +1347,8 @@ private:
           PendingCredAction pa{true, t->shell, t->elevated, t->pendingForceLogon};
           if (t->sessionId.empty()) removeTabLocal(lid, false);
           openCredDialog(errCode == "auth_failed"
-                             ? (isDarwinHost() ? L"macOS 登录验证失败" : L"Windows 登录验证失败")
-                             : (isDarwinHost() ? L"需要 macOS 登录凭证" : L"需要 Windows 登录凭证"),
+                             ? (hostOsLabelW() + L" 登录验证失败")
+                             : (L"需要 " + hostOsLabelW() + L" 登录凭证"),
                          defUser, pa);
           break;
         }
@@ -1671,6 +1676,8 @@ private:
     if (list.empty()) {
       if (isDarwinHost()) {
         list = {{"zsh", "Zsh"}, {"bash", "Bash"}, {"sh", "sh"}};
+      } else if (isLinuxHost()) {
+        list = {{"bash", "Bash"}, {"sh", "sh"}, {"zsh", "Zsh"}};
       } else {
         list = {{"pwsh", "PowerShell 7"}, {"powershell", "PowerShell"}, {"cmd", "命令提示符"}};
       }
@@ -1683,7 +1690,7 @@ private:
         UINT id = (localElevated_ ? kMenuShellAdminBase : kMenuShellNormalBase) + static_cast<UINT>(i);
         AppendMenuW(hMenu, MF_STRING, id, lbl.c_str());
       }
-    } else if (isDarwinHost()) {
+    } else if (isUnixHost()) {
       AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, L"新建普通桌面用户终端（默认）");
       for (size_t i = 0; i < list.size() && i < 20; ++i) {
         std::wstring lbl = utf8ToWideStr(list[i].label) + (i == 0 ? L"\t默认" : L"\t用户");
@@ -1696,7 +1703,8 @@ private:
         AppendMenuW(hMenu, MF_STRING, kMenuShellAdminBase + i, lbl.c_str());
       }
       AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-      AppendMenuW(hMenu, MF_STRING, kMenuForceLogon, L"使用指定 macOS 账号新建...");
+      std::wstring forceLbl = L"使用指定 " + hostOsLabelW() + L" 账号新建...";
+      AppendMenuW(hMenu, MF_STRING, kMenuForceLogon, forceLbl.c_str());
     } else {
       AppendMenuW(hMenu, MF_STRING | MF_GRAYED, 0, L"新建管理员终端（默认）");
       for (size_t i = 0; i < list.size() && i < 20; ++i) {
@@ -1719,8 +1727,8 @@ private:
     UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, hwnd_, nullptr);
     DestroyMenu(hMenu);
     if (cmd == kMenuForceLogon) {
-      openCredDialog(isDarwinHost() ? L"使用指定 macOS 账号启动终端" : L"使用指定 Windows 账号启动终端",
-                     savedUser_.empty() ? defaultUser_ : savedUser_, {true, "", !isDarwinHost(), true});
+      openCredDialog(L"使用指定 " + hostOsLabelW() + L" 账号启动终端",
+                     savedUser_.empty() ? defaultUser_ : savedUser_, {true, "", !isUnixHost(), true});
     } else if (cmd >= kMenuShellAdminBase && cmd < kMenuShellAdminBase + list.size()) {
       const auto& sh = list[cmd - kMenuShellAdminBase];
       createTab("create", "", sh.id, true, formatDefaultTitle(sh.label, true), false, true, TabStatus::Connecting);
@@ -1834,13 +1842,15 @@ private:
       return CreateWindowExW(0, cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h,
                              credHwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst_, nullptr);
     };
-    mk(L"STATIC", isDarwinHost() ? L"macOS 用户名：" : L"用户名（Microsoft 账户请填密码，不支持 PIN）：", 0, 18, 14, 356, 18, 0);
+    std::wstring userLbl = isUnixHost() ? (hostOsLabelW() + L" 用户名：") : L"用户名（Microsoft 账户请填密码，不支持 PIN）：";
+    std::wstring domLbl = isUnixHost() ? (L"域（" + hostOsLabelW() + L" 本地账号留空）：") : L"域（本地账户留空）：";
+    mk(L"STATIC", userLbl.c_str(), 0, 18, 14, 356, 18, 0);
     HWND hUser = mk(L"EDIT", utf8ToWideStr(defUser).c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 18, 34, 350, 26, kIdCredUser);
     mk(L"STATIC", L"密码：", 0, 18, 68, 350, 18, 0);
     HWND hPass = mk(L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, 18, 86, 350, 26, kIdCredPass);
-    mk(L"STATIC", isDarwinHost() ? L"域（macOS 本地账号留空）：" : L"域（本地账户留空）：", 0, 18, 120, 350, 18, 0);
+    mk(L"STATIC", domLbl.c_str(), 0, 18, 120, 350, 18, 0);
     mk(L"EDIT", utf8ToWideStr(savedDomain_).c_str(), WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, 18, 138, 350, 26, kIdCredDomain);
-    HWND hElev = mk(L"BUTTON", isDarwinHost() ? L"以 root 身份运行终端" : L"以管理员身份运行终端", BS_AUTOCHECKBOX | WS_TABSTOP, 18, 174, 180, 22, kIdCredElevated);
+    HWND hElev = mk(L"BUTTON", isUnixHost() ? L"以 root 身份运行终端" : L"以管理员身份运行终端", BS_AUTOCHECKBOX | WS_TABSTOP, 18, 174, 180, 22, kIdCredElevated);
     SendMessageW(hElev, BM_SETCHECK, pendingCred_.elevated ? BST_CHECKED : BST_UNCHECKED, 0);
     HWND hSave = mk(L"BUTTON", L"在控制端加密保存凭证", BS_AUTOCHECKBOX | WS_TABSTOP, 200, 174, 170, 22, kIdCredSave);
     SendMessageW(hSave, BM_SETCHECK, BST_CHECKED, 0);
@@ -1879,7 +1889,8 @@ private:
     bool elev = SendMessageW(GetDlgItem(credHwnd_, kIdCredElevated), BM_GETCHECK, 0, 0) == BST_CHECKED;
     bool save = SendMessageW(GetDlgItem(credHwnd_, kIdCredSave), BM_GETCHECK, 0, 0) == BST_CHECKED;
     if (user.empty() || pass.empty()) {
-      MessageBoxW(credHwnd_, isDarwinHost() ? L"请输入 macOS 用户名和密码。" : L"请输入 Windows 用户名和密码。", L"提示", MB_OK | MB_ICONWARNING);
+      std::wstring msg = L"请输入 " + hostOsLabelW() + L" 用户名和密码。";
+      MessageBoxW(credHwnd_, msg.c_str(), L"提示", MB_OK | MB_ICONWARNING);
       return;
     }
     if (save) {
@@ -2124,8 +2135,8 @@ private:
         break;
       case HitKind::ForceLogon:
         closePanel();
-        openCredDialog(isDarwinHost() ? L"使用指定 macOS 账号启动终端" : L"使用指定 Windows 账号启动终端",
-                       savedUser_.empty() ? defaultUser_ : savedUser_, {true, "", !isDarwinHost(), true});
+        openCredDialog(L"使用指定 " + hostOsLabelW() + L" 账号启动终端",
+                       savedUser_.empty() ? defaultUser_ : savedUser_, {true, "", !isUnixHost(), true});
         repaint();
         break;
       default:
@@ -2504,6 +2515,7 @@ private:
         st.activeTabTitle = act ? utf8ToWideStr(act->title) : L"-";
         st.credLabel = utf8ToWideStr(savedUser_.empty() ? defaultUser_ : savedUser_);
         st.isDarwinHost = isDarwinHost();
+        st.isLinuxHost = isLinuxHost();
         st.tunnelConnected = tunnelConnected_;
         st.showReconnectBanner = pipeDisconnected_ ||
                                  (act && act->status == TabStatus::Reconnecting) ||

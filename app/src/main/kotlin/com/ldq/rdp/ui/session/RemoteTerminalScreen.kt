@@ -648,10 +648,21 @@ internal fun RemoteTerminalScreen(
   var availableShells by remember { mutableStateOf<List<RemoteTerminalShellOption>>(emptyList()) }
   var remoteHostOs by remember(profile.id) { mutableStateOf(profile.hostOs.trim().lowercase()) }
   val isDarwinHost = remoteHostOs == "darwin"
+  val isLinuxHost = remoteHostOs == "linux"
+  val isUnixHost = isDarwinHost || isLinuxHost
+  val hostOsLabel = when {
+    isDarwinHost -> "macOS"
+    isLinuxHost -> "Linux"
+    else -> "Windows"
+  }
   val defaultElevated = !isDarwinHost
-  fun defaultShellLabel() = availableShells.firstOrNull()?.label ?: if (isDarwinHost) "Zsh" else "PowerShell"
+  fun defaultShellLabel() = availableShells.firstOrNull()?.label ?: when {
+    isDarwinHost -> "Zsh"
+    isLinuxHost -> "Bash"
+    else -> "PowerShell"
+  }
   fun formatDefaultTitle(label: String, elevated: Boolean) =
-    if (isDarwinHost) {
+    if (isUnixHost) {
       if (elevated) "root:$label" else label
     } else {
       if (elevated) "管理员:$label" else label
@@ -2102,7 +2113,7 @@ internal fun RemoteTerminalScreen(
                 if (tabNow != null && tabNow.sessionId.isBlank()) {
                   removeTabLocal(localId, exitIfEmpty = false)
                 }
-                val hostOsName = if (isDarwinHost) "macOS" else "Windows"
+                val hostOsName = hostOsLabel
                 openCredPrompt(
                   title = if (code == "auth_failed") "$hostOsName 登录验证失败" else "需要 $hostOsName 登录凭证",
                   hint = errMsg,
@@ -3438,21 +3449,25 @@ internal fun RemoteTerminalScreen(
                 onDismissRequest = { menuExpanded = false },
               ) {
                 val shells = availableShells.ifEmpty {
-                  if (isDarwinHost) {
-                    listOf(
+                  when {
+                    isDarwinHost -> listOf(
                       RemoteTerminalShellOption("zsh", "Zsh"),
                       RemoteTerminalShellOption("bash", "Bash"),
                       RemoteTerminalShellOption("sh", "sh"),
                     )
-                  } else {
-                    listOf(
+                    isLinuxHost -> listOf(
+                      RemoteTerminalShellOption("bash", "Bash"),
+                      RemoteTerminalShellOption("sh", "sh"),
+                      RemoteTerminalShellOption("zsh", "Zsh"),
+                    )
+                    else -> listOf(
                       RemoteTerminalShellOption("pwsh", "PowerShell 7"),
                       RemoteTerminalShellOption("powershell", "PowerShell"),
                       RemoteTerminalShellOption("cmd", "命令提示符"),
                     )
                   }
                 }
-                if (isDarwinHost) {
+                if (isUnixHost) {
                   shells.forEachIndexed { i, sh ->
                     DropdownMenuItem(
                       text = { Text("普通用户: ${sh.label}" + if (i == 0) " (默认)" else "") },
@@ -3474,12 +3489,12 @@ internal fun RemoteTerminalScreen(
                   }
                   HorizontalDivider()
                   DropdownMenuItem(
-                    text = { Text("使用指定 macOS 账号新建...") },
+                    text = { Text("使用指定 $hostOsLabel 账号新建...") },
                     onClick = {
                       menuExpanded = false
                       openCredPrompt(
-                        title = "使用指定 macOS 账号启动终端",
-                        hint = "将在目标 Mac 上以该本地账号启动终端会话。",
+                        title = "使用指定 $hostOsLabel 账号启动终端",
+                        hint = "将在目标 $hostOsLabel 主机上以该本地账号启动终端会话。",
                         defaultUser = profile.terminalUsername.ifBlank { profile.username },
                         elevated = false,
                         pendingCreate = PendingTerminalCreate(elevated = false, forceLogon = true),
@@ -4197,6 +4212,7 @@ internal fun RemoteTerminalScreen(
           activeColsRows = activeColsRows,
           profile = profile,
           isDarwinHost = isDarwinHost,
+          isLinuxHost = isLinuxHost,
           settings = settings,
           activeColorScheme = activeColorScheme,
           fontCatalogVersion = fontCatalogVersion,
@@ -4279,8 +4295,8 @@ internal fun RemoteTerminalScreen(
           },
           onOpenForceLogonDialog = {
             openCredPrompt(
-              title = if (isDarwinHost) "使用指定 macOS 账号启动终端" else "使用指定 Windows 账号启动终端",
-              hint = if (isDarwinHost) "将在目标 Mac 上以该本地账号启动终端会话。" else "将在目标主机后台登录该 Windows 账号（保持锁屏状态）。",
+              title = "使用指定 $hostOsLabel 账号启动终端",
+              hint = if (isUnixHost) "将在目标 $hostOsLabel 主机上以该本地账号启动终端会话。" else "将在目标主机后台登录该 Windows 账号（保持锁屏状态）。",
               defaultUser = profile.terminalUsername.ifBlank { profile.username },
               elevated = defaultElevated,
               pendingCreate = PendingTerminalCreate(elevated = defaultElevated, forceLogon = true),
@@ -4698,7 +4714,7 @@ internal fun RemoteTerminalScreen(
 
   // Host Login Credentials Dialog
   if (showCredDialog) {
-    val hostOsName = if (isDarwinHost) "macOS" else "Windows"
+    val hostOsName = hostOsLabel
     AlertDialog(
       onDismissRequest = {
         showCredDialog = false
@@ -4712,7 +4728,7 @@ internal fun RemoteTerminalScreen(
             value = credUserInput,
             onValueChange = { credUserInput = it },
             label = { Text("$hostOsName 用户名") },
-            placeholder = { Text(if (isDarwinHost) "输入 macOS 本地用户名" else "如 Administrator 或 user@outlook.com") },
+            placeholder = { Text(if (isUnixHost) "输入 $hostOsName 本地用户名" else "如 Administrator 或 user@outlook.com") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
           )
@@ -4727,7 +4743,7 @@ internal fun RemoteTerminalScreen(
           OutlinedTextField(
             value = credDomainInput,
             onValueChange = { credDomainInput = it },
-            label = { Text(if (isDarwinHost) "域（macOS 本地账号留空）" else "域（可选，本地账户留空）") },
+            label = { Text(if (isUnixHost) "域（$hostOsName 本地账号留空）" else "域（可选，本地账户留空）") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
           )
@@ -4736,7 +4752,7 @@ internal fun RemoteTerminalScreen(
             modifier = Modifier.clickable { credElevatedChecked = !credElevatedChecked },
           ) {
             Checkbox(checked = credElevatedChecked, onCheckedChange = { credElevatedChecked = it })
-            Text(if (isDarwinHost) "以 root 身份运行终端" else "以管理员身份运行终端", style = MaterialTheme.typography.bodySmall)
+            Text(if (isUnixHost) "以 root 身份运行终端" else "以管理员身份运行终端", style = MaterialTheme.typography.bodySmall)
           }
           Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -4765,7 +4781,7 @@ internal fun RemoteTerminalScreen(
             val p = credPassInput
             val d = credDomainInput.trim()
             if (u.isBlank() || p.isEmpty()) {
-              Toast.makeText(context, if (isDarwinHost) "请输入 macOS 用户名和密码" else "请输入 Windows 用户名和密码", Toast.LENGTH_SHORT).show()
+              Toast.makeText(context, "请输入 $hostOsName 用户名和密码", Toast.LENGTH_SHORT).show()
               return@Button
             }
             if (credSaveChecked) {

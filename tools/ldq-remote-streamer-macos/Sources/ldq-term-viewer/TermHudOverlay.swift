@@ -50,6 +50,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
     private var gridRows = 24
     private var credLabel = ""
     private var isDarwinHost = false
+    private var isLinuxHost = false
     private var resolvedLatinFamily = "Menlo"
 
     private(set) var panelOpen = false
@@ -203,7 +204,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
     func updateState(prefs: TermPrefs, scheme: TermColorScheme, deviceName: String,
                      routeBadge: String, tunnelConnected: Bool, tabCount: Int,
                      gridCols: Int, gridRows: Int, credLabel: String,
-                     isDarwinHost: Bool, resolvedLatinFamily: String) {
+                     isDarwinHost: Bool, isLinuxHost: Bool = false, resolvedLatinFamily: String) {
         self.prefs = prefs
         self.scheme = scheme
         self.deviceName = deviceName
@@ -214,6 +215,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         self.gridRows = gridRows
         self.credLabel = credLabel
         self.isDarwinHost = isDarwinHost
+        self.isLinuxHost = isLinuxHost
         self.resolvedLatinFamily = resolvedLatinFamily
         syncSearchFieldVisibility()
         needsDisplay = true
@@ -1295,7 +1297,8 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         case .session:
             let rS1 = NSRect(x: ix0, y: cy, width: iw, height: 102.0)
             drawRoundRect(ctx: ctx, rect: rS1, radius: 12, fill: pal.surfaceSubtle, stroke: pal.hairlineBorder)
-            drawText(isDarwinHost ? "macOS 登录凭证与账号" : "Windows 登录凭证与账号",
+            let hostOsLabel = isDarwinHost ? "macOS" : (isLinuxHost ? "Linux" : "Windows")
+            drawText("\(hostOsLabel) 登录凭证与账号",
                      in: NSRect(x: ix0 + 12, y: cy + 8, width: iw - 24, height: 18), size: 11.5, color: pal.textSecondary)
             let drawSessRow: (CGFloat, CGFloat, String, String, HitKind) -> Void = { ry, rh, lbl, val, hk in
                 let rr = NSRect(x: ix0 + 4, y: ry, width: iw - 8, height: rh)
@@ -1310,7 +1313,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             drawSessRow(cy + 28, 34, "管理加密登录凭证", credLabel.isEmpty ? "未配置" : credLabel, .credManage)
             pal.hairlineBorder.setFill()
             NSRect(x: ix0 + 12, y: cy + 63, width: iw - 24, height: 1).fill()
-            drawSessRow(cy + 65, 34, isDarwinHost ? "使用指定 macOS 账号新建" : "使用指定 Windows 账号新建", "新建标签", .forceLogon)
+            drawSessRow(cy + 65, 34, "使用指定 \(hostOsLabel) 账号新建", "新建标签", .forceLogon)
             cy += 114.0
 
             let rS2 = NSRect(x: ix0, y: cy, width: iw, height: 96.0)
