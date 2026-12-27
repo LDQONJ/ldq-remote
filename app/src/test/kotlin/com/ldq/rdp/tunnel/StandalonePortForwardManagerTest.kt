@@ -124,4 +124,22 @@ class StandalonePortForwardManagerTest {
       ),
     )
   }
+
+  @Test
+  fun persistedProfileIdsPreserveOrderAndDeduplicateAndHandleBadJson() {
+    val encoded = StandalonePortForwardManager.encodePersistedProfileIds(
+      listOf(" dev-2 ", "", "dev-1", "dev-2", "   ", "dev-3"),
+    )
+    assertEquals(
+      listOf("dev-2", "dev-1", "dev-3"),
+      StandalonePortForwardManager.decodePersistedProfileIds(encoded),
+    )
+    assertTrue(StandalonePortForwardManager.decodePersistedProfileIds(null).isEmpty())
+    assertTrue(StandalonePortForwardManager.decodePersistedProfileIds("").isEmpty())
+    assertTrue(StandalonePortForwardManager.decodePersistedProfileIds("{not-json").isEmpty())
+    assertEquals(
+      listOf("a", "b"),
+      StandalonePortForwardManager.decodePersistedProfileIds("[\"a\", \"\", \"a\", \" b \"]"),
+    )
+  }
 }

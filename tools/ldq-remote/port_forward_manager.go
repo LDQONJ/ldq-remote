@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -12,6 +15,128 @@ import (
 	tunnel "com.ldq/ldq-tunnel"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
+
+const standalonePortForwardsFileName = "standalone_port_forwards.json"
+
+type persistedStandalonePortForwards struct {
+	EnabledProfileIDs []string `json:"enabledProfileIds"`
+}
+
+func normalizePersistedProfileIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func (a *App) standalonePortForwardsFilePath() string {
+	return filepath.Join(a.resolveClientStateDir(), standalonePortForwardsFileName)
+}
+
+func (a *App) loadPersistedStandalonePortForwardIDs() []string {
+	a.standalonePFPersistMu.Lock()
+	defer a.standalonePFPersistMu.Unlock()
+	return a.loadPersistedStandalonePortForwardIDsLocked()
+}
+
+func (a *App) loadPersistedStandalonePortForwardIDsLocked() []string {
+	data, err := os.ReadFile(a.standalonePortForwardsFilePath())
+	if err != nil {
+		return []string{}
+	}
+	var doc persistedStandalonePortForwards
+	if err := json.Unmarshal(data, &doc); err != nil {
+		return []string{}
+	}
+	return normalizePersistedProfileIDs(doc.EnabledProfileIDs)
+}
+
+func (a *App) savePersistedStandalonePortForwardIDsLocked(ids []string) error {
+	path := a.standalonePortForwardsFilePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	doc := persistedStandalonePortForwards{
+		EnabledProfileIDs: normalizePersistedProfileIDs(ids),
+	}
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (a *App) addPersistedStandalonePortForwardID(id string) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return
+	}
+	a.standalonePFPersistMu.Lock()
+	defer a.standalonePFPersistMu.Unlock()
+	ids := a.loadPersistedStandalonePortForwardIDsLocked()
+	for _, cur := range ids {
+		if cur == cleanID {
+			return
+		}
+	}
+	ids = append(ids, cleanID)
+	if err := a.savePersistedStandalonePortForwardIDsLocked(ids); err != nil {
+		log.Printf("[port-forward] save persisted ID %s failed: %v", cleanID, err)
+	}
+}
+
+func (a *App) removePersistedStandalonePortForwardID(id string) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return
+	}
+	a.standalonePFPersistMu.Lock()
+	defer a.standalonePFPersistMu.Unlock()
+	ids := a.loadPersistedStandalonePortForwardIDsLocked()
+	if len(ids) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(ids))
+	changed := false
+	for _, cur := range ids {
+		if cur == cleanID {
+			changed = true
+			continue
+		}
+		kept = append(kept, cur)
+	}
+	if !changed {
+		return
+	}
+	if err := a.savePersistedStandalonePortForwardIDsLocked(kept); err != nil {
+		log.Printf("[port-forward] remove persisted ID %s failed: %v", cleanID, err)
+	}
+}
+
+func (a *App) clearPersistedStandalonePortForwardIDs() {
+	a.standalonePFPersistMu.Lock()
+	defer a.standalonePFPersistMu.Unlock()
+	if err := a.savePersistedStandalonePortForwardIDsLocked(nil); err != nil {
+		log.Printf("[port-forward] clear persisted IDs failed: %v", err)
+	}
+}
 
 // StandalonePortForwardView summarizes an independently managed per-device port-forwarding tunnel.
 type StandalonePortForwardView struct {
@@ -334,14 +459,52 @@ func (a *App) scheduleStandalonePortForwardEmit(s *standalonePortForwardSession)
 // StartStandalonePortForward opens or attaches a persistent tunnel dedicated to port forwarding
 // for profile id without initiating remote screen capture or RDP.
 func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error) {
+	return a.startStandalonePortForwardInternal(id, false)
+}
+
+// RestoreStandalonePortForwards automatically re-enables previously persisted standalone
+// port-forward mappings after an app restart, update, or OS reboot.
+func (a *App) RestoreStandalonePortForwards() {
+	if a == nil || a.quitting.Load() {
+		return
+	}
+	ids := a.loadPersistedStandalonePortForwardIDs()
+	if len(ids) == 0 {
+		return
+	}
+	restored := 0
+	for _, id := range ids {
+		if a.quitting.Load() {
+			return
+		}
+		if _, err := a.startStandalonePortForwardInternal(id, true); err != nil {
+			log.Printf("[port-forward] auto-restore %s skipped: %v", id, err)
+			continue
+		}
+		restored++
+	}
+	if restored > 0 && a.ctx != nil {
+		if snap, err := a.GetRemoteClientSnapshot(); err == nil {
+			wailsruntime.EventsEmit(a.ctx, "ldq:remote-hosts-updated", snap)
+		}
+	}
+}
+
+func (a *App) startStandalonePortForwardInternal(id string, isAutoRestore bool) (RemoteClientSnapshot, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return RemoteClientSnapshot{}, errors.New("请选择要开启端口映射的设备")
 	}
 	if a.isProfileControlDenied(id) {
+		if isAutoRestore {
+			a.removePersistedStandalonePortForwardID(id)
+		}
 		return RemoteClientSnapshot{}, errors.New("对方未允许你控制此设备")
 	}
 	if a.isProfileIdleAccessDenied(id) {
+		if isAutoRestore {
+			a.removePersistedStandalonePortForwardID(id)
+		}
 		return RemoteClientSnapshot{}, errors.New("对方未开启“允许未远控本机时查看文件或转发端口”")
 	}
 
@@ -368,22 +531,34 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 	}
 	if targetProfile == nil {
 		a.clientMu.Unlock()
+		if isAutoRestore {
+			a.removePersistedStandalonePortForwardID(id)
+		}
 		return RemoteClientSnapshot{}, errors.New("未找到指定的远端设备配置")
 	}
 	profile := normalizeRemoteProfile(*targetProfile)
 	if profile.TransportMode == TransportDirectTCP {
 		a.clientMu.Unlock()
+		if isAutoRestore {
+			a.removePersistedStandalonePortForwardID(id)
+		}
 		return RemoteClientSnapshot{}, errors.New("IP 直连模式未使用加密隧道，暂不支持独立端口映射")
 	}
 	if err := tunnel.ValidatePortForwardRules(profile.PortForwards); err != nil {
 		a.clientMu.Unlock()
+		if isAutoRestore {
+			a.removePersistedStandalonePortForwardID(id)
+		}
 		return RemoteClientSnapshot{}, err
 	}
 	if err := a.checkStandaloneForwardPortConflictLocked(id, profile.PortForwards); err != nil {
 		a.clientMu.Unlock()
+		if isAutoRestore {
+			a.removePersistedStandalonePortForwardID(id)
+		}
 		return RemoteClientSnapshot{}, err
 	}
-	if profile.RequireAuthBeforeConnect {
+	if profile.RequireAuthBeforeConnect && !isAutoRestore {
 		a.clientMu.Unlock()
 		if err := a.verifyProfileConnectAuth(profile, "开启端口映射", false); err != nil {
 			return RemoteClientSnapshot{}, err
@@ -450,6 +625,9 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 			if prevActiveSess != nil {
 				a.restorePortForwardsToRemoteSession(id)
 			}
+			if isAutoRestore {
+				a.removePersistedStandalonePortForwardID(id)
+			}
 			return RemoteClientSnapshot{}, err
 		}
 	}
@@ -483,13 +661,35 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 	profile = a.enrichProfileRelaysFromPool(profile)
 	if profile.TunnelServer == "" && len(profile.RelayServers) == 0 || profile.TunnelToken == "" {
 		abortStart()
+		if isAutoRestore {
+			a.removePersistedStandalonePortForwardID(id)
+		}
 		return RemoteClientSnapshot{}, errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
 	}
 
 	started, tCtx, _, dialErr := a.acquireSharedTunnelForHolder(profile, holderPortForward, fwdHub, nil)
 	if dialErr != nil {
-		abortStart()
-		return RemoteClientSnapshot{}, dialErr
+		if !isAutoRestore {
+			abortStart()
+			return RemoteClientSnapshot{}, dialErr
+		}
+		// Keep local listeners bound and enter background reconnect loop so transient
+		// network unavailability right after reboot/update recovers automatically.
+		monCtx, monCancel := context.WithCancel(context.Background())
+		a.clientMu.Lock()
+		if spf.closed || a.standalonePortForwards[id] != spf {
+			a.clientMu.Unlock()
+			monCancel()
+			return a.GetRemoteClientSnapshot()
+		}
+		spf.profile = profile
+		spf.monitorCancel = monCancel
+		spf.connecting = true
+		spf.lastError = dialErr.Error()
+		a.clientMu.Unlock()
+		go a.monitorStandalonePortForward(monCtx, spf)
+		a.scheduleStandalonePortForwardEmit(spf)
+		return a.GetRemoteClientSnapshot()
 	}
 
 	st := started.Status()
@@ -522,6 +722,7 @@ func (a *App) StartStandalonePortForward(id string) (RemoteClientSnapshot, error
 	}
 	a.clientMu.Unlock()
 
+	a.addPersistedStandalonePortForwardID(id)
 	if handedFromActive {
 		if prevActiveSess != nil && prevActiveSess != started {
 			fwdHub.DetachSession(prevActiveSess)
@@ -565,6 +766,7 @@ func (a *App) monitorStandalonePortForward(ctx context.Context, spf *standaloneP
 				strings.EqualFold(st.SessionEndedReason, tunnel.SessionEndedReasonIdleAccessDenied) ||
 				a.isProfileControlDenied(profile.ID) ||
 				a.isProfileIdleAccessDenied(profile.ID) {
+				a.removePersistedStandalonePortForwardID(profile.ID)
 				a.clientMu.Lock()
 				if a.standalonePortForwards[profile.ID] == spf {
 					a.detachStandalonePortForwardLocked(profile.ID)
@@ -644,6 +846,7 @@ func (a *App) monitorStandalonePortForward(ctx context.Context, spf *standaloneP
 		a.clientMu.Unlock()
 
 		if a.isProfileControlDenied(curProf.ID) || a.isProfileIdleAccessDenied(curProf.ID) {
+			a.removePersistedStandalonePortForwardID(curProf.ID)
 			a.clientMu.Lock()
 			if a.standalonePortForwards[curProf.ID] == spf {
 				a.detachStandalonePortForwardLocked(curProf.ID)
@@ -795,11 +998,32 @@ func (a *App) stopAndRestoreStandalonePortForward(s *standalonePortForwardSessio
 	}
 }
 
+// shutdownStandalonePortForwards closes live standalone port-forwarding tunnels during
+// app exit, update, or reboot WITHOUT clearing the persisted enabled list so they
+// automatically resume on the next launch.
+func (a *App) shutdownStandalonePortForwards() {
+	a.clientMu.Lock()
+	var toStop []*standalonePortForwardSession
+	for _, s := range a.standalonePortForwards {
+		if s != nil {
+			toStop = append(toStop, s)
+		}
+	}
+	a.standalonePortForwards = nil
+	a.standalonePortForwardOrder = nil
+	a.clientMu.Unlock()
+
+	for _, s := range toStop {
+		a.teardownStandalonePortForwardSession(s)
+	}
+}
+
 // StopStandalonePortForward stops the standalone port-forward tunnel for profile id
 // without disturbing any active remote desktop viewer session, and hands any active
 // port-forward rules back to an open remote-control session if one exists.
 func (a *App) StopStandalonePortForward(id string) (RemoteClientSnapshot, error) {
 	cleanID := strings.TrimSpace(id)
+	a.removePersistedStandalonePortForwardID(cleanID)
 	a.clientMu.Lock()
 	s := a.detachStandalonePortForwardLocked(cleanID)
 	a.clientMu.Unlock()
@@ -811,6 +1035,7 @@ func (a *App) StopStandalonePortForward(id string) (RemoteClientSnapshot, error)
 // StopAllStandalonePortForwards closes all standalone port-forwarding tunnels across devices
 // without touching remote desktop sessions, handing rules back to any open remote-control sessions.
 func (a *App) StopAllStandalonePortForwards() (RemoteClientSnapshot, error) {
+	a.clearPersistedStandalonePortForwardIDs()
 	a.clientMu.Lock()
 	var toStop []*standalonePortForwardSession
 	for _, s := range a.standalonePortForwards {

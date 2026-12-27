@@ -55,6 +55,18 @@ class StandalonePortForwardService : Service() {
 
     val active = StandalonePortForwardManager.orderedSessions.value
     if (active.isEmpty()) {
+      if (StandalonePortForwardManager.hasPersistedEnabled(applicationContext)) {
+        val restoringNotification = buildRestoringNotification()
+        try {
+          startForegroundCompat(restoringNotification)
+          hasActiveSessions = true
+          syncLocksWithScreenState()
+          StandalonePortForwardManager.restoreIfNeeded(applicationContext)
+          return START_STICKY
+        } catch (t: Throwable) {
+          Log.e(TAG, "StandalonePortForwardService restoring startForeground failed: ${t.message}", t)
+        }
+      }
       hasActiveSessions = false
       keepAliveLocks.release()
       stopSelf()
@@ -63,32 +75,37 @@ class StandalonePortForwardService : Service() {
 
     val notification = buildNotification(active)
     try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        runCatching {
-          startForeground(
-            NOTIFICATION_ID,
-            notification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
-          )
-        }.onFailure {
-          startForeground(
-            NOTIFICATION_ID,
-            notification,
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-          )
-        }
-      } else {
-        startForeground(NOTIFICATION_ID, notification)
-      }
+      startForegroundCompat(notification)
       hasActiveSessions = true
       syncLocksWithScreenState()
+      return START_STICKY
     } catch (t: Throwable) {
       Log.e(TAG, "StandalonePortForwardService startForeground failed: ${t.message}", t)
       hasActiveSessions = false
       keepAliveLocks.release()
       stopSelf()
+      return START_NOT_STICKY
     }
-    return START_NOT_STICKY
+  }
+
+  private fun startForegroundCompat(notification: Notification) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+      runCatching {
+        startForeground(
+          NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+        )
+      }.onFailure {
+        startForeground(
+          NOTIFICATION_ID,
+          notification,
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+        )
+      }
+    } else {
+      startForeground(NOTIFICATION_ID, notification)
+    }
   }
 
   override fun onDestroy() {
@@ -139,7 +156,7 @@ class StandalonePortForwardService : Service() {
     lockReceiver = null
   }
 
-  private fun buildNotification(sessions: List<StandalonePortForwardSessionUi>): Notification {
+  private fun ensureNotificationChannel() {
     val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     if (nm.getNotificationChannel(CHANNEL_ID) == null) {
       nm.createNotificationChannel(
@@ -153,6 +170,39 @@ class StandalonePortForwardService : Service() {
         },
       )
     }
+  }
+
+  private fun buildRestoringNotification(): Notification {
+    ensureNotificationChannel()
+    val openHomeIntent = MainActivity.createHomeIntent(this)
+    val contentPending = PendingIntent.getActivity(
+      this,
+      10,
+      openHomeIntent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+    val stopAllPending = PendingIntent.getService(
+      this,
+      11,
+      Intent(this, StandalonePortForwardService::class.java).apply {
+        action = ACTION_STOP_ALL
+      },
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+    return NotificationCompat.Builder(this, CHANNEL_ID)
+      .setSmallIcon(R.drawable.ic_stat_ldq_logo)
+      .setColor(0xFF0078FF.toInt())
+      .setContentTitle("正在恢复独立端口映射")
+      .setContentText("正在重新建立之前启用的端口映射连接...")
+      .setOngoing(true)
+      .setSilent(true)
+      .setContentIntent(contentPending)
+      .addAction(0, "全部断开", stopAllPending)
+      .build()
+  }
+
+  private fun buildNotification(sessions: List<StandalonePortForwardSessionUi>): Notification {
+    ensureNotificationChannel()
 
     val totalTx = sessions.sumOf { it.bytesSent }
     val totalRx = sessions.sumOf { it.bytesReceived }
@@ -241,11 +291,13 @@ class StandalonePortForwardService : Service() {
       if (sig == lastSummarySignature) {
         return
       }
-      lastSummarySignature = sig
       val intent = Intent(appCtx, StandalonePortForwardService::class.java)
       runCatching {
         ContextCompat.startForegroundService(appCtx, intent)
+      }.onSuccess {
+        lastSummarySignature = sig
       }.onFailure { err ->
+        lastSummarySignature = ""
         Log.w(TAG, "startForegroundService failed: ${err.message}")
       }
     }

@@ -1694,6 +1694,7 @@ func (a *App) DeleteRemoteProfile(id string) (RemoteClientSnapshot, error) {
 		return RemoteClientSnapshot{}, err
 	}
 	a.clientMu.Unlock()
+	a.removePersistedStandalonePortForwardID(id)
 	if toCloseFile != nil {
 		a.teardownStandaloneFileSession(toCloseFile)
 	}

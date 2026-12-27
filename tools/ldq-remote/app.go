@@ -131,6 +131,7 @@ type App struct {
 	localFileBridge            *tunnel.LocalFileSourceBridge
 	standalonePortForwards     map[string]*standalonePortForwardSession
 	standalonePortForwardOrder []string
+	standalonePFPersistMu      sync.Mutex
 	sharedTunnels              map[string]*sharedTunnelSlot
 	stateDirOverride           string
 	clientDialFn               func(context.Context, tunnel.ClientConfig) (*tunnel.ClientSession, error)
@@ -287,6 +288,7 @@ func (a *App) startup(ctx context.Context) {
 			runtime.EventsEmit(a.ctx, "ldq:dashboard-refresh", true)
 		}
 		_, _ = a.GetDashboard()
+		a.RestoreStandalonePortForwards()
 	}()
 	go a.trayMonitorLoop(ctx)
 	go a.triggerStartupUpdateCheck()
@@ -399,7 +401,7 @@ func (a *App) shutdown(_ context.Context) {
 	_, _ = a.DisconnectRemoteFileTransfer()
 	a.teardownAllQuickSendSessions()
 	a.closeLocalFileSourceBridge()
-	_, _ = a.StopAllStandalonePortForwards()
+	a.shutdownStandalonePortForwards()
 	a.CloseAllSharedTunnels()
 	if a.tray != nil {
 		a.tray.Close()
@@ -578,7 +580,7 @@ func (a *App) QuitApp() {
 	_, _ = a.DisconnectRemoteFileTransfer()
 	a.teardownAllQuickSendSessions()
 	a.closeLocalFileSourceBridge()
-	_, _ = a.StopAllStandalonePortForwards()
+	a.shutdownStandalonePortForwards()
 	a.CloseAllSharedTunnels()
 	if a.tray != nil {
 		a.tray.Close()

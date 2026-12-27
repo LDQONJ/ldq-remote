@@ -2,6 +2,7 @@ package com.ldq.rdp.tunnel
 
 import android.content.Context
 import android.util.Log
+import com.ldq.rdp.data.ProfileRepository
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.PortForwardDirection
 import com.ldq.rdp.model.PortForwardRule
@@ -14,6 +15,7 @@ import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -50,6 +52,8 @@ data class StandalonePortForwardSessionUi(
  */
 object StandalonePortForwardManager {
   private const val TAG = "StandalonePortForward"
+  private const val PREFS_NAME = "ldq_standalone_port_forward"
+  private const val KEY_ENABLED_PROFILE_IDS = "enabled_profile_ids"
 
   private data class Entry(
     var profile: ConnectionProfile,
@@ -77,7 +81,168 @@ object StandalonePortForwardManager {
   private val entries = ConcurrentHashMap<String, Entry>()
   private val order = ArrayList<String>()
   private val lock = Any()
+  private val persistLock = Any()
+  private val restoreInFlight = AtomicBoolean(false)
   private val genSeq = AtomicLong(0L)
+
+  internal fun encodePersistedProfileIds(ids: Iterable<String>): String {
+    val seen = LinkedHashSet<String>()
+    val items = ArrayList<String>()
+    for (raw in ids) {
+      val clean = raw.trim()
+      if (clean.isNotEmpty() && seen.add(clean)) {
+        val escaped = clean.replace("\\", "\\\\").replace("\"", "\\\"")
+        items.add("\"$escaped\"")
+      }
+    }
+    return "[${items.joinToString(",")}]"
+  }
+
+  internal fun decodePersistedProfileIds(raw: String?): List<String> {
+    val s = raw?.trim().orEmpty()
+    if (s.length < 2 || !s.startsWith('[') || !s.endsWith(']')) return emptyList()
+    val body = s.substring(1, s.length - 1).trim()
+    if (body.isEmpty()) return emptyList()
+    val out = ArrayList<String>()
+    val seen = HashSet<String>()
+    var i = 0
+    while (i < body.length) {
+      while (i < body.length && (body[i].isWhitespace() || body[i] == ',')) i++
+      if (i >= body.length) break
+      if (body[i] != '"') return emptyList()
+      i++
+      val sb = StringBuilder()
+      var closed = false
+      while (i < body.length) {
+        val ch = body[i++]
+        if (ch == '\\' && i < body.length) {
+          sb.append(body[i++])
+        } else if (ch == '"') {
+          closed = true
+          break
+        } else {
+          sb.append(ch)
+        }
+      }
+      if (!closed) return emptyList()
+      val clean = sb.toString().trim()
+      if (clean.isNotEmpty() && seen.add(clean)) {
+        out.add(clean)
+      }
+    }
+    return out
+  }
+
+  private fun persistedPrefs(appCtx: Context) =
+    appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+  private fun loadPersistedIds(appCtx: Context): List<String> = synchronized(persistLock) {
+    decodePersistedProfileIds(persistedPrefs(appCtx).getString(KEY_ENABLED_PROFILE_IDS, null))
+  }
+
+  private fun savePersistedIdsLocked(appCtx: Context, ids: List<String>) {
+    persistedPrefs(appCtx).edit()
+      .putString(KEY_ENABLED_PROFILE_IDS, encodePersistedProfileIds(ids))
+      .apply()
+  }
+
+  private fun addPersistedId(appCtx: Context, profileId: String) {
+    val clean = profileId.trim()
+    if (clean.isEmpty()) return
+    synchronized(persistLock) {
+      val cur = decodePersistedProfileIds(persistedPrefs(appCtx).getString(KEY_ENABLED_PROFILE_IDS, null))
+      if (cur.contains(clean)) return
+      savePersistedIdsLocked(appCtx, cur + clean)
+    }
+  }
+
+  private fun removePersistedId(appCtx: Context, profileId: String) {
+    val clean = profileId.trim()
+    if (clean.isEmpty()) return
+    synchronized(persistLock) {
+      val cur = decodePersistedProfileIds(persistedPrefs(appCtx).getString(KEY_ENABLED_PROFILE_IDS, null))
+      if (!cur.contains(clean)) return
+      savePersistedIdsLocked(appCtx, cur.filterNot { it == clean })
+    }
+  }
+
+  private fun clearPersistedIds(appCtx: Context) {
+    synchronized(persistLock) {
+      savePersistedIdsLocked(appCtx, emptyList())
+    }
+  }
+
+  fun hasPersistedEnabled(context: Context): Boolean {
+    return loadPersistedIds(context.applicationContext).isNotEmpty()
+  }
+
+  /**
+   * Restores any previously enabled standalone port-forward sessions after app restart,
+   * APK update, or device reboot unless explicitly stopped by the user.
+   */
+  fun restoreIfNeeded(
+    context: Context,
+    onEnqueued: (() -> Unit)? = null,
+  ) {
+    val appCtx = context.applicationContext
+    val persistedIds = loadPersistedIds(appCtx)
+    if (persistedIds.isEmpty()) {
+      onEnqueued?.invoke()
+      return
+    }
+    if (!restoreInFlight.compareAndSet(false, true)) {
+      onEnqueued?.invoke()
+      return
+    }
+    scope.launch {
+      try {
+        val repo = ProfileRepository(appCtx)
+        val profileById = repo.loadProfiles().associateBy { it.id }
+        var enqueuedAny = false
+        for (id in persistedIds) {
+          if (isEnabled(id)) {
+            enqueuedAny = true
+            continue
+          }
+          val profile = profileById[id]
+          if (profile == null) {
+            removePersistedId(appCtx, id)
+            continue
+          }
+          val enqueued = startInternal(
+            context = appCtx,
+            profile = profile,
+            isAutoRestore = true,
+            onPeerFingerprintPinned = { fp ->
+              runCatching {
+                val curList = repo.loadProfiles()
+                val updated = curList.map { p ->
+                  if (p.id == profile.id && p.peerCertFingerprint.isBlank()) {
+                    p.copy(peerCertFingerprint = fp)
+                  } else {
+                    p
+                  }
+                }
+                repo.saveProfiles(updated)
+              }
+            },
+            onResult = null,
+          )
+          if (enqueued) {
+            enqueuedAny = true
+          }
+        }
+        if (!enqueuedAny && orderedSessions.value.isEmpty()) {
+          publishState(appCtx)
+        }
+      } catch (t: Throwable) {
+        Log.w(TAG, "restoreIfNeeded failed: ${t.message}", t)
+      } finally {
+        restoreInFlight.set(false)
+        onEnqueued?.invoke()
+      }
+    }
+  }
 
   private val _sessions = MutableStateFlow<Map<String, StandalonePortForwardSessionUi>>(emptyMap())
   val sessions: StateFlow<Map<String, StandalonePortForwardSessionUi>> = _sessions.asStateFlow()
@@ -156,19 +321,38 @@ object StandalonePortForwardManager {
     onPeerFingerprintPinned: ((String) -> Unit)? = null,
     onResult: ((Result<Unit>) -> Unit)? = null,
   ) {
+    startInternal(
+      context = context,
+      profile = profile,
+      isAutoRestore = false,
+      onPeerFingerprintPinned = onPeerFingerprintPinned,
+      onResult = onResult,
+    )
+  }
+
+  private fun startInternal(
+    context: Context,
+    profile: ConnectionProfile,
+    isAutoRestore: Boolean,
+    onPeerFingerprintPinned: ((String) -> Unit)? = null,
+    onResult: ((Result<Unit>) -> Unit)? = null,
+  ): Boolean {
     val appCtx = context.applicationContext
     if (profile.transportMode == TransportMode.DIRECT_TCP) {
+      if (isAutoRestore) removePersistedId(appCtx, profile.id)
       onResult?.invoke(Result.failure(IllegalStateException("IP 直连模式未使用加密隧道，暂不支持独立端口映射")))
-      return
+      return false
     }
     val normRules = normalizePortForwardRules(profile.portForwards)
     validatePortForwardRules(normRules)?.let { errMsg ->
+      if (isAutoRestore) removePersistedId(appCtx, profile.id)
       onResult?.invoke(Result.failure(IllegalStateException(errMsg)))
-      return
+      return false
     }
     checkForwardPortConflict(profile.id, normRules)?.let { errMsg ->
+      if (isAutoRestore) removePersistedId(appCtx, profile.id)
       onResult?.invoke(Result.failure(IllegalStateException(errMsg)))
-      return
+      return false
     }
     val cleanProfile = profile.copy(portForwards = normRules)
 
@@ -176,7 +360,7 @@ object StandalonePortForwardManager {
       val existing = entries[cleanProfile.id]
       if (existing != null && !existing.closed) {
         onResult?.invoke(Result.success(Unit))
-        return
+        return true
       }
     }
 
@@ -221,6 +405,23 @@ object StandalonePortForwardManager {
       var startRes = dialWithInterruptRetry(cleanProfile, identityDir)
       if (startRes.isFailure) {
         val err = startRes.exceptionOrNull() ?: IllegalStateException("建立端口映射隧道失败")
+        if (isAutoRestore) {
+          var enterMonitor = false
+          synchronized(lock) {
+            val cur = entries[cleanProfile.id]
+            if (cur === entry && cur.generation == gen && !cur.closed) {
+              cur.connecting = true
+              cur.connected = false
+              cur.error = err.message?.takeIf { it.isNotBlank() } ?: "等待网络或被控端上线，正在自动重连"
+              enterMonitor = true
+            }
+          }
+          if (enterMonitor) {
+            publishState(appCtx)
+            monitorLoop(appCtx, entry, identityDir)
+          }
+          return@launch
+        }
         var shouldCleanup = false
         synchronized(lock) {
           val cur = entries[cleanProfile.id]
@@ -260,6 +461,7 @@ object StandalonePortForwardManager {
         return@launch
       }
 
+      addPersistedId(appCtx, cleanProfile.id)
       if (started.peerFingerprint.isNotBlank() &&
         !started.peerFingerprint.equals(cleanProfile.peerCertFingerprint, ignoreCase = true)
       ) {
@@ -280,6 +482,7 @@ object StandalonePortForwardManager {
         entry.job = job
       }
     }
+    return true
   }
 
   private fun dialWithInterruptRetry(profile: ConnectionProfile, identityDir: String): Result<TunnelStartResult> {
@@ -551,6 +754,7 @@ object StandalonePortForwardManager {
   fun stop(context: Context, profileId: String) {
     if (profileId.isBlank()) return
     val appCtx = context.applicationContext
+    removePersistedId(appCtx, profileId)
     val removed: Entry?
     synchronized(lock) {
       removed = entries.remove(profileId)
@@ -572,6 +776,7 @@ object StandalonePortForwardManager {
 
   fun stopAll(context: Context) {
     val appCtx = context.applicationContext
+    clearPersistedIds(appCtx)
     val allRemoved: List<Entry>
     synchronized(lock) {
       allRemoved = entries.values.toList()

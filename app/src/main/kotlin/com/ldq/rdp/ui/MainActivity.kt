@@ -26,6 +26,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.host.AndroidHostCoordinator
 import com.ldq.rdp.model.AndroidDeviceNameResolver
 import com.ldq.rdp.tunnel.AndroidWifiNetworkHelper
+import com.ldq.rdp.tunnel.StandalonePortForwardManager
 import com.ldq.rdp.ui.home.HomeScreen
 import com.ldq.rdp.ui.theme.AppThemePreferences
 import com.ldq.rdp.ui.theme.LdqRemoteTheme
@@ -64,6 +65,7 @@ class MainActivity : FragmentActivity() {
     super.onCreate(savedInstanceState)
     AndroidDeviceNameResolver.warmUp(applicationContext)
     AndroidWifiNetworkHelper.register(this)
+    StandalonePortForwardManager.restoreIfNeeded(applicationContext)
     if (intent?.getBooleanExtra(EXTRA_OPEN_ANDROID_HOST, false) == true) {
       openAndroidHostSignal = true
     }
