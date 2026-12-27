@@ -1,5 +1,6 @@
 #pragma once
 
+#include "term_tile_order.hpp"
 #include "terminal_buffer.hpp"
 #include "themes.hpp"
 
@@ -162,6 +163,9 @@ struct RenderFrameState {
   PanelPage panelPage = PanelPage::Home;
   float panelScrollY = 0.0f;
   bool panelScrollDragging = false;
+  std::vector<std::string> termTileOrder;
+  std::string dragTermTileKey;
+  float dragTermTileOffsetX = 0.0f;
   std::wstring fontSearchQuery;
   bool fontSearchFocused = false;
   bool floatDragging = false;

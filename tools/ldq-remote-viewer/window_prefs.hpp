@@ -263,4 +263,38 @@ inline void saveViewerWindowGeom(const std::string& key, const SavedWindowGeom& 
   }
 }
 
+inline std::wstring getHudHeroTileOrderPath() {
+  std::wstring prefsPath = getViewerWindowPrefsPath();
+  size_t slash = prefsPath.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) return L"hud_tile_order.txt";
+  return prefsPath.substr(0, slash + 1) + L"hud_tile_order.txt";
+}
+
+inline std::string loadHudHeroTileOrderRaw() {
+  const std::wstring path = getHudHeroTileOrderPath();
+  FILE* fp = _wfopen(path.c_str(), L"rb");
+  if (!fp) return {};
+  std::string raw;
+  char buf[512];
+  size_t n = 0;
+  while ((n = std::fread(buf, 1, sizeof(buf), fp)) > 0) {
+    raw.append(buf, n);
+    if (raw.size() > 8192) break;
+  }
+  std::fclose(fp);
+  return raw;
+}
+
+inline void saveHudHeroTileOrderRaw(const std::string& raw) {
+  const std::wstring path = getHudHeroTileOrderPath();
+  const std::wstring tmp = path + L".tmp";
+  FILE* fp = _wfopen(tmp.c_str(), L"wb");
+  if (!fp) return;
+  const bool ok = (std::fwrite(raw.data(), 1, raw.size(), fp) == raw.size());
+  std::fclose(fp);
+  if (ok) {
+    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+  }
+}
+
 } // namespace ldq_viewer

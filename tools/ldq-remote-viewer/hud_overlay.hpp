@@ -358,6 +358,7 @@ class HudOverlay {
     bool scrollable = true;
     bool wrapSubLabel = false;
     bool horizontalScroll = false;
+    std::string tileKey;
   };
 
   struct PanelCard {
@@ -475,6 +476,11 @@ class HudOverlay {
   void handlePanelClick(POINT pt);
   int hitTestPanel(POINT pt) const;
   bool isPointInHeroRow(POINT pt) const;
+  bool isPointInHeroArea(POINT pt) const;
+  std::string hitTestHeroTileKey(POINT pt) const;
+  void updateHeroTileReorder(int clientX);
+  void finishHeroTileReorder();
+  void cancelHeroTileReorder(bool restoreOrder);
   void scrollHeroRowBy(int deltaX);
   void syncNetworkDraftFromConfig(bool force);
   bool hasPendingNetworkChanges() const;
@@ -602,8 +608,20 @@ class HudOverlay {
   int heroMaxScrollX_ = 0;
   bool draggingHeroRow_ = false;
   bool heroDragged_ = false;
+  bool reorderingHeroTile_ = false;
+  bool heroTileOrderLoaded_ = false;
+  std::vector<std::string> heroTileOrder_;
+  std::vector<std::string> heroReorderStartOrder_;
+  std::string heroPressedTileKey_;
   int heroDragStartClientX_ = 0;
+  int heroDragStartClientY_ = 0;
+  int heroLastClientX_ = 0;
+  int heroReorderAnchorX_ = 0;
+  int heroReorderOffsetX_ = 0;
   int heroDragStartScrollX_ = 0;
+  int heroTileWidthPx_ = 72;
+  int heroTileGapPx_ = 6;
+  int heroTileCount_ = 0;
   int hoverPanelIdx_ = -1;
   bool panelAnimActive_ = false;
   bool panelAnimClosing_ = false;

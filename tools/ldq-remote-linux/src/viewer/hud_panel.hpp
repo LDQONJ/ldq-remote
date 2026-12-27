@@ -176,7 +176,11 @@ class HudPanel {
   GtkWidget* makeSectionTitle(const std::string& title);
   GtkWidget* makePillSwitch(bool isOn, bool enabled);
   GtkWidget* makeToggleRow(const std::string& title, const std::string& subtitle, bool isOn, bool enabled, std::function<void(bool)> onToggle);
-  GtkWidget* makeHeroTile(const SvgStrokeIconSpec& icon, const std::string& label, int tileW, bool selected, bool danger, std::function<void()> onClick);
+  GtkWidget* makeHeroTile(const std::string& tileKey, const SvgStrokeIconSpec& icon, const std::string& label, int tileW, bool selected, bool danger, std::function<void()> onClick);
+  void beginHeroTileReorder();
+  void updateHeroTileReorder(double xRoot);
+  void finishHeroTileReorder();
+  void cancelHeroTileReorder(bool restoreOrder);
   GtkWidget* makeNavRow(const SvgStrokeIconSpec& icon, const std::string& label, std::function<void()> onClick);
   GtkWidget* makeSplitExpandRow(const std::string& title, const std::string& value, bool expanded, std::function<void()> onClick, GtkWidget** outValueLbl = nullptr);
   GtkWidget* makeSegmentedBar(const std::vector<SegOption>& options);
@@ -262,6 +266,29 @@ class HudPanel {
   std::string lastUiFont_;
   int panelWidthPx_ = hud_fmt::kDefaultControlPanelWidthDp;
   double heroScrollX_ = 0.0;
+  bool heroTileOrderLoaded_ = false;
+  std::vector<std::string> heroTileOrder_;
+  std::vector<std::string> heroReorderStartOrder_;
+  std::string heroDragKey_;
+  GtkWidget* heroRow_ = nullptr;
+  GtkWidget* heroScroll_ = nullptr;
+  GtkWidget* heroDragBtn_ = nullptr;
+  bool heroReordering_ = false;
+  bool heroDragMoved_ = false;
+  bool heroHasValidScrollLocalX_ = false;
+  bool heroSuppressNextClick_ = false;
+  guint heroHoldTimerId_ = 0;
+  guint heroAutoScrollTimerId_ = 0;
+  guint heroSuppressTimerId_ = 0;
+  double heroPressStartXRoot_ = 0.0;
+  double heroPressStartYRoot_ = 0.0;
+  double heroPressScrollLocalX_ = 0.0;
+  double heroDragStartXRoot_ = 0.0;
+  double heroLastXRoot_ = 0.0;
+  double heroLastScrollLocalX_ = 0.0;
+  double heroDragAnchorXRoot_ = 0.0;
+  int heroTileW_ = 72;
+  int heroTileSpacing_ = 6;
 
   // Accordion & draft states
   bool resSectionOpen_ = false;

@@ -789,6 +789,8 @@ final class CallbackButton: NSButton {
 
 /// Hero quick-action tile matching Windows `Style::HERO_TILE` & Android `PanelQuickTile` with shared SVG vector icons.
 final class HudHeroTileButton: NSView {
+    let tileKey: String
+    weak var reorderHost: HudHeroTileRowView?
     private let iconView: HudSvgIconView
     private let titleLabel: NSTextField
     private let palette: HudPalette
@@ -798,10 +800,12 @@ final class HudHeroTileButton: NSView {
     private var hovered: Bool = false
     private var pressed: Bool = false
     private var didDragScroll: Bool = false
+    private var isDraggingReorder: Bool = false
     private var dragStartWinPt: NSPoint = .zero
     private var hoverArea: NSTrackingArea?
 
     init(
+        tileKey: String = "",
         title: String,
         icon: HudIconId,
         palette: HudPalette,
@@ -810,6 +814,7 @@ final class HudHeroTileButton: NSView {
         height: CGFloat = 62,
         onPress: @escaping () -> Void
     ) {
+        self.tileKey = tileKey
         self.palette = palette
         self.selected = selected
         self.danger = danger
@@ -875,6 +880,23 @@ final class HudHeroTileButton: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    func setDraggingReorder(_ dragging: Bool) {
+        isDraggingReorder = dragging
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer?.zPosition = dragging ? 10 : 0
+        layer?.borderWidth = dragging ? 1.8 : 1
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = dragging ? (palette.isLight ? 0.16 : 0.35) : 0
+        layer?.shadowRadius = dragging ? 8 : 0
+        layer?.shadowOffset = dragging ? CGSize(width: 0, height: -2) : .zero
+        if !dragging {
+            layer?.transform = CATransform3DIdentity
+        }
+        CATransaction.commit()
+        applyColors()
+    }
+
     override func mouseDown(with event: NSEvent) {
         pressed = true
         didDragScroll = false
@@ -882,12 +904,21 @@ final class HudHeroTileButton: NSView {
         if let scroller = enclosingScrollView as? HudHorizontalTileScrollView {
             scroller.beginTileDragScroll(windowPoint: dragStartWinPt)
         }
+        reorderHost?.beginPendingTileReorder(tile: self, windowPoint: dragStartWinPt)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard pressed, let scroller = enclosingScrollView as? HudHorizontalTileScrollView else { return }
-        guard scroller.maxScrollX > 0.5 else { return }
+        guard pressed else { return }
         let curPt = event.locationInWindow
+        if isDraggingReorder {
+            reorderHost?.updateTileReorder(windowPoint: curPt)
+            return
+        }
+        if abs(curPt.x - dragStartWinPt.x) >= 5 || abs(curPt.y - dragStartWinPt.y) >= 5 {
+            reorderHost?.cancelPendingTileReorder()
+        }
+        guard let scroller = enclosingScrollView as? HudHorizontalTileScrollView else { return }
+        guard scroller.maxScrollX > 0.5 else { return }
         if !didDragScroll && abs(curPt.x - dragStartWinPt.x) >= 5 {
             didDragScroll = true
         }
@@ -897,10 +928,16 @@ final class HudHeroTileButton: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        let wasReordering = isDraggingReorder
         defer {
             pressed = false
             didDragScroll = false
         }
+        if wasReordering {
+            reorderHost?.finishTileReorder()
+            return
+        }
+        reorderHost?.cancelPendingTileReorder()
         guard pressed, !didDragScroll else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
@@ -912,14 +949,19 @@ final class HudHeroTileButton: NSView {
         let bg: NSColor
         let border: NSColor
         let fg: NSColor
+        let dragBlue = NSColor(srgbRed: 59.0 / 255.0, green: 130.0 / 255.0, blue: 246.0 / 255.0, alpha: 1.0)
         if danger {
             bg = hovered ? palette.dangerBtnHoverBg : palette.dangerBtnBg
-            border = palette.dangerCardBorder
+            border = isDraggingReorder ? dragBlue : palette.dangerCardBorder
             fg = palette.statusDanger
         } else if selected {
             bg = hovered ? palette.selectedTileHoverBg : palette.accentPrimary
-            border = palette.accentPrimary
+            border = isDraggingReorder ? dragBlue : palette.accentPrimary
             fg = palette.accentOnPrimary
+        } else if isDraggingReorder {
+            bg = palette.surfaceElevated
+            border = dragBlue
+            fg = palette.textPrimary
         } else if hovered {
             bg = palette.surfaceElevated
             border = palette.borderStrong
@@ -979,22 +1021,11 @@ final class HudHorizontalTileScrollView: NSScrollView {
             nextResponder?.scrollWheel(with: event)
             return
         }
-        let dxRaw = event.scrollingDeltaX
-        let dyRaw = event.scrollingDeltaY
-        let hasH = abs(dxRaw) > 0.01
-        let hasV = abs(dyRaw) > 0.01
-        if event.hasPreciseScrollingDeltas && hasV && !hasH && abs(dyRaw) > abs(dxRaw) * 1.5 {
-            nextResponder?.scrollWheel(with: event)
-            return
-        }
-        let deltaPx: CGFloat
-        if hasH && (!hasV || abs(dxRaw) >= abs(dyRaw)) {
-            deltaPx = event.hasPreciseScrollingDeltas ? -dxRaw : (-dxRaw * 24)
-        } else if hasV {
-            deltaPx = event.hasPreciseScrollingDeltas ? -dyRaw : (-dyRaw * 24)
-        } else {
-            deltaPx = 0
-        }
+        let deltaPx = CGFloat(hudResolveHorizontalTileScrollDelta(
+            scrollingDeltaX: Double(event.scrollingDeltaX),
+            scrollingDeltaY: Double(event.scrollingDeltaY),
+            hasPreciseScrollingDeltas: event.hasPreciseScrollingDeltas
+        ))
         guard deltaPx != 0 else { return }
         let curX = contentView.bounds.origin.x
         let nextX = min(max(0, curX + deltaPx), maxX)
@@ -1010,11 +1041,24 @@ final class HudHorizontalTileScrollView: NSScrollView {
 final class HudHeroTileRowView: NSView {
     let scrollView = HudHorizontalTileScrollView()
     private let docHost = FlippedStackHostView()
+    private let rowStack: NSStackView
     private let indicatorTrack = NSView()
     private let indicatorThumb = NSView()
+    private let tileWidth: CGFloat
+    private let spacing: CGFloat
+    private let onTileSwap: ((String, String) -> Void)?
+    private let onReorderFinished: ((Bool) -> Void)?
+    private var tileOrder: [String]
     private var thumbLeadingCons: NSLayoutConstraint?
     private var thumbWidthCons: NSLayoutConstraint?
     private var lastScrollX: CGFloat = 0
+    private var pendingTile: HudHeroTileButton?
+    private var dragTile: HudHeroTileButton?
+    private var dragAnchorWinX: CGFloat = 0
+    private var dragLastWinX: CGFloat = 0
+    private var dragStartOrder: [String] = []
+    private var holdWorkItem: DispatchWorkItem?
+    private var autoScrollTimer: Timer?
 
     init(
         tiles: [HudHeroTileButton],
@@ -1023,9 +1067,18 @@ final class HudHeroTileRowView: NSView {
         tileHeight: CGFloat = 62,
         palette: HudPalette,
         initialScrollX: CGFloat = 0,
+        onTileSwap: ((String, String) -> Void)? = nil,
+        onReorderFinished: ((Bool) -> Void)? = nil,
         onScrollXChanged: ((CGFloat) -> Void)? = nil
     ) {
+        self.tileWidth = tileWidth
+        self.spacing = spacing
+        self.onTileSwap = onTileSwap
+        self.onReorderFinished = onReorderFinished
+        self.tileOrder = tiles.map { $0.tileKey }
         self.lastScrollX = initialScrollX
+        let row = NSStackView(views: tiles)
+        self.rowStack = row
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
 
@@ -1035,12 +1088,12 @@ final class HudHeroTileRowView: NSView {
         scrollView.translatesAutoresizingMaskIntoConstraints = false
 
         docHost.translatesAutoresizingMaskIntoConstraints = false
-        let row = NSStackView(views: tiles)
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = spacing
         row.translatesAutoresizingMaskIntoConstraints = false
         for tile in tiles {
+            tile.reorderHost = self
             tile.widthAnchor.constraint(equalToConstant: tileWidth).isActive = true
         }
         docHost.addSubview(row)
@@ -1103,6 +1156,106 @@ final class HudHeroTileRowView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) not supported")
+    }
+
+    deinit {
+        holdWorkItem?.cancel()
+        autoScrollTimer?.invalidate()
+    }
+
+    func beginPendingTileReorder(tile: HudHeroTileButton, windowPoint: NSPoint) {
+        cancelPendingTileReorder()
+        guard tilesCount() > 1, !tile.tileKey.isEmpty else { return }
+        pendingTile = tile
+        dragLastWinX = windowPoint.x
+        let work = DispatchWorkItem { [weak self, weak tile] in
+            guard let self, let tile, self.pendingTile === tile else { return }
+            self.pendingTile = nil
+            self.dragTile = tile
+            self.dragAnchorWinX = self.dragLastWinX
+            self.dragStartOrder = self.tileOrder
+            tile.setDraggingReorder(true)
+            self.startAutoScrollTimer()
+        }
+        holdWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
+    }
+
+    func cancelPendingTileReorder() {
+        holdWorkItem?.cancel()
+        holdWorkItem = nil
+        pendingTile = nil
+    }
+
+    func updateTileReorder(windowPoint: NSPoint) {
+        guard let tile = dragTile else { return }
+        dragLastWinX = windowPoint.x
+        let dx = dragLastWinX - dragAnchorWinX
+        if let curIdx = tileOrder.firstIndex(of: tile.tileKey) {
+            let targetIdx = hudComputeHeroTileSwapTargetIndex(
+                currentIndex: curIdx,
+                tileWidth: Double(tileWidth),
+                spacing: Double(spacing),
+                dragOffsetX: Double(dx),
+                itemCount: tileOrder.count
+            )
+            if targetIdx != curIdx {
+                let targetKey = tileOrder[targetIdx]
+                tileOrder = hudReorderHeroFullOrderByVisibleSwap(
+                    fullOrder: tileOrder,
+                    movingKey: tile.tileKey,
+                    targetKey: targetKey
+                )
+                rowStack.removeArrangedSubview(tile)
+                rowStack.insertArrangedSubview(tile, at: targetIdx)
+                rowStack.layoutSubtreeIfNeeded()
+                dragAnchorWinX += CGFloat(targetIdx - curIdx) * (tileWidth + spacing)
+                onTileSwap?(tile.tileKey, targetKey)
+            }
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tile.layer?.transform = CATransform3DMakeTranslation(dragLastWinX - dragAnchorWinX, 0, 0)
+        CATransaction.commit()
+    }
+
+    func finishTileReorder() {
+        cancelPendingTileReorder()
+        autoScrollTimer?.invalidate()
+        autoScrollTimer = nil
+        guard let tile = dragTile else { return }
+        dragTile = nil
+        tile.setDraggingReorder(false)
+        let changed = tileOrder != dragStartOrder
+        dragStartOrder = []
+        onReorderFinished?(changed)
+    }
+
+    private func tilesCount() -> Int {
+        rowStack.arrangedSubviews.count
+    }
+
+    private func startAutoScrollTimer() {
+        autoScrollTimer?.invalidate()
+        autoScrollTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
+            guard let self, self.dragTile != nil else { return }
+            let maxX = self.scrollView.maxScrollX
+            guard maxX > 0.5 else { return }
+            let vpRectInWin = self.scrollView.convert(self.scrollView.bounds, to: nil)
+            let delta = CGFloat(hudComputeHeroTileAutoScrollDelta(
+                pointerX: Double(self.dragLastWinX),
+                viewportLeft: Double(vpRectInWin.minX),
+                viewportRight: Double(vpRectInWin.maxX)
+            ))
+            guard abs(delta) > 0.1 else { return }
+            let curX = self.scrollView.contentView.bounds.origin.x
+            let nextX = min(max(0, curX + delta), maxX)
+            let consumed = nextX - curX
+            guard abs(consumed) > 0.1 else { return }
+            self.scrollView.scrollToX(nextX)
+            self.dragAnchorWinX -= consumed
+            self.updateTileReorder(windowPoint: NSPoint(x: self.dragLastWinX, y: 0))
+        }
     }
 
     override func layout() {

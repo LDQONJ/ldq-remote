@@ -1,6 +1,7 @@
 #include "hud_overlay.hpp"
 #include "stream_protocol.hpp"
 #include "svg_icons_data.hpp"
+#include "window_prefs.hpp"
 
 #include <iphlpapi.h>
 #include <d2d1.h>
@@ -641,6 +642,8 @@ enum HeroIconId {
 constexpr UINT_PTR kTimerFloatingAutoHide = 41;
 constexpr UINT_PTR kTimerFloatingAnim = 42;
 constexpr UINT_PTR kTimerPanelAnim = 43;
+constexpr UINT_PTR kTimerHeroLongPress = 44;
+constexpr UINT_PTR kTimerHeroAutoScroll = 45;
 
 bool parseSvgNumber(const char*& p, float& out) {
   while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
@@ -1189,6 +1192,8 @@ void HudOverlay::destroy() {
   }
   if (panelHwnd_) {
     KillTimer(panelHwnd_, kTimerPanelAnim);
+    KillTimer(panelHwnd_, kTimerHeroLongPress);
+    KillTimer(panelHwnd_, kTimerHeroAutoScroll);
     DestroyWindow(panelHwnd_);
     panelHwnd_ = nullptr;
   }
@@ -1416,8 +1421,7 @@ void HudOverlay::closePanel() {
   hoverPanelIdx_ = -1;
   draggingSlider_ = false;
   dragSliderIdx_ = -1;
-  draggingHeroRow_ = false;
-  heroDragged_ = false;
+  cancelHeroTileReorder(true);
   expandResPicker_ = false;
   expandScalePicker_ = false;
   if (panelHwnd_) ShowWindow(panelHwnd_, SW_HIDE);
@@ -1437,8 +1441,7 @@ void HudOverlay::closePanelAnimated() {
   hoverPanelIdx_ = -1;
   draggingSlider_ = false;
   dragSliderIdx_ = -1;
-  draggingHeroRow_ = false;
-  heroDragged_ = false;
+  cancelHeroTileReorder(true);
   expandResPicker_ = false;
   expandScalePicker_ = false;
 
@@ -1478,6 +1481,9 @@ void HudOverlay::openPanel() {
   dragSliderIdx_ = -1;
   draggingHeroRow_ = false;
   heroDragged_ = false;
+  reorderingHeroTile_ = false;
+  heroPressedTileKey_.clear();
+  heroReorderOffsetX_ = 0;
   panelScrollY_ = 0;
   heroScrollX_ = 0;
   hoverPanelIdx_ = -1;
@@ -2294,8 +2300,15 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
   if (activeTab_ == 0) {
     // --- PAGE 0: HOME (Quick Hero Tiles + Core Input Card + Category Nav Rows) ---
     {
+      if (!heroTileOrderLoaded_) {
+        heroTileOrderLoaded_ = true;
+        heroTileOrder_ = hud_fmt::mergeHeroTileOrder(hud_fmt::parseHeroTileOrder(loadHudHeroTileOrderRaw()));
+      } else {
+        heroTileOrder_ = hud_fmt::mergeHeroTileOrder(heroTileOrder_);
+      }
       int tileGap = scalePx(6, dpi);
       struct HeroSpec {
+        std::string key;
         std::wstring label;
         HitItem::Action action;
         int iconId;
@@ -2303,24 +2316,38 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         bool danger;
       };
       const bool portraitNow = isPortraitMode();
-      std::vector<HeroSpec> tiles;
-      tiles.push_back({L"退出远控", HitItem::Action::DISCONNECT, kIconPower, false, true});
-      tiles.push_back({isFullscreen_ ? L"退出全屏" : L"全屏模式", HitItem::Action::TOGGLE_FULLSCREEN, kIconFullscreen, isFullscreen_, false});
+      std::vector<HeroSpec> baseTiles;
+      baseTiles.push_back({"disconnect", L"退出远控", HitItem::Action::DISCONNECT, kIconPower, false, true});
+      baseTiles.push_back({"fullscreen", isFullscreen_ ? L"退出全屏" : L"全屏模式", HitItem::Action::TOGGLE_FULLSCREEN, kIconFullscreen, isFullscreen_, false});
       if (isStream) {
-        tiles.push_back({cfg_.redirectAudio ? L"声音开启" : L"已静音", HitItem::Action::TOGGLE_STREAM_AUDIO,
-                         cfg_.redirectAudio ? kIconAudioOn : kIconAudioOff, cfg_.redirectAudio, false});
+        baseTiles.push_back({"audio", cfg_.redirectAudio ? L"声音开启" : L"已静音", HitItem::Action::TOGGLE_STREAM_AUDIO,
+                             cfg_.redirectAudio ? kIconAudioOn : kIconAudioOff, cfg_.redirectAudio, false});
       } else {
-        tiles.push_back({L"重新连接", HitItem::Action::RECONNECT_SESSION, kIconReconnect, false, false});
-        tiles.push_back({L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD, kIconKey, false, false});
+        baseTiles.push_back({"reconnect", L"重新连接", HitItem::Action::RECONNECT_SESSION, kIconReconnect, false, false});
+        baseTiles.push_back({"cad", L"Ctrl+Alt+Del", HitItem::Action::SEND_CAD, kIconKey, false, false});
       }
-      tiles.push_back({L"仅观看", HitItem::Action::TOGGLE_VIEW_ONLY, kIconViewOnly, isViewOnly_, false});
-      tiles.push_back({isFloating_ ? L"退出小窗" : L"悬浮小窗", HitItem::Action::TOGGLE_FLOATING, kIconPip, isFloating_, false});
-      tiles.push_back({L"旋转屏幕", HitItem::Action::TOGGLE_ORIENTATION, kIconRotateScreen, portraitNow, false});
+      baseTiles.push_back({"view_only", L"仅观看", HitItem::Action::TOGGLE_VIEW_ONLY, kIconViewOnly, isViewOnly_, false});
+      baseTiles.push_back({"floating", isFloating_ ? L"退出小窗" : L"悬浮小窗", HitItem::Action::TOGGLE_FLOATING, kIconPip, isFloating_, false});
+      baseTiles.push_back({"rotate", L"旋转屏幕", HitItem::Action::TOGGLE_ORIENTATION, kIconRotateScreen, portraitNow, false});
+
+      std::vector<HeroSpec> tiles;
+      tiles.reserve(baseTiles.size());
+      for (const auto& k : heroTileOrder_) {
+        for (const auto& spec : baseTiles) {
+          if (spec.key == k) {
+            tiles.push_back(spec);
+            break;
+          }
+        }
+      }
 
       const int totalTiles = static_cast<int>(tiles.size());
       const int minTileW = scalePx(hud_fmt::kHeroTileMinWidthDp, dpi);
       const int tileW = hud_fmt::computePanelQuickTileWidth(contentW, totalTiles, tileGap, minTileW);
       const int tileH = scalePx(64, dpi);
+      heroTileWidthPx_ = tileW;
+      heroTileGapPx_ = tileGap;
+      heroTileCount_ = totalTiles;
       heroViewportRc_ = {pad, cy, pad + contentW, cy + tileH};
       const int totalRowW = totalTiles * tileW + max(0, totalTiles - 1) * tileGap;
       heroMaxScrollX_ = max(0, totalRowW - contentW);
@@ -2337,6 +2364,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         tile.selected = tiles[static_cast<size_t>(i)].selected;
         tile.danger = tiles[static_cast<size_t>(i)].danger;
         tile.horizontalScroll = true;
+        tile.tileKey = tiles[static_cast<size_t>(i)].key;
         panelHits_.push_back(tile);
       }
       cy += tileH + scalePx(12, dpi);
@@ -4940,23 +4968,40 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         }
         break;
       case HitItem::Style::HERO_TILE: {
+        const bool isDraggingThis = reorderingHeroTile_ && !heroPressedTileKey_.empty() &&
+                                    item.tileKey == heroPressedTileKey_;
+        if (isDraggingThis) {
+          rc.left += static_cast<float>(heroReorderOffsetX_);
+          rc.right += static_cast<float>(heroReorderOffsetX_);
+        }
         D2D1_COLOR_F bg = th.surfaceSubtle;
         D2D1_COLOR_F bd = th.hairlineBorder;
         D2D1_COLOR_F fg = th.textSecondary;
         if (item.danger) {
           bg = hover ? th.dangerBtnHoverBg : th.dangerBtnBg;
-          bd = th.dangerCardBorder;
+          bd = isDraggingThis ? rgba(59, 130, 246, 1.0f) : th.dangerCardBorder;
           fg = th.statusDanger;
         } else if (item.selected) {
           bg = hover ? th.selectedTileHoverBg : th.accentPrimary;
-          bd = th.accentPrimary;
+          bd = isDraggingThis ? rgba(59, 130, 246, 1.0f) : th.accentPrimary;
           fg = th.accentOnPrimary;
+        } else if (isDraggingThis) {
+          bg = th.surfaceElevated;
+          bd = rgba(59, 130, 246, 1.0f);
+          fg = th.textPrimary;
         } else if (hover) {
           bg = th.surfaceElevated;
           bd = th.borderStrong;
           fg = th.textPrimary;
         }
-        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(11, dpi)), bg, bd, 1.0f);
+        if (isDraggingThis) {
+          D2D1_RECT_F shadowRc{rc.left, rc.top + static_cast<float>(scalePx(2, dpi)),
+                               rc.right, rc.bottom + static_cast<float>(scalePx(2, dpi))};
+          fillAndStrokeRoundedRect(rt, shadowRc, static_cast<float>(scalePx(11, dpi)),
+                                   rgba(0, 0, 0, lightTheme_ ? 0.16f : 0.36f), rgba(0, 0, 0, 0.0f), 0.0f);
+        }
+        fillAndStrokeRoundedRect(rt, rc, static_cast<float>(scalePx(11, dpi)), bg, bd,
+                                 isDraggingThis ? 1.8f : 1.0f);
         float iconSz = static_cast<float>(scalePx(20, dpi));
         float gap = static_cast<float>(scalePx(3, dpi));
         float lblH = static_cast<float>(scalePx(14, dpi));
@@ -5216,10 +5261,18 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
       drawTextD2D(rt, rightTxt, mRc, fTagRight.Get(), sr.active ? th.statusSuccess : th.textMuted);
     }
 
+    int draggingHeroIdx = -1;
     for (size_t i = 0; i < panelHits_.size(); ++i) {
-      if (panelHits_[i].scrollable) {
-        drawHitItem(i, dy);
+      if (!panelHits_[i].scrollable) continue;
+      if (reorderingHeroTile_ && panelHits_[i].style == HitItem::Style::HERO_TILE &&
+          !heroPressedTileKey_.empty() && panelHits_[i].tileKey == heroPressedTileKey_) {
+        draggingHeroIdx = static_cast<int>(i);
+        continue;
       }
+      drawHitItem(i, dy);
+    }
+    if (draggingHeroIdx >= 0) {
+      drawHitItem(static_cast<size_t>(draggingHeroIdx), dy);
     }
     if (activeTab_ == 0 && heroMaxScrollX_ > 0) {
       float vpW = static_cast<float>(max(1L, heroViewportRc_.right - heroViewportRc_.left));
@@ -5319,6 +5372,93 @@ bool HudOverlay::isPointInHeroRow(POINT pt) const {
   return PtInRect(&heroViewportRc_, scrolled) != FALSE;
 }
 
+bool HudOverlay::isPointInHeroArea(POINT pt) const {
+  if (activeTab_ != 0) return false;
+  if (pt.y <= panelHeaderBottom_ || pt.y >= panelFooterTop_) return false;
+  POINT scrolled{pt.x, pt.y + panelScrollY_};
+  return PtInRect(&heroViewportRc_, scrolled) != FALSE;
+}
+
+std::string HudOverlay::hitTestHeroTileKey(POINT pt) const {
+  const int idx = hitTestPanel(pt);
+  if (idx < 0 || static_cast<size_t>(idx) >= panelHits_.size()) return {};
+  const auto& item = panelHits_[static_cast<size_t>(idx)];
+  if (item.style != HitItem::Style::HERO_TILE) return {};
+  return item.tileKey;
+}
+
+void HudOverlay::updateHeroTileReorder(int clientX) {
+  if (!reorderingHeroTile_ || heroPressedTileKey_.empty()) return;
+  heroLastClientX_ = clientX;
+  heroReorderOffsetX_ = clientX - heroReorderAnchorX_;
+
+  std::vector<std::string> visibleKeys;
+  visibleKeys.reserve(static_cast<size_t>(max(0, heroTileCount_)));
+  int curIdx = -1;
+  for (const auto& item : panelHits_) {
+    if (item.style == HitItem::Style::HERO_TILE && !item.tileKey.empty()) {
+      if (item.tileKey == heroPressedTileKey_) {
+        curIdx = static_cast<int>(visibleKeys.size());
+      }
+      visibleKeys.push_back(item.tileKey);
+    }
+  }
+  const int targetIdx = hud_fmt::computeHeroTileSwapTargetIndex(
+      curIdx, heroTileWidthPx_, heroTileGapPx_, heroReorderOffsetX_, static_cast<int>(visibleKeys.size()));
+  if (curIdx >= 0 && targetIdx != curIdx && targetIdx >= 0 &&
+      static_cast<size_t>(targetIdx) < visibleKeys.size()) {
+    const std::string targetKey = visibleKeys[static_cast<size_t>(targetIdx)];
+    heroTileOrder_ = hud_fmt::reorderHeroFullOrderByVisibleSwap(heroTileOrder_, heroPressedTileKey_, targetKey);
+    heroReorderAnchorX_ += (targetIdx - curIdx) * (heroTileWidthPx_ + heroTileGapPx_);
+    heroReorderOffsetX_ = clientX - heroReorderAnchorX_;
+    rebuildPanelLayout(currentDpi());
+  }
+  repositionPanel();
+}
+
+void HudOverlay::finishHeroTileReorder() {
+  if (panelHwnd_) {
+    KillTimer(panelHwnd_, kTimerHeroLongPress);
+    KillTimer(panelHwnd_, kTimerHeroAutoScroll);
+  }
+  const bool wasReordering = reorderingHeroTile_;
+  const bool changed = wasReordering && (heroTileOrder_ != heroReorderStartOrder_);
+  draggingHeroRow_ = false;
+  heroDragged_ = false;
+  reorderingHeroTile_ = false;
+  heroPressedTileKey_.clear();
+  heroReorderOffsetX_ = 0;
+  heroReorderStartOrder_.clear();
+  if (changed) {
+    saveHudHeroTileOrderRaw(hud_fmt::formatHeroTileOrder(heroTileOrder_));
+  }
+  if (wasReordering) {
+    rebuildPanelLayout(currentDpi());
+    repositionPanel();
+  }
+}
+
+void HudOverlay::cancelHeroTileReorder(bool restoreOrder) {
+  if (panelHwnd_) {
+    KillTimer(panelHwnd_, kTimerHeroLongPress);
+    KillTimer(panelHwnd_, kTimerHeroAutoScroll);
+  }
+  const bool wasReordering = reorderingHeroTile_;
+  if (wasReordering && restoreOrder && !heroReorderStartOrder_.empty()) {
+    heroTileOrder_ = heroReorderStartOrder_;
+  }
+  draggingHeroRow_ = false;
+  heroDragged_ = false;
+  reorderingHeroTile_ = false;
+  heroPressedTileKey_.clear();
+  heroReorderOffsetX_ = 0;
+  heroReorderStartOrder_.clear();
+  if (wasReordering && panelHwnd_) {
+    rebuildPanelLayout(currentDpi());
+    repositionPanel();
+  }
+}
+
 void HudOverlay::scrollHeroRowBy(int deltaX) {
   if (heroMaxScrollX_ <= 0 || deltaX == 0) return;
   const int next = std::clamp(heroScrollX_ + deltaX, 0, heroMaxScrollX_);
@@ -5348,8 +5488,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
         hoverPanelIdx_ = -1;
         draggingSlider_ = false;
         dragSliderIdx_ = -1;
-        draggingHeroRow_ = false;
-        heroDragged_ = false;
+        cancelHeroTileReorder(true);
         expandResPicker_ = false;
         expandScalePicker_ = false;
         expandProtocolConfig_ = false;
@@ -6177,20 +6316,25 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
           return 0;
         }
         if (self->draggingHeroRow_) {
+          self->heroLastClientX_ = pt.x;
+          if (self->reorderingHeroTile_) {
+            self->updateHeroTileReorder(pt.x);
+            return 0;
+          }
           const int dx = pt.x - self->heroDragStartClientX_;
+          const int dy = pt.y - self->heroDragStartClientY_;
           const int slop = self->scalePx(5, self->currentDpi());
-          if (!self->heroDragged_ && std::abs(dx) >= slop) {
-            self->heroDragged_ = true;
-            self->hoverPanelIdx_ = -1;
+          if (!self->heroDragged_ && (std::abs(dx) >= slop || std::abs(dy) >= slop)) {
+            KillTimer(hwnd, kTimerHeroLongPress);
+            if (self->heroMaxScrollX_ > 0 && std::abs(dx) >= slop) {
+              self->heroDragged_ = true;
+              self->hoverPanelIdx_ = -1;
+            }
           }
           if (self->heroDragged_) {
             const int next = std::clamp(self->heroDragStartScrollX_ - dx, 0, self->heroMaxScrollX_);
-            if (next != self->heroScrollX_) {
-              self->heroScrollX_ = next;
-              self->repositionPanel();
-            } else {
-              self->repositionPanel();
-            }
+            self->heroScrollX_ = next;
+            self->repositionPanel();
           }
           return 0;
         }
@@ -6247,6 +6391,44 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       }
       return 0;
     case WM_TIMER:
+      if (self && wp == kTimerHeroLongPress) {
+        KillTimer(hwnd, kTimerHeroLongPress);
+        if (self->draggingHeroRow_ && !self->heroDragged_ && !self->reorderingHeroTile_ &&
+            !self->heroPressedTileKey_.empty() && self->heroTileCount_ > 1) {
+          self->reorderingHeroTile_ = true;
+          self->hoverPanelIdx_ = -1;
+          self->heroReorderAnchorX_ = self->heroLastClientX_;
+          self->heroReorderOffsetX_ = 0;
+          SetTimer(hwnd, kTimerHeroAutoScroll, 16, nullptr);
+          self->repositionPanel();
+        }
+        return 0;
+      }
+      if (self && wp == kTimerHeroAutoScroll) {
+        if (!self->reorderingHeroTile_) {
+          KillTimer(hwnd, kTimerHeroAutoScroll);
+          return 0;
+        }
+        if (self->heroMaxScrollX_ > 0) {
+          const int dpi = self->currentDpi();
+          const int delta = hud_fmt::computeHeroTileAutoScrollDeltaPx(
+              self->heroLastClientX_,
+              static_cast<int>(self->heroViewportRc_.left),
+              static_cast<int>(self->heroViewportRc_.right),
+              self->scalePx(36, dpi),
+              self->scalePx(10, dpi));
+          if (delta != 0) {
+            const int nextScroll = std::clamp(self->heroScrollX_ + delta, 0, self->heroMaxScrollX_);
+            const int consumed = nextScroll - self->heroScrollX_;
+            if (consumed != 0) {
+              self->heroScrollX_ = nextScroll;
+              self->heroReorderAnchorX_ -= consumed;
+              self->updateHeroTileReorder(self->heroLastClientX_);
+            }
+          }
+        }
+        return 0;
+      }
       if (self && wp == kTimerPanelAnim) {
         if (!self->panelAnimActive_) {
           KillTimer(hwnd, kTimerPanelAnim);
@@ -6288,13 +6470,25 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       if (self && !self->panelAnimClosing_) {
         POINT pt{static_cast<short>(LOWORD(lp)) - self->panelAnimPadPx_,
                  static_cast<short>(HIWORD(lp)) - self->panelAnimPadPx_};
-        if (self->isPointInHeroRow(pt)) {
-          self->draggingHeroRow_ = true;
-          self->heroDragged_ = false;
-          self->heroDragStartClientX_ = pt.x;
-          self->heroDragStartScrollX_ = self->heroScrollX_;
-          SetCapture(hwnd);
-          return 0;
+        if (self->isPointInHeroArea(pt)) {
+          const std::string tileKey = self->hitTestHeroTileKey(pt);
+          if (self->heroMaxScrollX_ > 0 || !tileKey.empty()) {
+            self->draggingHeroRow_ = true;
+            self->heroDragged_ = false;
+            self->reorderingHeroTile_ = false;
+            self->heroDragStartClientX_ = pt.x;
+            self->heroDragStartClientY_ = pt.y;
+            self->heroLastClientX_ = pt.x;
+            self->heroDragStartScrollX_ = self->heroScrollX_;
+            self->heroPressedTileKey_ = tileKey;
+            self->heroReorderStartOrder_ = self->heroTileOrder_;
+            self->heroReorderOffsetX_ = 0;
+            SetCapture(hwnd);
+            if (!tileKey.empty() && self->heroTileCount_ > 1) {
+              SetTimer(hwnd, kTimerHeroLongPress, 300, nullptr);
+            }
+            return 0;
+          }
         }
         int hit = self->hitTestPanel(pt);
         if (self->isSliderItem(hit)) {
@@ -6308,9 +6502,18 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       if (self && self->draggingHeroRow_) {
         POINT pt{static_cast<short>(LOWORD(lp)) - self->panelAnimPadPx_,
                  static_cast<short>(HIWORD(lp)) - self->panelAnimPadPx_};
+        if (self->reorderingHeroTile_) {
+          self->finishHeroTileReorder();
+          ReleaseCapture();
+          return 0;
+        }
+        KillTimer(hwnd, kTimerHeroLongPress);
+        KillTimer(hwnd, kTimerHeroAutoScroll);
         const bool wasDragged = self->heroDragged_;
         self->draggingHeroRow_ = false;
         self->heroDragged_ = false;
+        self->heroPressedTileKey_.clear();
+        self->heroReorderStartOrder_.clear();
         ReleaseCapture();
         if (!wasDragged) {
           self->handlePanelClick(pt);
@@ -6325,8 +6528,7 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       return 0;
     case WM_CAPTURECHANGED:
       if (self && self->draggingHeroRow_) {
-        self->draggingHeroRow_ = false;
-        self->heroDragged_ = false;
+        self->cancelHeroTileReorder(true);
       }
       if (self && self->draggingSlider_) {
         self->draggingSlider_ = false;
@@ -6336,6 +6538,11 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       return 0;
     case WM_KEYDOWN:
       if (wp == VK_ESCAPE && self && self->panelOpen_) {
+        if (self->reorderingHeroTile_) {
+          self->cancelHeroTileReorder(true);
+          if (GetCapture() == hwnd) ReleaseCapture();
+          return 0;
+        }
         if (self->activeTab_ != 0) {
           self->activeTab_ = 0;
           self->panelScrollY_ = 0;

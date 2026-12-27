@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -791,6 +792,112 @@ inline void computeAndroidBottomNavCanvasSwipePoint(
     outX = std::clamp(currentXPx, 0.0, maxX);
     outY = std::clamp(maxY - upwardTravel, 0.0, maxY);
   }
+}
+
+inline std::vector<std::string> defaultHeroTileOrder() {
+  return {"disconnect", "fullscreen", "audio", "reconnect", "cad", "view_only", "floating", "rotate"};
+}
+
+inline std::vector<std::string> parseHeroTileOrder(const std::string& raw) {
+  std::vector<std::string> out;
+  size_t pos = 0;
+  while (pos <= raw.size()) {
+    size_t comma = raw.find(',', pos);
+    std::string token = (comma == std::string::npos) ? raw.substr(pos) : raw.substr(pos, comma - pos);
+    size_t start = token.find_first_not_of(" \t\r\n");
+    size_t end = token.find_last_not_of(" \t\r\n");
+    if (start != std::string::npos && end != std::string::npos) {
+      std::string clean = token.substr(start, end - start + 1);
+      if (!clean.empty() && std::find(out.begin(), out.end(), clean) == out.end()) {
+        out.push_back(std::move(clean));
+      }
+    }
+    if (comma == std::string::npos) break;
+    pos = comma + 1;
+  }
+  return out;
+}
+
+inline std::string formatHeroTileOrder(const std::vector<std::string>& order) {
+  std::string out;
+  std::vector<std::string> seen;
+  for (const auto& k : order) {
+    if (k.empty() || std::find(seen.begin(), seen.end(), k) != seen.end()) continue;
+    seen.push_back(k);
+    if (!out.empty()) out.push_back(',');
+    out += k;
+  }
+  return out;
+}
+
+inline std::vector<std::string> mergeHeroTileOrder(
+    const std::vector<std::string>& saved,
+    const std::vector<std::string>& defaults = defaultHeroTileOrder()) {
+  std::vector<std::string> out;
+  out.reserve(defaults.size());
+  for (const auto& k : saved) {
+    if (std::find(defaults.begin(), defaults.end(), k) != defaults.end() &&
+        std::find(out.begin(), out.end(), k) == out.end()) {
+      out.push_back(k);
+    }
+  }
+  for (const auto& k : defaults) {
+    if (std::find(out.begin(), out.end(), k) == out.end()) {
+      out.push_back(k);
+    }
+  }
+  return out;
+}
+
+inline std::vector<std::string> reorderHeroFullOrderByVisibleSwap(
+    const std::vector<std::string>& fullOrder,
+    const std::string& movingKey,
+    const std::string& targetKey) {
+  if (movingKey.empty() || targetKey.empty() || movingKey == targetKey) return fullOrder;
+  auto movingIt = std::find(fullOrder.begin(), fullOrder.end(), movingKey);
+  auto targetIt = std::find(fullOrder.begin(), fullOrder.end(), targetKey);
+  if (movingIt == fullOrder.end() || targetIt == fullOrder.end()) return fullOrder;
+  const size_t targetIdx = static_cast<size_t>(std::distance(fullOrder.begin(), targetIt));
+  std::vector<std::string> next = fullOrder;
+  next.erase(next.begin() + std::distance(fullOrder.begin(), movingIt));
+  next.insert(next.begin() + static_cast<std::ptrdiff_t>(targetIdx), movingKey);
+  return next;
+}
+
+inline int computeHeroTileSwapTargetIndex(
+    int currentIndex,
+    int tileWidthPx,
+    int tileGapPx,
+    int dragOffsetXPx,
+    int itemCount) {
+  const int stepPx = tileWidthPx + tileGapPx;
+  if (itemCount <= 1 || currentIndex < 0 || currentIndex >= itemCount || stepPx <= 0) {
+    return currentIndex;
+  }
+  const int deltaSteps = static_cast<int>(std::lround(static_cast<double>(dragOffsetXPx) / static_cast<double>(stepPx)));
+  return std::clamp(currentIndex + deltaSteps, 0, itemCount - 1);
+}
+
+inline int computeHeroTileAutoScrollDeltaPx(
+    int pointerX,
+    int viewportLeft,
+    int viewportRight,
+    int edgePx,
+    int maxStepPx) {
+  if (viewportRight <= viewportLeft || edgePx <= 0 || maxStepPx <= 0) return 0;
+  if (pointerX < viewportLeft + edgePx) {
+    const double ratio = std::clamp(
+        static_cast<double>(viewportLeft + edgePx - pointerX) / static_cast<double>(edgePx),
+        0.0, 1.0);
+    return -std::max(2, static_cast<int>(std::lround(ratio * static_cast<double>(maxStepPx))));
+  }
+  if (pointerX > viewportRight - edgePx) {
+    const double ratio = std::clamp(
+        static_cast<double>(pointerX - (viewportRight - edgePx)) / static_cast<double>(edgePx),
+        0.0, 1.0);
+    return std::max(2, static_cast<int>(std::lround(ratio * static_cast<double>(maxStepPx))));
+  }
+  return 0;
 }
 
 }  // namespace hud_fmt

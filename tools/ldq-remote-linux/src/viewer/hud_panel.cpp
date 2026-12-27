@@ -1,6 +1,7 @@
 #include "hud_panel.hpp"
 
 #include "svg_icons_cairo.hpp"
+#include "window_prefs.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -486,6 +487,7 @@ std::string buildPanelCss(bool isLight, const std::string& uiFont) {
   css += "button.ldq-hero-tile-danger { background-color: " + std::string(errBg) + "; border: 1px solid " + errBd + "; border-radius: 11px; padding: 6px 4px; color: " + errCol + "; font-size: 11px; font-weight: 600; }\n";
   css += "button.ldq-hero-tile-danger label { color: " + std::string(errCol) + "; }\n";
   css += "button.ldq-hero-tile-danger:hover { background-color: " + std::string(errHover) + "; }\n";
+  css += "button.ldq-hero-tile-dragging { border-color: #3B82F6; border-width: 2px; box-shadow: 0 6px 16px rgba(0, 0, 0, 0.30); }\n";
 
   // Navigation, Split-Expand, Toggle & Route Rows
   css += "button.ldq-nav-row { background-color: transparent; border: none; border-radius: 8px; padding: 2px 4px; min-height: 38px; color: " + std::string(txtPri) + "; }\n";
@@ -511,6 +513,11 @@ std::string buildPanelCss(bool isLight, const std::string& uiFont) {
 }  // namespace
 
 HudPanel::~HudPanel() {
+  cancelHeroTileReorder(true);
+  if (heroSuppressTimerId_ != 0) {
+    g_source_remove(heroSuppressTimerId_);
+    heroSuppressTimerId_ = 0;
+  }
   if (panelPopup_) {
     gtk_widget_destroy(panelPopup_);
     panelPopup_ = nullptr;
@@ -898,6 +905,7 @@ void HudPanel::open(HudPage page, const HudSnapshot& snap, int winW, int winH, d
 }
 
 void HudPanel::close() {
+  cancelHeroTileReorder(true);
   open_ = false;
   lastAnchorX_ = -1;
   lastAnchorY_ = -1;
@@ -918,6 +926,7 @@ void HudPanel::updateSnapshot(const HudSnapshot& snap, int winW, int winH, doubl
   if (dockChanged) {
     syncDockContainer(wantDock);
   }
+  if (heroReordering_) return;
   updatePanelGeometry(winW, winH);
   rebuildCurrentPage(true);
   if (dockedOutside_) {
@@ -1270,7 +1279,139 @@ GtkWidget* HudPanel::makeToggleRow(
   return btn;
 }
 
+void HudPanel::beginHeroTileReorder() {
+  heroHoldTimerId_ = 0;
+  if (!heroDragBtn_ || !heroRow_ || heroDragKey_.empty() || heroTileOrder_.size() <= 1 || heroReordering_) return;
+  heroReordering_ = true;
+  heroDragMoved_ = false;
+  heroSuppressNextClick_ = true;
+  heroDragStartXRoot_ = heroLastXRoot_;
+  heroDragAnchorXRoot_ = heroLastXRoot_;
+  gtk_style_context_add_class(gtk_widget_get_style_context(heroDragBtn_), "ldq-hero-tile-dragging");
+  if (heroAutoScrollTimerId_ == 0) {
+    heroAutoScrollTimerId_ = g_timeout_add(16, +[](gpointer data) -> gboolean {
+      auto* self = static_cast<HudPanel*>(data);
+      if (!self || !self->heroReordering_ || !self->heroScroll_) {
+        if (self) self->heroAutoScrollTimerId_ = 0;
+        return G_SOURCE_REMOVE;
+      }
+      if (!self->heroDragMoved_ || !self->heroHasValidScrollLocalX_) {
+        return G_SOURCE_CONTINUE;
+      }
+      GtkAdjustment* adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(self->heroScroll_));
+      if (!adj) return G_SOURCE_CONTINUE;
+      const double upper = gtk_adjustment_get_upper(adj);
+      const double page = gtk_adjustment_get_page_size(adj);
+      const double maxV = std::max(0.0, upper - page);
+      if (maxV <= 0.5) return G_SOURCE_CONTINUE;
+      // Compare in heroScroll's own viewport coordinate space (safe on both Wayland and X11/CSD).
+      const double vpWidth = static_cast<double>(gtk_widget_get_allocated_width(self->heroScroll_));
+      if (vpWidth <= 1.0) return G_SOURCE_CONTINUE;
+      const double delta = hud_fmt::computeHeroTileAutoScrollDeltaPx(self->heroLastScrollLocalX_, 0.0, vpWidth, 36.0, 10.0);
+      if (std::fabs(delta) > 0.01) {
+        const double cur = gtk_adjustment_get_value(adj);
+        const double next = std::clamp(cur + delta, 0.0, maxV);
+        const double consumed = next - cur;
+        if (std::fabs(consumed) > 0.01) {
+          gtk_adjustment_set_value(adj, next);
+          self->heroDragAnchorXRoot_ -= consumed;
+          self->updateHeroTileReorder(self->heroLastXRoot_);
+        }
+      }
+      return G_SOURCE_CONTINUE;
+    }, this);
+  }
+}
+
+void HudPanel::updateHeroTileReorder(double xRoot) {
+  if (!heroReordering_ || !heroRow_ || !heroDragBtn_ || heroDragKey_.empty()) return;
+  heroLastXRoot_ = xRoot;
+  if (heroHasValidScrollLocalX_) {
+    heroLastScrollLocalX_ = heroPressScrollLocalX_ + (xRoot - heroPressStartXRoot_);
+  }
+  if (!heroDragMoved_ && std::fabs(xRoot - heroDragStartXRoot_) >= 3.0) {
+    heroDragMoved_ = true;
+  }
+  auto it = std::find(heroTileOrder_.begin(), heroTileOrder_.end(), heroDragKey_);
+  if (it == heroTileOrder_.end()) return;
+  const int curIdx = static_cast<int>(std::distance(heroTileOrder_.begin(), it));
+  const double dx = xRoot - heroDragAnchorXRoot_;
+  const int targetIdx = hud_fmt::computeHeroTileSwapTargetIndex(
+      curIdx, heroTileW_, heroTileSpacing_, dx, static_cast<int>(heroTileOrder_.size()));
+  if (targetIdx != curIdx && targetIdx >= 0 && static_cast<size_t>(targetIdx) < heroTileOrder_.size()) {
+    const std::string targetKey = heroTileOrder_[static_cast<size_t>(targetIdx)];
+    heroTileOrder_ = hud_fmt::reorderHeroFullOrderByVisibleSwap(heroTileOrder_, heroDragKey_, targetKey);
+    gtk_box_reorder_child(GTK_BOX(heroRow_), heroDragBtn_, targetIdx);
+    heroDragAnchorXRoot_ += static_cast<double>((targetIdx - curIdx) * (heroTileW_ + heroTileSpacing_));
+  }
+}
+
+void HudPanel::finishHeroTileReorder() {
+  if (heroHoldTimerId_ != 0) {
+    g_source_remove(heroHoldTimerId_);
+    heroHoldTimerId_ = 0;
+  }
+  if (heroAutoScrollTimerId_ != 0) {
+    g_source_remove(heroAutoScrollTimerId_);
+    heroAutoScrollTimerId_ = 0;
+  }
+  if (heroDragBtn_) {
+    gtk_style_context_remove_class(gtk_widget_get_style_context(heroDragBtn_), "ldq-hero-tile-dragging");
+  }
+  const bool wasReordering = heroReordering_;
+  const bool changed = wasReordering && (heroTileOrder_ != heroReorderStartOrder_);
+  heroReordering_ = false;
+  heroDragMoved_ = false;
+  heroHasValidScrollLocalX_ = false;
+  heroDragBtn_ = nullptr;
+  heroDragKey_.clear();
+  heroReorderStartOrder_.clear();
+  if (changed) {
+    saveHudHeroTileOrderRaw(hud_fmt::formatHeroTileOrder(heroTileOrder_));
+  }
+  if (wasReordering) {
+    if (heroSuppressTimerId_ != 0) {
+      g_source_remove(heroSuppressTimerId_);
+    }
+    heroSuppressTimerId_ = g_timeout_add(220, +[](gpointer data) -> gboolean {
+      auto* self = static_cast<HudPanel*>(data);
+      if (self) {
+        self->heroSuppressNextClick_ = false;
+        self->heroSuppressTimerId_ = 0;
+      }
+      return G_SOURCE_REMOVE;
+    }, this);
+  }
+}
+
+void HudPanel::cancelHeroTileReorder(bool restoreOrder) {
+  if (heroHoldTimerId_ != 0) {
+    g_source_remove(heroHoldTimerId_);
+    heroHoldTimerId_ = 0;
+  }
+  if (heroAutoScrollTimerId_ != 0) {
+    g_source_remove(heroAutoScrollTimerId_);
+    heroAutoScrollTimerId_ = 0;
+  }
+  if (heroDragBtn_) {
+    gtk_style_context_remove_class(gtk_widget_get_style_context(heroDragBtn_), "ldq-hero-tile-dragging");
+  }
+  if (heroReordering_ && restoreOrder && !heroReorderStartOrder_.empty()) {
+    heroTileOrder_ = heroReorderStartOrder_;
+  }
+  heroReordering_ = false;
+  heroDragMoved_ = false;
+  heroHasValidScrollLocalX_ = false;
+  heroSuppressNextClick_ = false;
+  heroDragBtn_ = nullptr;
+  heroRow_ = nullptr;
+  heroScroll_ = nullptr;
+  heroDragKey_.clear();
+  heroReorderStartOrder_.clear();
+}
+
 GtkWidget* HudPanel::makeHeroTile(
+    const std::string& tileKey,
     const SvgStrokeIconSpec& icon,
     const std::string& label,
     int tileW,
@@ -1281,6 +1422,7 @@ GtkWidget* HudPanel::makeHeroTile(
   const char* cls = danger ? "ldq-hero-tile-danger" : (selected ? "ldq-hero-tile-active" : "ldq-hero-tile");
   gtk_style_context_add_class(gtk_widget_get_style_context(btn), cls);
   gtk_widget_set_size_request(btn, tileW, 62);
+  gtk_widget_add_events(btn, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
 
   std::string iconHex;
   if (danger) {
@@ -1298,7 +1440,109 @@ GtkWidget* HudPanel::makeHeroTile(
   GtkWidget* lbl = gtk_label_new(label.c_str());
   gtk_box_pack_start(GTK_BOX(col), lbl, FALSE, FALSE, 0);
   gtk_container_add(GTK_CONTAINER(btn), col);
-  connectClicked(btn, std::move(onClick));
+
+  struct TileDragCtx {
+    HudPanel* self;
+    GtkWidget* btn;
+    std::string key;
+  };
+  auto* dragCtx = new TileDragCtx{this, btn, tileKey};
+  g_object_set_data_full(G_OBJECT(btn), "ldq-tile-drag-ctx", dragCtx, +[](gpointer d) {
+    delete static_cast<TileDragCtx*>(d);
+  });
+
+  auto pressHandler = +[](GtkWidget*, GdkEventButton* ev, gpointer data) -> gboolean {
+    auto* c = static_cast<TileDragCtx*>(data);
+    if (!c || !c->self || ev->button != 1) return FALSE;
+    HudPanel* self = c->self;
+    if (self->heroTileOrder_.size() <= 1) return FALSE;
+    if (self->heroHoldTimerId_ != 0) {
+      g_source_remove(self->heroHoldTimerId_);
+      self->heroHoldTimerId_ = 0;
+    }
+    self->heroDragBtn_ = c->btn;
+    self->heroDragKey_ = c->key;
+    self->heroReorderStartOrder_ = self->heroTileOrder_;
+    self->heroPressStartXRoot_ = ev->x_root;
+    self->heroPressStartYRoot_ = ev->y_root;
+    self->heroLastXRoot_ = ev->x_root;
+    self->heroDragStartXRoot_ = ev->x_root;
+    self->heroHasValidScrollLocalX_ = false;
+    self->heroPressScrollLocalX_ = 0.0;
+    self->heroLastScrollLocalX_ = 0.0;
+    if (self->heroScroll_) {
+      gint sx = 0;
+      gint sy = 0;
+      if (gtk_widget_translate_coordinates(c->btn, self->heroScroll_,
+                                           static_cast<gint>(std::lround(ev->x)),
+                                           static_cast<gint>(std::lround(ev->y)),
+                                           &sx, &sy)) {
+        self->heroHasValidScrollLocalX_ = true;
+        self->heroPressScrollLocalX_ = static_cast<double>(sx);
+        self->heroLastScrollLocalX_ = static_cast<double>(sx);
+      }
+    }
+    self->heroReordering_ = false;
+    self->heroDragMoved_ = false;
+    self->heroSuppressNextClick_ = false;
+    self->heroHoldTimerId_ = g_timeout_add(300, +[](gpointer d) -> gboolean {
+      auto* s = static_cast<HudPanel*>(d);
+      if (s) s->beginHeroTileReorder();
+      return G_SOURCE_REMOVE;
+    }, self);
+    return FALSE;
+  };
+  g_signal_connect(btn, "button-press-event", G_CALLBACK(pressHandler), dragCtx);
+
+  g_signal_connect(btn, "motion-notify-event", G_CALLBACK(+[](GtkWidget*, GdkEventMotion* ev, gpointer data) -> gboolean {
+    auto* c = static_cast<TileDragCtx*>(data);
+    if (!c || !c->self || c->self->heroDragBtn_ != c->btn) return FALSE;
+    HudPanel* self = c->self;
+    self->heroLastXRoot_ = ev->x_root;
+    if (self->heroHasValidScrollLocalX_) {
+      self->heroLastScrollLocalX_ = self->heroPressScrollLocalX_ + (ev->x_root - self->heroPressStartXRoot_);
+    }
+    if (!self->heroReordering_) {
+      if (std::hypot(ev->x_root - self->heroPressStartXRoot_, ev->y_root - self->heroPressStartYRoot_) > 6.0) {
+        if (self->heroHoldTimerId_ != 0) {
+          g_source_remove(self->heroHoldTimerId_);
+          self->heroHoldTimerId_ = 0;
+        }
+        self->heroDragBtn_ = nullptr;
+        self->heroDragKey_.clear();
+      }
+      return FALSE;
+    }
+    self->updateHeroTileReorder(ev->x_root);
+    return TRUE;
+  }), dragCtx);
+
+  g_signal_connect(btn, "button-release-event", G_CALLBACK(+[](GtkWidget*, GdkEventButton* ev, gpointer data) -> gboolean {
+    auto* c = static_cast<TileDragCtx*>(data);
+    if (!c || !c->self || ev->button != 1) return FALSE;
+    HudPanel* self = c->self;
+    if (self->heroDragBtn_ != c->btn && !self->heroReordering_) return FALSE;
+    if (self->heroReordering_) {
+      self->finishHeroTileReorder();
+      return TRUE;
+    }
+    if (self->heroHoldTimerId_ != 0) {
+      g_source_remove(self->heroHoldTimerId_);
+      self->heroHoldTimerId_ = 0;
+    }
+    self->heroDragBtn_ = nullptr;
+    self->heroDragKey_.clear();
+    self->heroReorderStartOrder_.clear();
+    return FALSE;
+  }), dragCtx);
+
+  connectClicked(btn, [this, fn = std::move(onClick)]() {
+    if (heroSuppressNextClick_) {
+      heroSuppressNextClick_ = false;
+      return;
+    }
+    if (fn) fn();
+  });
   return btn;
 }
 
@@ -1589,6 +1833,7 @@ void HudPanel::rebuildHeader() {
 }
 
 void HudPanel::rebuildCurrentPage(bool preserveScroll) {
+  cancelHeroTileReorder(true);
   double savedScrollY = 0.0;
   if (preserveScroll && scrollWin_) {
     if (GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scrollWin_))) {
@@ -1674,11 +1919,20 @@ void HudPanel::rebuildCurrentPage(bool preserveScroll) {
 
 void HudPanel::rebuildHomePage(GtkBox* content) {
   // 1. Horizontal scrollable hero quick tiles + custom thin pill indicator
+  if (!heroTileOrderLoaded_) {
+    heroTileOrderLoaded_ = true;
+    heroTileOrder_ = hud_fmt::mergeHeroTileOrder(hud_fmt::parseHeroTileOrder(loadHudHeroTileOrderRaw()));
+  } else {
+    heroTileOrder_ = hud_fmt::mergeHeroTileOrder(heroTileOrder_);
+  }
   const int tileSpacing = 6;
-  const int tileW = computeQuickTileWidth(currentPanelInnerWidth(0), 6, tileSpacing, 72);
+  const int tileW = computeQuickTileWidth(currentPanelInnerWidth(0), static_cast<int>(heroTileOrder_.size()), tileSpacing, 72);
+  heroTileW_ = tileW;
+  heroTileSpacing_ = tileSpacing;
 
   GtkWidget* heroWrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
   GtkWidget* heroScroll = gtk_scrolled_window_new(nullptr, nullptr);
+  heroScroll_ = heroScroll;
   gtk_style_context_add_class(gtk_widget_get_style_context(heroScroll), "ldq-hero-scroll");
   gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(heroScroll), GTK_SHADOW_NONE);
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(heroScroll), GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
@@ -1686,29 +1940,39 @@ void HudPanel::rebuildHomePage(GtkBox* content) {
   gtk_widget_add_events(heroScroll, GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK);
 
   GtkWidget* heroRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, tileSpacing);
+  heroRow_ = heroRow;
   gtk_container_add(GTK_CONTAINER(heroScroll), heroRow);
 
-  gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(kSvgIconPower, "退出远控", tileW, false, true, [this]() {
-    if (cb_.onDisconnect) cb_.onDisconnect();
-  }), FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(kSvgIconFullscreen, snap_.fullscreen ? "退出全屏" : "全屏模式", tileW, snap_.fullscreen, false, [this]() {
-    if (cb_.onToggleFullscreen) cb_.onToggleFullscreen();
-  }), FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(snap_.cfg.redirectAudio ? kSvgIconAudioOn : kSvgIconAudioOff,
-                                                     snap_.cfg.redirectAudio ? "声音开启" : "已静音",
-                                                     tileW, snap_.cfg.redirectAudio, false, [this]() {
-    if (cb_.onToggleAudio) cb_.onToggleAudio(!snap_.cfg.redirectAudio);
-  }), FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(kSvgIconViewOnly, "仅观看", tileW, snap_.viewOnly, false, [this]() {
-    if (cb_.onToggleViewOnly) cb_.onToggleViewOnly(!snap_.viewOnly);
-  }), FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(kSvgIconPip, snap_.isFloating ? "退出小窗" : "悬浮小窗", tileW, snap_.isFloating, false, [this]() {
-    if (cb_.onToggleFloating) cb_.onToggleFloating();
-  }), FALSE, FALSE, 0);
   const bool portrait = (snap_.actualH > snap_.actualW);
-  gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(kSvgIconRotateScreen, "旋转屏幕", tileW, portrait, false, [this]() {
-    if (cb_.onRotateScreen) cb_.onRotateScreen();
-  }), FALSE, FALSE, 0);
+  for (const auto& key : heroTileOrder_) {
+    if (key == "disconnect") {
+      gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(key, kSvgIconPower, "退出远控", tileW, false, true, [this]() {
+        if (cb_.onDisconnect) cb_.onDisconnect();
+      }), FALSE, FALSE, 0);
+    } else if (key == "fullscreen") {
+      gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(key, kSvgIconFullscreen, snap_.fullscreen ? "退出全屏" : "全屏模式", tileW, snap_.fullscreen, false, [this]() {
+        if (cb_.onToggleFullscreen) cb_.onToggleFullscreen();
+      }), FALSE, FALSE, 0);
+    } else if (key == "audio") {
+      gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(key, snap_.cfg.redirectAudio ? kSvgIconAudioOn : kSvgIconAudioOff,
+                                                         snap_.cfg.redirectAudio ? "声音开启" : "已静音",
+                                                         tileW, snap_.cfg.redirectAudio, false, [this]() {
+        if (cb_.onToggleAudio) cb_.onToggleAudio(!snap_.cfg.redirectAudio);
+      }), FALSE, FALSE, 0);
+    } else if (key == "view_only") {
+      gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(key, kSvgIconViewOnly, "仅观看", tileW, snap_.viewOnly, false, [this]() {
+        if (cb_.onToggleViewOnly) cb_.onToggleViewOnly(!snap_.viewOnly);
+      }), FALSE, FALSE, 0);
+    } else if (key == "floating") {
+      gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(key, kSvgIconPip, snap_.isFloating ? "退出小窗" : "悬浮小窗", tileW, snap_.isFloating, false, [this]() {
+        if (cb_.onToggleFloating) cb_.onToggleFloating();
+      }), FALSE, FALSE, 0);
+    } else if (key == "rotate") {
+      gtk_box_pack_start(GTK_BOX(heroRow), makeHeroTile(key, kSvgIconRotateScreen, "旋转屏幕", tileW, portrait, false, [this]() {
+        if (cb_.onRotateScreen) cb_.onRotateScreen();
+      }), FALSE, FALSE, 0);
+    }
+  }
 
   GtkAdjustment* hadj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(heroScroll));
   GtkWidget* indicator = gtk_drawing_area_new();

@@ -4,9 +4,12 @@ import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -36,20 +39,28 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -97,8 +108,13 @@ import com.ldq.rdp.ui.components.PanelQuickTile
 import com.ldq.rdp.ui.components.PanelQuickTileRow
 import com.ldq.rdp.ui.components.SegmentedControl
 import com.ldq.rdp.ui.components.StatusDot
+import com.ldq.rdp.ui.components.computePanelQuickTileWidthDp
+import com.ldq.rdp.ui.components.mouseHorizontalScroll
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
 import com.ldq.rdp.ui.home.RelayPoolChipSelector
+import com.ldq.rdp.ui.home.computeDeviceTileAutoScrollDeltaPx
+import com.ldq.rdp.ui.home.computeDeviceTileSwapTargetIndex
+import com.ldq.rdp.ui.home.hitTestDeviceTileIndex
 import com.ldq.rdp.ui.security.DeviceConnectAuthGate
 import com.ldq.rdp.ui.theme.AccentOnWhite
 import com.ldq.rdp.ui.theme.AccentWhite
@@ -116,6 +132,7 @@ import com.ldq.rdp.ui.theme.TextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -726,74 +743,252 @@ internal fun RemoteSessionControlPanelCard(
             Spacer(modifier = Modifier.height(2.dp))
             when (panelPage) {
               ControlPanelPage.HOME -> {
-                PanelQuickTileRow(tileCount = if (isFloatingPopupMode) 5 else 6) { tileModifier ->
-                  PanelQuickTile(
-                    label = "退出远控",
-                    glyph = MinimalGlyph.POWER,
-                    danger = true,
-                    onClick = {
-                      onDismissPanel()
-                      onDisconnect()
-                    },
-                    modifier = tileModifier,
+                val tileHaptic = LocalHapticFeedback.current
+                val tileDensity = LocalDensity.current
+                var fullTileOrder by remember {
+                  mutableStateOf(
+                    mergeRemotePanelTileOrder(
+                      loadRemotePanelTileOrder(panelContext),
+                    ),
                   )
-                  PanelQuickTile(
-                    label = when {
-                      muteLocked -> "强制播放"
-                      isMuted -> "已静音"
-                      else -> "声音开启"
-                    },
-                    glyph = if (isMuted && !muteLocked) MinimalGlyph.VOLUME_OFF else MinimalGlyph.VOLUME_ON,
-                    active = !isMuted && !muteLocked,
-                    enabled = !muteLocked,
-                    onClick = onToggleMute,
-                    modifier = tileModifier,
-                  )
-                  PanelQuickTile(
-                    label = "仅观看",
-                    glyph = MinimalGlyph.EYE,
-                    active = viewOnly,
-                    onClick = onToggleViewOnly,
-                    modifier = tileModifier,
-                  )
-                  PanelQuickTile(
-                    label = if (softKeyboardActive || imeVisible) "收起键盘" else "屏幕键盘",
-                    glyph = MinimalGlyph.KEYBOARD,
-                    active = softKeyboardActive || imeVisible,
-                    enabled = !viewOnly,
-                    onClick = {
-                      val next = !(softKeyboardActive || imeVisible)
-                      onDismissPanel()
-                      onToggleSoftKeyboard(next)
-                    },
-                    modifier = tileModifier,
-                  )
-                  PanelQuickTile(
-                    label = when {
-                      isFloatingPopupMode -> "全屏显示"
-                      hasOverlayPermission -> "悬浮小窗"
-                      else -> "开启小窗"
-                    },
-                    glyph = MinimalGlyph.FLOATING_WINDOW,
-                    active = isFloatingPopupMode,
-                    onClick = {
-                      if (isFloatingPopupMode || hasOverlayPermission) {
-                        onDismissPanel()
-                        onEnterOrExitFloating()
-                      } else {
-                        onOpenOverlayGuide()
-                      }
-                    },
-                    modifier = tileModifier,
-                  )
-                  if (!isFloatingPopupMode) {
-                    PanelQuickTile(
-                      label = "旋转屏幕",
-                      iconRes = R.drawable.ic_rotate_screen,
-                      active = isPortraitOrientation,
-                      onClick = onToggleScreenOrientation,
-                      modifier = tileModifier,
+                }
+                val visibleTiles = remember(fullTileOrder, isFloatingPopupMode) {
+                  visibleRemotePanelTiles(fullTileOrder, isFloatingPopupMode)
+                }
+                val tileSpacing = 6.dp
+                val tileSpacingPx = with(tileDensity) { tileSpacing.toPx() }
+                val autoScrollEdgePx = with(tileDensity) { 36.dp.toPx() }
+                val autoScrollMaxStepPx = with(tileDensity) { 10.dp.toPx() }
+                val tileScrollState = rememberScrollState()
+
+                var rowViewportWidthPx by remember { mutableFloatStateOf(0f) }
+                var draggingTileKind by remember { mutableStateOf<RemotePanelTileKind?>(null) }
+                var dragOffsetX by remember { mutableFloatStateOf(0f) }
+                var dragPointerXInRow by remember { mutableFloatStateOf(0f) }
+                var dragStartOrder by remember { mutableStateOf<List<RemotePanelTileKind>?>(null) }
+
+                fun isPanelTileEnabled(kind: RemotePanelTileKind): Boolean = when (kind) {
+                  RemotePanelTileKind.AUDIO -> !muteLocked
+                  RemotePanelTileKind.KEYBOARD -> !viewOnly
+                  else -> true
+                }
+
+                val latestFullTileOrder by rememberUpdatedState(fullTileOrder)
+                val latestVisibleTiles by rememberUpdatedState(visibleTiles)
+                val latestMuteLocked by rememberUpdatedState(muteLocked)
+                val latestViewOnly by rememberUpdatedState(viewOnly)
+
+                fun isLatestPanelTileEnabled(kind: RemotePanelTileKind): Boolean = when (kind) {
+                  RemotePanelTileKind.AUDIO -> !latestMuteLocked
+                  RemotePanelTileKind.KEYBOARD -> !latestViewOnly
+                  else -> true
+                }
+
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                  val tileWidth = computePanelQuickTileWidthDp(
+                    availableWidthDp = maxWidth.value,
+                    tileCount = visibleTiles.size,
+                    spacingDp = tileSpacing.value,
+                    minTileWidthDp = 68f,
+                  ).dp
+                  val tileWidthPx = with(tileDensity) { tileWidth.toPx() }
+                  val tileStepPx = tileWidthPx + tileSpacingPx
+
+                  fun maybeSwapDraggedPanelTile() {
+                    val movingKind = draggingTileKind ?: return
+                    val curVisible = latestVisibleTiles
+                    val curIdx = curVisible.indexOf(movingKind)
+                    if (curIdx < 0 || curVisible.size <= 1) return
+                    val targetIdx = computeDeviceTileSwapTargetIndex(
+                      currentIndex = curIdx,
+                      itemWidthPx = tileWidthPx,
+                      itemSpacingPx = tileSpacingPx,
+                      dragOffsetX = dragOffsetX,
+                      itemCount = curVisible.size,
                     )
+                    if (targetIdx != curIdx) {
+                      val targetKind = curVisible[targetIdx]
+                      fullTileOrder = reorderRemotePanelFullOrderByVisibleSwap(
+                        latestFullTileOrder,
+                        movingKind,
+                        targetKind,
+                      )
+                      dragOffsetX -= (targetIdx - curIdx) * tileStepPx
+                    }
+                  }
+
+                  LaunchedEffect(draggingTileKind, rowViewportWidthPx, tileStepPx) {
+                    if (draggingTileKind == null) return@LaunchedEffect
+                    while (draggingTileKind != null) {
+                      withFrameNanos { }
+                      if (tileScrollState.maxValue <= 0) continue
+                      val delta = computeDeviceTileAutoScrollDeltaPx(
+                        pointerXInRow = dragPointerXInRow,
+                        rowWidthPx = rowViewportWidthPx,
+                        edgePx = autoScrollEdgePx,
+                        maxStepPx = autoScrollMaxStepPx,
+                      )
+                      if (delta != 0f) {
+                        val consumed = tileScrollState.dispatchRawDelta(delta)
+                        if (abs(consumed) > 0.01f) {
+                          dragOffsetX += consumed
+                          maybeSwapDraggedPanelTile()
+                        }
+                      }
+                    }
+                  }
+
+                  Box(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .onSizeChanged { rowViewportWidthPx = it.width.toFloat() }
+                      .pointerInput(tileWidthPx, tileSpacingPx) {
+                        detectDragGesturesAfterLongPress(
+                          onDragStart = { startOffsetInBox ->
+                            val curVisible = latestVisibleTiles
+                            if (curVisible.size <= 1) return@detectDragGesturesAfterLongPress
+                            val hitIdx = hitTestDeviceTileIndex(
+                              xInContentPx = startOffsetInBox.x + tileScrollState.value,
+                              itemWidthPx = tileWidthPx,
+                              itemSpacingPx = tileSpacingPx,
+                              itemCount = curVisible.size,
+                            )
+                            val hitKind = curVisible.getOrNull(hitIdx) ?: return@detectDragGesturesAfterLongPress
+                            if (!isLatestPanelTileEnabled(hitKind)) return@detectDragGesturesAfterLongPress
+                            tileHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            draggingTileKind = hitKind
+                            dragOffsetX = 0f
+                            dragPointerXInRow = startOffsetInBox.x
+                            dragStartOrder = latestFullTileOrder
+                          },
+                          onDrag = { change, dragAmount ->
+                            if (draggingTileKind == null) return@detectDragGesturesAfterLongPress
+                            change.consume()
+                            dragPointerXInRow = change.position.x
+                            dragOffsetX += dragAmount.x
+                            maybeSwapDraggedPanelTile()
+                          },
+                          onDragEnd = {
+                            val startOrder = dragStartOrder
+                            val endOrder = latestFullTileOrder
+                            draggingTileKind = null
+                            dragOffsetX = 0f
+                            dragStartOrder = null
+                            if (startOrder != null && endOrder != startOrder) {
+                              saveRemotePanelTileOrder(panelContext, endOrder)
+                            }
+                          },
+                          onDragCancel = {
+                            val startOrder = dragStartOrder
+                            draggingTileKind = null
+                            dragOffsetX = 0f
+                            dragStartOrder = null
+                            if (startOrder != null) {
+                              fullTileOrder = startOrder
+                            }
+                          },
+                        )
+                      },
+                  ) {
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .mouseHorizontalScroll(tileScrollState, dragEnabled = draggingTileKind == null)
+                        .horizontalScroll(tileScrollState, enabled = draggingTileKind == null),
+                      horizontalArrangement = Arrangement.spacedBy(tileSpacing),
+                    ) {
+                      visibleTiles.forEach { kind ->
+                        key(kind) {
+                          val isDraggingThis = draggingTileKind == kind
+                          val tileModifier = Modifier
+                            .width(tileWidth)
+                            .zIndex(if (isDraggingThis) 10f else 0f)
+                            .graphicsLayer {
+                              if (isDraggingThis) {
+                                translationX = dragOffsetX
+                                scaleX = 1.04f
+                                scaleY = 1.04f
+                                shadowElevation = 14f
+                                alpha = 0.94f
+                              }
+                            }
+                          when (kind) {
+                            RemotePanelTileKind.DISCONNECT -> PanelQuickTile(
+                              label = "退出远控",
+                              glyph = MinimalGlyph.POWER,
+                              danger = true,
+                              isDragging = isDraggingThis,
+                              onClick = {
+                                onDismissPanel()
+                                onDisconnect()
+                              },
+                              modifier = tileModifier,
+                            )
+                            RemotePanelTileKind.AUDIO -> PanelQuickTile(
+                              label = when {
+                                muteLocked -> "强制播放"
+                                isMuted -> "已静音"
+                                else -> "声音开启"
+                              },
+                              glyph = if (isMuted && !muteLocked) MinimalGlyph.VOLUME_OFF else MinimalGlyph.VOLUME_ON,
+                              active = !isMuted && !muteLocked,
+                              enabled = isPanelTileEnabled(kind),
+                              isDragging = isDraggingThis,
+                              onClick = onToggleMute,
+                              modifier = tileModifier,
+                            )
+                            RemotePanelTileKind.VIEW_ONLY -> PanelQuickTile(
+                              label = "仅观看",
+                              glyph = MinimalGlyph.EYE,
+                              active = viewOnly,
+                              isDragging = isDraggingThis,
+                              onClick = onToggleViewOnly,
+                              modifier = tileModifier,
+                            )
+                            RemotePanelTileKind.KEYBOARD -> PanelQuickTile(
+                              label = if (softKeyboardActive || imeVisible) "收起键盘" else "屏幕键盘",
+                              glyph = MinimalGlyph.KEYBOARD,
+                              active = softKeyboardActive || imeVisible,
+                              enabled = isPanelTileEnabled(kind),
+                              isDragging = isDraggingThis,
+                              onClick = {
+                                val next = !(softKeyboardActive || imeVisible)
+                                onDismissPanel()
+                                onToggleSoftKeyboard(next)
+                              },
+                              modifier = tileModifier,
+                            )
+                            RemotePanelTileKind.FLOATING -> PanelQuickTile(
+                              label = when {
+                                isFloatingPopupMode -> "全屏显示"
+                                hasOverlayPermission -> "悬浮小窗"
+                                else -> "开启小窗"
+                              },
+                              glyph = MinimalGlyph.FLOATING_WINDOW,
+                              active = isFloatingPopupMode,
+                              isDragging = isDraggingThis,
+                              onClick = {
+                                if (isFloatingPopupMode || hasOverlayPermission) {
+                                  onDismissPanel()
+                                  onEnterOrExitFloating()
+                                } else {
+                                  onOpenOverlayGuide()
+                                }
+                              },
+                              modifier = tileModifier,
+                            )
+                            RemotePanelTileKind.ROTATE -> PanelQuickTile(
+                              label = "旋转屏幕",
+                              iconRes = R.drawable.ic_rotate_screen,
+                              active = isPortraitOrientation,
+                              isDragging = isDraggingThis,
+                              onClick = onToggleScreenOrientation,
+                              modifier = tileModifier,
+                            )
+                          }
+                        }
+                      }
+                    }
                   }
                 }
 

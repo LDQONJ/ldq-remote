@@ -11,6 +11,8 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -18,7 +20,9 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -48,6 +52,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -66,7 +71,10 @@ import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -75,11 +83,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -189,8 +205,10 @@ import com.ldq.rdp.ui.theme.TextSecondary
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -4465,49 +4483,356 @@ private fun DeviceDetailDialog(
             }
           }
 
-          val tileSpecs = remember(isHeadless) {
-            buildDeviceDetailTileSpecs().filterNot { spec ->
-              isHeadless && (spec.kind == DeviceDetailTileKind.SETTING_DISPLAY || spec.kind == DeviceDetailTileKind.SETTING_INPUT)
+          val tileContext = LocalContext.current
+          val tileHaptic = LocalHapticFeedback.current
+          val tileDensity = LocalDensity.current
+          val allTileSpecs = remember { buildDeviceDetailTileSpecs() }
+          val allTileSpecsByKind = remember(allTileSpecs) { allTileSpecs.associateBy { it.kind } }
+          val defaultTileOrder = remember(allTileSpecs) { allTileSpecs.map { it.kind } }
+          var fullTileOrder by remember {
+            mutableStateOf(
+              mergeDeviceDetailTileOrder(
+                loadDeviceDetailTileOrder(tileContext),
+                defaultTileOrder,
+              ),
+            )
+          }
+          val tileSpecs = remember(fullTileOrder, isHeadless, allTileSpecsByKind) {
+            fullTileOrder
+              .mapNotNull { allTileSpecsByKind[it] }
+              .filterNot { spec ->
+                isHeadless && (spec.kind == DeviceDetailTileKind.SETTING_DISPLAY || spec.kind == DeviceDetailTileKind.SETTING_INPUT)
+              }
+          }
+          val isTermSupportedTarget = detailHostOs.isBlank() || detailHostOs == "windows" || detailHostOs == "darwin" || detailHostOs == "linux"
+          val peerIdleTerminalAllowed = isLiveSession || (isOnline && probeStatus?.controlDenied != true && probeStatus?.idleTerminalAllowed == true)
+          val terminalTileEnabled = heroConnectEnabled && isTermSupportedTarget && peerIdleTerminalAllowed && canOpenStandaloneFileTransfer(profile)
+          val fileTileEnabled = heroConnectEnabled && !peerIdleAccessDenied && canOpenStandaloneFileTransfer(profile)
+          fun isTileEnabled(kind: DeviceDetailTileKind): Boolean = when (kind) {
+            DeviceDetailTileKind.TERMINAL -> terminalTileEnabled
+            DeviceDetailTileKind.FILE_TRANSFER -> fileTileEnabled
+            else -> true
+          }
+
+          val tileScrollState = rememberScrollState()
+          val tileScrollScope = rememberCoroutineScope()
+          val tileSizeDp = 72.dp
+          val tileSpacingDp = 8.dp
+          val arrowWidthDp = 38.dp
+          val tileWidthPx = with(tileDensity) { tileSizeDp.toPx() }
+          val tileSpacingPx = with(tileDensity) { tileSpacingDp.toPx() }
+          val arrowWidthPx = with(tileDensity) { arrowWidthDp.toPx() }
+          val tileStepPx = tileWidthPx + tileSpacingPx
+          val autoScrollEdgePx = with(tileDensity) { 40.dp.toPx() }
+          val autoScrollMaxStepPx = with(tileDensity) { 10.dp.toPx() }
+          val pageScrollEasing = remember { CubicBezierEasing(0.22f, 1f, 0.36f, 1f) }
+
+          var rowViewportWidthPx by remember { mutableFloatStateOf(0f) }
+          var draggingTileKind by remember { mutableStateOf<DeviceDetailTileKind?>(null) }
+          var dragOffsetX by remember { mutableFloatStateOf(0f) }
+          var dragPointerXInRow by remember { mutableFloatStateOf(0f) }
+          var dragStartOrder by remember { mutableStateOf<List<DeviceDetailTileKind>?>(null) }
+          var pageScrollJob by remember { mutableStateOf<Job?>(null) }
+          var pageScrollTargetPx by remember { mutableStateOf<Float?>(null) }
+
+          val canScrollLeft by remember {
+            derivedStateOf { tileScrollState.maxValue > 0 && tileScrollState.value > 1 }
+          }
+          val canScrollRight by remember {
+            derivedStateOf { tileScrollState.maxValue > 0 && tileScrollState.value < tileScrollState.maxValue - 1 }
+          }
+
+          fun cancelTilePageScroll() {
+            pageScrollJob?.cancel()
+            pageScrollJob = null
+            pageScrollTargetPx = null
+          }
+
+          fun scrollTilesByPage(direction: Int) {
+            val maxScrollPx = tileScrollState.maxValue.toFloat()
+            if (maxScrollPx <= 1f || draggingTileKind != null) return
+            val baseScrollPx = if (pageScrollJob?.isActive == true) {
+              pageScrollTargetPx ?: tileScrollState.value.toFloat()
+            } else {
+              tileScrollState.value.toFloat()
+            }
+            val targetPx = computeDeviceTilePageScrollTargetPx(
+              currentScrollPx = baseScrollPx,
+              maxScrollPx = maxScrollPx,
+              viewportWidthPx = rowViewportWidthPx,
+              arrowWidthPx = arrowWidthPx,
+              tileWidthPx = tileWidthPx,
+              tileSpacingPx = tileSpacingPx,
+              itemCount = tileSpecs.size,
+              direction = direction,
+            )
+            val distPx = abs(targetPx - tileScrollState.value.toFloat())
+            pageScrollJob?.cancel()
+            pageScrollTargetPx = targetPx
+            val job = tileScrollScope.launch {
+              tileScrollState.animateScrollTo(
+                value = targetPx.roundToInt(),
+                animationSpec = tween(
+                  durationMillis = computeDeviceTilePageDurationMs(distPx),
+                  easing = pageScrollEasing,
+                ),
+              )
+            }
+            pageScrollJob = job
+            job.invokeOnCompletion {
+              if (pageScrollJob === job) {
+                pageScrollJob = null
+                pageScrollTargetPx = null
+              }
             }
           }
-          val tileScrollState = rememberScrollState()
-          Row(
+
+          val latestFullTileOrder by rememberUpdatedState(fullTileOrder)
+          val latestVisibleTiles by rememberUpdatedState(tileSpecs)
+          val latestTerminalEnabled by rememberUpdatedState(terminalTileEnabled)
+          val latestFileEnabled by rememberUpdatedState(fileTileEnabled)
+
+          fun isLatestTileEnabled(kind: DeviceDetailTileKind): Boolean = when (kind) {
+            DeviceDetailTileKind.TERMINAL -> latestTerminalEnabled
+            DeviceDetailTileKind.FILE_TRANSFER -> latestFileEnabled
+            else -> true
+          }
+
+          fun maybeSwapDraggedTile() {
+            val movingKind = draggingTileKind ?: return
+            val curVisible = latestVisibleTiles
+            val curIdx = curVisible.indexOfFirst { it.kind == movingKind }
+            if (curIdx < 0 || curVisible.size <= 1) return
+            val targetIdx = computeDeviceTileSwapTargetIndex(
+              currentIndex = curIdx,
+              itemWidthPx = tileWidthPx,
+              itemSpacingPx = tileSpacingPx,
+              dragOffsetX = dragOffsetX,
+              itemCount = curVisible.size,
+            )
+            if (targetIdx != curIdx) {
+              val targetKind = curVisible[targetIdx].kind
+              fullTileOrder = reorderFullTileOrderByVisibleSwap(latestFullTileOrder, movingKind, targetKind)
+              dragOffsetX -= (targetIdx - curIdx) * tileStepPx
+            }
+          }
+
+          LaunchedEffect(draggingTileKind, rowViewportWidthPx, tileStepPx) {
+            if (draggingTileKind == null) return@LaunchedEffect
+            while (draggingTileKind != null) {
+              withFrameNanos { }
+              if (tileScrollState.maxValue <= 0) continue
+              val delta = computeDeviceTileAutoScrollDeltaPx(
+                pointerXInRow = dragPointerXInRow,
+                rowWidthPx = rowViewportWidthPx,
+                edgePx = autoScrollEdgePx,
+                maxStepPx = autoScrollMaxStepPx,
+              )
+              if (delta != 0f) {
+                val consumed = tileScrollState.dispatchRawDelta(delta)
+                if (abs(consumed) > 0.01f) {
+                  dragOffsetX += consumed
+                  maybeSwapDraggedTile()
+                }
+              }
+            }
+          }
+
+          Box(
             modifier = Modifier
               .fillMaxWidth()
-              .mouseHorizontalScroll(tileScrollState)
-              .horizontalScroll(tileScrollState),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+              .onSizeChanged { rowViewportWidthPx = it.width.toFloat() }
+              .pointerInput(tileWidthPx, tileSpacingPx) {
+                detectDragGesturesAfterLongPress(
+                  onDragStart = { startOffsetInBox ->
+                    cancelTilePageScroll()
+                    if ((canScrollLeft && startOffsetInBox.x < arrowWidthPx) ||
+                      (canScrollRight && startOffsetInBox.x > rowViewportWidthPx - arrowWidthPx)
+                    ) {
+                      return@detectDragGesturesAfterLongPress
+                    }
+                    val curVisible = latestVisibleTiles
+                    if (curVisible.size <= 1) return@detectDragGesturesAfterLongPress
+                    val hitIdx = hitTestDeviceTileIndex(
+                      xInContentPx = startOffsetInBox.x + tileScrollState.value,
+                      itemWidthPx = tileWidthPx,
+                      itemSpacingPx = tileSpacingPx,
+                      itemCount = curVisible.size,
+                    )
+                    val hitSpec = curVisible.getOrNull(hitIdx) ?: return@detectDragGesturesAfterLongPress
+                    if (!isLatestTileEnabled(hitSpec.kind)) return@detectDragGesturesAfterLongPress
+                    tileHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    draggingTileKind = hitSpec.kind
+                    dragOffsetX = 0f
+                    dragPointerXInRow = startOffsetInBox.x
+                    dragStartOrder = latestFullTileOrder
+                  },
+                  onDrag = { change, dragAmount ->
+                    if (draggingTileKind == null) return@detectDragGesturesAfterLongPress
+                    change.consume()
+                    dragPointerXInRow = change.position.x
+                    dragOffsetX += dragAmount.x
+                    maybeSwapDraggedTile()
+                  },
+                  onDragEnd = {
+                    val startOrder = dragStartOrder
+                    val endOrder = latestFullTileOrder
+                    draggingTileKind = null
+                    dragOffsetX = 0f
+                    dragStartOrder = null
+                    if (startOrder != null && endOrder != startOrder) {
+                      saveDeviceDetailTileOrder(tileContext, endOrder)
+                    }
+                  },
+                  onDragCancel = {
+                    val startOrder = dragStartOrder
+                    draggingTileKind = null
+                    dragOffsetX = 0f
+                    dragStartOrder = null
+                    if (startOrder != null) {
+                      fullTileOrder = startOrder
+                    }
+                  },
+                )
+              },
           ) {
-            tileSpecs.forEach { spec ->
-              val isTerminalTile = spec.kind == DeviceDetailTileKind.TERMINAL
-              val isFileTile = spec.kind == DeviceDetailTileKind.FILE_TRANSFER
-              val isPortForwardTile = spec.kind == DeviceDetailTileKind.PORT_FORWARD
-              val isTermSupportedTarget = detailHostOs.isBlank() || detailHostOs == "windows" || detailHostOs == "darwin" || detailHostOs == "linux"
-              val peerIdleTerminalAllowed = isLiveSession || (isOnline && probeStatus?.controlDenied != true && probeStatus?.idleTerminalAllowed == true)
-              val terminalTileEnabled = heroConnectEnabled && isTermSupportedTarget && peerIdleTerminalAllowed && canOpenStandaloneFileTransfer(profile)
-              val fileTileEnabled = heroConnectEnabled && !peerIdleAccessDenied && canOpenStandaloneFileTransfer(profile)
-              PanelQuickTile(
-                label = spec.label,
-                glyph = spec.glyph,
-                active = isPortForwardTile && isStandalonePortForwardActive,
-                enabled = when {
-                  isTerminalTile -> terminalTileEnabled
-                  isFileTile -> fileTileEnabled
-                  else -> true
-                },
-                onClick = {
-                  when {
-                    isTerminalTile -> onOpenTerminal()
-                    isFileTile -> onOpenFileTransfer()
-                    isPortForwardTile -> onOpenPortForward()
-                    else -> spec.section?.let(onOpenSettingSection)
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .mouseHorizontalScroll(tileScrollState, dragEnabled = draggingTileKind == null)
+                .horizontalScroll(tileScrollState, enabled = draggingTileKind == null),
+              horizontalArrangement = Arrangement.spacedBy(tileSpacingDp),
+            ) {
+              tileSpecs.forEach { spec ->
+                key(spec.kind) {
+                  val isTerminalTile = spec.kind == DeviceDetailTileKind.TERMINAL
+                  val isFileTile = spec.kind == DeviceDetailTileKind.FILE_TRANSFER
+                  val isPortForwardTile = spec.kind == DeviceDetailTileKind.PORT_FORWARD
+                  val isDraggingThis = draggingTileKind == spec.kind
+                  PanelQuickTile(
+                    label = spec.label,
+                    glyph = spec.glyph,
+                    active = isPortForwardTile && isStandalonePortForwardActive,
+                    enabled = isTileEnabled(spec.kind),
+                    isDragging = isDraggingThis,
+                    onClick = {
+                      when {
+                        isTerminalTile -> onOpenTerminal()
+                        isFileTile -> onOpenFileTransfer()
+                        isPortForwardTile -> onOpenPortForward()
+                        else -> spec.section?.let(onOpenSettingSection)
+                      }
+                    },
+                    modifier = Modifier
+                      .size(tileSizeDp)
+                      .zIndex(if (isDraggingThis) 10f else 0f)
+                      .graphicsLayer {
+                        if (isDraggingThis) {
+                          translationX = dragOffsetX
+                          scaleX = 1.04f
+                          scaleY = 1.04f
+                          shadowElevation = 14f
+                          alpha = 0.94f
+                        }
+                      },
+                    tileHeight = tileSizeDp,
+                    iconSize = 23.dp,
+                    verticalSpacing = 5.dp,
+                  )
+                }
+              }
+            }
+
+            androidx.compose.animation.AnimatedVisibility(
+              visible = canScrollLeft && draggingTileKind == null,
+              enter = fadeIn(animationSpec = tween(140)),
+              exit = fadeOut(animationSpec = tween(140)),
+              modifier = Modifier
+                .align(Alignment.CenterStart)
+                .width(arrowWidthDp)
+                .height(tileSizeDp),
+            ) {
+              Box(
+                modifier = Modifier
+                  .fillMaxSize()
+                  .background(
+                    Brush.horizontalGradient(
+                      0f to SurfaceBase,
+                      0.78f to SurfaceBase.copy(alpha = 0.96f),
+                      1f to Color.Transparent,
+                    ),
+                  )
+                  .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { scrollTilesByPage(-1) },
+                  ),
+                contentAlignment = Alignment.CenterStart,
+              ) {
+                Surface(
+                  modifier = Modifier
+                    .padding(start = 2.dp)
+                    .size(28.dp),
+                  shape = CircleShape,
+                  color = SurfaceBase,
+                  border = BorderStroke(1.dp, BorderStrong),
+                  shadowElevation = 2.dp,
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    MinimalVectorIcon(
+                      glyph = MinimalGlyph.CHEVRON_LEFT,
+                      tint = TextSecondary,
+                      modifier = Modifier.size(16.dp),
+                    )
                   }
-                },
-                modifier = Modifier.size(72.dp),
-                tileHeight = 72.dp,
-                iconSize = 23.dp,
-                verticalSpacing = 5.dp,
-              )
+                }
+              }
+            }
+
+            androidx.compose.animation.AnimatedVisibility(
+              visible = canScrollRight && draggingTileKind == null,
+              enter = fadeIn(animationSpec = tween(140)),
+              exit = fadeOut(animationSpec = tween(140)),
+              modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .width(arrowWidthDp)
+                .height(tileSizeDp),
+            ) {
+              Box(
+                modifier = Modifier
+                  .fillMaxSize()
+                  .background(
+                    Brush.horizontalGradient(
+                      0f to Color.Transparent,
+                      0.22f to SurfaceBase.copy(alpha = 0.96f),
+                      1f to SurfaceBase,
+                    ),
+                  )
+                  .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = { scrollTilesByPage(1) },
+                  ),
+                contentAlignment = Alignment.CenterEnd,
+              ) {
+                Surface(
+                  modifier = Modifier
+                    .padding(end = 2.dp)
+                    .size(28.dp),
+                  shape = CircleShape,
+                  color = SurfaceBase,
+                  border = BorderStroke(1.dp, BorderStrong),
+                  shadowElevation = 2.dp,
+                ) {
+                  Box(contentAlignment = Alignment.Center) {
+                    MinimalVectorIcon(
+                      glyph = MinimalGlyph.CHEVRON_RIGHT,
+                      tint = TextSecondary,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  }
+                }
+              }
             }
           }
 

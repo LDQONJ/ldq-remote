@@ -4403,6 +4403,127 @@ public func hudBuildNetworkLines(
 
 public let kHudDefaultControlPanelWidth: Double = 380.0
 public let kHudHeroTileMinWidth: Double = 74.0
+public let kHudHeroTileOrderDefaultsKey: String = "ldq_hud_hero_tile_order"
+public let kHudDefaultHeroTileOrder: [String] = [
+    "disconnect",
+    "fullscreen",
+    "audio",
+    "reconnect",
+    "viewOnly",
+    "floating",
+    "rotate",
+]
+
+public func hudParseHeroTileOrder(_ raw: String?) -> [String] {
+    guard let raw, !raw.isEmpty else { return [] }
+    var out: [String] = []
+    var seen = Set<String>()
+    for part in raw.split(separator: ",") {
+        let key = part.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty && seen.insert(key).inserted {
+            out.append(key)
+        }
+    }
+    return out
+}
+
+public func hudFormatHeroTileOrder(_ order: [String]) -> String {
+    var out: [String] = []
+    var seen = Set<String>()
+    for raw in order {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !key.isEmpty && seen.insert(key).inserted {
+            out.append(key)
+        }
+    }
+    return out.joined(separator: ",")
+}
+
+public func hudMergeHeroTileOrder(
+    _ saved: [String],
+    defaults: [String] = kHudDefaultHeroTileOrder
+) -> [String] {
+    let allowed = Set(defaults)
+    var out: [String] = []
+    var seen = Set<String>()
+    for key in saved where allowed.contains(key) && seen.insert(key).inserted {
+        out.append(key)
+    }
+    for key in defaults where seen.insert(key).inserted {
+        out.append(key)
+    }
+    return out
+}
+
+public func hudReorderHeroFullOrderByVisibleSwap(
+    fullOrder: [String],
+    movingKey: String,
+    targetKey: String
+) -> [String] {
+    guard !movingKey.isEmpty, !targetKey.isEmpty, movingKey != targetKey,
+          let movingIdx = fullOrder.firstIndex(of: movingKey),
+          let targetIdx = fullOrder.firstIndex(of: targetKey) else {
+        return fullOrder
+    }
+    var next = fullOrder
+    next.remove(at: movingIdx)
+    next.insert(movingKey, at: targetIdx)
+    return next
+}
+
+public func hudComputeHeroTileSwapTargetIndex(
+    currentIndex: Int,
+    tileWidth: Double,
+    spacing: Double,
+    dragOffsetX: Double,
+    itemCount: Int
+) -> Int {
+    let step = tileWidth + spacing
+    guard itemCount > 1, currentIndex >= 0, currentIndex < itemCount, step > 0, dragOffsetX.isFinite else {
+        return currentIndex
+    }
+    let deltaSteps = Int((dragOffsetX / step).rounded())
+    return min(max(currentIndex + deltaSteps, 0), itemCount - 1)
+}
+
+public func hudComputeHeroTileAutoScrollDelta(
+    pointerX: Double,
+    viewportLeft: Double,
+    viewportRight: Double,
+    edge: Double = 36.0,
+    maxStep: Double = 10.0
+) -> Double {
+    guard pointerX.isFinite, viewportRight > viewportLeft, edge > 0, maxStep > 0 else { return 0 }
+    if pointerX < viewportLeft + edge {
+        let ratio = min(max((viewportLeft + edge - pointerX) / edge, 0), 1)
+        return -max(2.0, (ratio * maxStep).rounded())
+    }
+    if pointerX > viewportRight - edge {
+        let ratio = min(max((pointerX - (viewportRight - edge)) / edge, 0), 1)
+        return max(2.0, (ratio * maxStep).rounded())
+    }
+    return 0
+}
+
+/// Converts horizontal or vertical scroll wheel deltas over the home hero tile strip into horizontal scroll points.
+/// Vertical wheel input must also scroll horizontally even when `hasPreciseScrollingDeltas` is true, because
+/// remote wheel events injected via `CGEvent(..., units: .pixel, ...)` always report precise deltas.
+public func hudResolveHorizontalTileScrollDelta(
+    scrollingDeltaX: Double,
+    scrollingDeltaY: Double,
+    hasPreciseScrollingDeltas: Bool
+) -> Double {
+    let hasH = abs(scrollingDeltaX) > 0.01
+    let hasV = abs(scrollingDeltaY) > 0.01
+    let scale = hasPreciseScrollingDeltas ? 1.0 : 24.0
+    if hasH && (!hasV || abs(scrollingDeltaX) >= abs(scrollingDeltaY)) {
+        return -scrollingDeltaX * scale
+    }
+    if hasV {
+        return -scrollingDeltaY * scale
+    }
+    return 0.0
+}
 
 public func hudComputePanelQuickTileWidth(
     availableWidth: Double,

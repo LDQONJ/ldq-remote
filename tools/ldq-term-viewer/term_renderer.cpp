@@ -2154,24 +2154,32 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
 
   if (st.panelPage == PanelPage::Home) {
     float gap = 8.0f;
-    float tw = (iw - gap * 2.0f) / 3.0f;
-    auto drawTile = [&](int idx, const wchar_t* label, HitKind hk, bool danger) {
-      float tx = ix0 + static_cast<float>(idx) * (tw + gap);
+    const auto order = mergeTermTileOrder(st.termTileOrder);
+    float tw = (iw - gap * static_cast<float>(std::max<size_t>(1, order.size()) - 1)) /
+               static_cast<float>(std::max<size_t>(1, order.size()));
+    auto drawTile = [&](int idx, const std::string& key, const wchar_t* label, HitKind hk, bool danger, bool isDragging) {
+      float tx = ix0 + static_cast<float>(idx) * (tw + gap) + (isDragging ? st.dragTermTileOffsetX : 0.0f);
       D2D1_RECT_F rt = D2D1::RectF(tx, cy, tx + tw, cy + 60.0f);
-      bool hover = (st.hoveredKind == hk);
+      bool hover = (!isDragging && st.hoveredKind == hk);
+      if (isDragging) {
+        fillRoundRect(D2D1::RectF(rt.left, rt.top + 2.5f, rt.right, rt.bottom + 2.5f), 11.0f, 0x000000,
+                      st.scheme.isLight ? 0.16f : 0.36f);
+      }
       if (danger) {
         fillRoundRect(rt, 11.0f, th.dangerBtnBg, hover ? th.dangerBtnHoverAlpha : th.dangerBtnAlpha);
-        drawRoundRect(rt, 11.0f, th.statusDanger, 1.0f, th.dangerBorderAlpha);
+        drawRoundRect(rt, 11.0f, isDragging ? 0x3B82F6 : th.statusDanger, isDragging ? 1.8f : 1.0f,
+                      isDragging ? 1.0f : th.dangerBorderAlpha);
       } else {
-        fillRoundRect(rt, 11.0f, hover ? th.surfaceElevated : th.surfaceSubtle);
-        drawRoundRect(rt, 11.0f, hover ? th.borderStrong : th.hairlineBorder, 1.0f);
+        fillRoundRect(rt, 11.0f, (hover || isDragging) ? th.surfaceElevated : th.surfaceSubtle);
+        drawRoundRect(rt, 11.0f, isDragging ? 0x3B82F6 : (hover ? th.borderStrong : th.hairlineBorder),
+                      isDragging ? 1.8f : 1.0f);
       }
-      uint32_t fg = danger ? th.statusDanger : (hover ? th.textPrimary : th.textSecondary);
+      uint32_t fg = danger ? th.statusDanger : ((hover || isDragging) ? th.textPrimary : th.textSecondary);
       float icx = (rt.left + rt.right) * 0.5f;
       float icy = rt.top + 22.0f;
-      if (idx == 0) {
+      if (key == "exit") {
         drawSvgIcon(kSvgPower, icx, icy, 20.0f, fg);
-      } else if (idx == 1) {
+      } else if (key == "new_tab") {
         brush_->SetColor(rgb(fg));
         rt_->DrawLine(D2D1::Point2F(icx - 7.5f, icy), D2D1::Point2F(icx + 7.5f, icy), brush_.get(), 1.9f);
         rt_->DrawLine(D2D1::Point2F(icx, icy - 7.5f), D2D1::Point2F(icx, icy + 7.5f), brush_.get(), 1.9f);
@@ -2180,11 +2188,26 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
       }
       drawText(label, D2D1::RectF(rt.left + 4.0f, rt.top + 36.0f, rt.right - 4.0f, rt.bottom - 6.0f),
                uiTinyFmt_.get(), fg, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
-      pushClippedHit(rt, hk);
+      if (!isDragging) {
+        pushClippedHit(rt, hk);
+      }
     };
-    drawTile(0, L"后台退出", HitKind::TileExit, true);
-    drawTile(1, L"新建标签", HitKind::TileNewTab, false);
-    drawTile(2, L"同步会话", HitKind::TileSync, false);
+    auto drawByKey = [&](int idx, const std::string& key, bool isDragging) {
+      if (key == "exit") drawTile(idx, key, L"后台退出", HitKind::TileExit, true, isDragging);
+      else if (key == "new_tab") drawTile(idx, key, L"新建标签", HitKind::TileNewTab, false, isDragging);
+      else if (key == "sync") drawTile(idx, key, L"同步会话", HitKind::TileSync, false, isDragging);
+    };
+    int draggingIdx = -1;
+    for (int i = 0; i < static_cast<int>(order.size()); ++i) {
+      if (!st.dragTermTileKey.empty() && order[static_cast<size_t>(i)] == st.dragTermTileKey) {
+        draggingIdx = i;
+        continue;
+      }
+      drawByKey(i, order[static_cast<size_t>(i)], false);
+    }
+    if (draggingIdx >= 0) {
+      drawByKey(draggingIdx, order[static_cast<size_t>(draggingIdx)], true);
+    }
     cy += 72.0f;
 
     D2D1_RECT_F rChipCard = D2D1::RectF(ix0, cy, ix1, cy + 50.0f);

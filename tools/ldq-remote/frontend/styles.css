@@ -3805,10 +3805,21 @@ select.file-toolbar-select:focus {
   display: flex;
   align-items: stretch;
   gap: var(--dd-tile-gap);
+  padding-block: 4px;
+  margin-block: -4px;
   overflow-x: auto;
   scroll-padding-inline: var(--dd-arrow-width);
   scrollbar-width: none;
   -ms-overflow-style: none;
+}
+
+.dd-tiles-row.is-reordering {
+  cursor: grabbing;
+}
+
+.dd-tiles-strip.is-reordering .dd-tiles-arrow {
+  pointer-events: none;
+  opacity: 0.35;
 }
 
 .dd-tiles-row::-webkit-scrollbar {
@@ -3876,7 +3887,26 @@ select.file-toolbar-select:focus {
   color: var(--text-secondary);
   font-family: var(--font-sans);
   cursor: pointer;
+  touch-action: pan-x;
+  -webkit-user-select: none;
+  user-select: none;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.dd-tile.is-dragging {
+  z-index: 20;
+  cursor: grabbing;
+  opacity: 0.94;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+  border-color: var(--accent, #3b82f6);
+  color: var(--text-primary);
+  transition: none;
+}
+
+body.is-reordering-dd-tiles,
+body.is-reordering-dd-tiles * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
 }
 
 .dd-tile-dot {
@@ -4706,6 +4736,10 @@ select.file-toolbar-select:focus {
 
 :root[data-theme="light"] .dd-tile:hover:not(:disabled) {
   background: #e5e7eb;
+}
+
+:root[data-theme="light"] .dd-tile.is-dragging {
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.18);
 }
 
 :root[data-theme="light"] .dd-delete-btn {

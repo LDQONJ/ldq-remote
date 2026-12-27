@@ -4225,6 +4225,27 @@ int main(int argc, char** argv) {
       ::UnregisterClassW(wc3.lpszClassName, hInst3);
       if (SUCCEEDED(hrCo3)) ::CoUninitialize();
     }
+    {
+      // Hero quick-tile ordering helpers (preserving hidden RDP/stream tiles).
+      const auto defaults = hud_fmt::defaultHeroTileOrder();
+      const auto parsed = hud_fmt::parseHeroTileOrder(" rotate , unknown_old , audio , rotate , , disconnect ");
+      assert(parsed.size() == 4);
+      const auto merged = hud_fmt::mergeHeroTileOrder(parsed, defaults);
+      assert(merged.size() == defaults.size());
+      assert(merged[0] == "rotate" && merged[1] == "audio" && merged[2] == "disconnect");
+      assert(hud_fmt::formatHeroTileOrder({"rotate", "rotate", "audio"}) == "rotate,audio");
+
+      const auto swapped = hud_fmt::reorderHeroFullOrderByVisibleSwap(
+          defaults, "floating", "fullscreen");
+      // Hidden "audio"/"reconnect"/"cad" stay between "fullscreen" and "view_only" after moving "floating".
+      assert(swapped[0] == "disconnect" && swapped[1] == "floating" && swapped[2] == "fullscreen");
+      assert(hud_fmt::computeHeroTileSwapTargetIndex(1, 72, 6, 30, 6) == 1);
+      assert(hud_fmt::computeHeroTileSwapTargetIndex(1, 72, 6, 45, 6) == 2);
+      assert(hud_fmt::computeHeroTileSwapTargetIndex(2, 72, 6, -45, 6) == 1);
+      assert(hud_fmt::computeHeroTileAutoScrollDeltaPx(150, 0, 300, 36, 10) == 0);
+      assert(hud_fmt::computeHeroTileAutoScrollDeltaPx(10, 0, 300, 36, 10) < 0);
+      assert(hud_fmt::computeHeroTileAutoScrollDeltaPx(295, 0, 300, 36, 10) > 0);
+    }
     std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, MF H.264 decoder, and software SIMD render checks\n");
   } else {
     std::printf("[test_direct_stream] PASS headless/offscreen WARP, NEON/SIMD, and MF H.264 decoder checks (--headless)\n");

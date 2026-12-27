@@ -761,6 +761,9 @@ final class ViewerHudController: NSObject {
     private var isDockedOutside: Bool = false
     private var currentDockedPanelScreenRect: NSRect?
     private var heroRowScrollX: CGFloat = 0
+    private var heroTileOrder: [String] = hudMergeHeroTileOrder(
+        hudParseHeroTileOrder(UserDefaults.standard.string(forKey: kHudHeroTileOrderDefaultsKey))
+    )
     private var appResignObserver: Any?
     private var escKeyMonitor: Any?
     private var panelAnimTimer: DispatchSourceTimer?
@@ -2834,12 +2837,14 @@ final class ViewerHudController: NSObject {
 
     private func buildHomePage() {
         let isStream = hudIsStreamSession(config)
+        heroTileOrder = hudMergeHeroTileOrder(heroTileOrder)
 
-        var tiles: [HudHeroTileButton] = [
-            HudHeroTileButton(title: "退出远控", icon: .power, palette: palette, danger: true) { [weak self] in
+        var baseTiles: [String: HudHeroTileButton] = [
+            "disconnect": HudHeroTileButton(tileKey: "disconnect", title: "退出远控", icon: .power, palette: palette, danger: true) { [weak self] in
                 self?.delegate?.hudDidRequestDisconnect()
             },
-            HudHeroTileButton(
+            "fullscreen": HudHeroTileButton(
+                tileKey: "fullscreen",
                 title: isFullscreen ? "退出全屏" : "全屏模式",
                 icon: .fullscreen,
                 palette: palette,
@@ -2847,49 +2852,43 @@ final class ViewerHudController: NSObject {
             ) { [weak self] in
                 self?.delegate?.hudDidRequestToggleFullscreen()
             },
-        ]
-        if isStream {
-            tiles.append(
-                HudHeroTileButton(
-                    title: config.redirectAudio ? "声音开启" : "已静音",
-                    icon: config.redirectAudio ? .audioOn : .audioOff,
-                    palette: palette,
-                    selected: config.redirectAudio
-                ) { [weak self] in
-                    guard let self else { return }
-                    self.config.redirectAudio.toggle()
-                    self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
-                    self.rebuildCurrentTabBody()
-                }
-            )
-        } else {
-            tiles.append(
-                HudHeroTileButton(title: "重新连接", icon: .reconnect, palette: palette) { [weak self] in
-                    self?.delegate?.hudDidRequestRetryReconnect()
-                }
-            )
-        }
-        tiles.append(
-            HudHeroTileButton(
+            "viewOnly": HudHeroTileButton(
+                tileKey: "viewOnly",
                 title: "仅观看",
                 icon: .viewOnly,
                 palette: palette,
                 selected: isViewOnly
             ) { [weak self] in
                 self?.delegate?.hudDidRequestToggleViewOnly()
-            }
-        )
-        tiles.append(
-            HudHeroTileButton(title: "悬浮小窗", icon: .pip, palette: palette) { [weak self] in
+            },
+            "floating": HudHeroTileButton(tileKey: "floating", title: "悬浮小窗", icon: .pip, palette: palette) { [weak self] in
                 self?.setPanelOpen(false)
                 self?.delegate?.hudDidRequestEnterFloatingPip()
-            }
-        )
-        tiles.append(
-            HudHeroTileButton(title: "旋转屏幕", icon: .rotateScreen, palette: palette, selected: isPortraitMode) { [weak self] in
+            },
+            "rotate": HudHeroTileButton(tileKey: "rotate", title: "旋转屏幕", icon: .rotateScreen, palette: palette, selected: isPortraitMode) { [weak self] in
                 self?.delegate?.hudDidRequestRotateResolution()
+            },
+        ]
+        if isStream {
+            baseTiles["audio"] = HudHeroTileButton(
+                tileKey: "audio",
+                title: config.redirectAudio ? "声音开启" : "已静音",
+                icon: config.redirectAudio ? .audioOn : .audioOff,
+                palette: palette,
+                selected: config.redirectAudio
+            ) { [weak self] in
+                guard let self else { return }
+                self.config.redirectAudio.toggle()
+                self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
+                self.rebuildCurrentTabBody()
             }
-        )
+        } else {
+            baseTiles["reconnect"] = HudHeroTileButton(tileKey: "reconnect", title: "重新连接", icon: .reconnect, palette: palette) { [weak self] in
+                self?.delegate?.hudDidRequestRetryReconnect()
+            }
+        }
+
+        let tiles: [HudHeroTileButton] = heroTileOrder.compactMap { baseTiles[$0] }
 
         let tileSpacing: CGFloat = 6
         let tileW = CGFloat(hudComputePanelQuickTileWidth(
@@ -2903,7 +2902,19 @@ final class ViewerHudController: NSObject {
             spacing: tileSpacing,
             tileHeight: 62,
             palette: palette,
-            initialScrollX: heroRowScrollX
+            initialScrollX: heroRowScrollX,
+            onTileSwap: { [weak self] movingKey, targetKey in
+                guard let self else { return }
+                self.heroTileOrder = hudReorderHeroFullOrderByVisibleSwap(
+                    fullOrder: self.heroTileOrder,
+                    movingKey: movingKey,
+                    targetKey: targetKey
+                )
+            },
+            onReorderFinished: { [weak self] changed in
+                guard let self, changed else { return }
+                UserDefaults.standard.set(hudFormatHeroTileOrder(self.heroTileOrder), forKey: kHudHeroTileOrderDefaultsKey)
+            }
         ) { [weak self] nextX in
             self?.heroRowScrollX = nextX
         }

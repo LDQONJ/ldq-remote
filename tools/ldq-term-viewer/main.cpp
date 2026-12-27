@@ -28,6 +28,7 @@ static constexpr UINT_PTR kTimerAnim      = 2;
 static constexpr UINT_PTR kTimerBgSync    = 3;
 static constexpr UINT_PTR kTimerReconnect = 4;
 static constexpr UINT_PTR kTimerToast      = 5;
+static constexpr UINT_PTR kTimerTermTileHold = 6;
 
 static constexpr DWORD kAttachBackoffMs[] = {500, 1000, 2000, 4000, 5000};
 
@@ -1535,7 +1536,35 @@ private:
     SetRectEmpty(&lastFontSearchRect_);
   }
 
+  void cancelTermTileReorder(bool restoreOrder) {
+    if (hwnd_) KillTimer(hwnd_, kTimerTermTileHold);
+    if (termTileDragging_ && restoreOrder && !termTileStartOrder_.empty()) {
+      termTileOrder_ = termTileStartOrder_;
+    }
+    termTileDragging_ = false;
+    termTilePressedKey_.clear();
+    termTileStartOrder_.clear();
+    termTileOffsetX_ = 0.0f;
+  }
+
+  static std::string termTileKeyForHit(HitKind hk) {
+    switch (hk) {
+      case HitKind::TileExit: return "exit";
+      case HitKind::TileNewTab: return "new_tab";
+      case HitKind::TileSync: return "sync";
+      default: return {};
+    }
+  }
+
+  void ensureTermTileOrderLoaded() {
+    if (termTileOrderLoaded_) return;
+    termTileOrderLoaded_ = true;
+    const auto path = termTileOrderPathFromPrefsPath(getPrefsPath());
+    termTileOrder_ = mergeTermTileOrder(parseTermTileOrder(loadTermTileOrderRaw(path)));
+  }
+
   void closePanel() {
+    cancelTermTileReorder(true);
     bool hadFocus = (fontSearchHwnd_ && GetFocus() == fontSearchHwnd_);
     panelOpen_ = false;
     panelScrollY_ = 0.0f;
@@ -1545,6 +1574,7 @@ private:
   }
 
   void setPanelPage(PanelPage page) {
+    cancelTermTileReorder(true);
     panelPage_ = page;
     panelScrollY_ = 0.0f;
     panelScrollDragging_ = false;
@@ -2124,6 +2154,12 @@ private:
     bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
     if (vk == VK_ESCAPE && panelOpen_) {
+      if (termTileDragging_) {
+        cancelTermTileReorder(true);
+        if (GetCapture() == hwnd_) ReleaseCapture();
+        repaint();
+        return true;
+      }
       closePanel();
       repaint();
       return true;
@@ -2311,6 +2347,7 @@ private:
           panelScrollDragging_ = false;
           scrollbarDragging_ = false;
           mouseReportedDown_ = false;
+          cancelTermTileReorder(true);
         }
         return 0;
 
@@ -2499,10 +2536,14 @@ private:
         tabScrollX_ = std::clamp(tabScrollX_, 0.0f, renderer_.tabMaxScrollX() > 0.0f ? renderer_.tabMaxScrollX() : std::max(0.0f, tabScrollX_));
         st.tabScrollX = tabScrollX_;
         st.hoveredKind = hoveredKind_;
+        ensureTermTileOrderLoaded();
         st.panelOpen = panelOpen_;
         st.panelPage = panelPage_;
         st.panelScrollY = panelScrollY_;
         st.panelScrollDragging = panelScrollDragging_;
+        st.termTileOrder = termTileOrder_;
+        st.dragTermTileKey = termTileDragging_ ? termTilePressedKey_ : std::string{};
+        st.dragTermTileOffsetX = termTileDragging_ ? termTileOffsetX_ : 0.0f;
         st.fontSearchQuery = fontSearchQuery_;
         st.fontSearchFocused = fontSearchFocused_;
         st.floatDragging = orbDragging_;
@@ -2552,6 +2593,16 @@ private:
           KillTimer(hwnd, kTimerToast);
           toastText_.clear();
           repaint();
+        } else if (wp == kTimerTermTileHold) {
+          KillTimer(hwnd, kTimerTermTileHold);
+          if (!termTilePressedKey_.empty() && panelOpen_ && panelPage_ == PanelPage::Home &&
+              termTileOrder_.size() > 1) {
+            termTileDragging_ = true;
+            termTileAnchorX_ = termTileLastX_;
+            termTileOffsetX_ = 0.0f;
+            hoveredKind_ = HitKind::None;
+            repaint();
+          }
         }
         return 0;
 
@@ -2772,6 +2823,32 @@ private:
           }
           return 0;
         }
+        if (panelOpen_ && !termTilePressedKey_.empty()) {
+          termTileLastX_ = dx;
+          if (!termTileDragging_) {
+            if (std::hypot(dx - termTileDownX_, dy - termTileDownY_) >= 5.0f) {
+              KillTimer(hwnd, kTimerTermTileHold);
+            }
+          } else {
+            auto it = std::find(termTileOrder_.begin(), termTileOrder_.end(), termTilePressedKey_);
+            if (it != termTileOrder_.end()) {
+              int curIdx = static_cast<int>(std::distance(termTileOrder_.begin(), it));
+              float delta = dx - termTileAnchorX_;
+              int targetIdx = computeTermTileSwapTargetIndex(
+                  curIdx, termTileWidthDip_, 8.0f, delta, static_cast<int>(termTileOrder_.size()));
+              if (targetIdx != curIdx && targetIdx >= 0 &&
+                  static_cast<size_t>(targetIdx) < termTileOrder_.size()) {
+                const std::string targetKey = termTileOrder_[static_cast<size_t>(targetIdx)];
+                termTileOrder_ = reorderTermTileOrder(termTileOrder_, termTilePressedKey_, targetKey);
+                termTileAnchorX_ += static_cast<float>(targetIdx - curIdx) * (termTileWidthDip_ + 8.0f);
+                delta = dx - termTileAnchorX_;
+              }
+              termTileOffsetX_ = delta;
+              repaint();
+            }
+          }
+          return 0;
+        }
         if (sliderDragging_) {
           updateSliderFromX(dx);
           return 0;
@@ -2951,6 +3028,26 @@ private:
             }
             return 0;
           }
+          if (panelPage_ == PanelPage::Home) {
+            const std::string tileKey = termTileKeyForHit(hr.kind);
+            if (!tileKey.empty()) {
+              ensureTermTileOrderLoaded();
+              termTilePressedKey_ = tileKey;
+              termTileStartOrder_ = termTileOrder_;
+              termTileDownX_ = dx;
+              termTileDownY_ = dy;
+              termTileLastX_ = dx;
+              termTileAnchorX_ = dx;
+              termTileOffsetX_ = 0.0f;
+              termTileWidthDip_ = std::max(1.0f, hr.rect.right - hr.rect.left);
+              termTileDragging_ = false;
+              SetCapture(hwnd);
+              if (termTileOrder_.size() > 1) {
+                SetTimer(hwnd, kTimerTermTileHold, 300, nullptr);
+              }
+              return 0;
+            }
+          }
           handlePanelHit(hr);
           if (sliderDragging_) updateSliderFromX(dx);
           return 0;
@@ -3044,6 +3141,29 @@ private:
             savePrefs(prefs_);
           }
           repaint();
+          return 0;
+        }
+        if (!termTilePressedKey_.empty()) {
+          KillTimer(hwnd, kTimerTermTileHold);
+          const bool wasDragging = termTileDragging_;
+          const std::string pressedKey = termTilePressedKey_;
+          const bool changed = wasDragging && (termTileOrder_ != termTileStartOrder_);
+          termTileDragging_ = false;
+          termTilePressedKey_.clear();
+          termTileStartOrder_.clear();
+          termTileOffsetX_ = 0.0f;
+          ReleaseCapture();
+          if (wasDragging) {
+            if (changed) {
+              saveTermTileOrderRaw(termTileOrderPathFromPrefsPath(getPrefsPath()), formatTermTileOrder(termTileOrder_));
+            }
+            repaint();
+          } else {
+            HitRegion hr = renderer_.hitTest(dx, dy);
+            if (termTileKeyForHit(hr.kind) == pressedKey) {
+              handlePanelHit(hr);
+            }
+          }
           return 0;
         }
         if (sliderDragging_) {
@@ -3249,6 +3369,7 @@ private:
         KillTimer(hwnd, kTimerBgSync);
         KillTimer(hwnd, kTimerReconnect);
         KillTimer(hwnd, kTimerToast);
+        KillTimer(hwnd, kTimerTermTileHold);
         for (const auto& t : tabs_) {
           if (t->status == TabStatus::Connected) pipe_.sendTabDetach(t->localId);
         }
@@ -3339,6 +3460,17 @@ private:
   bool sliderDragging_ = false;
   bool panelScrollDragging_ = false;
   float panelScrollDragOffsetY_ = 0.0f;
+  bool termTileOrderLoaded_ = false;
+  std::vector<std::string> termTileOrder_;
+  std::vector<std::string> termTileStartOrder_;
+  std::string termTilePressedKey_;
+  bool termTileDragging_ = false;
+  float termTileDownX_ = 0.0f;
+  float termTileDownY_ = 0.0f;
+  float termTileLastX_ = 0.0f;
+  float termTileAnchorX_ = 0.0f;
+  float termTileOffsetX_ = 0.0f;
+  float termTileWidthDip_ = 80.0f;
   bool scrollbarDragging_ = false;
   uint32_t dragTabCandidateId_ = 0;
   bool tabDragging_ = false;

@@ -852,10 +852,12 @@ private suspend fun drainAndApplyMouseWheelHorizontalScroll(
 @Composable
 fun Modifier.mouseHorizontalScroll(
   scrollState: ScrollState,
+  dragEnabled: Boolean = true,
 ): Modifier {
   val view = LocalView.current
   val density = LocalDensity.current
   val stepPx = remember(view, density) { resolveMouseWheelStepPx(view, density) }
+  val latestDragEnabled by rememberUpdatedState(dragEnabled)
 
   return this.pointerInput(scrollState, stepPx) {
     val wheelChannel = Channel<Float>(Channel.UNLIMITED)
@@ -911,7 +913,7 @@ fun Modifier.mouseHorizontalScroll(
             val candidate = event.changes.firstOrNull {
               it.type == PointerType.Mouse && !it.isConsumed && it.changedToDown()
             }
-            if (candidate != null && scrollState.maxValue > 0 && event.buttons.isPrimaryPressed) {
+            if (candidate != null && latestDragEnabled && scrollState.maxValue > 0 && event.buttons.isPrimaryPressed) {
               activePointerId = candidate.id
               startX = candidate.position.x
               startY = candidate.position.y
@@ -919,6 +921,13 @@ fun Modifier.mouseHorizontalScroll(
               dragging = false
               ignoredVertical = false
             }
+            continue
+          }
+
+          if (!latestDragEnabled) {
+            activePointerId = null
+            dragging = false
+            ignoredVertical = false
             continue
           }
 
@@ -1018,6 +1027,7 @@ fun PanelQuickTile(
   active: Boolean = false,
   danger: Boolean = false,
   enabled: Boolean = true,
+  isDragging: Boolean = false,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
   @DrawableRes iconRes: Int? = null,
@@ -1031,26 +1041,28 @@ fun PanelQuickTile(
     else -> SurfaceElevated
   }
   val baseBorder = when {
+    isDragging -> Color(0xFF3B82F6)
     danger -> StatusDanger.copy(alpha = 0.45f)
     active -> AccentWhite
     else -> HairlineBorder
   }
   val baseFg = when {
+    isDragging && !active && !danger -> TextPrimary
     danger -> StatusDanger
     active -> AccentOnWhite
     else -> TextSecondary
   }
   val bg = if (enabled) baseBg else baseBg.copy(alpha = baseBg.alpha * 0.55f)
-  val border = if (enabled) baseBorder else baseBorder.copy(alpha = baseBorder.alpha * 0.45f)
+  val border = if (enabled || isDragging) baseBorder else baseBorder.copy(alpha = baseBorder.alpha * 0.45f)
   val fg = if (enabled) baseFg else baseFg.copy(alpha = 0.38f)
   Surface(
     modifier = modifier
       .height(tileHeight)
       .clip(RoundedCornerShape(12.dp))
-      .clickable(enabled = enabled, onClick = onClick),
+      .clickable(enabled = enabled && !isDragging, onClick = onClick),
     shape = RoundedCornerShape(12.dp),
     color = bg,
-    border = BorderStroke(1.dp, border),
+    border = BorderStroke(if (isDragging) 1.5.dp else 1.dp, border),
   ) {
     Column(
       modifier = Modifier

@@ -6,10 +6,12 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -40,18 +42,27 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -74,10 +85,14 @@ import com.ldq.rdp.ui.components.MinimalTag
 import com.ldq.rdp.ui.components.MinimalVectorIcon
 import com.ldq.rdp.ui.components.PanelNavRow
 import com.ldq.rdp.ui.components.PanelQuickTile
-import com.ldq.rdp.ui.components.PanelQuickTileRow
 import com.ldq.rdp.ui.components.SegmentedControl
 import com.ldq.rdp.ui.components.StatusDot
+import com.ldq.rdp.ui.components.computePanelQuickTileWidthDp
+import com.ldq.rdp.ui.components.mouseHorizontalScroll
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
+import com.ldq.rdp.ui.home.computeDeviceTileAutoScrollDeltaPx
+import com.ldq.rdp.ui.home.computeDeviceTileSwapTargetIndex
+import com.ldq.rdp.ui.home.hitTestDeviceTileIndex
 import com.ldq.rdp.ui.theme.AccentCool
 import com.ldq.rdp.ui.theme.HairlineBorder
 import com.ldq.rdp.ui.theme.LocalLdqPalette
@@ -89,6 +104,7 @@ import com.ldq.rdp.ui.theme.TextMuted
 import com.ldq.rdp.ui.theme.TextPrimary
 import com.ldq.rdp.ui.theme.TextSecondary
 import com.ldq.rdp.ui.theme.BorderStrong
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal fun sanitizeTerminalFontSizePt(raw: Float): Float {
@@ -626,52 +642,215 @@ internal fun TerminalControlPanelCard(
           Spacer(modifier = Modifier.height(2.dp))
           when (panelPage) {
             TerminalControlPanelPage.HOME -> {
-              PanelQuickTileRow(tileCount = 4) { tileModifier ->
-                PanelQuickTile(
-                  label = "后台退出",
-                  glyph = MinimalGlyph.POWER,
-                  danger = true,
-                  onClick = {
-                    onDismissPanel()
-                    onDetachAndExit()
-                  },
-                  modifier = tileModifier,
+              val tileContext = LocalContext.current
+              val tileHaptic = LocalHapticFeedback.current
+              val tileDensity = LocalDensity.current
+              var tileOrder by remember {
+                mutableStateOf(
+                  mergeTerminalPanelTileOrder(loadTerminalPanelTileOrder(tileContext)),
                 )
-                PanelQuickTile(
-                  label = if (keyboardActive) "收起键盘" else "屏幕键盘",
-                  glyph = MinimalGlyph.KEYBOARD,
-                  active = keyboardActive,
-                  onClick = {
-                    onDismissPanel()
-                    onToggleKeyboard()
-                  },
-                  modifier = tileModifier,
-                )
-                val isTouchpad = settings.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD
-                PanelQuickTile(
-                  label = if (isTouchpad) "触控板" else "原生触控",
-                  glyph = MinimalGlyph.NAV_INPUT,
-                  active = isTouchpad,
-                  onClick = {
-                    val nextMode = if (isTouchpad) {
-                      TouchInputMode.DIRECT_TOUCH
-                    } else {
-                      TouchInputMode.FULLSCREEN_TOUCHPAD
+              }
+              val tileSpacing = 6.dp
+              val tileSpacingPx = with(tileDensity) { tileSpacing.toPx() }
+              val autoScrollEdgePx = with(tileDensity) { 36.dp.toPx() }
+              val autoScrollMaxStepPx = with(tileDensity) { 10.dp.toPx() }
+              val tileScrollState = rememberScrollState()
+
+              var rowViewportWidthPx by remember { mutableFloatStateOf(0f) }
+              var draggingTileKind by remember { mutableStateOf<TerminalPanelTileKind?>(null) }
+              var dragOffsetX by remember { mutableFloatStateOf(0f) }
+              var dragPointerXInRow by remember { mutableFloatStateOf(0f) }
+              var dragStartOrder by remember { mutableStateOf<List<TerminalPanelTileKind>?>(null) }
+
+              val latestTileOrder by rememberUpdatedState(tileOrder)
+              val latestIsConnected by rememberUpdatedState(isConnected)
+
+              fun isTermTileEnabled(kind: TerminalPanelTileKind): Boolean = when (kind) {
+                TerminalPanelTileKind.SYNC -> latestIsConnected
+                else -> true
+              }
+
+              BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val tileWidth = computePanelQuickTileWidthDp(
+                  availableWidthDp = maxWidth.value,
+                  tileCount = tileOrder.size,
+                  spacingDp = tileSpacing.value,
+                  minTileWidthDp = 68f,
+                ).dp
+                val tileWidthPx = with(tileDensity) { tileWidth.toPx() }
+                val tileStepPx = tileWidthPx + tileSpacingPx
+
+                fun maybeSwapDraggedTermTile() {
+                  val movingKind = draggingTileKind ?: return
+                  val curOrder = latestTileOrder
+                  val curIdx = curOrder.indexOf(movingKind)
+                  if (curIdx < 0 || curOrder.size <= 1) return
+                  val targetIdx = computeDeviceTileSwapTargetIndex(
+                    currentIndex = curIdx,
+                    itemWidthPx = tileWidthPx,
+                    itemSpacingPx = tileSpacingPx,
+                    dragOffsetX = dragOffsetX,
+                    itemCount = curOrder.size,
+                  )
+                  if (targetIdx != curIdx) {
+                    val targetKind = curOrder[targetIdx]
+                    tileOrder = reorderTerminalPanelTileOrder(curOrder, movingKind, targetKind)
+                    dragOffsetX -= (targetIdx - curIdx) * tileStepPx
+                  }
+                }
+
+                LaunchedEffect(draggingTileKind, rowViewportWidthPx, tileStepPx) {
+                  if (draggingTileKind == null) return@LaunchedEffect
+                  while (draggingTileKind != null) {
+                    withFrameNanos { }
+                    if (tileScrollState.maxValue <= 0) continue
+                    val delta = computeDeviceTileAutoScrollDeltaPx(
+                      pointerXInRow = dragPointerXInRow,
+                      rowWidthPx = rowViewportWidthPx,
+                      edgePx = autoScrollEdgePx,
+                      maxStepPx = autoScrollMaxStepPx,
+                    )
+                    if (delta != 0f) {
+                      val consumed = tileScrollState.dispatchRawDelta(delta)
+                      if (abs(consumed) > 0.01f) {
+                        dragOffsetX += consumed
+                        maybeSwapDraggedTermTile()
+                      }
                     }
-                    onUpdateSettings(settings.copy(touchInputMode = nextMode))
-                  },
-                  modifier = tileModifier,
-                )
-                PanelQuickTile(
-                  label = "同步会话",
-                  glyph = MinimalGlyph.REFRESH,
-                  enabled = isConnected,
-                  onClick = {
-                    onDismissPanel()
-                    onSyncRemoteSessions()
-                  },
-                  modifier = tileModifier,
-                )
+                  }
+                }
+
+                Box(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .onSizeChanged { rowViewportWidthPx = it.width.toFloat() }
+                    .pointerInput(tileWidthPx, tileSpacingPx) {
+                      detectDragGesturesAfterLongPress(
+                        onDragStart = { startOffsetInBox ->
+                          val curOrder = latestTileOrder
+                          if (curOrder.size <= 1) return@detectDragGesturesAfterLongPress
+                          val hitIdx = hitTestDeviceTileIndex(
+                            xInContentPx = startOffsetInBox.x + tileScrollState.value,
+                            itemWidthPx = tileWidthPx,
+                            itemSpacingPx = tileSpacingPx,
+                            itemCount = curOrder.size,
+                          )
+                          val hitKind = curOrder.getOrNull(hitIdx) ?: return@detectDragGesturesAfterLongPress
+                          if (!isTermTileEnabled(hitKind)) return@detectDragGesturesAfterLongPress
+                          tileHaptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                          draggingTileKind = hitKind
+                          dragOffsetX = 0f
+                          dragPointerXInRow = startOffsetInBox.x
+                          dragStartOrder = curOrder
+                        },
+                        onDrag = { change, dragAmount ->
+                          if (draggingTileKind == null) return@detectDragGesturesAfterLongPress
+                          change.consume()
+                          dragPointerXInRow = change.position.x
+                          dragOffsetX += dragAmount.x
+                          maybeSwapDraggedTermTile()
+                        },
+                        onDragEnd = {
+                          val startOrder = dragStartOrder
+                          val endOrder = latestTileOrder
+                          draggingTileKind = null
+                          dragOffsetX = 0f
+                          dragStartOrder = null
+                          if (startOrder != null && endOrder != startOrder) {
+                            saveTerminalPanelTileOrder(tileContext, endOrder)
+                          }
+                        },
+                        onDragCancel = {
+                          val startOrder = dragStartOrder
+                          draggingTileKind = null
+                          dragOffsetX = 0f
+                          dragStartOrder = null
+                          if (startOrder != null) {
+                            tileOrder = startOrder
+                          }
+                        },
+                      )
+                    },
+                ) {
+                  Row(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .mouseHorizontalScroll(tileScrollState, dragEnabled = draggingTileKind == null)
+                      .horizontalScroll(tileScrollState, enabled = draggingTileKind == null),
+                    horizontalArrangement = Arrangement.spacedBy(tileSpacing),
+                  ) {
+                    tileOrder.forEach { kind ->
+                      key(kind) {
+                        val isDraggingThis = draggingTileKind == kind
+                        val tileModifier = Modifier
+                          .width(tileWidth)
+                          .zIndex(if (isDraggingThis) 10f else 0f)
+                          .graphicsLayer {
+                            if (isDraggingThis) {
+                              translationX = dragOffsetX
+                              scaleX = 1.04f
+                              scaleY = 1.04f
+                              shadowElevation = 14f
+                              alpha = 0.94f
+                            }
+                          }
+                        when (kind) {
+                          TerminalPanelTileKind.EXIT -> PanelQuickTile(
+                            label = "后台退出",
+                            glyph = MinimalGlyph.POWER,
+                            danger = true,
+                            isDragging = isDraggingThis,
+                            onClick = {
+                              onDismissPanel()
+                              onDetachAndExit()
+                            },
+                            modifier = tileModifier,
+                          )
+                          TerminalPanelTileKind.KEYBOARD -> PanelQuickTile(
+                            label = if (keyboardActive) "收起键盘" else "屏幕键盘",
+                            glyph = MinimalGlyph.KEYBOARD,
+                            active = keyboardActive,
+                            isDragging = isDraggingThis,
+                            onClick = {
+                              onDismissPanel()
+                              onToggleKeyboard()
+                            },
+                            modifier = tileModifier,
+                          )
+                          TerminalPanelTileKind.TOUCH_MODE -> {
+                            val isTouchpad = settings.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD
+                            PanelQuickTile(
+                              label = if (isTouchpad) "触控板" else "原生触控",
+                              glyph = MinimalGlyph.NAV_INPUT,
+                              active = isTouchpad,
+                              isDragging = isDraggingThis,
+                              onClick = {
+                                val nextMode = if (isTouchpad) {
+                                  TouchInputMode.DIRECT_TOUCH
+                                } else {
+                                  TouchInputMode.FULLSCREEN_TOUCHPAD
+                                }
+                                onUpdateSettings(settings.copy(touchInputMode = nextMode))
+                              },
+                              modifier = tileModifier,
+                            )
+                          }
+                          TerminalPanelTileKind.SYNC -> PanelQuickTile(
+                            label = "同步会话",
+                            glyph = MinimalGlyph.REFRESH,
+                            enabled = isConnected,
+                            isDragging = isDraggingThis,
+                            onClick = {
+                              onDismissPanel()
+                              onSyncRemoteSessions()
+                            },
+                            modifier = tileModifier,
+                          )
+                        }
+                      }
+                    }
+                  }
+                }
               }
 
               Surface(

@@ -1,5 +1,6 @@
 #include "color_schemes.hpp"
 #include "mini_json.hpp"
+#include "term_tile_order.hpp"
 #include "term_ui_proto.hpp"
 #include "term_viewer_prefs.hpp"
 #include "terminal_buffer.hpp"
@@ -871,6 +872,21 @@ class TermViewerApp {
   GtkWidget* fab_box_ = nullptr;
   GtkWidget* hud_card_ = nullptr;
   GtkWidget* hud_body_ = nullptr;
+  bool term_tile_order_loaded_ = false;
+  std::vector<std::string> term_tile_order_;
+  std::vector<std::string> term_tile_start_order_;
+  std::string term_tile_drag_key_;
+  GtkWidget* term_tile_row_ = nullptr;
+  GtkWidget* term_tile_drag_btn_ = nullptr;
+  bool term_tile_reordering_ = false;
+  bool term_tile_suppress_click_ = false;
+  guint term_tile_hold_timer_ = 0;
+  guint term_tile_suppress_timer_ = 0;
+  double term_tile_down_x_root_ = 0.0;
+  double term_tile_down_y_root_ = 0.0;
+  double term_tile_last_x_root_ = 0.0;
+  double term_tile_anchor_x_root_ = 0.0;
+  int term_tile_w_ = 88;
   GtkWidget* hud_scroll_ = nullptr;
   GtkWidget* hud_search_box_ = nullptr;
   GtkWidget* hud_search_icon_ = nullptr;
@@ -1615,7 +1631,100 @@ class TermViewerApp {
     return TRUE;
   }
 
+  void ensureTermTileOrderLoaded() {
+    if (term_tile_order_loaded_) return;
+    term_tile_order_loaded_ = true;
+    const std::string prefsPath = prefsFilePath();
+    if (!prefsPath.empty()) {
+      term_tile_order_ = mergeTermTileOrder(parseTermTileOrder(loadTermTileOrderRaw(termTileOrderPathFromPrefsPath(prefsPath))));
+    } else {
+      term_tile_order_ = defaultTermTileOrder();
+    }
+  }
+
+  void beginTermTileReorder() {
+    term_tile_hold_timer_ = 0;
+    if (!term_tile_drag_btn_ || !term_tile_row_ || term_tile_drag_key_.empty() ||
+        term_tile_order_.size() <= 1 || term_tile_reordering_) return;
+    term_tile_reordering_ = true;
+    term_tile_suppress_click_ = true;
+    term_tile_anchor_x_root_ = term_tile_last_x_root_;
+    const int allocW = gtk_widget_get_allocated_width(term_tile_drag_btn_);
+    if (allocW > 10) term_tile_w_ = allocW;
+    gtk_style_context_add_class(gtk_widget_get_style_context(term_tile_drag_btn_), "hud-tile-dragging");
+  }
+
+  void updateTermTileReorder(double xRoot) {
+    if (!term_tile_reordering_ || !term_tile_row_ || !term_tile_drag_btn_ || term_tile_drag_key_.empty()) return;
+    term_tile_last_x_root_ = xRoot;
+    auto it = std::find(term_tile_order_.begin(), term_tile_order_.end(), term_tile_drag_key_);
+    if (it == term_tile_order_.end()) return;
+    const int curIdx = static_cast<int>(std::distance(term_tile_order_.begin(), it));
+    const float dx = static_cast<float>(xRoot - term_tile_anchor_x_root_);
+    const int targetIdx = computeTermTileSwapTargetIndex(
+        curIdx, static_cast<float>(term_tile_w_), 8.0f, dx, static_cast<int>(term_tile_order_.size()));
+    if (targetIdx != curIdx && targetIdx >= 0 && static_cast<size_t>(targetIdx) < term_tile_order_.size()) {
+      const std::string targetKey = term_tile_order_[static_cast<size_t>(targetIdx)];
+      term_tile_order_ = reorderTermTileOrder(term_tile_order_, term_tile_drag_key_, targetKey);
+      gtk_box_reorder_child(GTK_BOX(term_tile_row_), term_tile_drag_btn_, targetIdx);
+      term_tile_anchor_x_root_ += static_cast<double>((targetIdx - curIdx) * (term_tile_w_ + 8));
+    }
+  }
+
+  void finishTermTileReorder() {
+    if (term_tile_hold_timer_ != 0) {
+      g_source_remove(term_tile_hold_timer_);
+      term_tile_hold_timer_ = 0;
+    }
+    if (term_tile_drag_btn_) {
+      gtk_style_context_remove_class(gtk_widget_get_style_context(term_tile_drag_btn_), "hud-tile-dragging");
+    }
+    const bool wasReordering = term_tile_reordering_;
+    const bool changed = wasReordering && (term_tile_order_ != term_tile_start_order_);
+    term_tile_reordering_ = false;
+    term_tile_drag_btn_ = nullptr;
+    term_tile_drag_key_.clear();
+    term_tile_start_order_.clear();
+    if (changed) {
+      const std::string prefsPath = prefsFilePath();
+      if (!prefsPath.empty()) {
+        saveTermTileOrderRaw(termTileOrderPathFromPrefsPath(prefsPath), formatTermTileOrder(term_tile_order_));
+      }
+    }
+    if (wasReordering) {
+      if (term_tile_suppress_timer_ != 0) g_source_remove(term_tile_suppress_timer_);
+      term_tile_suppress_timer_ = g_timeout_add(220, +[](gpointer d) -> gboolean {
+        auto* s = static_cast<TermViewerApp*>(d);
+        if (s) {
+          s->term_tile_suppress_click_ = false;
+          s->term_tile_suppress_timer_ = 0;
+        }
+        return G_SOURCE_REMOVE;
+      }, this);
+    }
+  }
+
+  void cancelTermTileReorder(bool restoreOrder) {
+    if (term_tile_hold_timer_ != 0) {
+      g_source_remove(term_tile_hold_timer_);
+      term_tile_hold_timer_ = 0;
+    }
+    if (term_tile_drag_btn_) {
+      gtk_style_context_remove_class(gtk_widget_get_style_context(term_tile_drag_btn_), "hud-tile-dragging");
+    }
+    if (term_tile_reordering_ && restoreOrder && !term_tile_start_order_.empty()) {
+      term_tile_order_ = term_tile_start_order_;
+    }
+    term_tile_reordering_ = false;
+    term_tile_suppress_click_ = false;
+    term_tile_drag_btn_ = nullptr;
+    term_tile_row_ = nullptr;
+    term_tile_drag_key_.clear();
+    term_tile_start_order_.clear();
+  }
+
   void setHudOpen(bool open, const std::string& page = "") {
+    if (!open) cancelTermTileReorder(true);
     if (!page.empty()) {
       if (page != "font-latin" && page != "font-cjk") hud_font_search_.clear();
       hud_page_ = page;
@@ -1708,6 +1817,7 @@ class TermViewerApp {
         << ".hud-danger-card { background: " << hud_.dangerBgRgba << "; border: 1px solid " << hud_.dangerBorderRgba << "; border-radius: 11px; padding: 10px 4px; color: " << danger_fg << "; box-shadow: none; }\n"
         << ".hud-danger-card:hover { background: " << hud_.dangerHoverRgba << "; }\n"
         << ".hud-danger-card label { color: " << danger_fg << "; font-size: 11px; font-weight: 600; }\n"
+        << ".hud-tile-dragging { border-color: #3B82F6; border-width: 2px; box-shadow: 0 6px 14px rgba(0, 0, 0, 0.28); }\n"
         << ".hud-group { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 12px; }\n"
         << ".hud-group-pad { padding: 10px 12px; }\n"
         << ".hud-pill-row { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 12px; padding: 6px; }\n"
@@ -1842,6 +1952,7 @@ class TermViewerApp {
 
   void rebuildHudPanel() {
     if (!hud_body_) return;
+    cancelTermTileReorder(true);
     if (hud_scroll_ && hud_last_built_page_ == hud_page_) {
       GtkAdjustment* vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(hud_scroll_));
       hud_scroll_y_ = gtk_adjustment_get_value(vadj);
@@ -1927,37 +2038,133 @@ class TermViewerApp {
     gtk_container_set_border_width(GTK_CONTAINER(content), 12);
     gtk_box_pack_start(GTK_BOX(hud_body_), content, TRUE, TRUE, 0);
 
-    // 3 primary action cards: 后台退出 | 新建标签 | 同步会话
+    // 3 primary action cards: 后台退出 | 新建标签 | 同步会话 (long-press drag to reorder)
+    ensureTermTileOrderLoaded();
     GtkWidget* act_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     gtk_box_set_homogeneous(GTK_BOX(act_row), TRUE);
+    term_tile_row_ = act_row;
 
-    auto makeActionCard = [&](const char* label, void (*ico)(cairo_t*, double, double, uint32_t),
+    struct TermTileDragCtx {
+      TermViewerApp* self;
+      GtkWidget* btn;
+      std::string key;
+    };
+    struct TermTileClickCtx {
+      TermViewerApp* self;
+      void (*fn)(GtkWidget*, gpointer);
+    };
+
+    auto makeActionCard = [&](const std::string& key, const char* label,
+                              void (*ico)(cairo_t*, double, double, uint32_t),
                               uint32_t ico_col, bool danger, void (*onClick)(GtkWidget*, gpointer)) {
       GtkWidget* btn = gtk_button_new();
       gtk_style_context_add_class(gtk_widget_get_style_context(btn), danger ? "hud-danger-card" : "hud-action-card");
+      gtk_widget_add_events(btn, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
       GtkWidget* vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
       gtk_box_pack_start(GTK_BOX(vbox), makeIconWidget(18, 18, ico, &ico_col), FALSE, FALSE, 0);
       GtkWidget* l = gtk_label_new(label);
       gtk_box_pack_start(GTK_BOX(vbox), l, FALSE, FALSE, 0);
       gtk_container_add(GTK_CONTAINER(btn), vbox);
-      g_signal_connect(btn, "clicked", G_CALLBACK(onClick), this);
+
+      auto* dctx = new TermTileDragCtx{this, btn, key};
+      g_object_set_data_full(G_OBJECT(btn), "ldq-term-tile-drag-ctx", dctx, +[](gpointer p) {
+        delete static_cast<TermTileDragCtx*>(p);
+      });
+      g_signal_connect(btn, "button-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventButton* ev, gpointer d) -> gboolean {
+        auto* c = static_cast<TermTileDragCtx*>(d);
+        if (!c || !c->self || ev->button != 1) return FALSE;
+        auto* s = c->self;
+        if (s->term_tile_order_.size() <= 1) return FALSE;
+        if (s->term_tile_hold_timer_ != 0) {
+          g_source_remove(s->term_tile_hold_timer_);
+          s->term_tile_hold_timer_ = 0;
+        }
+        s->term_tile_drag_btn_ = c->btn;
+        s->term_tile_drag_key_ = c->key;
+        s->term_tile_start_order_ = s->term_tile_order_;
+        s->term_tile_down_x_root_ = ev->x_root;
+        s->term_tile_down_y_root_ = ev->y_root;
+        s->term_tile_last_x_root_ = ev->x_root;
+        s->term_tile_reordering_ = false;
+        s->term_tile_suppress_click_ = false;
+        s->term_tile_hold_timer_ = g_timeout_add(300, +[](gpointer p) -> gboolean {
+          auto* app = static_cast<TermViewerApp*>(p);
+          if (app) app->beginTermTileReorder();
+          return G_SOURCE_REMOVE;
+        }, s);
+        return FALSE;
+      }), dctx);
+      g_signal_connect(btn, "motion-notify-event", G_CALLBACK(+[](GtkWidget*, GdkEventMotion* ev, gpointer d) -> gboolean {
+        auto* c = static_cast<TermTileDragCtx*>(d);
+        if (!c || !c->self || c->self->term_tile_drag_btn_ != c->btn) return FALSE;
+        auto* s = c->self;
+        s->term_tile_last_x_root_ = ev->x_root;
+        if (!s->term_tile_reordering_) {
+          if (std::hypot(ev->x_root - s->term_tile_down_x_root_, ev->y_root - s->term_tile_down_y_root_) > 6.0) {
+            if (s->term_tile_hold_timer_ != 0) {
+              g_source_remove(s->term_tile_hold_timer_);
+              s->term_tile_hold_timer_ = 0;
+            }
+            s->term_tile_drag_btn_ = nullptr;
+            s->term_tile_drag_key_.clear();
+          }
+          return FALSE;
+        }
+        s->updateTermTileReorder(ev->x_root);
+        return TRUE;
+      }), dctx);
+      g_signal_connect(btn, "button-release-event", G_CALLBACK(+[](GtkWidget*, GdkEventButton* ev, gpointer d) -> gboolean {
+        auto* c = static_cast<TermTileDragCtx*>(d);
+        if (!c || !c->self || ev->button != 1) return FALSE;
+        auto* s = c->self;
+        if (s->term_tile_drag_btn_ != c->btn && !s->term_tile_reordering_) return FALSE;
+        if (s->term_tile_reordering_) {
+          s->finishTermTileReorder();
+          return TRUE;
+        }
+        if (s->term_tile_hold_timer_ != 0) {
+          g_source_remove(s->term_tile_hold_timer_);
+          s->term_tile_hold_timer_ = 0;
+        }
+        s->term_tile_drag_btn_ = nullptr;
+        s->term_tile_drag_key_.clear();
+        s->term_tile_start_order_.clear();
+        return FALSE;
+      }), dctx);
+
+      auto* cctx = new TermTileClickCtx{this, onClick};
+      g_signal_connect_data(btn, "clicked", G_CALLBACK(+[](GtkWidget* w, gpointer d) {
+        auto* c = static_cast<TermTileClickCtx*>(d);
+        if (!c || !c->self) return;
+        if (c->self->term_tile_suppress_click_) {
+          c->self->term_tile_suppress_click_ = false;
+          return;
+        }
+        if (c->fn) c->fn(w, c->self);
+      }), cctx, +[](gpointer p, GClosure*) { delete static_cast<TermTileClickCtx*>(p); }, static_cast<GConnectFlags>(0));
       return btn;
     };
 
-    gtk_box_pack_start(GTK_BOX(act_row),
-        makeActionCard("后台退出", drawIconPower, hud_.statusDanger, true, +[](GtkWidget*, gpointer d) {
-          gtk_widget_destroy(static_cast<TermViewerApp*>(d)->window_);
-        }), TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(act_row),
-        makeActionCard("新建标签", drawIconPlus, hud_.textPrimary, false, +[](GtkWidget*, gpointer d) {
-          auto* s = static_cast<TermViewerApp*>(d);
-          s->setHudOpen(false);
-          s->openNewTab("");
-        }), TRUE, TRUE, 0);
-    gtk_box_pack_start(GTK_BOX(act_row),
-        makeActionCard("同步会话", drawIconRefresh, hud_.textPrimary, false, +[](GtkWidget*, gpointer d) {
-          static_cast<TermViewerApp*>(d)->client_.send_json(kMsgSyncSessions, "{\"passive\":false}");
-        }), TRUE, TRUE, 0);
+    for (const auto& key : term_tile_order_) {
+      if (key == "exit") {
+        gtk_box_pack_start(GTK_BOX(act_row),
+            makeActionCard(key, "后台退出", drawIconPower, hud_.statusDanger, true, +[](GtkWidget*, gpointer d) {
+              gtk_widget_destroy(static_cast<TermViewerApp*>(d)->window_);
+            }), TRUE, TRUE, 0);
+      } else if (key == "new_tab") {
+        gtk_box_pack_start(GTK_BOX(act_row),
+            makeActionCard(key, "新建标签", drawIconPlus, hud_.textPrimary, false, +[](GtkWidget*, gpointer d) {
+              auto* s = static_cast<TermViewerApp*>(d);
+              s->setHudOpen(false);
+              s->openNewTab("");
+            }), TRUE, TRUE, 0);
+      } else if (key == "sync") {
+        gtk_box_pack_start(GTK_BOX(act_row),
+            makeActionCard(key, "同步会话", drawIconRefresh, hud_.textPrimary, false, +[](GtkWidget*, gpointer d) {
+              static_cast<TermViewerApp*>(d)->client_.send_json(kMsgSyncSessions, "{\"passive\":false}");
+            }), TRUE, TRUE, 0);
+      }
+    }
     gtk_box_pack_start(GTK_BOX(content), act_row, FALSE, FALSE, 0);
 
     // Quick row: Ctrl+C | 复制 | 粘贴 | 全选

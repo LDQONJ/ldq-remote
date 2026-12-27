@@ -2743,4 +2743,51 @@ final class ViewerCoreTests: XCTestCase {
             XCTAssertEqual(s.width / (s.height - 28.0), 1440.0 / 900.0, accuracy: 0.003)
         }
     }
+
+    func testHudHeroTileOrderHelpers() {
+        let parsed = hudParseHeroTileOrder(" rotate , unknown , audio , rotate , , disconnect ")
+        XCTAssertEqual(parsed, ["rotate", "unknown", "audio", "disconnect"])
+        XCTAssertEqual(hudFormatHeroTileOrder(["rotate", "rotate", "audio"]), "rotate,audio")
+
+        let merged = hudMergeHeroTileOrder(parsed)
+        XCTAssertEqual(merged.count, kHudDefaultHeroTileOrder.count)
+        XCTAssertEqual(Array(merged.prefix(3)), ["rotate", "audio", "disconnect"])
+
+        let swapped = hudReorderHeroFullOrderByVisibleSwap(
+            fullOrder: kHudDefaultHeroTileOrder,
+            movingKey: "floating",
+            targetKey: "fullscreen"
+        )
+        XCTAssertEqual(swapped.prefix(3), ["disconnect", "floating", "fullscreen"])
+
+        XCTAssertEqual(
+            hudComputeHeroTileSwapTargetIndex(currentIndex: 1, tileWidth: 74, spacing: 6, dragOffsetX: 30, itemCount: 6),
+            1
+        )
+        XCTAssertEqual(
+            hudComputeHeroTileSwapTargetIndex(currentIndex: 1, tileWidth: 74, spacing: 6, dragOffsetX: 45, itemCount: 6),
+            2
+        )
+        XCTAssertEqual(hudComputeHeroTileAutoScrollDelta(pointerX: 150, viewportLeft: 0, viewportRight: 300), 0)
+        XCTAssertLessThan(hudComputeHeroTileAutoScrollDelta(pointerX: 10, viewportLeft: 0, viewportRight: 300), 0)
+        XCTAssertGreaterThan(hudComputeHeroTileAutoScrollDelta(pointerX: 295, viewportLeft: 0, viewportRight: 300), 0)
+
+        // Remote pixel-unit vertical wheel events (hasPreciseScrollingDeltas == true) must still scroll horizontally.
+        XCTAssertEqual(
+            hudResolveHorizontalTileScrollDelta(scrollingDeltaX: 0, scrollingDeltaY: -36, hasPreciseScrollingDeltas: true),
+            36
+        )
+        XCTAssertEqual(
+            hudResolveHorizontalTileScrollDelta(scrollingDeltaX: 0, scrollingDeltaY: 36, hasPreciseScrollingDeltas: true),
+            -36
+        )
+        XCTAssertEqual(
+            hudResolveHorizontalTileScrollDelta(scrollingDeltaX: 12, scrollingDeltaY: -4, hasPreciseScrollingDeltas: true),
+            -12
+        )
+        XCTAssertEqual(
+            hudResolveHorizontalTileScrollDelta(scrollingDeltaX: 0, scrollingDeltaY: -1, hasPreciseScrollingDeltas: false),
+            24
+        )
+    }
 }

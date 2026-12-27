@@ -91,8 +91,70 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         let kind: HitKind
     }
 
+    private static let termTileOrderDefaultsKey = "ldq_term_hud_tile_order"
+    private static let defaultTermTileOrder = ["exit", "new_tab", "sync"]
+    private static func parseTermTileOrder(_ raw: String?) -> [String] {
+        guard let raw, !raw.isEmpty else { return [] }
+        var out: [String] = []
+        var seen = Set<String>()
+        for part in raw.split(separator: ",") {
+            let key = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !key.isEmpty && seen.insert(key).inserted { out.append(key) }
+        }
+        return out
+    }
+    private static func mergeTermTileOrder(_ saved: [String]) -> [String] {
+        let allowed = Set(defaultTermTileOrder)
+        var out: [String] = []
+        var seen = Set<String>()
+        for key in saved where allowed.contains(key) && seen.insert(key).inserted { out.append(key) }
+        for key in defaultTermTileOrder where seen.insert(key).inserted { out.append(key) }
+        return out
+    }
+    private static func reorderTermTileOrder(_ order: [String], moving: String, target: String) -> [String] {
+        guard moving != target,
+              let movingIdx = order.firstIndex(of: moving),
+              let targetIdx = order.firstIndex(of: target) else { return order }
+        var next = order
+        next.remove(at: movingIdx)
+        next.insert(moving, at: targetIdx)
+        return next
+    }
+    private static func computeTermTileSwapTargetIndex(
+        currentIndex: Int,
+        tileWidth: CGFloat,
+        gap: CGFloat,
+        dragOffsetX: CGFloat,
+        count: Int
+    ) -> Int {
+        let step = tileWidth + gap
+        guard count > 1, currentIndex >= 0, currentIndex < count, step > 0, dragOffsetX.isFinite else { return currentIndex }
+        let delta = Int((dragOffsetX / step).rounded())
+        return min(max(currentIndex + delta, 0), count - 1)
+    }
+    private static func tileKey(for kind: HitKind) -> String? {
+        switch kind {
+        case .tileExit: return "exit"
+        case .tileNewTab: return "new_tab"
+        case .tileSync: return "sync"
+        default: return nil
+        }
+    }
+
     private var hits: [HitItem] = []
     private var hoveredKind: HitKind = .none
+    private lazy var termTileOrder: [String] = Self.mergeTermTileOrder(
+        Self.parseTermTileOrder(UserDefaults.standard.string(forKey: Self.termTileOrderDefaultsKey))
+    )
+    private var termTileStartOrder: [String] = []
+    private var termTilePressedKey: String?
+    private var termTileDragging = false
+    private var termTileDownPt: NSPoint = .zero
+    private var termTileLastX: CGFloat = 0
+    private var termTileAnchorX: CGFloat = 0
+    private var termTileOffsetX: CGFloat = 0
+    private var termTileWidth: CGFloat = 88
+    private var termTileHoldWorkItem: DispatchWorkItem?
     private var fontSliderRect: NSRect = .zero
     private var fontSliderDragging = false
     private var panelScrollTrackRect: NSRect = .zero
@@ -157,7 +219,20 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
+    private func cancelTermTileReorder(restoreOrder: Bool) {
+        termTileHoldWorkItem?.cancel()
+        termTileHoldWorkItem = nil
+        if termTileDragging && restoreOrder && !termTileStartOrder.isEmpty {
+            termTileOrder = termTileStartOrder
+        }
+        termTileDragging = false
+        termTilePressedKey = nil
+        termTileStartOrder = []
+        termTileOffsetX = 0
+    }
+
     func closePanel() {
+        cancelTermTileReorder(restoreOrder: true)
         guard panelOpen else { return }
         panelOpen = false
         panelPage = .home
@@ -169,6 +244,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
     }
 
     func setPanelPage(_ page: TermPanelPage) {
+        cancelTermTileReorder(restoreOrder: true)
         panelPage = page
         panelScrollY = 0
         if page != .fontLatin && page != .fontCjk {
@@ -396,15 +472,28 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             } else {
                 setPanelPage(.home)
             }
-        case .tileExit:
-            closePanel()
-            delegate?.hudDidRequestExitBackground()
-        case .tileNewTab:
-            closePanel()
-            delegate?.hudDidRequestNewTab()
-        case .tileSync:
-            closePanel()
-            delegate?.hudDidRequestSyncSessions()
+        case .tileExit, .tileNewTab, .tileSync:
+            if let key = Self.tileKey(for: kind),
+               let item = hits.first(where: { $0.kind == kind }) {
+                cancelTermTileReorder(restoreOrder: false)
+                termTilePressedKey = key
+                termTileStartOrder = termTileOrder
+                termTileDownPt = pt
+                termTileLastX = pt.x
+                termTileAnchorX = pt.x
+                termTileOffsetX = 0
+                termTileWidth = max(1, item.rect.width)
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.termTilePressedKey == key, !self.termTileDragging else { return }
+                    self.termTileDragging = true
+                    self.termTileAnchorX = self.termTileLastX
+                    self.termTileOffsetX = 0
+                    self.hoveredKind = .none
+                    self.needsDisplay = true
+                }
+                termTileHoldWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.30, execute: work)
+            }
         case .chipCtrlC:
             closePanel()
             delegate?.hudDidRequestSendCtrlC()
@@ -509,6 +598,33 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
 
     override func mouseDragged(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
+        if termTilePressedKey != nil {
+            termTileLastX = pt.x
+            if !termTileDragging {
+                if hypot(pt.x - termTileDownPt.x, pt.y - termTileDownPt.y) >= 5.0 {
+                    termTileHoldWorkItem?.cancel()
+                    termTileHoldWorkItem = nil
+                }
+            } else if let key = termTilePressedKey, let curIdx = termTileOrder.firstIndex(of: key) {
+                var delta = pt.x - termTileAnchorX
+                let targetIdx = Self.computeTermTileSwapTargetIndex(
+                    currentIndex: curIdx,
+                    tileWidth: termTileWidth,
+                    gap: 8.0,
+                    dragOffsetX: delta,
+                    count: termTileOrder.count
+                )
+                if targetIdx != curIdx {
+                    let targetKey = termTileOrder[targetIdx]
+                    termTileOrder = Self.reorderTermTileOrder(termTileOrder, moving: key, target: targetKey)
+                    termTileAnchorX += CGFloat(targetIdx - curIdx) * (termTileWidth + 8.0)
+                    delta = pt.x - termTileAnchorX
+                }
+                termTileOffsetX = delta
+                needsDisplay = true
+            }
+            return
+        }
         if orbDragging {
             let nx = max(Self.orbMargin, min(bounds.width - Self.orbSize - Self.orbMargin, pt.x - orbDragOffset.x))
             let ny = max(Self.orbMargin, min(bounds.height - Self.orbSize - Self.orbMargin, pt.y - orbDragOffset.y))
@@ -530,7 +646,41 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        _ = event
+        let pt = convert(event.locationInWindow, from: nil)
+        if let key = termTilePressedKey {
+            termTileHoldWorkItem?.cancel()
+            termTileHoldWorkItem = nil
+            let wasDragging = termTileDragging
+            let changed = wasDragging && termTileOrder != termTileStartOrder
+            termTileDragging = false
+            termTilePressedKey = nil
+            termTileStartOrder = []
+            termTileOffsetX = 0
+            if wasDragging {
+                if changed {
+                    UserDefaults.standard.set(termTileOrder.joined(separator: ","), forKey: Self.termTileOrderDefaultsKey)
+                }
+                needsDisplay = true
+            } else {
+                let releaseKind = hitTestKind(at: pt)
+                if Self.tileKey(for: releaseKind) == key {
+                    switch releaseKind {
+                    case .tileExit:
+                        closePanel()
+                        delegate?.hudDidRequestExitBackground()
+                    case .tileNewTab:
+                        closePanel()
+                        delegate?.hudDidRequestNewTab()
+                    case .tileSync:
+                        closePanel()
+                        delegate?.hudDidRequestSyncSessions()
+                    default:
+                        break
+                    }
+                }
+            }
+            return
+        }
         if fontSliderDragging {
             fontSliderDragging = false
             return
@@ -833,25 +983,35 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         switch panelPage {
         case .home:
             let gap: CGFloat = 8.0
-            let tw = (iw - gap * 2.0) / 3.0
-            let tileDefs: [(String, HitKind, Bool, HudIconId?)] = [
-                ("后台退出", .tileExit, true, .power),
-                ("新建标签", .tileNewTab, false, nil),
-                ("同步会话", .tileSync, false, .refresh),
+            let order = Self.mergeTermTileOrder(termTileOrder)
+            let tw = (iw - gap * CGFloat(max(1, order.count) - 1)) / CGFloat(max(1, order.count))
+            let defByKey: [String: (String, HitKind, Bool, HudIconId?)] = [
+                "exit": ("后台退出", .tileExit, true, .power),
+                "new_tab": ("新建标签", .tileNewTab, false, nil),
+                "sync": ("同步会话", .tileSync, false, .refresh),
             ]
-            for (idx, def) in tileDefs.enumerated() {
-                let rt = NSRect(x: ix0 + CGFloat(idx) * (tw + gap), y: cy, width: tw, height: 60.0)
-                let hov = (hoveredKind == def.1)
-                if def.2 {
-                    drawRoundRect(ctx: ctx, rect: rt, radius: 11.0,
-                                  fill: hov ? pal.dangerBtnHoverBg : pal.dangerBtnBg,
-                                  stroke: pal.dangerBorder)
-                } else {
-                    drawRoundRect(ctx: ctx, rect: rt, radius: 11.0,
-                                  fill: hov ? pal.surfaceElevated : pal.surfaceSubtle,
-                                  stroke: hov ? pal.borderStrong : pal.hairlineBorder)
+            let drawOneTile: (Int, String, Bool) -> Void = { idx, key, isDragging in
+                guard let def = defByKey[key] else { return }
+                let offsetX = isDragging ? self.termTileOffsetX : 0.0
+                let rt = NSRect(x: ix0 + CGFloat(idx) * (tw + gap) + offsetX, y: cy, width: tw, height: 60.0)
+                let hov = (!isDragging && self.hoveredKind == def.1)
+                let dragBlue = NSColor(srgbRed: 59.0 / 255.0, green: 130.0 / 255.0, blue: 246.0 / 255.0, alpha: 1.0)
+                if isDragging {
+                    self.drawRoundRect(ctx: ctx, rect: rt.offsetBy(dx: 0, dy: 2.5), radius: 11.0,
+                                       fill: NSColor.black.withAlphaComponent(self.scheme.isLight ? 0.16 : 0.36), stroke: nil)
                 }
-                let fg = def.2 ? pal.statusDanger : (hov ? pal.textPrimary : pal.textSecondary)
+                if def.2 {
+                    self.drawRoundRect(ctx: ctx, rect: rt, radius: 11.0,
+                                       fill: hov ? pal.dangerBtnHoverBg : pal.dangerBtnBg,
+                                       stroke: isDragging ? dragBlue : pal.dangerBorder,
+                                       lineWidth: isDragging ? 1.8 : 1.0)
+                } else {
+                    self.drawRoundRect(ctx: ctx, rect: rt, radius: 11.0,
+                                       fill: (hov || isDragging) ? pal.surfaceElevated : pal.surfaceSubtle,
+                                       stroke: isDragging ? dragBlue : (hov ? pal.borderStrong : pal.hairlineBorder),
+                                       lineWidth: isDragging ? 1.8 : 1.0)
+                }
+                let fg = def.2 ? pal.statusDanger : ((hov || isDragging) ? pal.textPrimary : pal.textSecondary)
                 let icRect = CGRect(x: rt.midX - 10.0, y: rt.minY + 12.0, width: 20.0, height: 20.0)
                 if let icon = def.3 {
                     HudVectorIcons.draw(icon, in: ctx, rect: icRect, color: fg.cgColor, isFlipped: true)
@@ -866,9 +1026,22 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
                     ctx.strokePath()
                     ctx.restoreGState()
                 }
-                drawText(def.0, in: NSRect(x: rt.minX + 4.0, y: rt.minY + 36.0, width: rt.width - 8.0, height: 18.0),
-                         size: 11.0, color: fg, align: .center)
-                pushClippedHit(rt, def.1)
+                self.drawText(def.0, in: NSRect(x: rt.minX + 4.0, y: rt.minY + 36.0, width: rt.width - 8.0, height: 18.0),
+                              size: 11.0, color: fg, align: .center)
+                if !isDragging {
+                    pushClippedHit(rt, def.1)
+                }
+            }
+            var draggingEntry: (Int, String)?
+            for (idx, key) in order.enumerated() {
+                if self.termTileDragging && self.termTilePressedKey == key {
+                    draggingEntry = (idx, key)
+                    continue
+                }
+                drawOneTile(idx, key, false)
+            }
+            if let entry = draggingEntry {
+                drawOneTile(entry.0, entry.1, true)
             }
             cy += 72.0
 
