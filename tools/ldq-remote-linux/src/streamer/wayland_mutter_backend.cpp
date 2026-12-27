@@ -2,6 +2,7 @@
 
 #include "keymap_win_to_x11.hpp"
 #include "protocol.hpp"
+#include "vdd_keeper_protocol.hpp"
 
 #include <gio/gio.h>
 #include <gio/gunixfdlist.h>
@@ -549,6 +550,7 @@ void WaylandMutterBackend::handle_monitors_changed_timer() {
   std::string vmode;
   std::string active_id;
   double vscale = 1.0;
+  bool vsole = true;
   uint64_t enforce_until = 0;
   int retries = 0;
   bool is_virt = stream_is_virtual_atomic_.load();
@@ -557,6 +559,7 @@ void WaylandMutterBackend::handle_monitors_changed_timer() {
     vconn = desired_vconn_;
     vmode = desired_vmode_;
     vscale = desired_vscale_;
+    vsole = desired_vsole_;
     enforce_until = enforce_vconfig_until_ms_;
     retries = enforce_vconfig_retries_;
     active_id = active_disp_.id;
@@ -575,7 +578,10 @@ void WaylandMutterBackend::handle_monitors_changed_timer() {
   // Mutter 46 can asynchronously reset a newly resized virtual monitor's layout back to
   // 1.0x alongside Meta-0 shortly after pipewire renegotiation. Re-apply our desired scale
   // if it drifted within the post-reconfigure enforcement window.
-  if (is_virt && !vconn.empty() && !vmode.empty() &&
+  // Skip sole-monitor enforcement while privacy curtain intentionally keeps physical outputs attached
+  // or while privacy_screen_enabled_ is active (otherwise calling bare ApplyMonitorsConfig without
+  // a live curtain can freeze uncovered rearranged desktop windows onto physical outputs!).
+  if (is_virt && vsole && !vconn.empty() && !vmode.empty() &&
       steady_now_ms() < enforce_until && retries < 6) {
     bool mode_present = false;
     double valid_sc = vscale;
@@ -591,20 +597,30 @@ void WaylandMutterBackend::handle_monitors_changed_timer() {
       break;
     }
     if (mode_present && (!found || !sole || std::fabs(actual_sc - valid_sc) > 0.015)) {
-      int next_retry = retries + 1;
-      {
-        std::lock_guard<std::mutex> lk(disp_mu_);
-        enforce_vconfig_retries_ = next_retry;
-      }
-      if (apply_single_monitor_config(vconn, vmode, valid_sc)) {
-        DisplayState after;
-        if (query_display_state(after)) {
-          found = extract_monitor_layout_state(after, vconn, actual_sc, actual_w, actual_h, sole);
-        }
-        std::printf(
-            "[wayland] re-applied virtual monitor config after MonitorsChanged: %s %s target=%.4f actual=%.4f sole=%d retry=%d\n",
-            vconn.c_str(), vmode.c_str(), valid_sc, actual_sc, sole ? 1 : 0, next_retry);
+      std::printf(
+          "[wayland] MonitorsChanged drift detected: %s found=%d sole=%d n_lm=%zu actual=%.4f target=%.4f privacy=%d frozen=%d\n",
+          vconn.c_str(), found ? 1 : 0, sole ? 1 : 0, st.logical_monitors.size(),
+          actual_sc, valid_sc, privacy_screen_enabled_ ? 1 : 0, privacy_frozen_screensaver_ ? 1 : 0);
+      std::fflush(stdout);
+      if (privacy_screen_enabled_ && privacy_applied_initialized_) {
+        std::printf("[wayland] skipping bare re-apply while privacy mode is active (avoiding uncovered CRTC freeze)\n");
         std::fflush(stdout);
+      } else {
+        int next_retry = retries + 1;
+        {
+          std::lock_guard<std::mutex> lk(disp_mu_);
+          enforce_vconfig_retries_ = next_retry;
+        }
+        if (apply_single_monitor_config(vconn, vmode, valid_sc)) {
+          DisplayState after;
+          if (query_display_state(after)) {
+            found = extract_monitor_layout_state(after, vconn, actual_sc, actual_w, actual_h, sole);
+          }
+          std::printf(
+              "[wayland] re-applied virtual monitor config after MonitorsChanged: %s %s target=%.4f actual=%.4f sole=%d retry=%d\n",
+              vconn.c_str(), vmode.c_str(), valid_sc, actual_sc, sole ? 1 : 0, next_retry);
+          std::fflush(stdout);
+        }
       }
     }
   }
@@ -953,6 +969,7 @@ void WaylandMutterBackend::close() {
   shutting_down_.store(true);
   release_all_held_inputs();
   stop_native_clipboard();
+  privacy_curtain_.stop();
   stop_sessions();
   restore_saved_display_config();
 
@@ -972,15 +989,33 @@ void WaylandMutterBackend::close() {
     desired_vconn_.clear();
     desired_vmode_.clear();
     desired_vscale_ = 1.0;
+    desired_vsole_ = true;
     enforce_vconfig_until_ms_ = 0;
     enforce_vconfig_retries_ = 0;
   }
+  privacy_screen_enabled_ = false;
+  privacy_applied_initialized_ = false;
+  privacy_applied_screensaver_ = false;
+  privacy_fallback_black_ = false;
+  privacy_frozen_screensaver_ = false;
+  privacy_used_powersave_pulse_ = false;
+  capture_paused_.store(false);
   active_scale_.store(1.0);
   active_phys_w_.store(0);
   active_phys_h_.store(0);
   stream_is_virtual_atomic_.store(false);
   has_saved_config_ = false;
   saved_config_ = DisplayState{};
+}
+
+std::string WaylandMutterBackend::virtual_connector() const {
+  std::lock_guard<std::mutex> lk(disp_mu_);
+  return desired_vconn_;
+}
+
+void WaylandMutterBackend::set_display_backup_path(const std::string& path) {
+  std::lock_guard<std::mutex> lk(disp_mu_);
+  display_backup_path_ = path;
 }
 
 bool WaylandMutterBackend::query_display_state(DisplayState& out) const {
@@ -1020,6 +1055,8 @@ bool WaylandMutterBackend::query_display_state(DisplayState& out) const {
     while (g_variant_iter_next(prop_iter, "{&sv}", &k, &v)) {
       if (k && std::strcmp(k, "renderer") == 0 && v && g_variant_is_of_type(v, G_VARIANT_TYPE_STRING)) {
         out.renderer = g_variant_get_string(v, nullptr);
+      } else if (k && std::strcmp(k, "layout-mode") == 0 && v && g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32)) {
+        out.layout_mode = static_cast<int>(g_variant_get_uint32(v));
       }
       if (v) g_variant_unref(v);
     }
@@ -1207,29 +1244,133 @@ bool WaylandMutterBackend::apply_single_monitor_config(
   return apply_monitors_config(st.serial, layout);
 }
 
-void WaylandMutterBackend::save_initial_display_config_once(const DisplayState& st) {
-  if (has_saved_config_ || st.logical_monitors.empty()) return;
-  saved_config_ = st;
-  has_saved_config_ = true;
+std::vector<std::string> WaylandMutterBackend::collect_saved_physical_connectors() const {
+  std::vector<std::string> out;
+  for (const auto& lm : saved_config_.logical_monitors) {
+    for (const auto& conn : lm.connectors) {
+      auto it = std::find_if(saved_config_.monitors.begin(), saved_config_.monitors.end(),
+                             [&](const MonitorInfo& m) { return m.connector == conn; });
+      if (it == saved_config_.monitors.end()) continue;
+      if (is_virtual_monitor_info(*it)) continue;
+      if (std::find(out.begin(), out.end(), conn) == out.end()) {
+        out.push_back(conn);
+      }
+    }
+  }
+  return out;
 }
 
-void WaylandMutterBackend::restore_saved_display_config() {
-  if (!has_saved_config_ || !bus_) return;
-  DisplayState cur;
-  if (!query_display_state(cur)) {
-    has_saved_config_ = false;
-    return;
+bool WaylandMutterBackend::get_mutter_power_save_mode(int& out_mode) const {
+  out_mode = 0;
+  if (!bus_) return false;
+  GError* err = nullptr;
+  GVariant* res = g_dbus_connection_call_sync(
+      bus_, kDisplayConfigBus, kDisplayConfigPath,
+      "org.freedesktop.DBus.Properties", "Get",
+      g_variant_new("(ss)", kDisplayConfigIface, "PowerSaveMode"),
+      G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, &err);
+  if (err || !res) {
+    if (err) g_error_free(err);
+    if (res) g_variant_unref(res);
+    return false;
   }
-  std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>> layout;
-  for (const auto& lm : saved_config_.logical_monitors) {
-    std::vector<std::pair<std::string, std::string>> mons;
-    for (const auto& conn : lm.connectors) {
-      // Only restore monitors still present in Mutter.
+  GVariant* inner = nullptr;
+  g_variant_get(res, "(v)", &inner);
+  if (inner && g_variant_is_of_type(inner, G_VARIANT_TYPE_INT32)) {
+    out_mode = g_variant_get_int32(inner);
+  }
+  if (inner) g_variant_unref(inner);
+  g_variant_unref(res);
+  return true;
+}
+
+bool WaylandMutterBackend::set_mutter_power_save_mode(int mode) const {
+  if (!bus_) return false;
+  GError* err = nullptr;
+  GVariant* res = g_dbus_connection_call_sync(
+      bus_, kDisplayConfigBus, kDisplayConfigPath,
+      "org.freedesktop.DBus.Properties", "Set",
+      g_variant_new("(ssv)", kDisplayConfigIface, "PowerSaveMode", g_variant_new_int32(mode)),
+      nullptr, G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, &err);
+  if (err) {
+    std::fprintf(stderr, "[wayland] set PowerSaveMode=%d failed: %s\n", mode, err->message);
+    std::fflush(stderr);
+    g_error_free(err);
+    if (res) g_variant_unref(res);
+    return false;
+  }
+  if (res) g_variant_unref(res);
+  return true;
+}
+
+bool WaylandMutterBackend::pulse_mutter_power_save_mode(const std::vector<std::string>& phys_conns) {
+  int cur_psm = 0;
+  (void)get_mutter_power_save_mode(cur_psm);
+  if (!set_mutter_power_save_mode(1)) {
+    return false;
+  }
+  privacy_used_powersave_pulse_ = true;
+  bool found_drm = false;
+  bool all_off = false;
+  for (int i = 0; i < 10; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    all_off = ldq::linux_privacy::check_drm_physical_outputs_off(phys_conns, found_drm);
+    if (all_off) break;
+  }
+  // Restore PowerSaveMode back to 0 immediately: Mutter keeps unmapped physical CRTCs at
+  // dpms=Off (active=0) while letting Meta-0 run normally with zero power-save side effects.
+  (void)set_mutter_power_save_mode(0);
+  if (!all_off) {
+    return false;
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  return ldq::linux_privacy::check_drm_physical_outputs_off(phys_conns, found_drm);
+}
+
+bool WaylandMutterBackend::build_virtual_plus_physical_layout(
+    const DisplayState& cur,
+    const std::string& vconn,
+    const std::string& vmode_id,
+    uint32_t v_phys_w,
+    uint32_t v_phys_h,
+    double vscale,
+    std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>>& out_layout,
+    std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs) const {
+  out_layout.clear();
+  out_phys_specs.clear();
+
+  const double safe_vscale = vscale > 0.1 ? vscale : 1.0;
+  const bool logical_layout = (cur.layout_mode != 1);
+
+  LogicalMonitorInfo vlm;
+  vlm.x = 0;
+  vlm.y = 0;
+  vlm.scale = safe_vscale;
+  vlm.transform = 0;
+  vlm.primary = true;
+  vlm.connectors = {vconn};
+  out_layout.push_back({vlm, {{vconn, vmode_id}}});
+
+  int next_x = logical_layout
+                   ? static_cast<int>(std::llround(static_cast<double>(v_phys_w) / safe_vscale))
+                   : static_cast<int>(v_phys_w);
+  next_x = std::max(1, next_x);
+
+  for (const auto& saved_lm : saved_config_.logical_monitors) {
+    for (const auto& conn : saved_lm.connectors) {
+      if (conn == vconn) continue;
       auto cur_it = std::find_if(cur.monitors.begin(), cur.monitors.end(),
                                  [&](const MonitorInfo& m) { return m.connector == conn; });
       if (cur_it == cur.monitors.end() || cur_it->modes.empty()) continue;
-      // Look up original mode_id if still valid, else preferred/first mode.
-      std::string mode_id = cur_it->modes[0].id;
+      if (is_virtual_monitor_info(*cur_it)) continue;
+
+      const ModeInfo* chosen_mode = &cur_it->modes[0];
+      for (const auto& cm : cur_it->modes) {
+        if (cm.is_preferred) {
+          chosen_mode = &cm;
+          break;
+        }
+      }
       auto saved_it = std::find_if(saved_config_.monitors.begin(), saved_config_.monitors.end(),
                                    [&](const MonitorInfo& m) { return m.connector == conn; });
       if (saved_it != saved_config_.monitors.end()) {
@@ -1238,32 +1379,647 @@ void WaylandMutterBackend::restore_saved_display_config() {
             auto match = std::find_if(cur_it->modes.begin(), cur_it->modes.end(),
                                       [&](const ModeInfo& cm) { return cm.id == sm.id; });
             if (match != cur_it->modes.end()) {
-              mode_id = match->id;
+              chosen_mode = &(*match);
             }
             break;
           }
         }
       }
-      mons.push_back({conn, mode_id});
+
+      const double phys_sc = pick_closest_scale(chosen_mode->supported_scales, saved_lm.scale);
+      const bool swap_axes = (saved_lm.transform & 1U) == 1U;
+      const uint32_t rot_w = swap_axes ? chosen_mode->height : chosen_mode->width;
+      const uint32_t rot_h = swap_axes ? chosen_mode->width : chosen_mode->height;
+
+      LogicalMonitorInfo plm;
+      plm.x = next_x;
+      plm.y = 0;
+      plm.scale = phys_sc;
+      plm.transform = saved_lm.transform;
+      plm.primary = false;
+      plm.connectors = {conn};
+      out_layout.push_back({plm, {{conn, chosen_mode->id}}});
+
+      ldq::linux_privacy::PhysicalMonitorSpec spec;
+      spec.connector = conn;
+      spec.vendor = cur_it->vendor;
+      spec.product = cur_it->product;
+      spec.x = plm.x;
+      spec.y = plm.y;
+      spec.phys_w = rot_w;
+      spec.phys_h = rot_h;
+      spec.scale_percent = std::clamp<int>(static_cast<int>(std::llround(phys_sc * 100.0)), 100, 400);
+      out_phys_specs.push_back(std::move(spec));
+
+      const int adv_w = logical_layout
+                            ? static_cast<int>(std::llround(static_cast<double>(rot_w) / std::max(0.1, phys_sc)))
+                            : static_cast<int>(rot_w);
+      next_x += std::max(1, adv_w);
     }
-    if (!mons.empty()) {
-      LogicalMonitorInfo restored = lm;
-      // Ensure saved scale is valid for the current monitor mode.
-      auto cur_it = std::find_if(cur.monitors.begin(), cur.monitors.end(),
-                                 [&](const MonitorInfo& m) { return m.connector == mons[0].first; });
-      if (cur_it != cur.monitors.end()) {
+  }
+  return !out_layout.empty();
+}
+
+bool WaylandMutterBackend::apply_virtual_plus_physical_layout(
+    const std::string& vconn,
+    const std::string& vmode_id,
+    uint32_t v_phys_w,
+    uint32_t v_phys_h,
+    double vscale,
+    std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs) const {
+  out_phys_specs.clear();
+  DisplayState cur;
+  if (!query_display_state(cur)) return false;
+  std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>> layout;
+  if (!build_virtual_plus_physical_layout(cur, vconn, vmode_id, v_phys_w, v_phys_h, vscale, layout, out_phys_specs)) {
+    return false;
+  }
+  return apply_monitors_config(cur.serial, layout);
+}
+
+void WaylandMutterBackend::set_privacy_screen(bool enabled) {
+  if (!enabled && privacy_screen_enabled_) {
+    privacy_curtain_.hide();
+    if (privacy_used_powersave_pulse_ && bus_) {
+      int psm = 0;
+      if (get_mutter_power_save_mode(psm) && psm != 0) {
+        (void)set_mutter_power_save_mode(0);
+      }
+      privacy_used_powersave_pulse_ = false;
+    }
+    privacy_applied_initialized_ = false;
+    privacy_fallback_black_ = false;
+    privacy_frozen_screensaver_ = false;
+    privacy_applied_screensaver_ = false;
+  }
+  privacy_screen_enabled_ = enabled;
+}
+
+void WaylandMutterBackend::apply_privacy_state_for_virtual(
+    const std::string& vconn,
+    const std::string& vmode_id,
+    uint32_t aligned_w,
+    uint32_t aligned_h,
+    double chosen_sc) {
+  const std::string conf_path = ldq::linux_privacy::default_privacy_conf_path();
+  const std::string json_path = ldq::linux_privacy::sibling_settings_json_path(conf_path);
+  privacy_conf_stamp_ = ldq::linux_privacy::stat_privacy_file(conf_path);
+  privacy_json_stamp_ = ldq::linux_privacy::stat_privacy_file(json_path);
+  const auto pcfg = ldq::linux_privacy::load_privacy_active_config(conf_path);
+  privacy_applied_initialized_ = true;
+  privacy_applied_screensaver_ = pcfg.screensaver_mode;
+  privacy_fallback_black_ = false;
+  privacy_frozen_screensaver_ = false;
+
+  const auto phys_conns = collect_saved_physical_connectors();
+  if (phys_conns.empty()) {
+    // Headless virtual-only host: no physical monitors to hide or cover.
+    privacy_curtain_.hide();
+    {
+      std::lock_guard<std::mutex> lk(disp_mu_);
+      desired_vsole_ = true;
+    }
+    return;
+  }
+
+  auto park_pointer_on_virtual = [&](double x_frac, double y_frac) -> bool {
+    if (!bus_ || !session_started_ || rd_session_path_.empty() || sc_stream_path_.empty()) return false;
+    const double safe_sc = chosen_sc > 0.1 ? chosen_sc : 1.0;
+    const double lw = std::max(1.0, static_cast<double>(aligned_w) / safe_sc);
+    const double lh = std::max(1.0, static_cast<double>(aligned_h) / safe_sc);
+    const double px = std::clamp(lw * x_frac, 0.0, std::max(0.0, lw - 1.0));
+    const double py = std::clamp(lh * y_frac, 0.0, std::max(0.0, lh - 1.0));
+    GError* err = nullptr;
+    std::lock_guard<std::mutex> lk(inp_mu_);
+    GVariant* r = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "NotifyPointerMotionAbsolute",
+        g_variant_new("(sdd)", sc_stream_path_.c_str(), px, py),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &err);
+    if (err) {
+      std::fprintf(stderr, "[wayland] privacy park_pointer_on_virtual failed: %s\n", err->message);
+      std::fflush(stderr);
+      g_error_free(err);
+      if (r) g_variant_unref(r);
+      return false;
+    }
+    if (r) g_variant_unref(r);
+    return true;
+  };
+
+  auto move_pointer_relative = [&](double dx, double dy) -> bool {
+    if (!bus_ || !session_started_ || rd_session_path_.empty()) return false;
+    GError* err = nullptr;
+    std::lock_guard<std::mutex> lk(inp_mu_);
+    GVariant* r = g_dbus_connection_call_sync(
+        bus_, kRemoteDesktopBus, rd_session_path_.c_str(), kRemoteDesktopSessionIface,
+        "NotifyPointerMotionRelative",
+        g_variant_new("(dd)", dx, dy),
+        nullptr, G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &err);
+    if (err) {
+      std::fprintf(stderr, "[wayland] privacy move_pointer_relative failed: %s\n", err->message);
+      std::fflush(stderr);
+      g_error_free(err);
+      if (r) g_variant_unref(r);
+      return false;
+    }
+    if (r) g_variant_unref(r);
+    return true;
+  };
+
+  // Sweep the pointer briefly onto each physical curtain window (which sets GDK_BLANK_CURSOR)
+  // before parking it back onto Meta-0 and waiting for KMS to commit cursor-plane updates.
+  // Without this, Mutter 46 + nouveau can leave the previous arrow cursor sprite (curs-0 / curs-1)
+  // frozen on top of the black/screensaver physical output after removing it from logical_monitors.
+  auto clear_physical_cursor_planes = [&](const std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& specs) {
+    if (specs.empty()) return;
+    DisplayState cur;
+    bool logical_layout = true;
+    if (query_display_state(cur)) {
+      logical_layout = (cur.layout_mode != 1);
+    }
+    const double safe_vsc = chosen_sc > 0.1 ? chosen_sc : 1.0;
+    const double v_lw = logical_layout ? (static_cast<double>(aligned_w) / safe_vsc) : static_cast<double>(aligned_w);
+    for (const auto& sp : specs) {
+      const double start_x = std::max(0.0, v_lw - 4.0);
+      if (!park_pointer_on_virtual(0.999, 0.25)) break;
+      const double sp_sc = std::max(0.1, static_cast<double>(sp.scale_percent) / 100.0);
+      const double sp_lw = logical_layout ? (static_cast<double>(sp.phys_w) / sp_sc) : static_cast<double>(sp.phys_w);
+      const double target_x = static_cast<double>(sp.x) + std::max(40.0, sp_lw * 0.35);
+      const double total_dx = target_x - start_x;
+      if (total_dx > 0.0) {
+        const int steps = std::clamp(static_cast<int>(total_dx / 80.0), 1, 40);
+        const double step_dx = total_dx / static_cast<double>(steps);
+        for (int s = 0; s < steps; ++s) {
+          if (!move_pointer_relative(step_dx, 0.0)) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+      }
+    }
+    (void)park_pointer_on_virtual(0.5, 0.5);
+    std::this_thread::sleep_for(std::chrono::milliseconds(160));
+  };
+
+  auto apply_sole_and_check_drm = [&](bool& out_found_drm, bool enable_enforce = true) -> bool {
+    {
+      std::lock_guard<std::mutex> lk(disp_mu_);
+      desired_vsole_ = true;
+      enforce_vconfig_until_ms_ = enable_enforce ? (steady_now_ms() + 5000) : 0;
+      enforce_vconfig_retries_ = 0;
+    }
+    (void)park_pointer_on_virtual(0.5, 0.5);
+    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    for (int round = 0; round < 2; ++round) {
+      (void)apply_single_monitor_config(vconn, vmode_id, chosen_sc);
+      std::this_thread::sleep_for(std::chrono::milliseconds(140));
+      DisplayState check;
+      double actual_sc = 1.0;
+      uint32_t actual_w = 0, actual_h = 0;
+      bool sole = false;
+      if (query_display_state(check) &&
+          extract_monitor_layout_state(check, vconn, actual_sc, actual_w, actual_h, sole) &&
+          sole && std::fabs(actual_sc - chosen_sc) <= 0.015) {
+        break;
+      }
+    }
+    out_found_drm = false;
+    bool all_off = false;
+    for (int i = 0; i < 6; ++i) {
+      all_off = ldq::linux_privacy::check_drm_physical_outputs_off(phys_conns, out_found_drm);
+      if (all_off) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    }
+    return all_off;
+  };
+
+  if (!pcfg.screensaver_mode) {
+    // Mode=off fast path: keep Meta-0 as sole logical monitor (zero flash, zero windows on
+    // physical outputs, zero mouse escape). If Mutter keeps physical CRTCs at dpms=On (e.g.
+    // Mutter 46 + nouveau), pulse PowerSaveMode 1->0 to genuinely force physical CRTCs to
+    // dpms=Off (active=0) while leaving Meta-0 fully interactive at PowerSaveMode=0.
+    privacy_curtain_.hide();
+    bool found_drm = false;
+    bool all_off = apply_sole_and_check_drm(found_drm);
+    if (all_off) {
+      std::printf("[wayland] privacy mode=off: physical monitor(s) powered off (%zu)\n", phys_conns.size());
+      std::fflush(stdout);
+      return;
+    }
+    if (pulse_mutter_power_save_mode(phys_conns)) {
+      std::printf("[wayland] privacy mode=off: physical monitor(s) powered off via PowerSaveMode pulse (%zu)\n",
+                  phys_conns.size());
+      std::fflush(stdout);
+      return;
+    }
+
+    // Last-resort fallback for drivers that do not stay dpms=Off after PowerSaveMode returns to 0:
+    // pre-arm & paint solid black curtains on physical outputs, then drop back to sole Meta-0.
+    std::printf("[wayland] privacy mode=off: PowerSaveMode pulse did not keep outputs off (drmFound=%d); falling back to pre-painted black frame\n",
+                found_drm ? 1 : 0);
+    std::fflush(stdout);
+    DisplayState cur;
+    std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>> layout;
+    std::vector<ldq::linux_privacy::PhysicalMonitorSpec> phys_specs;
+    if (query_display_state(cur) &&
+        build_virtual_plus_physical_layout(cur, vconn, vmode_id, aligned_w, aligned_h, chosen_sc, layout, phys_specs) &&
+        !phys_specs.empty()) {
+      {
+        std::lock_guard<std::mutex> lk(disp_mu_);
+        desired_vsole_ = false;
+        enforce_vconfig_until_ms_ = 0;
+        enforce_vconfig_retries_ = 0;
+      }
+      // Pre-arm curtain before exposing physical outputs so wl_output maps immediately on arrival.
+      const uint64_t tok = privacy_curtain_.next_ready_token();
+      (void)privacy_curtain_.show("black", vconn, phys_specs, conf_path, tok);
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+      if (apply_monitors_config(cur.serial, layout)) {
+        if (!privacy_curtain_.wait_ready(tok, 3500)) {
+          std::fprintf(stderr, "[wayland] privacy mode=off fallback: curtain ACK timed out (tok=%llu)\n",
+                       static_cast<unsigned long long>(tok));
+          std::fflush(stderr);
+        } else {
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        clear_physical_cursor_planes(phys_specs);
+      }
+    }
+    (void)apply_sole_and_check_drm(found_drm);
+    privacy_curtain_.hide();
+    privacy_fallback_black_ = true;
+    return;
+  }
+
+  // Mode=screensaver: pre-arm curtain (and pre-decode any custom wallpaper while monitors are
+  // still dark), then attach physical outputs and WAIT for ldq-privacy-curtain to confirm
+  // fullscreen frames are committed on EVERY physical monitor before freezing the CRTCs.
+  DisplayState cur;
+  std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>> layout;
+  std::vector<ldq::linux_privacy::PhysicalMonitorSpec> phys_specs;
+  const bool built =
+      query_display_state(cur) &&
+      build_virtual_plus_physical_layout(cur, vconn, vmode_id, aligned_w, aligned_h, chosen_sc, layout, phys_specs) &&
+      !phys_specs.empty();
+  bool curtain_confirmed = false;
+  if (built) {
+    {
+      std::lock_guard<std::mutex> lk(disp_mu_);
+      desired_vsole_ = false;
+      enforce_vconfig_until_ms_ = 0;
+      enforce_vconfig_retries_ = 0;
+    }
+    const uint64_t t0 = steady_now_ms();
+    const uint64_t tok = privacy_curtain_.next_ready_token();
+    (void)privacy_curtain_.show("screensaver", vconn, phys_specs, conf_path, tok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    if (apply_monitors_config(cur.serial, layout)) {
+      curtain_confirmed = privacy_curtain_.wait_ready(tok, 5000);
+      std::printf("[wayland] privacy mode=screensaver: wait_ready tok=%llu -> %d (elapsed=%llums)\n",
+                  static_cast<unsigned long long>(tok), curtain_confirmed ? 1 : 0,
+                  static_cast<unsigned long long>(steady_now_ms() - t0));
+      std::fflush(stdout);
+      if (!curtain_confirmed) {
+        std::fprintf(stderr, "[wayland] privacy mode=screensaver: curtain ACK timed out (tok=%llu); retrying once\n",
+                     static_cast<unsigned long long>(tok));
+        std::fflush(stderr);
+        const uint64_t tok2 = privacy_curtain_.next_ready_token();
+        (void)privacy_curtain_.show("screensaver", vconn, phys_specs, conf_path, tok2);
+        curtain_confirmed = privacy_curtain_.wait_ready(tok2, 3000);
+      }
+      if (curtain_confirmed) {
+        // Give Mutter/nouveau KMS a brief margin to scan out the confirmed fullscreen curtain
+        // buffers before clearing hardware cursor planes and freezing the CRTCs.
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        clear_physical_cursor_planes(phys_specs);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      } else {
+        std::fprintf(stderr, "[wayland] privacy mode=screensaver: curtain still not confirmed; refusing to freeze uncovered desktop\n");
+        std::fflush(stderr);
+      }
+    }
+  }
+
+  // Drop physical monitors back to sole Meta-0 so Mutter migrates every window onto Meta-0.
+  // Disable post-sole MonitorsChanged bare re-apply during privacy freeze so the D-Bus thread
+  // can never race with apply_sole_and_check_drm() and freeze an uncovered frame after HIDE.
+  bool found_drm = false;
+  const bool all_off = apply_sole_and_check_drm(found_drm, false);
+  if (built && !curtain_confirmed && !all_off) {
+    // Safety net: never leave rearranged desktop windows frozen and illuminated on physical outputs.
+    privacy_curtain_.hide();
+    if (pulse_mutter_power_save_mode(phys_conns)) {
+      std::printf("[wayland] privacy mode=screensaver: fell back to PowerSaveMode off after unconfirmed curtain\n");
+      std::fflush(stdout);
+      return;
+    }
+  }
+  if (!all_off) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    privacy_curtain_.hide();
+    privacy_frozen_screensaver_ = true;
+    std::printf("[wayland] privacy mode=screensaver: holding pre-painted screensaver frame on %zu physical monitor(s) with sole virtual monitor (confirmed=%d)\n",
+                phys_specs.size(), curtain_confirmed ? 1 : 0);
+    std::fflush(stdout);
+    return;
+  }
+
+  // Hardware genuinely powered off the physical outputs, so screensaver wouldn't be visible;
+  // re-attach physical monitors with live fullscreen screensaver curtain windows.
+  {
+    std::lock_guard<std::mutex> lk(disp_mu_);
+    desired_vsole_ = false;
+    enforce_vconfig_until_ms_ = 0;
+    enforce_vconfig_retries_ = 0;
+  }
+  phys_specs.clear();
+  if (apply_virtual_plus_physical_layout(vconn, vmode_id, aligned_w, aligned_h, chosen_sc, phys_specs) &&
+      !phys_specs.empty()) {
+    (void)privacy_curtain_.show("screensaver", vconn, phys_specs, conf_path);
+    (void)park_pointer_on_virtual(0.5, 0.5);
+    std::printf("[wayland] privacy mode=screensaver: live curtain active on %zu physical monitor(s)\n",
+                phys_specs.size());
+    std::fflush(stdout);
+  }
+}
+
+void WaylandMutterBackend::tick_privacy() {
+  if (shutting_down_.load() || !stream_is_virtual_ || !privacy_screen_enabled_) {
+    return;
+  }
+  const std::string conf_path = ldq::linux_privacy::default_privacy_conf_path();
+  const std::string json_path = ldq::linux_privacy::sibling_settings_json_path(conf_path);
+  const auto st = ldq::linux_privacy::stat_privacy_file(conf_path);
+  const auto jst = ldq::linux_privacy::stat_privacy_file(json_path);
+  const bool need_curtain_restart = privacy_curtain_.is_visible() && !privacy_curtain_.is_running();
+  if (!need_curtain_restart && st == privacy_conf_stamp_ && jst == privacy_json_stamp_) {
+    return;
+  }
+  privacy_conf_stamp_ = st;
+  privacy_json_stamp_ = jst;
+  const auto pcfg = ldq::linux_privacy::load_privacy_active_config(conf_path);
+  if (!need_curtain_restart && !privacy_frozen_screensaver_ &&
+      pcfg.screensaver_mode == privacy_applied_screensaver_) {
+    // Live curtain windows hot-reload image/fit/crop changes directly inside ldq-privacy-curtain.
+    return;
+  }
+
+  std::string vconn;
+  std::string vmode;
+  double vscale = 1.0;
+  {
+    std::lock_guard<std::mutex> lk(disp_mu_);
+    vconn = desired_vconn_;
+    vmode = desired_vmode_;
+    vscale = desired_vscale_;
+  }
+  const uint32_t pw = active_phys_w_.load();
+  const uint32_t ph = active_phys_h_.load();
+  if (vconn.empty() || vmode.empty() || pw == 0 || ph == 0) {
+    return;
+  }
+  apply_privacy_state_for_virtual(vconn, vmode, pw, ph, vscale);
+}
+
+void WaylandMutterBackend::save_display_backup_to_disk(const DisplayState& st, int power_save_mode) const {
+  std::string path;
+  {
+    std::lock_guard<std::mutex> lk(disp_mu_);
+    path = display_backup_path_;
+  }
+  if (path.empty() || st.logical_monitors.empty()) return;
+
+  bool has_physical = false;
+  for (const auto& lm : st.logical_monitors) {
+    for (const auto& conn : lm.connectors) {
+      auto it = std::find_if(st.monitors.begin(), st.monitors.end(),
+                             [&](const MonitorInfo& m) { return m.connector == conn; });
+      if (it != st.monitors.end() && !is_virtual_monitor_info(*it)) {
+        has_physical = true;
+        break;
+      }
+    }
+    if (has_physical) break;
+  }
+  if (!has_physical) return;
+
+  std::ostringstream os;
+  os << "version=1\n";
+  os << "power_save_mode=" << power_save_mode << "\n";
+  for (const auto& lm : st.logical_monitors) {
+    if (lm.connectors.empty()) continue;
+    std::string mode_id;
+    auto it = std::find_if(st.monitors.begin(), st.monitors.end(),
+                           [&](const MonitorInfo& m) { return m.connector == lm.connectors[0]; });
+    if (it != st.monitors.end()) {
+      for (const auto& md : it->modes) {
+        if (md.is_current) {
+          mode_id = md.id;
+          break;
+        }
+      }
+      if (mode_id.empty() && !it->modes.empty()) mode_id = it->modes[0].id;
+    }
+    if (it == st.monitors.end() || is_virtual_monitor_info(*it)) continue;
+    os << "logical=" << lm.connectors[0]
+       << '|' << mode_id
+       << '|' << lm.x
+       << '|' << lm.y
+       << '|' << lm.scale
+       << '|' << lm.transform
+       << '|' << (lm.primary ? 1 : 0)
+       << "\n";
+  }
+  (void)ldq::vdd_keeper::write_file_atomic(path, os.str());
+}
+
+void WaylandMutterBackend::remove_display_backup_file() const {
+  std::string path;
+  {
+    std::lock_guard<std::mutex> lk(disp_mu_);
+    path = display_backup_path_;
+  }
+  if (!path.empty()) {
+    (void)::unlink(path.c_str());
+  }
+}
+
+bool WaylandMutterBackend::restore_display_from_backup_file(const std::string& path) {
+  if (path.empty()) return false;
+  std::ifstream ifs(path);
+  if (!ifs.is_open()) return false;
+
+  int saved_psm = 0;
+  struct Entry {
+    std::string connector;
+    std::string mode_id;
+    LogicalMonitorInfo lm;
+  };
+  std::vector<Entry> entries;
+  std::string line;
+  while (std::getline(ifs, line)) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    if (line.rfind("power_save_mode=", 0) == 0) {
+      saved_psm = std::atoi(line.c_str() + 16);
+    } else if (line.rfind("logical=", 0) == 0) {
+      std::vector<std::string> parts;
+      size_t start = 8;
+      while (true) {
+        size_t bar = line.find('|', start);
+        if (bar == std::string::npos) {
+          parts.push_back(line.substr(start));
+          break;
+        }
+        parts.push_back(line.substr(start, bar - start));
+        start = bar + 1;
+      }
+      if (parts.size() >= 7 && !parts[0].empty()) {
+        Entry e;
+        e.connector = parts[0];
+        e.mode_id = parts[1];
+        e.lm.x = std::atoi(parts[2].c_str());
+        e.lm.y = std::atoi(parts[3].c_str());
+        e.lm.scale = std::atof(parts[4].c_str());
+        if (e.lm.scale <= 0.1) e.lm.scale = 1.0;
+        e.lm.transform = static_cast<uint32_t>(std::strtoul(parts[5].c_str(), nullptr, 10));
+        e.lm.primary = (parts[6] == "1");
+        e.lm.connectors = {e.connector};
+        entries.push_back(std::move(e));
+      }
+    }
+  }
+  ifs.close();
+
+  WaylandMutterBackend tmp;
+  if (!tmp.open()) {
+    return false;
+  }
+  (void)saved_psm;
+  (void)tmp.set_mutter_power_save_mode(0);
+
+  bool ok = true;
+  if (!entries.empty()) {
+    ok = false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      DisplayState cur;
+      if (!tmp.query_display_state(cur)) break;
+      std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>> layout;
+      for (const auto& e : entries) {
+        auto cur_it = std::find_if(cur.monitors.begin(), cur.monitors.end(),
+                                   [&](const MonitorInfo& m) { return m.connector == e.connector; });
+        if (cur_it == cur.monitors.end() || cur_it->modes.empty()) continue;
+        std::string mode_id = cur_it->modes[0].id;
         for (const auto& cm : cur_it->modes) {
-          if (cm.id == mons[0].second && !cm.supported_scales.empty()) {
-            restored.scale = pick_closest_scale(cm.supported_scales, restored.scale);
+          if (cm.id == e.mode_id) {
+            mode_id = cm.id;
+            break;
+          }
+          if (cm.is_preferred) mode_id = cm.id;
+        }
+        LogicalMonitorInfo lm = e.lm;
+        for (const auto& cm : cur_it->modes) {
+          if (cm.id == mode_id && !cm.supported_scales.empty()) {
+            lm.scale = pick_closest_scale(cm.supported_scales, lm.scale);
             break;
           }
         }
+        layout.push_back({lm, {{e.connector, mode_id}}});
       }
-      layout.push_back({restored, std::move(mons)});
+      if (layout.empty() || tmp.apply_monitors_config(cur.serial, layout)) {
+        ok = true;
+        break;
+      }
+      if (attempt == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
     }
   }
-  if (!layout.empty()) {
-    (void)apply_monitors_config(cur.serial, layout);
+  tmp.close();
+  if (ok) {
+    (void)::unlink(path.c_str());
+  }
+  return ok;
+}
+
+void WaylandMutterBackend::save_initial_display_config_once(const DisplayState& st) {
+  if (has_saved_config_ || st.logical_monitors.empty()) return;
+  saved_config_ = st;
+  has_saved_config_ = true;
+  int psm = 0;
+  (void)get_mutter_power_save_mode(psm);
+  save_display_backup_to_disk(st, psm);
+}
+
+void WaylandMutterBackend::restore_saved_display_config() {
+  if (privacy_used_powersave_pulse_ && bus_) {
+    int psm = 0;
+    if (get_mutter_power_save_mode(psm) && psm != 0) {
+      (void)set_mutter_power_save_mode(0);
+    }
+    privacy_used_powersave_pulse_ = false;
+  }
+  privacy_applied_initialized_ = false;
+  if (!has_saved_config_ || !bus_) {
+    return;
+  }
+  bool restored_ok = false;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    DisplayState cur;
+    if (!query_display_state(cur)) {
+      has_saved_config_ = false;
+      return;
+    }
+    std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>> layout;
+    for (const auto& lm : saved_config_.logical_monitors) {
+      std::vector<std::pair<std::string, std::string>> mons;
+      for (const auto& conn : lm.connectors) {
+        // Only restore monitors still present in Mutter.
+        auto cur_it = std::find_if(cur.monitors.begin(), cur.monitors.end(),
+                                   [&](const MonitorInfo& m) { return m.connector == conn; });
+        if (cur_it == cur.monitors.end() || cur_it->modes.empty()) continue;
+        // Look up original mode_id if still valid, else preferred/first mode.
+        std::string mode_id = cur_it->modes[0].id;
+        auto saved_it = std::find_if(saved_config_.monitors.begin(), saved_config_.monitors.end(),
+                                     [&](const MonitorInfo& m) { return m.connector == conn; });
+        if (saved_it != saved_config_.monitors.end()) {
+          for (const auto& sm : saved_it->modes) {
+            if (sm.is_current) {
+              auto match = std::find_if(cur_it->modes.begin(), cur_it->modes.end(),
+                                        [&](const ModeInfo& cm) { return cm.id == sm.id; });
+              if (match != cur_it->modes.end()) {
+                mode_id = match->id;
+              }
+              break;
+            }
+          }
+        }
+        mons.push_back({conn, mode_id});
+      }
+      if (!mons.empty()) {
+        LogicalMonitorInfo restored = lm;
+        // Ensure saved scale is valid for the current monitor mode.
+        auto cur_it = std::find_if(cur.monitors.begin(), cur.monitors.end(),
+                                   [&](const MonitorInfo& m) { return m.connector == mons[0].first; });
+        if (cur_it != cur.monitors.end()) {
+          for (const auto& cm : cur_it->modes) {
+            if (cm.id == mons[0].second && !cm.supported_scales.empty()) {
+              restored.scale = pick_closest_scale(cm.supported_scales, restored.scale);
+              break;
+            }
+          }
+        }
+        layout.push_back({restored, std::move(mons)});
+      }
+    }
+    if (layout.empty() || apply_monitors_config(cur.serial, layout)) {
+      restored_ok = true;
+      break;
+    }
+    if (attempt == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+  if (restored_ok) {
+    remove_display_backup_file();
   }
   has_saved_config_ = false;
 }
@@ -1633,12 +2389,14 @@ bool WaylandMutterBackend::ensure_sessions_started(
 }
 
 void WaylandMutterBackend::stop_sessions() {
+  privacy_curtain_.stop();
   {
     std::lock_guard<std::mutex> lk(disp_mu_);
     enforce_vconfig_until_ms_ = 0;
     enforce_vconfig_retries_ = 0;
     desired_vconn_.clear();
     desired_vmode_.clear();
+    desired_vsole_ = true;
   }
   pw_tearing_down_.store(true);
   disconnect_pipewire();
@@ -1915,6 +2673,11 @@ void WaylandMutterBackend::handle_pw_process() {
 
   if (!latest_vid_buf) return;
 
+  if (capture_paused_.load()) {
+    pw_stream_queue_buffer(pw_stream_, latest_vid_buf);
+    return;
+  }
+
   spa_buffer* sb = latest_vid_buf->buffer;
   uint32_t w = 0, h = 0, fmt = 0;
   {
@@ -2050,8 +2813,15 @@ bool WaylandMutterBackend::configure_stream(
   }
 
   if (want_virtual) {
+    const bool had_virtual_session = session_started_ && stream_is_virtual_;
+    std::string prev_vconn;
+    std::string prev_vmode;
+    double prev_vscale = 1.0;
     {
       std::lock_guard<std::mutex> lk(disp_mu_);
+      prev_vconn = desired_vconn_;
+      prev_vmode = desired_vmode_;
+      prev_vscale = desired_vscale_;
       enforce_vconfig_until_ms_ = 0;
       enforce_vconfig_retries_ = 0;
     }
@@ -2091,53 +2861,128 @@ bool WaylandMutterBackend::configure_stream(
       double target_sc = target_scale_percent > 0 ? (std::clamp(target_scale_percent, 100, 300) / 100.0) : 1.0;
       double chosen_sc = pick_closest_scale(vscales, target_sc);
 
-      // Let Mutter finish its initial async virtual-monitor reconfiguration burst before applying scale.
-      const auto quiet_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(240);
-      uint64_t last_gen = monitors_changed_gen_.load();
-      auto last_gen_at = std::chrono::steady_clock::now();
-      while (std::chrono::steady_clock::now() < quiet_deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        uint64_t cur_gen = monitors_changed_gen_.load();
-        if (cur_gen != last_gen) {
-          last_gen = cur_gen;
-          last_gen_at = std::chrono::steady_clock::now();
-        } else if (std::chrono::steady_clock::now() - last_gen_at >= std::chrono::milliseconds(80)) {
-          break;
+      const bool same_virtual_target =
+          had_virtual_session &&
+          !prev_vconn.empty() && prev_vconn == vconn &&
+          !prev_vmode.empty() && prev_vmode == vmode_id &&
+          std::fabs(prev_vscale - chosen_sc) <= 0.015;
+
+      bool reused_layout_cleanly = false;
+      if (same_virtual_target) {
+        DisplayState check;
+        double actual_sc = chosen_sc;
+        uint32_t actual_w = 0, actual_h = 0;
+        bool sole = false;
+        const bool in_layout = query_display_state(check) &&
+                               extract_monitor_layout_state(check, vconn, actual_sc, actual_w, actual_h, sole) &&
+                               std::fabs(actual_sc - chosen_sc) <= 0.015;
+        if (in_layout && privacy_screen_enabled_ && privacy_applied_initialized_) {
+          const std::string conf_path = ldq::linux_privacy::default_privacy_conf_path();
+          const std::string json_path = ldq::linux_privacy::sibling_settings_json_path(conf_path);
+          const auto pcfg = ldq::linux_privacy::load_privacy_active_config(conf_path);
+          const bool conf_same = (pcfg.screensaver_mode == privacy_applied_screensaver_) &&
+                                 (ldq::linux_privacy::stat_privacy_file(conf_path) == privacy_conf_stamp_) &&
+                                 (ldq::linux_privacy::stat_privacy_file(json_path) == privacy_json_stamp_);
+          if (conf_same) {
+            const auto phys_conns = collect_saved_physical_connectors();
+            if (phys_conns.empty()) {
+              reused_layout_cleanly = true;
+            } else if (!pcfg.screensaver_mode && sole) {
+              if (privacy_fallback_black_) {
+                reused_layout_cleanly = true;
+              } else {
+                bool found_drm = false;
+                reused_layout_cleanly = ldq::linux_privacy::check_drm_physical_outputs_off(phys_conns, found_drm);
+              }
+            } else if (pcfg.screensaver_mode &&
+                       ((privacy_frozen_screensaver_ && sole) ||
+                        (!privacy_frozen_screensaver_ && privacy_curtain_.is_visible() && privacy_curtain_.is_running()))) {
+              reused_layout_cleanly = true;
+            }
+          }
+        } else if (in_layout && !privacy_screen_enabled_ && !privacy_applied_initialized_ && sole) {
+          reused_layout_cleanly = true;
+        }
+        if (reused_layout_cleanly) {
+          applied_scale = actual_sc;
+          std::printf("[wayland] reused active virtual monitor & privacy state without flicker: %s %ux%u scale=%.4f privacy=%d\n",
+                      vconn.c_str(), aligned_w, aligned_h, applied_scale, privacy_screen_enabled_ ? 1 : 0);
+          std::fflush(stdout);
         }
       }
 
-      // Apply single-monitor fractional scale and verify Mutter didn't overwrite it back to 1.0x + Meta-0.
-      bool verified = false;
-      for (int round = 0; round < 3; ++round) {
-        (void)apply_single_monitor_config(vconn, vmode_id, chosen_sc);
-        std::this_thread::sleep_for(std::chrono::milliseconds(120));
-        DisplayState check;
-        double actual_sc = 1.0;
-        uint32_t actual_w = 0, actual_h = 0;
-        bool sole = false;
-        if (query_display_state(check) &&
-            extract_monitor_layout_state(check, vconn, actual_sc, actual_w, actual_h, sole)) {
-          applied_scale = actual_sc;
-          if (sole && std::fabs(actual_sc - chosen_sc) <= 0.015) {
-            verified = true;
+      bool verified = reused_layout_cleanly;
+      if (!reused_layout_cleanly) {
+        // Let Mutter finish its initial async virtual-monitor reconfiguration burst before applying scale.
+        const auto quiet_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(240);
+        uint64_t last_gen = monitors_changed_gen_.load();
+        auto last_gen_at = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() < quiet_deadline) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          uint64_t cur_gen = monitors_changed_gen_.load();
+          if (cur_gen != last_gen) {
+            last_gen = cur_gen;
+            last_gen_at = std::chrono::steady_clock::now();
+          } else if (std::chrono::steady_clock::now() - last_gen_at >= std::chrono::milliseconds(80)) {
             break;
           }
         }
-      }
 
-      {
-        std::lock_guard<std::mutex> lk(disp_mu_);
-        desired_vconn_ = vconn;
-        desired_vmode_ = vmode_id;
-        desired_vscale_ = chosen_sc;
-        enforce_vconfig_until_ms_ = steady_now_ms() + 5000;
-        enforce_vconfig_retries_ = 0;
-      }
+        if (privacy_screen_enabled_) {
+          {
+            std::lock_guard<std::mutex> lk(disp_mu_);
+            desired_vconn_ = vconn;
+            desired_vmode_ = vmode_id;
+            desired_vscale_ = chosen_sc;
+            desired_vsole_ = false;
+            enforce_vconfig_until_ms_ = 0;
+            enforce_vconfig_retries_ = 0;
+          }
+          apply_privacy_state_for_virtual(vconn, vmode_id, aligned_w, aligned_h, chosen_sc);
+          DisplayState check;
+          double actual_sc = applied_scale;
+          uint32_t actual_w = 0, actual_h = 0;
+          bool sole = false;
+          if (query_display_state(check) &&
+              extract_monitor_layout_state(check, vconn, actual_sc, actual_w, actual_h, sole)) {
+            applied_scale = actual_sc;
+            verified = (std::fabs(actual_sc - chosen_sc) <= 0.015);
+          }
+        } else {
+          privacy_curtain_.hide();
+          // Apply single-monitor fractional scale and verify Mutter didn't overwrite it back to 1.0x + Meta-0.
+          for (int round = 0; round < 3; ++round) {
+            (void)apply_single_monitor_config(vconn, vmode_id, chosen_sc);
+            std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            DisplayState check;
+            double actual_sc = 1.0;
+            uint32_t actual_w = 0, actual_h = 0;
+            bool sole = false;
+            if (query_display_state(check) &&
+                extract_monitor_layout_state(check, vconn, actual_sc, actual_w, actual_h, sole)) {
+              applied_scale = actual_sc;
+              if (sole && std::fabs(actual_sc - chosen_sc) <= 0.015) {
+                verified = true;
+                break;
+              }
+            }
+          }
+          {
+            std::lock_guard<std::mutex> lk(disp_mu_);
+            desired_vconn_ = vconn;
+            desired_vmode_ = vmode_id;
+            desired_vscale_ = chosen_sc;
+            desired_vsole_ = true;
+            enforce_vconfig_until_ms_ = steady_now_ms() + 5000;
+            enforce_vconfig_retries_ = 0;
+          }
+        }
 
-      std::printf("[wayland] virtual monitor active: %s %ux%u scale=%.4f (target=%.4f verified=%d requested=%ux%u @ %d%%)\n",
-                  vconn.c_str(), aligned_w, aligned_h, applied_scale, chosen_sc, verified ? 1 : 0,
-                  base_w, base_h, scale_for_align);
-      std::fflush(stdout);
+        std::printf("[wayland] virtual monitor active: %s %ux%u scale=%.4f (target=%.4f verified=%d privacy=%d requested=%ux%u @ %d%%)\n",
+                    vconn.c_str(), aligned_w, aligned_h, applied_scale, chosen_sc, verified ? 1 : 0,
+                    privacy_screen_enabled_ ? 1 : 0, base_w, base_h, scale_for_align);
+        std::fflush(stdout);
+      }
     }
 
     active_scale_.store(applied_scale);
@@ -2165,6 +3010,7 @@ bool WaylandMutterBackend::configure_stream(
   } else {
     // Physical monitor (or exact-match baseline virtual monitor): apply mode + fractional scale first,
     // then bind RecordMonitor.
+    privacy_curtain_.hide();
     if (stream_is_virtual_) {
       stop_sessions();
       restore_saved_display_config();

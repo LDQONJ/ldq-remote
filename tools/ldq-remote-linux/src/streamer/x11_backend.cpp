@@ -8,6 +8,7 @@
 #include <X11/Xutil.h>
 #include <X11/extensions/XTest.h>
 #include <X11/extensions/Xfixes.h>
+#include <X11/extensions/dpms.h>
 #include <X11/keysym.h>
 #include <algorithm>
 #include <atomic>
@@ -364,6 +365,7 @@ bool X11Backend::open(const std::string& display_name) {
 }
 
 void X11Backend::close() {
+  restore_dpms_if_needed();
   release_all_held_inputs();
   restore_original_scale();
   restore_original_mode();
@@ -381,6 +383,80 @@ void X11Backend::close() {
   shm_disabled_ = false;
   resize_supported_ = true;
   resize_fail_logged_ = false;
+}
+
+void X11Backend::set_privacy_screen(bool enabled) {
+  privacy_screen_enabled_ = enabled;
+  if (!enabled) {
+    privacy_screensaver_warned_ = false;
+    restore_dpms_if_needed();
+    return;
+  }
+  apply_privacy_state(true);
+}
+
+void X11Backend::tick_privacy() {
+  if (!privacy_screen_enabled_) return;
+  apply_privacy_state(false);
+}
+
+void X11Backend::apply_privacy_state(bool force) {
+  if (!inp_dpy_) return;
+  const std::string conf_path = ldq::linux_privacy::default_privacy_conf_path();
+  const std::string json_path = ldq::linux_privacy::sibling_settings_json_path(conf_path);
+  const auto st = ldq::linux_privacy::stat_privacy_file(conf_path);
+  const auto jst = ldq::linux_privacy::stat_privacy_file(json_path);
+  if (!force && st == privacy_conf_stamp_ && jst == privacy_json_stamp_) {
+    return;
+  }
+  privacy_conf_stamp_ = st;
+  privacy_json_stamp_ = jst;
+  const auto pcfg = ldq::linux_privacy::load_privacy_active_config(conf_path);
+  privacy_last_screensaver_ = pcfg.screensaver_mode;
+
+  if (pcfg.screensaver_mode) {
+    restore_dpms_if_needed();
+    if (!privacy_screensaver_warned_) {
+      privacy_screensaver_warned_ = true;
+      std::fprintf(stderr, "[x11] privacy mode=screensaver is unavailable without a separate virtual monitor; leaving capture visible\n");
+      std::fflush(stderr);
+    }
+    return;
+  }
+
+  privacy_screensaver_warned_ = false;
+  if (!DPMSCapable(inp_dpy_)) {
+    std::fprintf(stderr, "[x11] privacy mode=off: DPMS is not supported on this display\n");
+    std::fflush(stderr);
+    return;
+  }
+  if (!dpms_forced_off_) {
+    CARD16 level = DPMSModeOn;
+    BOOL state = False;
+    if (DPMSInfo(inp_dpy_, &level, &state) != 0) {
+      dpms_was_enabled_ = (state != False);
+    }
+  }
+  (void)DPMSEnable(inp_dpy_);
+  if (DPMSForceLevel(inp_dpy_, DPMSModeOff) != 0) {
+    XFlush(inp_dpy_);
+    dpms_forced_off_ = true;
+    std::printf("[x11] privacy mode=off: forced DPMS off\n");
+    std::fflush(stdout);
+  }
+}
+
+void X11Backend::restore_dpms_if_needed() {
+  if (!dpms_forced_off_) return;
+  dpms_forced_off_ = false;
+  if (!inp_dpy_) return;
+  (void)DPMSForceLevel(inp_dpy_, DPMSModeOn);
+  if (!dpms_was_enabled_) {
+    (void)DPMSDisable(inp_dpy_);
+  }
+  XFlush(inp_dpy_);
+  std::printf("[x11] privacy mode: restored DPMS on\n");
+  std::fflush(stdout);
 }
 
 CursorMetrics X11Backend::query_cursor_metrics() const {

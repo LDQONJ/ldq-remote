@@ -25,6 +25,7 @@ pkg_check_modules(PULSE_SIMPLE REQUIRED libpulse-simple)
 pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
 pkg_check_modules(PANGOCAIRO REQUIRED pangocairo)
 pkg_check_modules(FONTCONFIG REQUIRED fontconfig)
+pkg_check_modules(GDK_PIXBUF REQUIRED gdk-pixbuf-2.0)
 
 option(LDQ_ENABLE_WAYLAND_MUTTER "Build native Wayland (Mutter ScreenCast/RemoteDesktop + PipeWire) streamer backend" ON)
 option(LDQ_ENABLE_WAYLAND_PORTAL "Build generic Wayland (XDG Desktop Portal RemoteDesktop/ScreenCast + PipeWire) streamer backend" ON)
@@ -42,9 +43,13 @@ set(LDQ_STREAMER_SOURCES
     src/streamer/video_encoder.cpp
     src/streamer/clipboard_sync.cpp
     src/streamer/audio_capture.cpp
+    src/streamer/privacy_manager.cpp
 )
 if(LDQ_ENABLE_WAYLAND_MUTTER)
-    list(APPEND LDQ_STREAMER_SOURCES src/streamer/wayland_mutter_backend.cpp)
+    list(APPEND LDQ_STREAMER_SOURCES
+        src/streamer/wayland_mutter_backend.cpp
+        src/streamer/wayland_keeper_backend.cpp
+    )
 endif()
 if(LDQ_ENABLE_WAYLAND_PORTAL)
     list(APPEND LDQ_STREAMER_SOURCES
@@ -284,3 +289,70 @@ set_target_properties(ldq-remote-viewer PROPERTIES
     INSTALL_RPATH "$ORIGIN/lib"
 )
 target_link_options(ldq-remote-viewer PRIVATE "-Wl,--disable-new-dtags")
+
+# Out-of-process GTK3 privacy curtain/screensaver helper spawned by ldq-remote-streamer.
+add_executable(ldq-privacy-curtain
+    src/privacy_curtain/privacy_curtain_main.cpp
+)
+
+target_include_directories(ldq-privacy-curtain PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/common
+    ${GTK3_INCLUDE_DIRS}
+    ${PANGOCAIRO_INCLUDE_DIRS}
+    ${GDK_PIXBUF_INCLUDE_DIRS}
+)
+
+target_compile_options(ldq-privacy-curtain PRIVATE
+    -Wall -Wextra -Wno-unused-parameter
+    ${GTK3_CFLAGS_OTHER}
+    ${PANGOCAIRO_CFLAGS_OTHER}
+    ${GDK_PIXBUF_CFLAGS_OTHER}
+)
+
+target_link_libraries(ldq-privacy-curtain PRIVATE
+    Threads::Threads
+    ${GTK3_LIBRARIES}
+    ${PANGOCAIRO_LIBRARIES}
+    ${GDK_PIXBUF_LIBRARIES}
+)
+
+target_link_directories(ldq-privacy-curtain PRIVATE
+    ${GTK3_LIBRARY_DIRS}
+    ${PANGOCAIRO_LIBRARY_DIRS}
+    ${GDK_PIXBUF_LIBRARY_DIRS}
+)
+
+# Persistent per-user virtual-display & privacy keeper daemon (aligned with Windows ldq-vdd-keeper).
+if(LDQ_ENABLE_WAYLAND_MUTTER)
+    add_executable(ldq-vdd-keeper
+        src/vdd_keeper/vdd_keeper_main.cpp
+        src/streamer/wayland_mutter_backend.cpp
+        src/streamer/privacy_manager.cpp
+    )
+
+    target_compile_definitions(ldq-vdd-keeper PRIVATE LDQ_ENABLE_WAYLAND_MUTTER=1)
+
+    target_include_directories(ldq-vdd-keeper PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/common
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/streamer
+        ${PIPEWIRE_INCLUDE_DIRS}
+        ${GIO_INCLUDE_DIRS}
+    )
+
+    target_compile_options(ldq-vdd-keeper PRIVATE
+        -Wall -Wextra -Wpedantic -Wno-unused-parameter
+        ${PIPEWIRE_CFLAGS_OTHER}
+        ${GIO_CFLAGS_OTHER}
+    )
+
+    target_link_libraries(ldq-vdd-keeper PRIVATE
+        Threads::Threads
+        ${PIPEWIRE_LIBRARIES}
+        ${GIO_LIBRARIES}
+    )
+
+    target_link_directories(ldq-vdd-keeper PRIVATE
+        ${PIPEWIRE_LIBRARY_DIRS}
+        ${GIO_LIBRARY_DIRS}
+    )
+endif()

@@ -571,6 +571,10 @@ func runServiceNotifyUpdating(args []string) {
 	stateDir := fs.String("state-dir", "", "可选指定状态目录（用于 root 提权更新时定位桌面用户控制 socket）")
 	_ = fs.Parse(args)
 
+	// Best-effort hold so any detached display/privacy keeper survives service/streamer restart
+	// even if the control socket is slow or unavailable.
+	_ = winupdate.HoldVddKeeperForUpdate(20000)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 	defer cancel()
 	if dir := strings.TrimSpace(*stateDir); dir != "" {

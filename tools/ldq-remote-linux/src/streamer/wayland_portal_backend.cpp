@@ -888,6 +888,7 @@ bool WaylandPortalBackend::open(const std::string& display_name) {
 
 void WaylandPortalBackend::close() {
   shutting_down_.store(true);
+  privacy_curtain_.stop();
   stop_native_clipboard();
 
   // Abort any in-flight interactive Start request so no portal dialog lingers.
@@ -2403,6 +2404,17 @@ bool WaylandPortalBackend::configure_stream(
   out_target_w = cur_w;
   out_target_h = cur_h;
   out_virtual_active = (active_stream_.source_type == kPortalSourceVirtual);
+  if (privacy_screen_enabled_ && out_virtual_active) {
+    const std::string conf_path = ldq::linux_privacy::default_privacy_conf_path();
+    privacy_conf_stamp_ = ldq::linux_privacy::stat_privacy_file(conf_path);
+    privacy_json_stamp_ = ldq::linux_privacy::stat_privacy_file(
+        ldq::linux_privacy::sibling_settings_json_path(conf_path));
+    const auto pcfg = ldq::linux_privacy::load_privacy_active_config(conf_path);
+    privacy_last_screensaver_ = pcfg.screensaver_mode;
+    (void)privacy_curtain_.show(pcfg.screensaver_mode ? "screensaver" : "black", "", {}, conf_path);
+  } else {
+    privacy_curtain_.hide();
+  }
   std::printf("[portal] configure_stream: disp=%ux%u neg=%ux%u portal=%ux%u coord=%.1fx%.1f out=%ux%u rot=%d scale=%.2f node=%u\n",
               disp_w, disp_h, cur_w, cur_h, portal_stream_w_, portal_stream_h_,
               coord_w_.load(), coord_h_.load(),
@@ -2411,6 +2423,35 @@ bool WaylandPortalBackend::configure_stream(
   std::fflush(stdout);
   reset_cursor_tracking();
   return true;
+}
+
+void WaylandPortalBackend::set_privacy_screen(bool enabled) {
+  privacy_screen_enabled_ = enabled;
+  if (!enabled) {
+    privacy_curtain_.hide();
+  }
+}
+
+void WaylandPortalBackend::tick_privacy() {
+  if (shutting_down_.load() || !privacy_screen_enabled_ || active_stream_.source_type != kPortalSourceVirtual) {
+    return;
+  }
+  const std::string conf_path = ldq::linux_privacy::default_privacy_conf_path();
+  const auto st = ldq::linux_privacy::stat_privacy_file(conf_path);
+  const auto jst = ldq::linux_privacy::stat_privacy_file(
+      ldq::linux_privacy::sibling_settings_json_path(conf_path));
+  const bool need_restart = privacy_curtain_.is_visible() && !privacy_curtain_.is_running();
+  if (!need_restart && st == privacy_conf_stamp_ && jst == privacy_json_stamp_) {
+    return;
+  }
+  privacy_conf_stamp_ = st;
+  privacy_json_stamp_ = jst;
+  const auto pcfg = ldq::linux_privacy::load_privacy_active_config(conf_path);
+  if (!need_restart && pcfg.screensaver_mode == privacy_last_screensaver_) {
+    return;
+  }
+  privacy_last_screensaver_ = pcfg.screensaver_mode;
+  (void)privacy_curtain_.show(pcfg.screensaver_mode ? "screensaver" : "black", "", {}, conf_path);
 }
 
 bool WaylandPortalBackend::capture_frame(CapturedFrame& out) {

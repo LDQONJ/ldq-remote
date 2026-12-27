@@ -140,7 +140,7 @@ type PrivacySettingsView struct {
 }
 
 func privacySupportsDisplayOffForOS(goos string) bool {
-	return goos == "windows"
+	return goos == "windows" || goos == "linux"
 }
 
 func defaultPrivacyModeForOS(goos string) string {
@@ -510,7 +510,7 @@ func savePrivacySettingsLocked(goos, baseDir string, raw PrivacySettingsFile) (P
 	if err := writeFileAtomicBestEffort(privacySettingsPath(baseDir), payload, 0o644); err != nil {
 		return norm, err
 	}
-	if goos == "windows" {
+	if goos == "windows" || goos == "linux" {
 		conf := []byte(formatPrivacyActiveConf(baseDir, norm))
 		if err := writeFileAtomicBestEffort(privacyActiveConfPath(baseDir), conf, 0o644); err != nil {
 			return norm, err

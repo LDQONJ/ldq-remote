@@ -308,7 +308,8 @@ case "$PKG_KIND" in
       exit 1
     fi
     chmod 0755 "$PAYLOAD_DIR/ldq-remote" "$PAYLOAD_DIR/ldq-remote-service" "$PAYLOAD_DIR/ldq-term-host" \
-      "$PAYLOAD_DIR/ldq-remote-streamer" "$PAYLOAD_DIR/ldq-remote-viewer" "$PAYLOAD_DIR/ldq-term-viewer" 2>/dev/null || true
+      "$PAYLOAD_DIR/ldq-remote-streamer" "$PAYLOAD_DIR/ldq-remote-viewer" "$PAYLOAD_DIR/ldq-term-viewer" \
+      "$PAYLOAD_DIR/ldq-privacy-curtain" "$PAYLOAD_DIR/ldq-vdd-keeper" 2>/dev/null || true
     if [ -d "$PAYLOAD_DIR/lib" ]; then
       chmod 0755 "$PAYLOAD_DIR/lib/"*.so* 2>/dev/null || true
     fi
@@ -435,9 +436,14 @@ for i in "${!SVC_PIDS[@]}"; do
   s_user="${SVC_USERS[$i]}"
   s_home="${SVC_HOMES[$i]}"
   s_xdg="${SVC_XDGS[$i]}"
+  s_rt="${SVC_RUNTIMES[$i]}"
   s_state="${SVC_STATES[$i]}"
   n_env=("HOME=$s_home")
   [ -n "$s_xdg" ] && n_env+=("XDG_CONFIG_HOME=$s_xdg")
+  [ -n "$s_rt" ] && n_env+=("XDG_RUNTIME_DIR=$s_rt")
+  if [ -x "$PAYLOAD_DIR/ldq-vdd-keeper" ]; then
+    run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$PAYLOAD_DIR/ldq-vdd-keeper" --hold-ms 20000 >/dev/null 2>&1 || true
+  fi
   if [ -n "$s_state" ]; then
     run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$NOTIFY_BIN" service notify-updating -state-dir="$s_state" >/dev/null 2>&1 || true
   else
@@ -448,7 +454,8 @@ if [ "${#SVC_PIDS[@]}" -gt 0 ]; then
   sleep 0.25
 fi
 
-# 4) Stop GUI and service units/processes; KEEP ldq-term-host alive so terminal sessions survive!
+# 4) Stop GUI and service units/processes; KEEP ldq-term-host and ldq-vdd-keeper alive so
+# terminal sessions, Meta-0, and privacy curtains survive upgrade!
 for i in "${!GUI_PIDS[@]}"; do
   g_unit="${GUI_UNITS[$i]}"
   g_uid="${GUI_UIDS[$i]}"

@@ -38,6 +38,13 @@ func TestPrivacySettingsDefaultsAndNormalize(t *testing.T) {
 	if macDef.Mode != PrivacyModeOff || macDef.FitMode != PrivacyFitContain || macDef.SelectedID != PrivacyBuiltinLogoID {
 		t.Fatalf("unexpected darwin defaults: %+v", macDef)
 	}
+	linuxDef := loadPrivacySettingsLocked("linux", dir)
+	if linuxDef.Mode != PrivacyModeOff || linuxDef.FitMode != PrivacyFitContain || linuxDef.SelectedID != PrivacyBuiltinLogoID {
+		t.Fatalf("unexpected linux defaults: %+v", linuxDef)
+	}
+	if !privacySupportsDisplayOffForOS("linux") {
+		t.Fatalf("linux should advertise supportsDisplayOff=true (attempts hardware off with black curtain fallback)")
+	}
 	if normalizePrivacyModeForOS("darwin", PrivacyModeOff) != PrivacyModeOff {
 		t.Fatalf("darwin should preserve off mode (black curtain)")
 	}
@@ -85,6 +92,28 @@ func TestPrivacySettingsImportSelectDeleteAndConf(t *testing.T) {
 		!strings.Contains(conf, "selected="+img.ID+"\n") ||
 		!strings.Contains(conf, "image_path="+filepath.Join(privacyImagesDir(dir), img.FileName)+"\n") {
 		t.Fatalf("unexpected privacy_active.conf:\n%s", conf)
+	}
+
+	// Verify Linux also writes privacy_active.conf for ldq-remote-streamer / ldq-privacy-curtain.
+	linuxDir := t.TempDir()
+	linuxSaved, err := savePrivacySettingsLocked("linux", linuxDir, PrivacySettingsFile{
+		Version:    PrivacySettingsVersion,
+		Mode:       PrivacyModeScreensaver,
+		FitMode:    PrivacyFitStretch,
+		SelectedID: PrivacyBuiltinLogoID,
+	})
+	if err != nil {
+		t.Fatalf("linux savePrivacySettingsLocked failed: %v", err)
+	}
+	if linuxSaved.Mode != PrivacyModeScreensaver {
+		t.Fatalf("unexpected linux saved mode: %+v", linuxSaved)
+	}
+	linuxConf, err := os.ReadFile(privacyActiveConfPath(linuxDir))
+	if err != nil {
+		t.Fatalf("read linux active conf: %v", err)
+	}
+	if !strings.Contains(string(linuxConf), "mode=screensaver\n") || !strings.Contains(string(linuxConf), "fit=stretch\n") {
+		t.Fatalf("unexpected linux privacy_active.conf:\n%s", string(linuxConf))
 	}
 
 	// Test HTTP asset handler serves only whitelisted image IDs.

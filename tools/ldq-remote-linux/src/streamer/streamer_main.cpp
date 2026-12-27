@@ -2,9 +2,11 @@
 #include "clipboard_sync.hpp"
 #include "display_backend.hpp"
 #include "protocol.hpp"
+#include "vdd_keeper_protocol.hpp"
 #include "video_encoder.hpp"
 #include "x11_backend.hpp"
 #ifdef LDQ_ENABLE_WAYLAND_MUTTER
+#include "wayland_keeper_backend.hpp"
 #include "wayland_mutter_backend.hpp"
 #endif
 #ifdef LDQ_ENABLE_WAYLAND_PORTAL
@@ -182,6 +184,7 @@ struct SessionConfig {
   uint32_t stream_scale_percent = 0;
   bool prefer_hevc = false;
   bool use_vdd = false;
+  bool privacy_screen = false;
   bool enable_cursor_cache = false;
   bool redirect_audio = false;
   bool lock_on_disconnect = false;
@@ -217,10 +220,12 @@ struct SessionConfig {
     }
     bool next_hevc = (flags & CFG_FLAG_HEVC) != 0;
     bool next_vdd = (flags & CFG_FLAG_VIRTUAL_DISPLAY) != 0;
+    bool next_priv = next_vdd && ((flags & CFG_FLAG_PRIVACY_SCREEN) != 0);
     bool next_audio = (flags & CFG_FLAG_AUDIO_REDIRECT) != 0;
 
     bool reinit = (next_w != req_w || next_h != req_h || next_fps != fps ||
                    next_hevc != prefer_hevc || next_vdd != use_vdd ||
+                   next_priv != privacy_screen ||
                    next_scale != stream_scale_percent);
     if (next_bps != bitrate_bps) {
       bitrate_dirty = true;
@@ -243,6 +248,7 @@ struct SessionConfig {
     stream_scale_percent = next_scale;
     prefer_hevc = next_hevc;
     use_vdd = next_vdd;
+    privacy_screen = next_priv;
     enable_cursor_cache = (flags & CFG_FLAG_CURSOR_CACHE) != 0;
     redirect_audio = next_audio;
     lock_on_disconnect = (flags & CFG_FLAG_LOCK_ON_DISCONNECT) != 0;
@@ -334,6 +340,8 @@ struct SessionShared {
   std::atomic<bool> audio_dirty{false};
   std::atomic<bool> audio_restart{false};
   std::atomic<int> pace_delay_ms{0};
+  std::atomic<bool> policy_dirty{false};
+  std::atomic<bool> explicit_extend_disconnect{false};
   std::atomic<bool> lock_on_exit{false};
   std::atomic<bool> virtual_mode_active{false};
   std::atomic<uint32_t> stream_w{0};
@@ -602,6 +610,12 @@ std::unique_ptr<IDisplayBackend> create_display_backend(const std::string& pref)
   if (norm == "wayland" || norm == "mutter" || norm == "auto") {
     // In auto mode, try Mutter Wayland first for zero-prompt virtual displays & fractional scaling on GNOME.
     if (norm == "wayland" || norm == "mutter" || env_prefers_wayland || std::getenv("DBUS_SESSION_BUS_ADDRESS") != nullptr) {
+      // Prefer the detached ldq-vdd-keeper daemon (aligned with Windows) so Meta-0 and privacy
+      // state survive streamer restarts, .deb upgrades, and brief network drops with zero flicker.
+      auto keeper = std::make_unique<WaylandKeeperBackend>();
+      if (keeper->open()) {
+        return keeper;
+      }
       auto wl = std::make_unique<WaylandMutterBackend>();
       if (wl->open()) {
         return wl;
@@ -681,7 +695,11 @@ void recv_loop(SessionShared& s, IDisplayBackend& backend, ClipboardSync& clipbo
         bool reinit = false;
         {
           std::lock_guard<std::mutex> lk(s.cfg_mu);
+          const bool prev_lock = s.cfg.lock_on_disconnect;
           reinit = s.cfg.apply_video_config(body.data(), body.size(), br_dirty, au_dirty);
+          if (s.cfg.lock_on_disconnect != prev_lock) {
+            s.policy_dirty.store(true);
+          }
         }
         if (reinit) {
           s.config_dirty.store(true);
@@ -775,6 +793,7 @@ void recv_loop(SessionShared& s, IDisplayBackend& backend, ClipboardSync& clipbo
             s.lock_on_exit.store(true);
             s.stop.store(true);
           } else if (act == SPECIAL_EXTEND_DISCONNECT) {
+            s.explicit_extend_disconnect.store(true);
             s.stop.store(true);
           } else {
             backend.inject_special_action(act);
@@ -915,6 +934,7 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
     uint32_t target_w = 0;
     uint32_t target_h = 0;
     bool virtual_active = false;
+    backend->set_privacy_screen(cfg_copy.use_vdd && cfg_copy.privacy_screen);
     if (!backend->configure_stream(
             cfg_copy.selected_display_id,
             cfg_copy.use_vdd,
@@ -931,6 +951,14 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
       return false;
     }
     shared.virtual_mode_active.store(virtual_active);
+    backend->sync_keeper_policy(
+        cfg_copy.use_vdd && cfg_copy.privacy_screen,
+        false,
+        cfg_copy.lock_on_disconnect,
+        ldq::vdd_keeper::kDefaultGraceMs,
+        cfg_copy.req_w,
+        cfg_copy.req_h,
+        cfg_copy.fps);
     const auto& disp = backend->active_display();
     uint32_t sw = 0, sh = 0;
     compute_stream_dimensions(disp.width, disp.height, target_w, target_h, sw, sh);
@@ -1010,6 +1038,7 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
   auto last_idr_sent_at = session_start - std::chrono::seconds(5);
   auto last_bitrate_reconfig_at = session_start - std::chrono::seconds(5);
   auto last_meta_check = session_start;
+  auto last_privacy_check = session_start;
   uint32_t frame_seq = 0;
   int warmup_frames = 6;
   bool logged_first_frame = false;
@@ -1053,8 +1082,27 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
     if (shared.audio_dirty.exchange(false)) {
       sync_audio();
     }
+    if (shared.policy_dirty.exchange(false)) {
+      SessionConfig cfg_copy;
+      {
+        std::lock_guard<std::mutex> lk(shared.cfg_mu);
+        cfg_copy = shared.cfg;
+      }
+      backend->sync_keeper_policy(
+          cfg_copy.use_vdd && cfg_copy.privacy_screen,
+          false,
+          cfg_copy.lock_on_disconnect,
+          ldq::vdd_keeper::kDefaultGraceMs,
+          cfg_copy.req_w,
+          cfg_copy.req_h,
+          cfg_copy.fps);
+    }
 
     auto now = std::chrono::steady_clock::now();
+    if (now - last_privacy_check >= std::chrono::milliseconds(500)) {
+      last_privacy_check = now;
+      backend->tick_privacy();
+    }
     if (now - last_meta_check >= std::chrono::seconds(3)) {
       last_meta_check = now;
       auto displays = backend->enumerate_displays();
@@ -1145,15 +1193,26 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
   backend->stop_native_clipboard();
 
   backend->release_all_held_inputs();
-  backend->close();
-  // Only lock on explicit disconnect-lock or genuine client disconnect; never lock during
-  // daemon shutdown/upgrade/restart (g_shutdown).
-  bool should_lock = shared.lock_on_exit.load();
-  if (!should_lock && !g_shutdown.load()) {
-    std::lock_guard<std::mutex> lk(shared.cfg_mu);
-    should_lock = shared.cfg.lock_on_disconnect;
+  // Disconnect semantics aligned with Windows ldq-vdd-keeper:
+  // - Explicit extend disconnect -> release virtual display immediately.
+  // - Explicit disconnect lock -> lock session FIRST while curtain/off is active, then release.
+  // - Unexpected disconnect or daemon shutdown/upgrade (g_shutdown) -> detach so keeper holds
+  //   Meta-0 + privacy state across grace_ms (2.5s) or update HOLD (20s).
+  bool should_lock_locally = false;
+  if (shared.explicit_extend_disconnect.load()) {
+    backend->release_on_disconnect();
+  } else if (shared.lock_on_exit.load()) {
+    if (!backend->lock_and_release_on_disconnect() && !backend->handles_lock_on_disconnect()) {
+      should_lock_locally = true;
+    }
+  } else {
+    backend->detach_on_disconnect();
+    if (!backend->handles_lock_on_disconnect() && !g_shutdown.load()) {
+      std::lock_guard<std::mutex> lk(shared.cfg_mu);
+      should_lock_locally = shared.cfg.lock_on_disconnect;
+    }
   }
-  if (should_lock) {
+  if (should_lock_locally) {
     int lock_rc = std::system("loginctl lock-session 2>/dev/null || true");
     (void)lock_rc;
   }

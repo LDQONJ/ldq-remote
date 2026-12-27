@@ -1,6 +1,7 @@
 #pragma once
 
 #include "display_backend.hpp"
+#include "privacy_config.hpp"
 
 #include <X11/Xlib.h>
 #include <X11/extensions/XShm.h>
@@ -61,6 +62,8 @@ class X11Backend final : public IDisplayBackend {
   int x11_fd() const;
   bool has_shm() const { return shm_attached_; }
   bool has_damage() const override { return damage_ != 0; }
+  void set_privacy_screen(bool enabled) override;
+  void tick_privacy() override;
 
  private:
   bool init_capture_resources();
@@ -121,6 +124,17 @@ class X11Backend final : public IDisplayBackend {
   bool has_saved_gsettings_scale_ = false;
   double saved_gsettings_scale_ = 1.0;
   int applied_scale_percent_ = 0;
+
+  void apply_privacy_state(bool force);
+  void restore_dpms_if_needed();
+
+  bool privacy_screen_enabled_ = false;
+  bool privacy_last_screensaver_ = false;
+  bool privacy_screensaver_warned_ = false;
+  bool dpms_forced_off_ = false;
+  bool dpms_was_enabled_ = false;
+  ldq::linux_privacy::PrivacyFileStamp privacy_conf_stamp_{};
+  ldq::linux_privacy::PrivacyFileStamp privacy_json_stamp_{};
 
   bool shm_attached_ = false;
   bool shm_disabled_ = false;

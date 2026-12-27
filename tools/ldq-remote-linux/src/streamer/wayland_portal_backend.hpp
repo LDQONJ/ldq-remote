@@ -1,6 +1,7 @@
 #pragma once
 
 #include "display_backend.hpp"
+#include "privacy_manager.hpp"
 #include "wayland_clipboard_sync.hpp"
 
 #include <atomic>
@@ -76,6 +77,8 @@ class WaylandPortalBackend final : public IDisplayBackend {
   void reset_cursor_tracking() override;
   bool has_damage() const override { return true; }
   bool is_alive() const override;
+  void set_privacy_screen(bool enabled) override;
+  void tick_privacy() override;
 
   void inject_key_scancode(
       uint16_t scancode,
@@ -295,6 +298,12 @@ class WaylandPortalBackend final : public IDisplayBackend {
   bool last_sent_cur_visible_ = false;
 
   // Display / KScreen state.
+  bool privacy_screen_enabled_ = false;
+  bool privacy_last_screensaver_ = false;
+  ldq::linux_privacy::PrivacyFileStamp privacy_conf_stamp_{};
+  ldq::linux_privacy::PrivacyFileStamp privacy_json_stamp_{};
+  PrivacyCurtainClient privacy_curtain_;
+
   bool has_kscreen_ = false;
   mutable std::mutex disp_mu_;
   DisplayDescriptor active_disp_{};

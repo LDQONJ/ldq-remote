@@ -76,7 +76,7 @@ mkdir -p "$STAGE_DIR/deploy"
 echo "[linux-pkg] Packaging ${BUNDLE_NAME} (version=${VERSION}, arch=${GO_ARCH})"
 
 if [[ -n "$PREBUILT_BIN_DIR" ]]; then
-  for bin in ldq-remote ldq-remote-service ldq-term-host ldq-remote-streamer ldq-remote-viewer ldq-term-viewer; do
+  for bin in ldq-remote ldq-remote-service ldq-term-host ldq-remote-streamer ldq-remote-viewer ldq-term-viewer ldq-privacy-curtain ldq-vdd-keeper; do
     if [[ ! -f "${PREBUILT_BIN_DIR}/${bin}" ]]; then
       echo "[linux-pkg] Missing prebuilt binary: ${PREBUILT_BIN_DIR}/${bin}" >&2
       exit 1
@@ -117,6 +117,10 @@ else
     install -m 0755 "${CMAKE_BUILD_DIR}/ldq-remote-streamer" "${STAGE_DIR}/ldq-remote-streamer"
     install -m 0755 "${CMAKE_BUILD_DIR}/ldq-remote-viewer" "${STAGE_DIR}/ldq-remote-viewer"
     install -m 0755 "${CMAKE_BUILD_DIR}/ldq-term-viewer" "${STAGE_DIR}/ldq-term-viewer"
+    install -m 0755 "${CMAKE_BUILD_DIR}/ldq-privacy-curtain" "${STAGE_DIR}/ldq-privacy-curtain"
+    if [[ -f "${CMAKE_BUILD_DIR}/ldq-vdd-keeper" ]]; then
+      install -m 0755 "${CMAKE_BUILD_DIR}/ldq-vdd-keeper" "${STAGE_DIR}/ldq-vdd-keeper"
+    fi
   fi
 fi
 
@@ -325,7 +329,7 @@ fi
 if [[ -n "$MAX_GLIBC" && "$MAX_GLIBC" != "none" ]]; then
   echo "[linux-pkg] Verifying max GLIBC symbol version <= ${MAX_GLIBC}..."
   CHECK_FILES=()
-  for bin in ldq-remote ldq-remote-service ldq-term-host ldq-remote-streamer ldq-remote-viewer ldq-term-viewer; do
+  for bin in ldq-remote ldq-remote-service ldq-term-host ldq-remote-streamer ldq-remote-viewer ldq-term-viewer ldq-privacy-curtain ldq-vdd-keeper; do
     if [[ -f "${STAGE_DIR}/${bin}" ]]; then
       CHECK_FILES+=("${STAGE_DIR}/${bin}")
     fi
@@ -616,32 +620,52 @@ do_post_install_cutover() {
   done
 
   # Notify active remote clients cleanly before restarting (cutover only starts after unpack finishes!).
-  if [ -x "$INSTALL_DIR/ldq-remote-service" ]; then
+  if [ -x "$INSTALL_DIR/ldq-remote-service" ] || [ -x "$INSTALL_DIR/ldq-vdd-keeper" ]; then
     for i in "${!SVC_PIDS[@]}"; do
       s_uid="${SVC_UIDS[$i]}"
       s_user="${SVC_USERS[$i]}"
       s_home="${SVC_HOMES[$i]}"
       s_xdg="${SVC_XDGS[$i]}"
+      s_rt="${SVC_RUNTIMES[$i]}"
       s_state="${SVC_STATES[$i]}"
       n_env=("HOME=$s_home")
       [ -n "$s_xdg" ] && n_env+=("XDG_CONFIG_HOME=$s_xdg")
-      if [ -n "$s_state" ]; then
-        run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$INSTALL_DIR/ldq-remote-service" service notify-updating -state-dir="$s_state" </dev/null >/dev/null 2>&1 || true
-      else
-        run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$INSTALL_DIR/ldq-remote-service" service notify-updating </dev/null >/dev/null 2>&1 || true
+      [ -n "$s_rt" ] && n_env+=("XDG_RUNTIME_DIR=$s_rt")
+      if [ -x "$INSTALL_DIR/ldq-vdd-keeper" ]; then
+        run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$INSTALL_DIR/ldq-vdd-keeper" --hold-ms 20000 </dev/null >/dev/null 2>&1 || true
+      fi
+      if [ -x "$INSTALL_DIR/ldq-remote-service" ]; then
+        if [ -n "$s_state" ]; then
+          run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$INSTALL_DIR/ldq-remote-service" service notify-updating -state-dir="$s_state" </dev/null >/dev/null 2>&1 || true
+        else
+          run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$INSTALL_DIR/ldq-remote-service" service notify-updating </dev/null >/dev/null 2>&1 || true
+        fi
       fi
     done
     [ "${#SVC_PIDS[@]}" -gt 0 ] && sleep 0.25
   fi
 
-  # Keep ldq-term-host alive so persistent terminal sessions survive upgrade!
+  # Keep ldq-term-host and ldq-vdd-keeper (plus keeper-owned ldq-privacy-curtain) alive so
+  # terminal sessions, Meta-0, and privacy curtains survive upgrade with zero desktop flash!
   STREAMER_PIDS=()
   for exe_link in /proc/[0-9]*/exe; do
     pid="${exe_link#/proc/}"
     pid="${pid%/exe}"
     exe="$(readlink "$exe_link" 2>/dev/null || true)"
     exe="${exe% (deleted)}"
-    [ "$exe" = "$INSTALL_DIR/ldq-remote-streamer" ] && STREAMER_PIDS+=("$pid")
+    if [ "$exe" = "$INSTALL_DIR/ldq-remote-streamer" ]; then
+      STREAMER_PIDS+=("$pid")
+    elif [ "$exe" = "$INSTALL_DIR/ldq-privacy-curtain" ]; then
+      ppid="$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null || true)"
+      pexe=""
+      if [ -n "$ppid" ]; then
+        pexe="$(readlink "/proc/$ppid/exe" 2>/dev/null || true)"
+        pexe="${pexe% (deleted)}"
+      fi
+      if [ "$pexe" != "$INSTALL_DIR/ldq-vdd-keeper" ]; then
+        STREAMER_PIDS+=("$pid")
+      fi
+    fi
   done
   for pid in "${STREAMER_PIDS[@]}"; do
     kill -TERM "$pid" >/dev/null 2>&1 || true
@@ -752,7 +776,7 @@ do_pre_remove_stop() {
     exe="$(readlink "$exe_link" 2>/dev/null || true)"
     exe="${exe% (deleted)}"
     case "$exe" in
-      "$INSTALL_DIR/ldq-remote"|"$INSTALL_DIR/ldq-remote-service"|"$INSTALL_DIR/ldq-remote-streamer")
+      "$INSTALL_DIR/ldq-remote"|"$INSTALL_DIR/ldq-remote-service"|"$INSTALL_DIR/ldq-remote-streamer"|"$INSTALL_DIR/ldq-vdd-keeper"|"$INSTALL_DIR/ldq-privacy-curtain")
         p_uid="$(stat -c '%u' "/proc/$pid" 2>/dev/null || echo "")"
         p_user="$(id -un "$p_uid" 2>/dev/null || echo "")"
         p_rt="$(read_proc_env "$pid" XDG_RUNTIME_DIR)"

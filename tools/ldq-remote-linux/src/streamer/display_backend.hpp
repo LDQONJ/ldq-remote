@@ -138,6 +138,37 @@ class IDisplayBackend {
   virtual bool has_damage() const = 0;
   virtual bool is_alive() const { return true; }
 
+  // Privacy screen mode (paired with virtual display). Backends attempt hardware
+  // display-off when mode=off and fall back to black/screensaver curtain overlays.
+  virtual void set_privacy_screen(bool enabled) { (void)enabled; }
+  virtual void tick_privacy() {}
+
+  // Optional persistent-keeper lifecycle hooks (aligned with Windows ldq-vdd-keeper).
+  // Backends without a keeper simply close normally.
+  virtual void detach_on_disconnect() { close(); }
+  virtual void release_on_disconnect() { close(); }
+  virtual bool lock_and_release_on_disconnect() {
+    close();
+    return false;
+  }
+  virtual bool handles_lock_on_disconnect() const { return false; }
+  virtual void sync_keeper_policy(
+      bool privacy,
+      bool extend,
+      bool lock_on_disconnect,
+      uint32_t grace_ms,
+      uint32_t req_w,
+      uint32_t req_h,
+      uint32_t req_fps) {
+    (void)privacy;
+    (void)extend;
+    (void)lock_on_disconnect;
+    (void)grace_ms;
+    (void)req_w;
+    (void)req_h;
+    (void)req_fps;
+  }
+
   virtual void inject_key_scancode(
       uint16_t scancode,
       bool is_down,

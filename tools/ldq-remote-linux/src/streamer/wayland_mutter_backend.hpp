@@ -1,6 +1,7 @@
 #pragma once
 
 #include "display_backend.hpp"
+#include "privacy_manager.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -65,6 +66,18 @@ class WaylandMutterBackend final : public IDisplayBackend {
   void reset_cursor_tracking() override;
   bool has_damage() const override { return true; }
   bool is_alive() const override;
+  void set_privacy_screen(bool enabled) override;
+  void tick_privacy() override;
+
+  // Persistent-keeper integration helpers.
+  bool has_active_session() const { return session_started_; }
+  bool is_virtual_session_active() const { return session_started_ && stream_is_virtual_; }
+  bool is_privacy_active() const { return privacy_screen_enabled_ && stream_is_virtual_; }
+  bool is_curtain_visible() const { return privacy_curtain_.is_visible(); }
+  std::string virtual_connector() const;
+  void set_capture_paused(bool paused) { capture_paused_.store(paused); }
+  void set_display_backup_path(const std::string& path);
+  static bool restore_display_from_backup_file(const std::string& path);
 
   void inject_key_scancode(
       uint16_t scancode,
@@ -126,6 +139,7 @@ class WaylandMutterBackend final : public IDisplayBackend {
 
   struct DisplayState {
     uint32_t serial = 0;
+    int layout_mode = 2;  // 1=physical, 2=logical
     std::string renderer;
     std::vector<MonitorInfo> monitors;
     std::vector<LogicalMonitorInfo> logical_monitors;
@@ -140,7 +154,35 @@ class WaylandMutterBackend final : public IDisplayBackend {
       const std::string& mode_id,
       double scale,
       uint32_t transform = 0) const;
+  bool get_mutter_power_save_mode(int& out_mode) const;
+  bool set_mutter_power_save_mode(int mode) const;
+  bool pulse_mutter_power_save_mode(const std::vector<std::string>& phys_conns);
+  bool build_virtual_plus_physical_layout(
+      const DisplayState& cur,
+      const std::string& vconn,
+      const std::string& vmode_id,
+      uint32_t v_phys_w,
+      uint32_t v_phys_h,
+      double vscale,
+      std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>>& out_layout,
+      std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs) const;
+  bool apply_virtual_plus_physical_layout(
+      const std::string& vconn,
+      const std::string& vmode_id,
+      uint32_t v_phys_w,
+      uint32_t v_phys_h,
+      double vscale,
+      std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs) const;
+  std::vector<std::string> collect_saved_physical_connectors() const;
+  void apply_privacy_state_for_virtual(
+      const std::string& vconn,
+      const std::string& vmode_id,
+      uint32_t aligned_w,
+      uint32_t aligned_h,
+      double chosen_sc);
   void save_initial_display_config_once(const DisplayState& st);
+  void save_display_backup_to_disk(const DisplayState& st, int power_save_mode) const;
+  void remove_display_backup_file() const;
   void restore_saved_display_config();
   void schedule_monitors_changed_reconcile();
   void handle_monitors_changed_timer();
@@ -231,6 +273,7 @@ class WaylandMutterBackend final : public IDisplayBackend {
   uint64_t format_gen_ = 0;
 
   // Captured video frame double buffer.
+  std::atomic<bool> capture_paused_{false};
   std::mutex frame_mu_;
   std::vector<uint8_t> latest_frame_;
   std::vector<uint8_t> out_frame_;
@@ -269,11 +312,24 @@ class WaylandMutterBackend final : public IDisplayBackend {
   std::string desired_vconn_;
   std::string desired_vmode_;
   double desired_vscale_ = 1.0;
+  bool desired_vsole_ = true;
   uint64_t enforce_vconfig_until_ms_ = 0;
   int enforce_vconfig_retries_ = 0;
   bool headless_virtual_host_ = false;
   bool has_saved_config_ = false;
   DisplayState saved_config_{};
+  std::string display_backup_path_;
+
+  // Privacy screen state.
+  bool privacy_screen_enabled_ = false;
+  bool privacy_applied_initialized_ = false;
+  bool privacy_applied_screensaver_ = false;
+  bool privacy_fallback_black_ = false;
+  bool privacy_frozen_screensaver_ = false;
+  bool privacy_used_powersave_pulse_ = false;
+  ldq::linux_privacy::PrivacyFileStamp privacy_conf_stamp_{};
+  ldq::linux_privacy::PrivacyFileStamp privacy_json_stamp_{};
+  PrivacyCurtainClient privacy_curtain_;
 
   // Input state.
   std::mutex inp_mu_;

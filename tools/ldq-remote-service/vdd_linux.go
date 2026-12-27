@@ -118,10 +118,42 @@ func QueryParsecVDDStatus() (bool, string) {
 	return QueryVDDStatus()
 }
 
+func linuxDisplayBackupPath() string {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "ldq-remote", "display_backup.conf")
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, ".config", "ldq-remote", "display_backup.conf")
+	}
+	return ""
+}
+
 func HasPendingStreamerRestoreBackup() bool {
-	return false
+	p := linuxDisplayBackupPath()
+	if p == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir()
 }
 
 func RestorePhysicalDisplaysViaStreamer() error {
+	if !HasPendingStreamerRestoreBackup() {
+		return nil
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	keeper := filepath.Join(filepath.Dir(self), "ldq-vdd-keeper")
+	if st, sErr := os.Stat(keeper); sErr != nil || st.IsDir() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, keeper, "--restore-displays")
+	if out, rErr := cmd.CombinedOutput(); rErr != nil {
+		return fmt.Errorf("ldq-vdd-keeper --restore-displays failed: %v (%s)", rErr, strings.TrimSpace(string(out)))
+	}
 	return nil
 }
