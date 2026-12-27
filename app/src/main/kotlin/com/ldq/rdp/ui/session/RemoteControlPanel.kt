@@ -2007,6 +2007,37 @@ internal fun RemoteSessionControlPanelCard(
                       style = MaterialTheme.typography.labelSmall,
                       color = TextMuted,
                     )
+                    if (!profile.isStreamOnlyHost) {
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        MinimalCompactTextField(
+                          value = pendingUsername,
+                          onValueChange = { pendingUsername = it },
+                          label = "Windows 用户名",
+                          modifier = Modifier.weight(1.15f),
+                        )
+                        MinimalCompactTextField(
+                          value = pendingDomain,
+                          onValueChange = { pendingDomain = it },
+                          label = "域（可选）",
+                          modifier = Modifier.weight(0.85f),
+                        )
+                      }
+                      MinimalCompactTextField(
+                        value = pendingPassword,
+                        onValueChange = { pendingPassword = it },
+                        label = "Windows RDP 登录密码",
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                      )
+                      if (pendingUsername.isBlank() || pendingPassword.isBlank()) {
+                        Text(
+                          text = "切换为 RDP 模式前请先填写用户名和登录密码",
+                          style = MaterialTheme.typography.bodySmall,
+                          color = StatusWarning,
+                        )
+                      }
+                    }
                   }
                 }
               }
@@ -2079,35 +2110,12 @@ internal fun RemoteSessionControlPanelCard(
                             },
                             modifier = Modifier.fillMaxWidth(),
                           )
-                          if (pendingProtocol == SessionProtocol.RDP) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                              MinimalCompactTextField(
-                                value = pendingUsername,
-                                onValueChange = { pendingUsername = it },
-                                label = "Windows 用户名",
-                                modifier = Modifier.weight(1.15f),
-                              )
-                              MinimalCompactTextField(
-                                value = pendingDomain,
-                                onValueChange = { pendingDomain = it },
-                                label = "域（可选）",
-                                modifier = Modifier.weight(0.85f),
-                              )
-                            }
-                            MinimalCompactTextField(
-                              value = pendingPassword,
-                              onValueChange = { pendingPassword = it },
-                              label = "Windows RDP 登录密码",
-                              visualTransformation = PasswordVisualTransformation(),
-                              modifier = Modifier.fillMaxWidth(),
+                          if (pendingProtocol == SessionProtocol.RDP && (pendingUsername.isBlank() || pendingPassword.isBlank())) {
+                            Text(
+                              text = "切换为 RDP 模式前请前往「安全与隐私」填写 Windows 用户名和登录密码",
+                              style = MaterialTheme.typography.bodySmall,
+                              color = StatusWarning,
                             )
-                            if (pendingUsername.isBlank() || pendingPassword.isBlank()) {
-                              Text(
-                                text = "切换为 RDP 模式前请先填写用户名和登录密码",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = StatusWarning,
-                              )
-                            }
                           }
                         } else {
                           Text(

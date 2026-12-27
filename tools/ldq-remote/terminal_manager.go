@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"log"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -311,4 +313,253 @@ func (b *desktopTerminalBridge) resolveRouteSummary(profileID string) (connected
 	}
 	st := sess.Status()
 	return st.Connected, quickSendRouteLabelFromStatus(st, TransportP2PFirst), extractSessionLiveRttMs(st)
+}
+
+func (a *App) rebuildSharedTunnelForTerminal(profile RemoteHostProfile, prefRoute, prefAddr string) (*tunnel.ClientSession, error) {
+	profileID := strings.TrimSpace(profile.ID)
+	if profileID == "" {
+		return nil, errors.New("无效的远端设备 ID")
+	}
+
+	a.clientMu.Lock()
+	var (
+		active  *activeClientSession
+		curSess *tunnel.ClientSession
+		fwdHub  *tunnel.PortForwardHub
+		fileHub *tunnel.FileHub
+		holders sharedTunnelHolder
+	)
+	if ac := a.activeClients[profileID]; ac != nil && !ac.closed {
+		active = ac
+	}
+	if slot := a.sharedTunnels[profileID]; slot != nil && !slot.closed {
+		curSess = slot.sess
+		holders = slot.holders | holderTerminal
+	} else {
+		holders = holderTerminal
+	}
+	if spf := a.standalonePortForwards[profileID]; spf != nil && !spf.closed {
+		fwdHub = spf.fwdHub
+	}
+	if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.profile.ID == profileID {
+		fileHub = a.standaloneFile.fileHub
+	}
+	dialFn := a.clientDialFn
+	if dialFn == nil {
+		dialFn = defaultStartTunnelClient
+	}
+	a.clientMu.Unlock()
+
+	if active != nil {
+		if prefRoute != "" || prefAddr != "" {
+			_, err := a.switchRemoteRouteForSession(active, prefRoute, prefAddr)
+			return a.getHealthySharedSession(profileID), err
+		}
+		err := a.reconnectSession(active)
+		return a.getHealthySharedSession(profileID), err
+	}
+
+	if curSess != nil && (prefRoute != "" || prefAddr != "") {
+		if err := curSess.ValidateRouteSwitch(prefRoute, prefAddr); err != nil {
+			return nil, err
+		}
+	}
+
+	enriched := a.enrichProfileRelaysFromPool(profile)
+	if (enriched.TunnelServer == "" && len(enriched.RelayServers) == 0) || enriched.TunnelToken == "" {
+		return nil, errors.New("请先完善中转服务器地址和房间密钥，或使用配对码绑定")
+	}
+
+	stateDir := a.resolveClientStateDir()
+	a.reconcilePunchStrengthFromHostStore(stateDir, &enriched)
+	newCtx, newCancel := context.WithCancel(context.Background())
+	dialCfg := buildClientTunnelConfig(enriched, stateDir, prefRoute, prefAddr, "127.0.0.1:0")
+	dialCfg.DirectHintAddrs = a.cachedDirectHintsForProfile(profileID)
+	dialCfg.MeteredNetwork = a.IsEffectiveMeteredNetwork()
+	a.attachPunchStrengthSyncCallback(&dialCfg, profileID)
+	dialCfg.ForwardHub = fwdHub
+	dialCfg.DeferForwardHubAttach = true
+	dialCfg.FileHub = fileHub
+	dialCfg.DeferFileHubAttach = true
+
+	started, dialErr := dialFn(newCtx, dialCfg)
+	if dialErr != nil {
+		newCancel()
+		return nil, dialErr
+	}
+
+	oldCancel := a.adoptSessionIntoSharedPool(enriched, curSess, started, newCtx, newCancel, holders)
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if curSess != nil && curSess != started {
+		go func(old *tunnel.ClientSession) {
+			_ = old.Close()
+		}(curSess)
+	}
+	log.Printf("[term-net] rebuilt shared tunnel: profile=%s route=%s addr=%s", profileID, prefRoute, prefAddr)
+	return started, nil
+}
+
+func (a *App) switchTerminalRoute(profileID, routeKind, routeAddr string) error {
+	cleanID := strings.TrimSpace(profileID)
+	cleanKind := strings.TrimSpace(routeKind)
+	cleanAddr := strings.TrimSpace(routeAddr)
+	lowerKind := strings.ToLower(cleanKind)
+
+	a.clientMu.Lock()
+	active := a.activeClients[cleanID]
+	if active != nil && active.closed {
+		active = nil
+	}
+	a.clientMu.Unlock()
+
+	if active != nil {
+		_, err := a.switchRemoteRouteForSession(active, cleanKind, cleanAddr)
+		return err
+	}
+
+	profile, err := a.findRemoteProfileByID(cleanID)
+	if err != nil {
+		return err
+	}
+	if sess := a.getHealthySharedSession(cleanID); sess != nil {
+		if err := sess.ValidateRouteSwitch(cleanKind, cleanAddr); err != nil {
+			return err
+		}
+	}
+	if profile.TransportMode == TransportRelayOnly &&
+		(strings.HasPrefix(lowerKind, "p2p") || strings.HasPrefix(lowerKind, "lan") || strings.HasPrefix(lowerKind, "overlay") || strings.HasPrefix(lowerKind, "direct")) {
+		profile.TransportMode = TransportP2PFirst
+		profile.UpdatedAtMs = time.Now().UnixMilli()
+		a.persistUpdatedRemoteProfile(a.clientProfilesFilePath(), profile)
+	}
+	_, err = a.rebuildSharedTunnelForTerminal(profile, cleanKind, cleanAddr)
+	return err
+}
+
+func (a *App) reconnectTerminalTunnel(profileID string) error {
+	cleanID := strings.TrimSpace(profileID)
+	a.clientMu.Lock()
+	active := a.activeClients[cleanID]
+	if active != nil && active.closed {
+		active = nil
+	}
+	a.clientMu.Unlock()
+
+	if active != nil {
+		return a.reconnectSession(active)
+	}
+	profile, err := a.findRemoteProfileByID(cleanID)
+	if err != nil {
+		return err
+	}
+	_, err = a.rebuildSharedTunnelForTerminal(profile, "", "")
+	return err
+}
+
+func (a *App) applyTerminalNetworkConfig(profileID string, cmd viewerInboundCmd) error {
+	cleanID := strings.TrimSpace(profileID)
+	a.clientMu.Lock()
+	active := a.activeClients[cleanID]
+	if active != nil && active.closed {
+		active = nil
+	}
+	a.clientMu.Unlock()
+
+	if active != nil {
+		return a.applyViewerNetworkConfigForSession(active, cmd)
+	}
+
+	prev, err := a.findRemoteProfileByID(cleanID)
+	if err != nil {
+		return err
+	}
+	candidate := prev
+	if cmd.TransportMode != nil {
+		nextMode := normalizeTransportMode(*cmd.TransportMode)
+		if nextMode == TransportDirectTCP {
+			nextMode = TransportP2PFirst
+		}
+		candidate.TransportMode = nextMode
+	}
+	if cmd.AutoSwitchRelay != nil {
+		candidate.AutoSwitchRelay = *cmd.AutoSwitchRelay
+	}
+	if cmd.RelayPoolIDs != nil {
+		candidate.RelayPoolIDs = append([]string(nil), (*cmd.RelayPoolIDs)...)
+		if len(candidate.RelayPoolIDs) == 0 {
+			candidate.RelayServers = nil
+			candidate.TunnelServer = ""
+			candidate.TunnelServerToken = ""
+		} else {
+			a.relayPoolMu.Lock()
+			st, _, poolErr := loadRelayPoolStateFromPath(a.relayPoolFilePath())
+			a.relayPoolMu.Unlock()
+			if poolErr != nil {
+				return poolErr
+			}
+			relays, validIDs := expandPoolIDsToRelayServers(st.Entries, candidate.RelayPoolIDs)
+			candidate.RelayPoolIDs = validIDs
+			candidate.RelayServers = relays
+			candidate.TunnelServer = tunnel.RelayServerAddrsString(relays, candidate.TunnelPort)
+			candidate.TunnelServerToken = uniformTokenFromRelayEntries(relays)
+		}
+	}
+	norm := normalizeRemoteProfile(candidate)
+	norm.UpdatedAtMs = time.Now().UnixMilli()
+	if norm.TunnelToken == "" {
+		return errors.New("未配对主机请先填写房间密钥，或使用配对自动同步密钥")
+	}
+	if norm.TransportMode == TransportRelayOnly && norm.TunnelServer == "" && len(norm.RelayServers) == 0 {
+		return errors.New("当前为「中继模式」，请至少选择一个中转节点")
+	}
+	if norm.TransportMode == TransportRelayOnly && prev.TransportMode != TransportRelayOnly {
+		if curSess := a.getHealthySharedSession(cleanID); curSess != nil {
+			if err := curSess.ValidateRouteSwitch("relay-v4", ""); err != nil {
+				return err
+			}
+		}
+	}
+
+	transportChanged := norm.TransportMode != prev.TransportMode
+	tunnelChanged := norm.TunnelServer != prev.TunnelServer || norm.TunnelRoom != prev.TunnelRoom
+
+	a.clientMu.Lock()
+	if slot := a.sharedTunnels[cleanID]; slot != nil && !slot.closed {
+		slot.profile = norm
+	}
+	if spf := a.standalonePortForwards[cleanID]; spf != nil && !spf.closed {
+		spf.profile = norm
+	}
+	if a.standaloneFile != nil && !a.standaloneFile.closed && a.standaloneFile.profile.ID == cleanID {
+		a.standaloneFile.profile = norm
+	}
+	liveSess := a.getHealthySharedSessionLocked(cleanID)
+	a.clientMu.Unlock()
+
+	a.persistUpdatedRemoteProfile(a.clientProfilesFilePath(), norm)
+	a.emitRemoteHostsUpdatedAsync()
+
+	if liveSess != nil {
+		liveSess.SetAutoSwitchRelay(norm.AutoSwitchRelay)
+		liveSess.SetMeteredNetwork(a.IsEffectiveMeteredNetwork())
+	}
+
+	if cmd.ReconnectNow || transportChanged || tunnelChanged {
+		_, err = a.rebuildSharedTunnelForTerminal(norm, "", "")
+		return err
+	}
+	return nil
+}
+
+func (a *App) getHealthySharedSessionLocked(profileID string) *tunnel.ClientSession {
+	slot := a.sharedTunnels[profileID]
+	if slot == nil || slot.closed || slot.sess == nil {
+		return nil
+	}
+	if !slot.sess.Status().Connected {
+		return nil
+	}
+	return slot.sess
 }

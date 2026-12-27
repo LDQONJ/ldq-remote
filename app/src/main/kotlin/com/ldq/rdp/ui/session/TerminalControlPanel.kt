@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -76,7 +78,15 @@ import com.ldq.rdp.input.PreferredScreenKeyboard
 import com.ldq.rdp.input.rememberConnectedPeripherals
 import com.ldq.rdp.input.rime.RimeSchemaCatalog
 import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.RelayPoolEntry
 import com.ldq.rdp.model.TouchInputMode
+import com.ldq.rdp.model.TransportMode
+import com.ldq.rdp.model.filterValidRelayPoolIds
+import com.ldq.rdp.rdp.StatsCalculator
+import com.ldq.rdp.rdp.formatRouteAddrForDisplay
+import com.ldq.rdp.rdp.formatRouteNodeDisplay
+import com.ldq.rdp.tunnel.TunnelClientManager
+import com.ldq.rdp.tunnel.TunnelStatusSnapshot
 import com.ldq.rdp.ui.components.MinimalChip
 import com.ldq.rdp.ui.components.MinimalGlyph
 import com.ldq.rdp.ui.components.MinimalSlider
@@ -90,9 +100,11 @@ import com.ldq.rdp.ui.components.StatusDot
 import com.ldq.rdp.ui.components.computePanelQuickTileWidthDp
 import com.ldq.rdp.ui.components.mouseHorizontalScroll
 import com.ldq.rdp.ui.components.shouldShowAccessibilityRestrictedSettingsGuide
+import com.ldq.rdp.ui.home.RelayPoolChipSelector
 import com.ldq.rdp.ui.home.computeDeviceTileAutoScrollDeltaPx
 import com.ldq.rdp.ui.home.computeDeviceTileSwapTargetIndex
 import com.ldq.rdp.ui.home.hitTestDeviceTileIndex
+import java.util.Locale
 import com.ldq.rdp.ui.theme.AccentCool
 import com.ldq.rdp.ui.theme.HairlineBorder
 import com.ldq.rdp.ui.theme.LocalLdqPalette
@@ -398,9 +410,11 @@ private enum class TerminalControlPanelPage {
   FONT_LATIN,
   FONT_CJK,
   INPUT,
+  NETWORK,
   SESSION,
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TerminalControlPanelCard(
   hostDisplayName: String,
@@ -410,6 +424,12 @@ internal fun TerminalControlPanelCard(
   activeTitle: String,
   activeColsRows: Pair<Int, Int>,
   profile: ConnectionProfile,
+  relayPool: List<RelayPoolEntry> = emptyList(),
+  networkSnapshot: TunnelStatusSnapshot? = null,
+  networkRxBps: Long = 0L,
+  networkTxBps: Long = 0L,
+  networkStartedAtMs: Long = 0L,
+  networkNotice: String? = null,
   isDarwinHost: Boolean = false,
   isLinuxHost: Boolean = false,
   settings: TerminalUiSettings,
@@ -437,6 +457,15 @@ internal fun TerminalControlPanelCard(
   onPasteClipboard: () -> Unit,
   onSelectAll: () -> Unit,
   onSyncRemoteSessions: () -> Unit,
+  onSwitchRoute: (kind: String, addr: String) -> Unit = { _, _ -> },
+  onQuickSwitchTransport: (TransportMode) -> Boolean = { false },
+  onReconnectTunnel: () -> Unit = {},
+  onApplyNetworkConfig: (
+    transportMode: TransportMode,
+    autoSwitchRelay: Boolean,
+    relayPoolIds: List<String>,
+    reconnectNow: Boolean,
+  ) -> Unit = { _, _, _, _ -> },
   onOpenCredentialManager: () -> Unit,
   onOpenForceLogonDialog: () -> Unit,
   onOpenGestureGuide: () -> Unit,
@@ -445,6 +474,32 @@ internal fun TerminalControlPanelCard(
   onOpenAccessibilitySettings: () -> Unit,
 ) {
   var panelPage by remember { mutableStateOf(TerminalControlPanelPage.HOME) }
+  var expandProtocolConfig by remember { mutableStateOf(false) }
+  val initialPoolIds = remember(profile.id, profile.relayPoolIds, relayPool) {
+    filterValidRelayPoolIds(profile.relayPoolIds, relayPool)
+  }
+  var pendingTransportMode by remember(profile.id, profile.transportMode) {
+    mutableStateOf(
+      if (profile.transportMode == TransportMode.RELAY_ONLY) TransportMode.RELAY_ONLY else TransportMode.P2P_FIRST,
+    )
+  }
+  var pendingAutoSwitchRelay by remember(profile.id, profile.autoSwitchRelay) {
+    mutableStateOf(profile.autoSwitchRelay)
+  }
+  var pendingRelayPoolIds by remember(profile.id, initialPoolIds) {
+    mutableStateOf(initialPoolIds)
+  }
+  val hasNetworkPendingChanges =
+    pendingTransportMode != (if (profile.transportMode == TransportMode.RELAY_ONLY) TransportMode.RELAY_ONLY else TransportMode.P2P_FIRST) ||
+      pendingRelayPoolIds != initialPoolIds
+  val hasLegacyFallbackRelay = relayPool.isEmpty() && profile.tunnelServer.isNotBlank()
+  val networkPendingBlocker: String? = when {
+    pendingTransportMode == TransportMode.RELAY_ONLY && pendingRelayPoolIds.isEmpty() && !hasLegacyFallbackRelay ->
+      "「中继模式」下至少选择一个中转节点"
+    pendingRelayPoolIds.isEmpty() && !hasLegacyFallbackRelay && profile.tunnelToken.isBlank() ->
+      "未配对主机需至少选择一个中转节点"
+    else -> null
+  }
   var fontSearchQuery by remember { mutableStateOf("") }
   var fontCatalog by remember { mutableStateOf<TerminalFontCatalog?>(null) }
   var fontCatalogLoading by remember { mutableStateOf(false) }
@@ -556,6 +611,7 @@ internal fun TerminalControlPanelCard(
             TerminalControlPanelPage.FONT_LATIN -> "英文字体"
             TerminalControlPanelPage.FONT_CJK -> "中文字体"
             TerminalControlPanelPage.INPUT -> "键鼠与触控"
+            TerminalControlPanelPage.NETWORK -> "网络与线路"
             TerminalControlPanelPage.SESSION -> "账户与会话"
           }
           Row(
@@ -922,6 +978,13 @@ internal fun TerminalControlPanelCard(
                     value = if (settings.touchInputMode == TouchInputMode.FULLSCREEN_TOUCHPAD) "触控板" else "原生触控",
                     leadingGlyph = MinimalGlyph.NAV_INPUT,
                     onClick = { panelPage = TerminalControlPanelPage.INPUT },
+                  )
+                  HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                  PanelNavRow(
+                    title = "网络与线路",
+                    value = routeBadge.ifBlank { if (isConnected) "已连接" else "未连接" },
+                    leadingGlyph = MinimalGlyph.NAV_NETWORK,
+                    onClick = { panelPage = TerminalControlPanelPage.NETWORK },
                   )
                   HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                   PanelNavRow(
@@ -1619,6 +1682,205 @@ internal fun TerminalControlPanelCard(
 
             TerminalControlPanelPage.FONT_LATIN,
             TerminalControlPanelPage.FONT_CJK -> Unit
+            TerminalControlPanelPage.NETWORK -> {
+              val snap = networkSnapshot
+              val isRelayActive = snap?.let {
+                it.mode.equals("relay", ignoreCase = true) || TunnelClientManager.isRelayRoute(it.activeRoute)
+              } ?: (profile.transportMode == TransportMode.RELAY_ONLY)
+              val quickTargetMode = if (isRelayActive) TransportMode.P2P_FIRST else TransportMode.RELAY_ONLY
+              val quickLabel = when {
+                isRelayActive && profile.transportMode == TransportMode.P2P_FIRST -> "切回 P2P"
+                isRelayActive -> "切至 P2P"
+                else -> "切至中继"
+              }
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                PanelActionChip(
+                  label = quickLabel,
+                  onClick = {
+                    if (onQuickSwitchTransport(quickTargetMode)) {
+                      onDismissPanel()
+                    }
+                  },
+                  modifier = Modifier.weight(1f),
+                )
+                PanelActionChip(
+                  label = "重新连接",
+                  onClick = {
+                    onDismissPanel()
+                    onReconnectTunnel()
+                  },
+                  modifier = Modifier.weight(1f),
+                )
+              }
+              if (!networkNotice.isNullOrBlank()) {
+                Surface(
+                  modifier = Modifier.fillMaxWidth(),
+                  shape = RoundedCornerShape(8.dp),
+                  color = StatusWarning.copy(alpha = 0.12f),
+                  border = BorderStroke(1.dp, StatusWarning.copy(alpha = 0.45f)),
+                ) {
+                  Text(
+                    text = networkNotice,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusWarning,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                  )
+                }
+              }
+
+              val rttVal = snap?.takeIf { it.rttMs >= 0.0 }?.let { String.format(Locale.US, "%.1f ms", it.rttMs) } ?: "--"
+              val minRttVal = snap?.takeIf { it.minRttMs >= 0.0 }?.let { String.format(Locale.US, "最小 %.1f ms", it.minRttMs) } ?: "最小 --"
+              val jitterStr = snap?.takeIf { it.jitterMs >= 0.0 }?.let { String.format(Locale.US, "±%.1f ms", it.jitterMs) } ?: "--"
+              val lossStr = String.format(Locale.US, "%.2f%%", snap?.lossPercent ?: 0.0)
+              val elapsedSec = if (networkStartedAtMs > 0L) {
+                ((System.currentTimeMillis() - networkStartedAtMs) / 1000L).coerceAtLeast(0L)
+              } else {
+                0L
+              }
+              val modeDisp = snap?.modeLabel?.takeIf { it.isNotBlank() } ?: if (isConnected) "已连接" else "未连接"
+              val rawPeerAddr = snap?.activeAddr?.ifBlank { snap.remoteAddr }.orEmpty()
+              val activeCand = snap?.candidateStats?.firstOrNull { cand ->
+                (snap.activeRoute.isBlank() || cand.kind.equals(snap.activeRoute, ignoreCase = true)) &&
+                  (rawPeerAddr.isBlank() || cand.addr.equals(rawPeerAddr, ignoreCase = true))
+              }
+              val peerDetail = (activeCand?.let { formatRouteNodeDisplay(it) }
+                ?: formatRouteAddrForDisplay(rawPeerAddr))
+                .ifBlank { modeDisp }
+
+              Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  MetricTile(
+                    label = "网络延迟",
+                    value = rttVal,
+                    detail = minRttVal,
+                    valueColor = if ((snap?.rttMs ?: -1.0) > 150.0) StatusDanger else TextPrimary,
+                    modifier = Modifier.weight(1f),
+                  )
+                  MetricTile(
+                    label = "抖动丢包",
+                    value = "$lossStr · $jitterStr",
+                    detail = if (isRelayActive) "中继通道" else "直连通道",
+                    valueColor = if ((snap?.lossPercent ?: 0.0) > 3.0) StatusDanger else TextPrimary,
+                    modifier = Modifier.weight(1f),
+                  )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  MetricTile(
+                    label = "实时下载",
+                    value = StatsCalculator.formatBitrateSpaced(networkRxBps),
+                    detail = "累计 ${StatsCalculator.formatBytesTotal(snap?.bytesReceived ?: 0L)}",
+                    modifier = Modifier.weight(1f),
+                  )
+                  MetricTile(
+                    label = "实时上行",
+                    value = StatsCalculator.formatBitrateSpaced(networkTxBps),
+                    detail = "累计 ${StatsCalculator.formatBytesTotal(snap?.bytesSent ?: 0L)}",
+                    modifier = Modifier.weight(1f),
+                  )
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                  MetricTile(
+                    label = "终端参数",
+                    value = "${activeColsRows.first}×${activeColsRows.second}",
+                    detail = "$tabCount 个标签",
+                    modifier = Modifier.weight(1f),
+                  )
+                  MetricTile(
+                    label = "连接信息",
+                    value = "${StatsCalculator.formatElapsedHms(elapsedSec)} · $modeDisp",
+                    detail = peerDetail,
+                    modifier = Modifier.weight(1f),
+                  )
+                }
+                val candidates = snap?.candidateStats.orEmpty()
+                if (candidates.isNotEmpty()) {
+                  MultiPathProbeCard(
+                    activeRoute = snap?.activeRoute.orEmpty(),
+                    activeAddr = rawPeerAddr,
+                    candidates = candidates,
+                    fallbackSummary = modeDisp,
+                    onSelectRoute = { cand ->
+                      onSwitchRoute(cand.kind, cand.addr)
+                    },
+                  )
+                }
+              }
+
+              Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = SurfaceSubtle,
+                border = BorderStroke(1.dp, HairlineBorder),
+              ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                  PanelNavRow(
+                    title = "协议与通道参数",
+                    value = "终端模式 · ${pendingTransportMode.shortLabel}",
+                    expanded = expandProtocolConfig,
+                    onClick = { expandProtocolConfig = !expandProtocolConfig },
+                  )
+                  if (expandProtocolConfig) {
+                    Column(
+                      modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
+                      verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      val modeOpts = listOf(TransportMode.P2P_FIRST to "UDP P2P", TransportMode.RELAY_ONLY to "服务器中继")
+                      FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                      ) {
+                        modeOpts.forEach { (mode, label) ->
+                          MinimalChip(
+                            label = label,
+                            selected = pendingTransportMode == mode,
+                            onClick = { pendingTransportMode = mode },
+                          )
+                        }
+                      }
+                      if (pendingTransportMode == TransportMode.P2P_FIRST) {
+                        MinimalSwitchRow(
+                          title = "卡顿时自动切中继",
+                          subtitle = "关闭后锁定 P2P 直连",
+                          checked = pendingAutoSwitchRelay,
+                          onCheckedChange = { enabled ->
+                            pendingAutoSwitchRelay = enabled
+                            onApplyNetworkConfig(pendingTransportMode, enabled, pendingRelayPoolIds, false)
+                          },
+                        )
+                      }
+                      RelayPoolChipSelector(
+                        title = "中转节点",
+                        subtitle = if (pendingTransportMode == TransportMode.P2P_FIRST) {
+                          "可全不选以仅局域网直连（需已配对）"
+                        } else {
+                          "中继模式需至少选择一个节点"
+                        },
+                        pool = relayPool,
+                        selectedIds = pendingRelayPoolIds,
+                        onSelectionChange = { next -> pendingRelayPoolIds = next },
+                        emptyHint = if (pendingTransportMode == TransportMode.P2P_FIRST && profile.tunnelToken.isNotBlank()) {
+                          "暂未配置中转节点（已配对主机可保持仅局域网，或返回首页「设置」添加）"
+                        } else {
+                          "暂未配置中转节点，可返回首页「设置」中添加"
+                        },
+                      )
+                      if (networkPendingBlocker != null) {
+                        Text(
+                          text = networkPendingBlocker,
+                          style = MaterialTheme.typography.bodySmall,
+                          color = LocalLdqPalette.current.bannerWarningText,
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+            }
             TerminalControlPanelPage.SESSION -> {
               val hostOsName = when {
                 isDarwinHost -> "macOS"
@@ -1664,6 +1926,68 @@ internal fun TerminalControlPanelCard(
             }
           }
           Spacer(modifier = Modifier.height(12.dp))
+          }
+        }
+        if (panelPage == TerminalControlPanelPage.NETWORK && hasNetworkPendingChanges) {
+          HorizontalDivider(color = HairlineBorder)
+          networkPendingBlocker?.let { blocker ->
+            Text(
+              text = blocker,
+              style = MaterialTheme.typography.bodySmall,
+              color = LocalLdqPalette.current.bannerWarningText,
+              modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp),
+            )
+          }
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            OutlinedButton(
+              onClick = {
+                pendingTransportMode = if (profile.transportMode == TransportMode.RELAY_ONLY) {
+                  TransportMode.RELAY_ONLY
+                } else {
+                  TransportMode.P2P_FIRST
+                }
+                pendingAutoSwitchRelay = profile.autoSwitchRelay
+                pendingRelayPoolIds = initialPoolIds
+              },
+              modifier = Modifier.weight(0.8f).height(36.dp),
+              shape = RoundedCornerShape(10.dp),
+              border = BorderStroke(1.dp, BorderStrong),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+            ) {
+              Text(
+                text = "还原",
+                style = MaterialTheme.typography.labelLarge,
+                color = TextSecondary,
+                maxLines = 1,
+                softWrap = false,
+              )
+            }
+            Button(
+              onClick = {
+                onApplyNetworkConfig(pendingTransportMode, pendingAutoSwitchRelay, pendingRelayPoolIds, true)
+                onDismissPanel()
+              },
+              enabled = networkPendingBlocker == null,
+              modifier = Modifier.weight(1.4f).height(36.dp),
+              shape = RoundedCornerShape(10.dp),
+              colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                containerColor = com.ldq.rdp.ui.theme.AccentWhite,
+                contentColor = com.ldq.rdp.ui.theme.AccentOnWhite,
+              ),
+              contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+            ) {
+              Text(
+                text = "应用并重连",
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                softWrap = false,
+              )
+            }
           }
         }
       }

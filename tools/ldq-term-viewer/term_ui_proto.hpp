@@ -20,17 +20,21 @@ constexpr uint8_t kMsgTabClosed    = 0x08; // JSON
 constexpr uint8_t kMsgTabError     = 0x09; // JSON
 constexpr uint8_t kMsgFocus        = 0x0A; // empty / JSON
 constexpr uint8_t kMsgClose        = 0x0B; // empty / JSON
-constexpr uint8_t kMsgCredsResult  = 0x0C; // JSON
+constexpr uint8_t kMsgCredsResult   = 0x0C; // JSON
+constexpr uint8_t kMsgNetworkStatus = 0x0D; // JSON
 
 // Client (C++ ldq-term-viewer.exe) -> Server (Go ldq-remote.exe)
-constexpr uint8_t kMsgOpenTab      = 0x11; // JSON
-constexpr uint8_t kMsgTabInput     = 0x12; // [4B localId LE][raw bytes]
-constexpr uint8_t kMsgTabResize    = 0x13; // [4B localId LE][2B cols LE][2B rows LE]
-constexpr uint8_t kMsgTabKill      = 0x14; // JSON {localId, sessionId}
-constexpr uint8_t kMsgTabDetach    = 0x15; // [4B localId LE]
-constexpr uint8_t kMsgTabRename    = 0x16; // JSON {localId, sessionId, title}
-constexpr uint8_t kMsgSyncSessions = 0x17; // JSON {passive}
-constexpr uint8_t kMsgSaveCreds    = 0x18; // JSON {username, password, domain, clear}
-constexpr uint8_t kMsgTabReorder   = 0x19; // JSON {sessionIds: [...]}
+constexpr uint8_t kMsgOpenTab       = 0x11; // JSON
+constexpr uint8_t kMsgTabInput      = 0x12; // [4B localId LE][raw bytes]
+constexpr uint8_t kMsgTabResize     = 0x13; // [4B localId LE][2B cols LE][2B rows LE]
+constexpr uint8_t kMsgTabKill       = 0x14; // JSON {localId, sessionId}
+constexpr uint8_t kMsgTabDetach     = 0x15; // [4B localId LE]
+constexpr uint8_t kMsgTabRename     = 0x16; // JSON {localId, sessionId, title}
+constexpr uint8_t kMsgSyncSessions  = 0x17; // JSON {passive}
+constexpr uint8_t kMsgSaveCreds     = 0x18; // JSON {username, password, domain, clear}
+constexpr uint8_t kMsgTabReorder    = 0x19; // JSON {sessionIds: [...]}
+constexpr uint8_t kMsgSwitchRoute   = 0x1A; // JSON {kind, addr}
+constexpr uint8_t kMsgReconnect     = 0x1B; // JSON {}
+constexpr uint8_t kMsgApplyNetCfg   = 0x1C; // JSON {transportMode?, autoSwitchRelay?, relayPoolIds?, reconnectNow}
 
 } // namespace ldq::termui

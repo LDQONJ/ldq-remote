@@ -15,19 +15,23 @@ enum TermUIMsg {
     static let tabClosed: UInt8    = 0x08
     static let tabError: UInt8     = 0x09
     static let focus: UInt8        = 0x0A
-    static let close: UInt8        = 0x0B
-    static let credsResult: UInt8  = 0x0C
+    static let close: UInt8         = 0x0B
+    static let credsResult: UInt8   = 0x0C
+    static let networkStatus: UInt8 = 0x0D
 
     // Client -> Server
-    static let openTab: UInt8      = 0x11
-    static let tabInput: UInt8     = 0x12
-    static let tabResize: UInt8    = 0x13
-    static let tabKill: UInt8      = 0x14
-    static let tabDetach: UInt8    = 0x15
-    static let tabRename: UInt8    = 0x16
-    static let syncSessions: UInt8 = 0x17
-    static let saveCreds: UInt8    = 0x18
-    static let tabReorder: UInt8   = 0x19
+    static let openTab: UInt8       = 0x11
+    static let tabInput: UInt8      = 0x12
+    static let tabResize: UInt8     = 0x13
+    static let tabKill: UInt8       = 0x14
+    static let tabDetach: UInt8     = 0x15
+    static let tabRename: UInt8     = 0x16
+    static let syncSessions: UInt8  = 0x17
+    static let saveCreds: UInt8     = 0x18
+    static let tabReorder: UInt8    = 0x19
+    static let switchRoute: UInt8   = 0x1A
+    static let reconnect: UInt8     = 0x1B
+    static let applyNetCfg: UInt8   = 0x1C
 }
 
 struct TermSocketFrame {

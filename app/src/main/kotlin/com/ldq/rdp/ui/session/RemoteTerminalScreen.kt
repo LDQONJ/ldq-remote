@@ -346,7 +346,9 @@ private fun formatTerminalRouteBadge(snapshot: TunnelStatusSnapshot?): String {
 @Composable
 internal fun StandaloneRemoteTerminalRoute(
   profile: ConnectionProfile,
+  relayPool: List<com.ldq.rdp.model.RelayPoolEntry> = emptyList(),
   identityDir: String,
+  onUpdateProfile: (ConnectionProfile) -> Unit = {},
   onSaveCredentials: (username: String, password: String, domain: String) -> Unit,
   onPinPeerFingerprint: (String) -> Unit,
   onOverlayIpsDiscovered: (List<String>) -> Unit,
@@ -357,6 +359,8 @@ internal fun StandaloneRemoteTerminalRoute(
   val latestOnPin by rememberUpdatedState(onPinPeerFingerprint)
   val latestOnOverlayIps by rememberUpdatedState(onOverlayIpsDiscovered)
   val latestOnSaveCreds by rememberUpdatedState(onSaveCredentials)
+  val latestOnUpdateProfile by rememberUpdatedState(onUpdateProfile)
+  val latestProfile by rememberUpdatedState(profile)
 
   var tunnelHandle by remember(profile.id) { mutableLongStateOf(0L) }
   var ownsHandle by remember(profile.id) { mutableStateOf(false) }
@@ -366,6 +370,13 @@ internal fun StandaloneRemoteTerminalRoute(
   var retrySeq by remember(profile.id) { mutableIntStateOf(0) }
   var hasConnectedOnce by remember(profile.id) { mutableStateOf(false) }
   var tunnelRetryAttempt by remember(profile.id) { mutableIntStateOf(0) }
+  var preferredRoute by remember(profile.id) { mutableStateOf("") }
+  var preferredAddr by remember(profile.id) { mutableStateOf("") }
+  var networkSnapshot by remember(profile.id) { mutableStateOf<com.ldq.rdp.tunnel.TunnelStatusSnapshot?>(null) }
+  var networkRxBps by remember(profile.id) { mutableLongStateOf(0L) }
+  var networkTxBps by remember(profile.id) { mutableLongStateOf(0L) }
+  var networkStartedAtMs by remember(profile.id) { mutableLongStateOf(0L) }
+  var networkNotice by remember(profile.id) { mutableStateOf<String?>(null) }
 
   val disposedRef = remember(profile.id) { AtomicBoolean(false) }
   val activeOwnedHandleRef = remember(profile.id) { AtomicLong(0L) }
@@ -394,7 +405,11 @@ internal fun StandaloneRemoteTerminalRoute(
     connectError = null
     connecting = true
 
-    val liveHandle = RemoteSessionCoordinator.getSession(profile.id)?.engine?.activeTunnelHandle() ?: 0L
+    val liveHandle = if (preferredRoute.isBlank() && preferredAddr.isBlank()) {
+      RemoteSessionCoordinator.getSession(profile.id)?.engine?.activeTunnelHandle() ?: 0L
+    } else {
+      0L
+    }
     if (liveHandle > 0L) {
       val snap = withContext(Dispatchers.IO) { tunnelManager.getStatus(liveHandle) }
       if (snap?.connected == true) {
@@ -404,15 +419,25 @@ internal fun StandaloneRemoteTerminalRoute(
         hasConnectedOnce = true
         tunnelRetryAttempt = 0
         connectError = null
+        networkSnapshot = snap
+        if (networkStartedAtMs <= 0L) networkStartedAtMs = System.currentTimeMillis()
         routeBadge = formatTerminalRouteBadge(snap)
         return@LaunchedEffect
       }
     }
 
     connecting = true
+    val dialProf = latestProfile
+    val pRoute = preferredRoute
+    val pAddr = preferredAddr
     val startRes = withContext(Dispatchers.IO) {
       File(identityDir).mkdirs()
-      tunnelManager.start(profile = profile, identityDir = identityDir)
+      tunnelManager.start(
+        profile = dialProf,
+        identityDir = identityDir,
+        preferredRoute = pRoute,
+        preferredAddr = pAddr,
+      )
     }
 
     startRes.onSuccess { started ->
@@ -427,8 +452,10 @@ internal fun StandaloneRemoteTerminalRoute(
       hasConnectedOnce = true
       tunnelRetryAttempt = 0
       connectError = null
+      networkNotice = null
+      if (networkStartedAtMs <= 0L) networkStartedAtMs = System.currentTimeMillis()
       if (started.peerFingerprint.isNotBlank() &&
-        !started.peerFingerprint.equals(profile.peerCertFingerprint, ignoreCase = true)
+        !started.peerFingerprint.equals(dialProf.peerCertFingerprint, ignoreCase = true)
       ) {
         latestOnPin(started.peerFingerprint)
       }
@@ -436,6 +463,7 @@ internal fun StandaloneRemoteTerminalRoute(
         latestOnOverlayIps(started.overlayIps)
       }
       val snap = withContext(Dispatchers.IO) { tunnelManager.getStatus(started.handle) }
+      if (snap != null) networkSnapshot = snap
       routeBadge = formatTerminalRouteBadge(snap).ifBlank {
         when {
           started.activeRoute.startsWith("lan", ignoreCase = true) -> "LAN 直连"
@@ -475,12 +503,19 @@ internal fun StandaloneRemoteTerminalRoute(
 
   LaunchedEffect(tunnelHandle, ownsHandle) {
     val curHandle = tunnelHandle
-    if (curHandle <= 0L) return@LaunchedEffect
+    if (curHandle <= 0L) {
+      networkRxBps = 0L
+      networkTxBps = 0L
+      return@LaunchedEffect
+    }
     while (suspectChannel.tryReceive().isSuccess) {
       // Drain stale suspect notifications from the previous handle.
     }
+    var prevSampleMs = 0L
+    var prevRxBytes = 0L
+    var prevTxBytes = 0L
     while (true) {
-      withTimeoutOrNull(2500L) {
+      withTimeoutOrNull(1500L) {
         suspectChannel.receive()
       }
       val snap = withContext(Dispatchers.IO) { tunnelManager.getStatus(curHandle) }
@@ -493,10 +528,24 @@ internal fun StandaloneRemoteTerminalRoute(
         connectError = null
         tunnelRetryAttempt = 0
         routeBadge = "重连中"
+        networkRxBps = 0L
+        networkTxBps = 0L
         ownsHandle = false
         tunnelHandle = 0L
         break
       }
+      val nowMs = System.currentTimeMillis()
+      if (prevSampleMs > 0L && nowMs > prevSampleMs) {
+        val dtSec = (nowMs - prevSampleMs) / 1000.0
+        if (dtSec >= 0.15) {
+          networkRxBps = ((snap.bytesReceived - prevRxBytes).coerceAtLeast(0L) / dtSec).toLong()
+          networkTxBps = ((snap.bytesSent - prevTxBytes).coerceAtLeast(0L) / dtSec).toLong()
+        }
+      }
+      prevSampleMs = nowMs
+      prevRxBytes = snap.bytesReceived
+      prevTxBytes = snap.bytesSent
+      networkSnapshot = snap
       val nextLabel = formatTerminalRouteBadge(snap)
       if (nextLabel.isNotBlank()) routeBadge = nextLabel
     }
@@ -508,9 +557,109 @@ internal fun StandaloneRemoteTerminalRoute(
     tunnelConnecting = connecting,
     tunnelConnectError = connectError,
     routeBadge = routeBadge,
+    network = TerminalNetworkUiBridge(
+      relayPool = relayPool,
+      snapshot = networkSnapshot,
+      rxBps = networkRxBps,
+      txBps = networkTxBps,
+      startedAtMs = networkStartedAtMs,
+      notice = networkNotice,
+      onSwitchRoute = { kind, addr ->
+        val lowerKind = kind.lowercase()
+        val isRelayTarget = TunnelClientManager.isRelayRoute(kind)
+        if (isRelayTarget && networkSnapshot?.relayDisabled == true) {
+          networkNotice = TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER
+        } else {
+          networkNotice = "正在切换通信线路..."
+          val activeRc = RemoteSessionCoordinator.getSession(profile.id)
+          if (!ownsHandle && activeRc != null) {
+            val targetMode = if (isRelayTarget) com.ldq.rdp.model.TransportMode.RELAY_ONLY else com.ldq.rdp.model.TransportMode.P2P_FIRST
+            if (!RemoteSessionCoordinator.switchTransportMode(context, profile.id, targetMode)) {
+              networkNotice = TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER
+            } else {
+              networkNotice = null
+            }
+          } else {
+            if (profile.transportMode == com.ldq.rdp.model.TransportMode.RELAY_ONLY &&
+              (lowerKind.startsWith("p2p") || lowerKind.startsWith("lan") || lowerKind.startsWith("overlay") || lowerKind.startsWith("direct"))
+            ) {
+              latestOnUpdateProfile(profile.copy(transportMode = com.ldq.rdp.model.TransportMode.P2P_FIRST))
+            }
+            preferredRoute = kind
+            preferredAddr = addr
+            tunnelRetryAttempt = 0
+            retrySeq++
+          }
+        }
+      },
+      onQuickSwitchTransport = { targetMode ->
+        if (targetMode == com.ldq.rdp.model.TransportMode.RELAY_ONLY && networkSnapshot?.relayDisabled == true) {
+          networkNotice = TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER
+          false
+        } else {
+          networkNotice = "正在切换通道模式..."
+          val activeRc = RemoteSessionCoordinator.getSession(profile.id)
+          if (!ownsHandle && activeRc != null) {
+            val ok = RemoteSessionCoordinator.switchTransportMode(context, profile.id, targetMode)
+            if (!ok) networkNotice = TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER else networkNotice = null
+            ok
+          } else {
+            val updated = profile.copy(transportMode = targetMode)
+            latestOnUpdateProfile(updated)
+            preferredRoute = if (targetMode == com.ldq.rdp.model.TransportMode.RELAY_ONLY) "relay-v4" else ""
+            preferredAddr = ""
+            tunnelRetryAttempt = 0
+            retrySeq++
+            true
+          }
+        }
+      },
+      onApplyNetworkConfig = { nextMode, autoSwitchRelay, nextPoolIds, reconnectNow ->
+        val expanded = com.ldq.rdp.model.expandRelayPoolIds(relayPool, nextPoolIds)
+        val serverStr = expanded.joinToString(",") { it.addr }
+        val uniformTok = expanded.map { it.token.trim() }.distinct().singleOrNull().orEmpty()
+        val updated = latestProfile.copy(
+          transportMode = nextMode,
+          autoSwitchRelay = autoSwitchRelay,
+          relayPoolIds = nextPoolIds,
+          relayServers = expanded,
+          tunnelServer = serverStr,
+          tunnelServerToken = uniformTok,
+        )
+        latestOnUpdateProfile(updated)
+        val activeRc = RemoteSessionCoordinator.getSession(profile.id)
+        if (!ownsHandle && activeRc != null) {
+          RemoteSessionCoordinator.updateProfile(profile.id, updated)
+          if (reconnectNow) {
+            RemoteSessionCoordinator.reconnectSession(profile.id)
+          }
+        } else {
+          if (tunnelHandle > 0L) {
+            tunnelManager.setAutoSwitchRelay(tunnelHandle, autoSwitchRelay)
+          }
+          if (reconnectNow) {
+            networkNotice = "已应用新通道参数，正在重新连接..."
+            preferredRoute = ""
+            preferredAddr = ""
+            tunnelRetryAttempt = 0
+            retrySeq++
+          } else {
+            networkNotice = null
+          }
+        }
+      },
+    ),
     onRetryTunnel = {
+      networkNotice = "正在重新建立连接..."
       tunnelRetryAttempt = 0
-      retrySeq++
+      preferredRoute = ""
+      preferredAddr = ""
+      val activeRc = RemoteSessionCoordinator.getSession(profile.id)
+      if (!ownsHandle && activeRc != null) {
+        RemoteSessionCoordinator.reconnectSession(profile.id)
+      } else {
+        retrySeq++
+      }
     },
     onTunnelSuspect = {
       suspectChannel.trySend(Unit)
@@ -519,6 +668,23 @@ internal fun StandaloneRemoteTerminalRoute(
     onClose = onClose,
   )
 }
+
+internal data class TerminalNetworkUiBridge(
+  val relayPool: List<com.ldq.rdp.model.RelayPoolEntry> = emptyList(),
+  val snapshot: com.ldq.rdp.tunnel.TunnelStatusSnapshot? = null,
+  val rxBps: Long = 0L,
+  val txBps: Long = 0L,
+  val startedAtMs: Long = 0L,
+  val notice: String? = null,
+  val onSwitchRoute: (kind: String, addr: String) -> Unit = { _, _ -> },
+  val onQuickSwitchTransport: (com.ldq.rdp.model.TransportMode) -> Boolean = { false },
+  val onApplyNetworkConfig: (
+    transportMode: com.ldq.rdp.model.TransportMode,
+    autoSwitchRelay: Boolean,
+    relayPoolIds: List<String>,
+    reconnectNow: Boolean,
+  ) -> Unit = { _, _, _, _ -> },
+)
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
@@ -533,6 +699,7 @@ internal fun RemoteTerminalScreen(
   onTunnelSuspect: () -> Unit = {},
   onSaveCredentials: (username: String, password: String, domain: String) -> Unit,
   onClose: () -> Unit,
+  network: TerminalNetworkUiBridge = TerminalNetworkUiBridge(),
 ) {
   val context = LocalContext.current
   val density = LocalDensity.current
@@ -3403,208 +3570,49 @@ internal fun RemoteTerminalScreen(
             }
           }
 
-          Row(
-            modifier = Modifier
-              .padding(start = 4.dp, bottom = 4.dp)
-              .height(30.dp)
-              .clip(RoundedCornerShape(6.dp)),
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Box(
-              modifier = Modifier
-                .size(30.dp)
-                .clickable(enabled = tunnelHandle > 0L) { createNewTab(elevated = defaultElevated) },
-              contentAlignment = Alignment.Center,
-            ) {
-              Text(
-                text = "+",
-                color = if (tunnelHandle > 0L) textPrimaryCol else textMutedCol.copy(alpha = 0.4f),
-                fontSize = 18.sp,
-                fontWeight = FontWeight.Light,
+          TerminalNewTabSplitButton(
+            enabled = tunnelHandle > 0L,
+            menuExpanded = menuExpanded,
+            onMenuExpandedChange = { menuExpanded = it },
+            availableShells = availableShells,
+            isDarwinHost = isDarwinHost,
+            isLinuxHost = isLinuxHost,
+            isUnixHost = isUnixHost,
+            hostOsLabel = hostOsLabel,
+            textPrimaryCol = textPrimaryCol,
+            textMutedCol = textMutedCol,
+            dividerCol = dividerCol,
+            defaultElevated = defaultElevated,
+            onCreateTab = { shell, elevated -> createNewTab(shell = shell, elevated = elevated) },
+            onOpenForceLogon = { elevated ->
+              openCredPrompt(
+                title = "使用指定 $hostOsLabel 账号启动终端",
+                hint = if (isUnixHost) "将在目标 $hostOsLabel 主机上以该本地账号启动终端会话。" else "将在目标主机后台登录该 Windows 账号（保持锁屏状态）。",
+                defaultUser = profile.terminalUsername.ifBlank { profile.username },
+                elevated = elevated,
+                pendingCreate = PendingTerminalCreate(elevated = elevated, forceLogon = true),
               )
-            }
-            Box(
-              modifier = Modifier
-                .width(1.dp)
-                .height(14.dp)
-                .background(dividerCol),
-            )
-            Box {
-              Box(
-                modifier = Modifier
-                  .width(26.dp)
-                  .fillMaxHeight()
-                  .clickable { menuExpanded = true },
-                contentAlignment = Alignment.Center,
-              ) {
-                MinimalVectorIcon(
-                  glyph = MinimalGlyph.CHEVRON_DOWN,
-                  tint = textMutedCol,
-                  modifier = Modifier.size(14.dp),
-                )
-              }
-              // Keep Windows Terminal tab profile creation menu inside ▾; move all settings to Control Panel
-              DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false },
-              ) {
-                val shells = availableShells.ifEmpty {
-                  when {
-                    isDarwinHost -> listOf(
-                      RemoteTerminalShellOption("zsh", "Zsh"),
-                      RemoteTerminalShellOption("bash", "Bash"),
-                      RemoteTerminalShellOption("sh", "sh"),
-                    )
-                    isLinuxHost -> listOf(
-                      RemoteTerminalShellOption("bash", "Bash"),
-                      RemoteTerminalShellOption("sh", "sh"),
-                      RemoteTerminalShellOption("zsh", "Zsh"),
-                    )
-                    else -> listOf(
-                      RemoteTerminalShellOption("pwsh", "PowerShell 7"),
-                      RemoteTerminalShellOption("powershell", "PowerShell"),
-                      RemoteTerminalShellOption("cmd", "命令提示符"),
-                    )
-                  }
-                }
-                if (isUnixHost) {
-                  shells.forEachIndexed { i, sh ->
-                    DropdownMenuItem(
-                      text = { Text("普通用户: ${sh.label}" + if (i == 0) " (默认)" else "") },
-                      onClick = {
-                        menuExpanded = false
-                        createNewTab(shell = sh.id, elevated = false)
-                      },
-                    )
-                  }
-                  HorizontalDivider()
-                  shells.forEach { sh ->
-                    DropdownMenuItem(
-                      text = { Text("root: ${sh.label}") },
-                      onClick = {
-                        menuExpanded = false
-                        createNewTab(shell = sh.id, elevated = true)
-                      },
-                    )
-                  }
-                  HorizontalDivider()
-                  DropdownMenuItem(
-                    text = { Text("使用指定 $hostOsLabel 账号新建...") },
-                    onClick = {
-                      menuExpanded = false
-                      openCredPrompt(
-                        title = "使用指定 $hostOsLabel 账号启动终端",
-                        hint = "将在目标 $hostOsLabel 主机上以该本地账号启动终端会话。",
-                        defaultUser = profile.terminalUsername.ifBlank { profile.username },
-                        elevated = false,
-                        pendingCreate = PendingTerminalCreate(elevated = false, forceLogon = true),
-                      )
-                    },
-                  )
-                } else {
-                  shells.forEachIndexed { i, sh ->
-                    DropdownMenuItem(
-                      text = { Text("管理员: ${sh.label}" + if (i == 0) " (默认)" else "") },
-                      onClick = {
-                        menuExpanded = false
-                        createNewTab(shell = sh.id, elevated = true)
-                      },
-                    )
-                  }
-                  HorizontalDivider()
-                  shells.forEach { sh ->
-                    DropdownMenuItem(
-                      text = { Text("普通用户: ${sh.label}") },
-                      onClick = {
-                        menuExpanded = false
-                        createNewTab(shell = sh.id, elevated = false)
-                      },
-                    )
-                  }
-                  HorizontalDivider()
-                  DropdownMenuItem(
-                    text = { Text("使用指定 Windows 账号新建...") },
-                    onClick = {
-                      menuExpanded = false
-                      openCredPrompt(
-                        title = "使用指定 Windows 账号启动终端",
-                        hint = "将在目标主机后台登录该 Windows 账号（保持锁屏状态）。",
-                        defaultUser = profile.terminalUsername.ifBlank { profile.username },
-                        elevated = true,
-                        pendingCreate = PendingTerminalCreate(elevated = true, forceLogon = true),
-                      )
-                    },
-                  )
-                }
-              }
-            }
-          }
-        }
-
-        if (!isCompactTabBar && settings.builtinChineseImeEnabled && (rimeUiState.ready || rimeUiState.loading)) {
-          val zhActive = rimeUiState.chineseMode
-          Surface(
-            modifier = Modifier
-              .padding(start = 4.dp, bottom = 6.dp)
-              .clip(RoundedCornerShape(999.dp))
-              .clickable(enabled = rimeUiState.ready) { rimeController.toggleChineseMode() },
-            shape = RoundedCornerShape(999.dp),
-            color = if (zhActive) Color(activeColorScheme.accentArgb).copy(alpha = 0.22f) else tabHoverBg,
-            border = if (zhActive) BorderStroke(1.dp, Color(activeColorScheme.accentArgb).copy(alpha = 0.65f)) else null,
-          ) {
-            Text(
-              text = when {
-                rimeUiState.loading -> "词库…"
-                zhActive && rimeUiState.asciiPunct -> "中·"
-                zhActive -> "中"
-                else -> "英"
-              },
-              color = if (zhActive) Color(activeColorScheme.accentArgb) else textMutedCol,
-              fontSize = 10.sp,
-              fontWeight = if (zhActive) FontWeight.SemiBold else FontWeight.Normal,
-              maxLines = 1,
-              modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-            )
-          }
+            },
+          )
         }
 
         if (!isCompactTabBar) {
-          val pillDev = hostDisplayName.ifBlank { "远程设备" }
-          val pillConnected = tunnelHandle > 0L && routeBadge != "重连中"
-          val pillText = when {
-            routeBadge.isNotBlank() && routeBadge != pillDev -> "$pillDev  $routeBadge"
-            tunnelConnecting -> "$pillDev  连接中"
-            tunnelHandle <= 0L -> "$pillDev  已断开"
-            else -> pillDev
-          }
-          val pillBg = if (isLightTheme) Color.Black.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.08f)
-          val pillDotColor = if (pillConnected) Color(0xFF22C55E) else Color(0xFFF59E0B)
-          Surface(
-            modifier = Modifier
-              .padding(start = 4.dp, bottom = 6.dp)
-              .widthIn(max = 240.dp),
-            shape = RoundedCornerShape(999.dp),
-            color = pillBg,
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(5.dp),
-            ) {
-              Box(
-                modifier = Modifier
-                  .size(7.dp)
-                  .background(pillDotColor, CircleShape),
-              )
-              Text(
-                text = pillText,
-                color = textMutedCol,
-                fontSize = 10.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-          }
+          TerminalTabBarStatusPills(
+            showRimePill = settings.builtinChineseImeEnabled && (rimeUiState.ready || rimeUiState.loading),
+            rimeReady = rimeUiState.ready,
+            rimeLoading = rimeUiState.loading,
+            rimeChineseMode = rimeUiState.chineseMode,
+            rimeAsciiPunct = rimeUiState.asciiPunct,
+            onToggleRime = { rimeController.toggleChineseMode() },
+            hostDisplayName = hostDisplayName,
+            tunnelHandle = tunnelHandle,
+            tunnelConnecting = tunnelConnecting,
+            routeBadge = routeBadge,
+            isLightTheme = isLightTheme,
+            tabHoverBg = tabHoverBg,
+            accentColor = Color(activeColorScheme.accentArgb),
+            textMutedCol = textMutedCol,
+          )
         }
         }
       }
@@ -3923,180 +3931,63 @@ internal fun RemoteTerminalScreen(
           )
         }
 
-        // Selection / Two-finger quick context pill
-        if ((showQuickActionPill || selectionText.isNotEmpty()) && !toolbarExpanded) {
-          Surface(
-            modifier = Modifier
-              .align(Alignment.TopCenter)
-              .padding(top = 10.dp)
-              .registerBlockingOverlay(overlayRegistry, "terminal_context_pill"),
-            shape = RoundedCornerShape(999.dp),
-            color = SurfaceBase.copy(alpha = 0.94f),
-            border = BorderStroke(1.dp, BorderStrong),
-            shadowElevation = 6.dp,
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              if (selectionText.isNotEmpty()) {
-                MinimalChip(
-                  label = "复制",
-                  selected = true,
-                  onClick = { copySelectionFromTerminal() },
+        TerminalViewportOverlays(
+          showQuickActionPill = showQuickActionPill,
+          selectionText = selectionText,
+          toolbarExpanded = toolbarExpanded,
+          overlayRegistry = overlayRegistry,
+          onCopySelection = { copySelectionFromTerminal() },
+          onPasteClipboard = {
+            showQuickActionPill = false
+            pasteClipboardToActive()
+          },
+          onSelectAll = { termViewRef?.selectAll() },
+          onSendCtrlC = {
+            showQuickActionPill = false
+            sendBytesToActive(byteArrayOf(0x03))
+          },
+          onDismissQuickPill = {
+            selectionText = ""
+            showQuickActionPill = false
+            termViewRef?.clearSelection()
+          },
+          pinchFontBadgePt = pinchFontBadgePt,
+          showStatusCard = tabs.isEmpty() && (tunnelConnecting || tunnelConnectError != null || fatalError != null),
+          isConnecting = tunnelConnecting && fatalError == null,
+          hostDisplayName = hostDisplayName,
+          errorMessage = fatalError ?: tunnelConnectError ?: "连接失败",
+          paneBg = paneBg,
+          stripBg = stripBg,
+          dividerCol = dividerCol,
+          textPrimaryCol = textPrimaryCol,
+          textMutedCol = textMutedCol,
+          accentCol = activeColorScheme.accentCompose,
+          onBack = { detachAllAndExit() },
+          onRetryStatusCard = {
+            fatalError = null
+            initSyncDone = false
+            if (tunnelHandle <= 0L) onRetryTunnel() else syncRemoteSessions(true)
+          },
+          showReconnectingPill = activeTab?.status == "reconnecting",
+          reconnectingText = TerminalReconnectPolicy.formatReconnectBannerText(tunnelConnectError),
+          onRetryReconnect = {
+            if (latestTunnelHandle <= 0L) {
+              onRetryTunnel()
+            } else {
+              onTunnelSuspect()
+              tabs.filter { it.status == "reconnecting" && it.sessionId.isNotBlank() }.forEach { tab ->
+                startTabStream(
+                  localId = tab.localId,
+                  action = "attach",
+                  sessionId = tab.sessionId,
+                  shell = tab.shell,
+                  elevated = tab.elevated,
+                  lastSeq = tab.lastSeq,
                 )
               }
-              MinimalChip(
-                label = "粘贴",
-                selected = false,
-                onClick = {
-                  showQuickActionPill = false
-                  pasteClipboardToActive()
-                },
-              )
-              MinimalChip(
-                label = "全选",
-                selected = false,
-                onClick = { termViewRef?.selectAll() },
-              )
-              MinimalChip(
-                label = "Ctrl+C",
-                selected = false,
-                onClick = {
-                  showQuickActionPill = false
-                  sendBytesToActive(byteArrayOf(0x03))
-                },
-              )
-              MinimalChip(
-                label = "关闭",
-                selected = false,
-                onClick = {
-                  selectionText = ""
-                  showQuickActionPill = false
-                  termViewRef?.clearSelection()
-                },
-              )
             }
-          }
-        }
-
-        // Pinch-to-zoom font badge
-        if (pinchFontBadgePt > 0f) {
-          Surface(
-            modifier = Modifier
-              .align(Alignment.Center)
-              .padding(bottom = 48.dp),
-            shape = RoundedCornerShape(999.dp),
-            color = Color(0xCC18181B),
-            border = BorderStroke(1.dp, Color(0x44FFFFFF)),
-          ) {
-            Text(
-              text = "字号 ${formatTerminalFontSizePt(pinchFontBadgePt)}",
-              color = Color.White,
-              fontSize = 13.sp,
-              fontWeight = FontWeight.Medium,
-              modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
-            )
-          }
-        }
-
-        if (tabs.isEmpty() && (tunnelConnecting || tunnelConnectError != null || fatalError != null)) {
-          Box(
-            modifier = Modifier
-              .fillMaxSize()
-              .background(paneBg.copy(alpha = 0.94f)),
-            contentAlignment = Alignment.Center,
-          ) {
-            Surface(
-              modifier = Modifier.padding(horizontal = 24.dp),
-              shape = RoundedCornerShape(12.dp),
-              color = stripBg,
-              border = BorderStroke(1.dp, dividerCol),
-            ) {
-              Column(
-                modifier = Modifier.padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-              ) {
-                if (tunnelConnecting && fatalError == null) {
-                  CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.4.dp)
-                  Text("正在连接 $hostDisplayName 终端...", color = textPrimaryCol, fontWeight = FontWeight.Medium)
-                  Text("复用加密长连接隧道，无需开启远控画面", color = textMutedCol, fontSize = 12.sp)
-                } else {
-                  Text(
-                    text = fatalError ?: tunnelConnectError ?: "连接失败",
-                    color = textPrimaryCol,
-                    fontSize = 13.sp,
-                  )
-                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { detachAllAndExit() }) { Text("返回") }
-                    Button(
-                      onClick = {
-                        fatalError = null
-                        initSyncDone = false
-                        if (tunnelHandle <= 0L) onRetryTunnel() else syncRemoteSessions(true)
-                      },
-                    ) { Text("重试") }
-                  }
-                }
-              }
-            }
-          }
-        }
-
-        if (activeTab?.status == "reconnecting") {
-          Surface(
-            modifier = Modifier
-              .align(Alignment.TopCenter)
-              .padding(top = 10.dp),
-            shape = RoundedCornerShape(999.dp),
-            color = stripBg,
-            border = BorderStroke(1.dp, dividerCol),
-            shadowElevation = 4.dp,
-          ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
-              Text(
-                text = TerminalReconnectPolicy.formatReconnectBannerText(tunnelConnectError),
-                color = textPrimaryCol,
-                fontSize = 11.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-              Text(
-                text = "重试",
-                color = activeColorScheme.accentCompose,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier
-                  .clip(RoundedCornerShape(6.dp))
-                  .clickable {
-                    if (latestTunnelHandle <= 0L) {
-                      onRetryTunnel()
-                    } else {
-                      onTunnelSuspect()
-                      tabs.filter { it.status == "reconnecting" && it.sessionId.isNotBlank() }.forEach { tab ->
-                        startTabStream(
-                          localId = tab.localId,
-                          action = "attach",
-                          sessionId = tab.sessionId,
-                          shell = tab.shell,
-                          elevated = tab.elevated,
-                          lastSeq = tab.lastSeq,
-                        )
-                      }
-                    }
-                  }
-                  .padding(horizontal = 4.dp, vertical = 1.dp),
-              )
-            }
-          }
-        }
+          },
+        )
       }
 
       // Reserve navigation-bar / compact gesture-handle inset below TerminalView without shifting viewport height on IME open/close
@@ -4203,7 +4094,7 @@ internal fun RemoteTerminalScreen(
         revealProgress = panelRevealAnim.value,
         isClosing = panelClosingAnim,
       ) { panelWidth, panelMaxHeight ->
-        TerminalControlPanelCard(
+        TerminalControlPanelSlot(
           hostDisplayName = hostDisplayName,
           routeBadge = routeBadge,
           isConnected = isAnyTabConnected || tunnelHandle > 0L,
@@ -4211,6 +4102,7 @@ internal fun RemoteTerminalScreen(
           activeTitle = activeTab?.title.orEmpty(),
           activeColsRows = activeColsRows,
           profile = profile,
+          network = network,
           isDarwinHost = isDarwinHost,
           isLinuxHost = isLinuxHost,
           settings = settings,
@@ -4225,13 +4117,7 @@ internal fun RemoteTerminalScreen(
           panelWidth = panelWidth,
           panelMaxHeight = panelMaxHeight,
           isInteractive = toolbarExpanded,
-          modifier = Modifier.then(
-            if (toolbarExpanded) {
-              Modifier.registerBlockingOverlay(overlayRegistry, "terminal_control_panel")
-            } else {
-              Modifier
-            },
-          ),
+          overlayRegistry = overlayRegistry,
           onDismissPanel = { toolbarExpanded = false },
           onDetachAndExit = { detachAllAndExit() },
           onToggleKeyboard = {
@@ -4284,6 +4170,7 @@ internal fun RemoteTerminalScreen(
           onPasteClipboard = { pasteClipboardToActive() },
           onSelectAll = { termViewRef?.selectAll() },
           onSyncRemoteSessions = { syncRemoteSessions(autoCreateIfEmpty = false) },
+          onReconnectTunnel = onRetryTunnel,
           onOpenCredentialManager = {
             openCredPrompt(
               title = "管理加密登录凭证",
@@ -4419,68 +4306,24 @@ internal fun RemoteTerminalScreen(
     }
 
     // 7. Released immersive mouse prompt pill
-    val rawShowReleasedPointerPrompt = shouldShowReleasedPointerPrompt(
+    TerminalReleasedPointerPrompt(
       isConnected = isAnyTabConnected || tunnelHandle > 0L,
-      isExtendMode = false,
       hasPhysicalMouse = hasPhysicalMouse,
       usePointerCapture = settings.usePointerCapture,
       pointerCaptured = pointerCaptured,
-      toolbarExpanded = menuExpanded || showShortcutEditor || showGestureGuide || showCredDialog || showAccessibilityGuide,
-      softKeyboardActive = isAnyKeyboardOpen,
-      viewOnly = false,
-    )
-    var showReleasedPointerPrompt by remember { mutableStateOf(false) }
-    LaunchedEffect(rawShowReleasedPointerPrompt) {
-      if (!rawShowReleasedPointerPrompt) {
-        showReleasedPointerPrompt = false
-      } else {
-        delay(RELEASED_POINTER_PROMPT_DELAY_MS)
-        showReleasedPointerPrompt = true
-      }
-    }
-    LaunchedEffect(isAnyTabConnected, hasPhysicalMouse, settings.usePointerCapture, overlaySuspendsPointerCapture, isAnyKeyboardOpen) {
-      if ((isAnyTabConnected || tunnelHandle > 0L) &&
-        hasPhysicalMouse &&
-        settings.usePointerCapture &&
-        !overlaySuspendsPointerCapture &&
-        !isAnyKeyboardOpen
-      ) {
+      overlayBlocksPrompt = menuExpanded || showShortcutEditor || showGestureGuide || showCredDialog || showAccessibilityGuide,
+      overlaySuspendsPointerCapture = overlaySuspendsPointerCapture,
+      isAnyKeyboardOpen = isAnyKeyboardOpen,
+      overlayRegistry = overlayRegistry,
+      onRequestEligible = {
         touchOverlayRef?.post {
           touchOverlayRef?.requestPointerCaptureIfEligible("connected")
         }
-      }
-    }
-    if (showReleasedPointerPrompt) {
-      Surface(
-        modifier = Modifier
-          .align(Alignment.TopCenter)
-          .statusBarsPadding()
-          .padding(top = 54.dp)
-          .registerBlockingOverlay(overlayRegistry, "terminal_released_pointer_pill")
-          .clickable {
-            touchOverlayRef?.requestPointerCaptureByUser("pill_click")
-          },
-        shape = RoundedCornerShape(999.dp),
-        color = SurfaceBase.copy(alpha = 0.88f),
-        border = BorderStroke(1.dp, HairlineBorder),
-        shadowElevation = 6.dp,
-      ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          StatusDot(color = StatusWarning)
-          Text(
-            text = "已释放沉浸式鼠标 · 点击画面即可恢复",
-            style = MaterialTheme.typography.labelSmall,
-            color = TextPrimary,
-            maxLines = 1,
-            softWrap = false,
-          )
-        }
-      }
-    }
+      },
+      onRequestByUser = {
+        touchOverlayRef?.requestPointerCaptureByUser("pill_click")
+      },
+    )
 
     // 7b. Root-level cursor-anchored Rime Chinese candidate bar (floats beneath either the terminal caret or the inline tab title editor without viewport clipping)
     if (settings.builtinChineseImeEnabled && rimeUiState.isComposing && rootWindowBounds.width > 1f) {
@@ -4515,151 +4358,296 @@ internal fun RemoteTerminalScreen(
       )
     }
 
-    // 8. Fullscreen Unified Mouse / Touchpad / PointerCapture Overlay (covers tabs, buttons, panel & viewport)
-    AndroidView(
-      modifier = Modifier.fillMaxSize(),
-      factory = { ctx ->
-        TerminalTouchOverlayView(
-          context = ctx,
-          overlayRegistry = overlayRegistry,
-          viewportBoundsProvider = { viewportWindowBounds },
-          pointerController = pointerController,
-          cursorOverlayProvider = { cursorOverlayRef },
-          cssScaleProvider = { 1f },
-          onPointerMoveCss = { xPx, yPx, heldBtnCode ->
-            if (!suppressViewportMouseUpAfterTitleDismiss) {
-              termViewRef?.pointerMouseMove(xPx, yPx, heldBtnCode)
+    // 8 & 9. Fullscreen Unified Mouse / Touchpad / PointerCapture & Cursor Overlay
+    TerminalTouchAndCursorOverlays(
+      overlayRegistry = overlayRegistry,
+      viewportBoundsProvider = { viewportWindowBounds },
+      pointerController = pointerController,
+      cursorOverlayProvider = { cursorOverlayRef },
+      onPointerMoveCss = { xPx, yPx, heldBtnCode ->
+        if (!suppressViewportMouseUpAfterTitleDismiss) {
+          termViewRef?.pointerMouseMove(xPx, yPx, heldBtnCode)
+        }
+      },
+      onPointerButtonCss = { button, isDown, xPx, yPx ->
+        if (latestIsUnifiedInlineTitleEditing) {
+          if (isDown) {
+            suppressViewportMouseUpAfterTitleDismiss = true
+            latestFinishEditTabTitle(true)
+          }
+        } else {
+          var swallowEvent = false
+          if (suppressViewportMouseUpAfterTitleDismiss) {
+            suppressViewportMouseUpAfterTitleDismiss = false
+            if (!isDown) {
+              swallowEvent = true
             }
-          },
-          onPointerButtonCss = { button, isDown, xPx, yPx ->
-            if (latestIsUnifiedInlineTitleEditing) {
-              if (isDown) {
-                suppressViewportMouseUpAfterTitleDismiss = true
-                latestFinishEditTabTitle(true)
-              }
+          }
+          if (!swallowEvent) {
+            val btnCode = when (button) {
+              RdpMouseButton.LEFT -> 0
+              RdpMouseButton.MIDDLE -> 1
+              RdpMouseButton.RIGHT -> 2
+              else -> 0
+            }
+            if (isDown) {
+              termViewRef?.pointerMouseDown(xPx, yPx, btnCode)
             } else {
-              var swallowEvent = false
-              if (suppressViewportMouseUpAfterTitleDismiss) {
-                suppressViewportMouseUpAfterTitleDismiss = false
-                if (!isDown) {
-                  swallowEvent = true
-                }
-              }
-              if (!swallowEvent) {
-                val btnCode = when (button) {
-                  RdpMouseButton.LEFT -> 0
-                  RdpMouseButton.MIDDLE -> 1
-                  RdpMouseButton.RIGHT -> 2
-                  else -> 0
-                }
-                if (isDown) {
-                  termViewRef?.pointerMouseDown(xPx, yPx, btnCode)
-                } else {
-                  termViewRef?.pointerMouseUp(xPx, yPx, btnCode, settings.autoCopySelection)
-                }
-              }
+              termViewRef?.pointerMouseUp(xPx, yPx, btnCode, settings.autoCopySelection)
             }
-          },
-          onPointerWheelCss = { xPx, yPx, deltaLines ->
-            termViewRef?.pointerWheel(xPx, yPx, deltaLines.toFloat())
-          },
-          onShortcutAction = { shortcut ->
-            when (shortcut) {
-              VirtualTouchpadController.RemoteShortcut.ZOOM_STEP_IN -> {
-                updateSettings(settings.copy(fontSizePt = sanitizeTerminalFontSizePt(settings.fontSizePt + 0.5f)))
-              }
-              VirtualTouchpadController.RemoteShortcut.ZOOM_STEP_OUT -> {
-                updateSettings(settings.copy(fontSizePt = sanitizeTerminalFontSizePt(settings.fontSizePt - 0.5f)))
-              }
-              VirtualTouchpadController.RemoteShortcut.ALT_TAB_NEXT -> switchRelativeTab(+1)
-              VirtualTouchpadController.RemoteShortcut.ALT_TAB_PREV -> switchRelativeTab(-1)
-              VirtualTouchpadController.RemoteShortcut.TASK_VIEW -> {
-                val target = resolveTargetScreenKeyboardMode(false, preferredScreenKeyboard)
-                setKeyboardMode(target)
-              }
-              VirtualTouchpadController.RemoteShortcut.SHOW_DESKTOP -> {
-                setKeyboardMode(ActiveScreenKeyboardMode.NONE)
-              }
-              else -> Unit
-            }
-          },
-          onCursorInputSourceChanged = { suppressed ->
-            cursorSuppressedByFinger = suppressed
-            val shouldSuppress =
-              latestOverlaySuspendsPointerCapture ||
-                (settings.touchInputMode == TouchInputMode.DIRECT_TOUCH && suppressed && !hasPhysicalMouse)
-            cursorOverlayRef?.setSuppressedByDirectTouch(shouldSuppress)
-          },
-          onCaptureStateChanged = { captured ->
-            pointerCaptured = captured
-            if (!captured) {
-              suppressViewportMouseUpAfterTitleDismiss = false
-            }
-          },
-          isControlPanelOpenProvider = { toolbarExpanded },
-          onDismissControlPanel = { toolbarExpanded = false },
-        ).apply {
-          layoutParams = ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-          )
-          updateConfig(
-            mode = settings.touchInputMode,
-            naturalScroll = settings.naturalScroll,
-            threeFingerDrag = settings.threeFingerDrag,
-            pointerAcceleration = settings.pointerAcceleration,
-            touchpadSensitivity = settings.mouseSensitivity,
-            usePointerCapture = settings.usePointerCapture,
-            physicalMouseSensitivity = settings.physicalMouseSensitivity,
-            physicalMouseConnected = hasPhysicalMouse,
-          )
-          touchOverlayRef = this
+          }
         }
       },
-      update = { view ->
-        view.updateConfig(
-          mode = settings.touchInputMode,
-          naturalScroll = settings.naturalScroll,
-          threeFingerDrag = settings.threeFingerDrag,
-          pointerAcceleration = settings.pointerAcceleration,
-          touchpadSensitivity = settings.mouseSensitivity,
-          usePointerCapture = settings.usePointerCapture,
-          physicalMouseSensitivity = settings.physicalMouseSensitivity,
-          physicalMouseConnected = hasPhysicalMouse,
-        )
-        view.setOverlaySuspended(overlaySuspendsPointerCapture)
-        view.setAnyOnScreenKeyboardActive(isAnyKeyboardOpen)
+      onPointerWheelCss = { xPx, yPx, deltaLines ->
+        termViewRef?.pointerWheel(xPx, yPx, deltaLines.toFloat())
       },
-    )
-
-    // 9. Topmost Fullscreen Hardware CursorOverlayView (floats cleanly above Top Tab Bar, Buttons & Control Panel)
-    val effectiveCursorScalePercent = (settings.cursorScalePercent * (density.density / 1.35f).coerceAtLeast(1f))
-      .roundToInt()
-      .coerceIn(100, 500)
-    val suppressOverlayCursor =
-      overlaySuspendsPointerCapture ||
-        (settings.touchInputMode == TouchInputMode.DIRECT_TOUCH && cursorSuppressedByFinger && !hasPhysicalMouse)
-    AndroidView(
-      modifier = Modifier.fillMaxSize(),
-      factory = { ctx ->
-        CursorOverlayView(ctx).apply {
-          layoutParams = ViewGroup.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT,
-          )
-          setRemoteScalePercent(effectiveCursorScalePercent)
-          setSuppressedByDirectTouch(suppressOverlayCursor)
-          cursorOverlayRef = this
+      onShortcutAction = { shortcut ->
+        when (shortcut) {
+          VirtualTouchpadController.RemoteShortcut.ZOOM_STEP_IN -> {
+            updateSettings(settings.copy(fontSizePt = sanitizeTerminalFontSizePt(settings.fontSizePt + 0.5f)))
+          }
+          VirtualTouchpadController.RemoteShortcut.ZOOM_STEP_OUT -> {
+            updateSettings(settings.copy(fontSizePt = sanitizeTerminalFontSizePt(settings.fontSizePt - 0.5f)))
+          }
+          VirtualTouchpadController.RemoteShortcut.ALT_TAB_NEXT -> switchRelativeTab(+1)
+          VirtualTouchpadController.RemoteShortcut.ALT_TAB_PREV -> switchRelativeTab(-1)
+          VirtualTouchpadController.RemoteShortcut.TASK_VIEW -> {
+            val target = resolveTargetScreenKeyboardMode(false, preferredScreenKeyboard)
+            setKeyboardMode(target)
+          }
+          VirtualTouchpadController.RemoteShortcut.SHOW_DESKTOP -> {
+            setKeyboardMode(ActiveScreenKeyboardMode.NONE)
+          }
+          else -> Unit
         }
       },
-      update = { overlay ->
-        overlay.setRemoteScalePercent(effectiveCursorScalePercent)
-        overlay.setSuppressedByDirectTouch(suppressOverlayCursor)
+      onCursorInputSourceChanged = { suppressed ->
+        cursorSuppressedByFinger = suppressed
+        val shouldSuppress =
+          latestOverlaySuspendsPointerCapture ||
+            (settings.touchInputMode == TouchInputMode.DIRECT_TOUCH && suppressed && !hasPhysicalMouse)
+        cursorOverlayRef?.setSuppressedByDirectTouch(shouldSuppress)
       },
+      onCaptureStateChanged = { captured ->
+        pointerCaptured = captured
+        if (!captured) {
+          suppressViewportMouseUpAfterTitleDismiss = false
+        }
+      },
+      isControlPanelOpenProvider = { toolbarExpanded },
+      onDismissControlPanel = { toolbarExpanded = false },
+      settings = settings,
+      hasPhysicalMouse = hasPhysicalMouse,
+      overlaySuspendsPointerCapture = overlaySuspendsPointerCapture,
+      isAnyKeyboardOpen = isAnyKeyboardOpen,
+      cursorSuppressedByFinger = cursorSuppressedByFinger,
+      densityValue = density.density,
+      onAttachTouchOverlay = { touchOverlayRef = it },
+      onAttachCursorOverlay = { cursorOverlayRef = it },
     )
   }
 
-  // Reused Accessibility Permission Guide Dialog
+  // Reused dialogs (extracted to keep RemoteTerminalScreen under JVM 64KB method size limit)
+  TerminalScreenDialogs(
+    context = context,
+    showAccessibilityGuide = showAccessibilityGuide,
+    onDismissAccessibilityGuide = { showAccessibilityGuide = false },
+    showShortcutEditor = showShortcutEditor,
+    customShortcuts = customShortcuts,
+    onUpdateCustomShortcuts = { next ->
+      customShortcuts = next
+      uiPrefs.edit().putString(KEY_TERMINAL_CUSTOM_SHORTCUTS, CustomShortcutCatalog.encode(next)).apply()
+    },
+    onDismissShortcutEditor = {
+      showShortcutEditor = false
+      if (activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME) {
+        showSystemIme(true)
+      }
+    },
+    showGestureGuide = showGestureGuide,
+    settings = settings,
+    onDismissGestureGuide = { showGestureGuide = false },
+    showCredDialog = showCredDialog,
+    hostOsLabel = hostOsLabel,
+    isUnixHost = isUnixHost,
+    credDialogTitle = credDialogTitle,
+    credDialogHint = credDialogHint,
+    credUserInput = credUserInput,
+    onCredUserChange = { credUserInput = it },
+    credPassInput = credPassInput,
+    onCredPassChange = { credPassInput = it },
+    credDomainInput = credDomainInput,
+    onCredDomainChange = { credDomainInput = it },
+    credElevatedChecked = credElevatedChecked,
+    onCredElevatedChange = { credElevatedChecked = it },
+    credSaveChecked = credSaveChecked,
+    onCredSaveChange = { credSaveChecked = it },
+    hasSavedCredentials = profile.terminalUsername.isNotBlank() || profile.terminalPassword.isNotEmpty(),
+    onSaveCredentials = onSaveCredentials,
+    onDismissCredDialog = {
+      showCredDialog = false
+      pendingCreateAfterCred = null
+    },
+    onConfirmCredDialog = { u, p, d ->
+      if (credSaveChecked) {
+        onSaveCredentials(u, p, d)
+      }
+      val pending = pendingCreateAfterCred
+      showCredDialog = false
+      pendingCreateAfterCred = null
+      if (pending != null) {
+        createNewTab(
+          shell = pending.shell,
+          elevated = credElevatedChecked,
+          username = u,
+          password = p,
+          domain = d,
+          forceLogon = pending.forceLogon,
+        )
+      } else {
+        Toast.makeText(context, "已加密保存终端登录凭证", Toast.LENGTH_SHORT).show()
+      }
+    },
+  )
+}
+
+@Composable
+private fun TerminalControlPanelSlot(
+  hostDisplayName: String,
+  routeBadge: String,
+  isConnected: Boolean,
+  tabCount: Int,
+  activeTitle: String,
+  activeColsRows: Pair<Int, Int>,
+  profile: ConnectionProfile,
+  network: TerminalNetworkUiBridge,
+  isDarwinHost: Boolean,
+  isLinuxHost: Boolean,
+  settings: TerminalUiSettings,
+  activeColorScheme: TerminalColorSchemePreset,
+  fontCatalogVersion: Int,
+  fontImporting: Boolean,
+  a11yEnabled: Boolean,
+  a11yBypassed: Boolean,
+  multiControlEnabled: Boolean,
+  keyboardActive: Boolean,
+  preferredScreenKeyboard: PreferredScreenKeyboard,
+  panelWidth: androidx.compose.ui.unit.Dp,
+  panelMaxHeight: androidx.compose.ui.unit.Dp,
+  isInteractive: Boolean,
+  overlayRegistry: OverlayBoundsRegistry,
+  onDismissPanel: () -> Unit,
+  onDetachAndExit: () -> Unit,
+  onToggleKeyboard: () -> Unit,
+  onSelectPreferredScreenKeyboard: (PreferredScreenKeyboard) -> Unit,
+  onUpdateSettings: (TerminalUiSettings) -> Unit,
+  onImportFont: (Boolean) -> Unit,
+  onDeleteImportedFont: (String) -> Unit,
+  onSendCtrlC: () -> Unit,
+  onCopySelection: () -> Unit,
+  onPasteClipboard: () -> Unit,
+  onSelectAll: () -> Unit,
+  onSyncRemoteSessions: () -> Unit,
+  onReconnectTunnel: () -> Unit,
+  onOpenCredentialManager: () -> Unit,
+  onOpenForceLogonDialog: () -> Unit,
+  onOpenGestureGuide: () -> Unit,
+  onOpenShortcutEditor: () -> Unit,
+  onOpenAccessibilityGuide: () -> Unit,
+  onOpenAccessibilitySettings: () -> Unit,
+) {
+  TerminalControlPanelCard(
+    hostDisplayName = hostDisplayName,
+    routeBadge = routeBadge,
+    isConnected = isConnected,
+    tabCount = tabCount,
+    activeTitle = activeTitle,
+    activeColsRows = activeColsRows,
+    profile = profile,
+    relayPool = network.relayPool,
+    networkSnapshot = network.snapshot,
+    networkRxBps = network.rxBps,
+    networkTxBps = network.txBps,
+    networkStartedAtMs = network.startedAtMs,
+    networkNotice = network.notice,
+    isDarwinHost = isDarwinHost,
+    isLinuxHost = isLinuxHost,
+    settings = settings,
+    activeColorScheme = activeColorScheme,
+    fontCatalogVersion = fontCatalogVersion,
+    fontImporting = fontImporting,
+    a11yEnabled = a11yEnabled,
+    a11yBypassed = a11yBypassed,
+    multiControlEnabled = multiControlEnabled,
+    keyboardActive = keyboardActive,
+    preferredScreenKeyboard = preferredScreenKeyboard,
+    panelWidth = panelWidth,
+    panelMaxHeight = panelMaxHeight,
+    isInteractive = isInteractive,
+    modifier = Modifier.then(
+      if (isInteractive) {
+        Modifier.registerBlockingOverlay(overlayRegistry, "terminal_control_panel")
+      } else {
+        Modifier
+      },
+    ),
+    onDismissPanel = onDismissPanel,
+    onDetachAndExit = onDetachAndExit,
+    onToggleKeyboard = onToggleKeyboard,
+    onSelectPreferredScreenKeyboard = onSelectPreferredScreenKeyboard,
+    onUpdateSettings = onUpdateSettings,
+    onImportFont = onImportFont,
+    onDeleteImportedFont = onDeleteImportedFont,
+    onSendCtrlC = onSendCtrlC,
+    onCopySelection = onCopySelection,
+    onPasteClipboard = onPasteClipboard,
+    onSelectAll = onSelectAll,
+    onSyncRemoteSessions = onSyncRemoteSessions,
+    onSwitchRoute = network.onSwitchRoute,
+    onQuickSwitchTransport = network.onQuickSwitchTransport,
+    onReconnectTunnel = onReconnectTunnel,
+    onApplyNetworkConfig = network.onApplyNetworkConfig,
+    onOpenCredentialManager = onOpenCredentialManager,
+    onOpenForceLogonDialog = onOpenForceLogonDialog,
+    onOpenGestureGuide = onOpenGestureGuide,
+    onOpenShortcutEditor = onOpenShortcutEditor,
+    onOpenAccessibilityGuide = onOpenAccessibilityGuide,
+    onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+  )
+}
+
+@Composable
+private fun TerminalScreenDialogs(
+  context: Context,
+  showAccessibilityGuide: Boolean,
+  onDismissAccessibilityGuide: () -> Unit,
+  showShortcutEditor: Boolean,
+  customShortcuts: List<CustomShortcutItem>,
+  onUpdateCustomShortcuts: (List<CustomShortcutItem>) -> Unit,
+  onDismissShortcutEditor: () -> Unit,
+  showGestureGuide: Boolean,
+  settings: TerminalUiSettings,
+  onDismissGestureGuide: () -> Unit,
+  showCredDialog: Boolean,
+  hostOsLabel: String,
+  isUnixHost: Boolean,
+  credDialogTitle: String,
+  credDialogHint: String,
+  credUserInput: String,
+  onCredUserChange: (String) -> Unit,
+  credPassInput: String,
+  onCredPassChange: (String) -> Unit,
+  credDomainInput: String,
+  onCredDomainChange: (String) -> Unit,
+  credElevatedChecked: Boolean,
+  onCredElevatedChange: (Boolean) -> Unit,
+  credSaveChecked: Boolean,
+  onCredSaveChange: (Boolean) -> Unit,
+  hasSavedCredentials: Boolean,
+  onSaveCredentials: (username: String, password: String, domain: String) -> Unit,
+  onDismissCredDialog: () -> Unit,
+  onConfirmCredDialog: (username: String, password: String, domain: String) -> Unit,
+) {
   if (showAccessibilityGuide) {
     AccessibilityPermissionGuideDialog(
       onOpenAccessibilitySettings = {
@@ -4677,29 +4665,19 @@ internal fun RemoteTerminalScreen(
           runCatching { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         }
       },
-      onDismiss = { showAccessibilityGuide = false },
+      onDismiss = onDismissAccessibilityGuide,
     )
   }
 
-  // Reused Shortcut Editor Dialog
   if (showShortcutEditor) {
     CustomShortcutEditorDialog(
       selectedItems = customShortcuts,
       isMacOsHost = false,
-      onUpdateSelected = { next: List<CustomShortcutItem> ->
-        customShortcuts = next
-        uiPrefs.edit().putString(KEY_TERMINAL_CUSTOM_SHORTCUTS, CustomShortcutCatalog.encode(next)).apply()
-      },
-      onDismiss = {
-        showShortcutEditor = false
-        if (activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME) {
-          showSystemIme(true)
-        }
-      },
+      onUpdateSelected = onUpdateCustomShortcuts,
+      onDismiss = onDismissShortcutEditor,
     )
   }
 
-  // Reused Touchpad / Native Touch Gesture Guide Dialog
   if (showGestureGuide) {
     val isNative = settings.touchInputMode == TouchInputMode.DIRECT_TOUCH
     TouchpadGestureGuideDialog(
@@ -4708,60 +4686,55 @@ internal fun RemoteTerminalScreen(
         isNativeTouchMode = isNative,
         threeFingerDragEnabled = settings.threeFingerDrag,
       ),
-      onDismiss = { showGestureGuide = false },
+      onDismiss = onDismissGestureGuide,
     )
   }
 
-  // Host Login Credentials Dialog
   if (showCredDialog) {
-    val hostOsName = hostOsLabel
     AlertDialog(
-      onDismissRequest = {
-        showCredDialog = false
-        pendingCreateAfterCred = null
-      },
+      onDismissRequest = onDismissCredDialog,
       title = { Text(credDialogTitle, style = MaterialTheme.typography.titleMedium) },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
           Text(credDialogHint, style = MaterialTheme.typography.bodySmall)
           OutlinedTextField(
             value = credUserInput,
-            onValueChange = { credUserInput = it },
-            label = { Text("$hostOsName 用户名") },
-            placeholder = { Text(if (isUnixHost) "输入 $hostOsName 本地用户名" else "如 Administrator 或 user@outlook.com") },
+            onValueChange = onCredUserChange,
+            label = { Text("$hostOsLabel 用户名") },
+            placeholder = { Text(if (isUnixHost) "输入 $hostOsLabel 本地用户名" else "如 Administrator 或 user@outlook.com") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
           )
           OutlinedTextField(
             value = credPassInput,
-            onValueChange = { credPassInput = it },
-            label = { Text("$hostOsName 密码") },
+            onValueChange = onCredPassChange,
+            label = { Text("$hostOsLabel 密码") },
             visualTransformation = PasswordVisualTransformation(),
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
           )
           OutlinedTextField(
             value = credDomainInput,
-            onValueChange = { credDomainInput = it },
-            label = { Text(if (isUnixHost) "域（$hostOsName 本地账号留空）" else "域（可选，本地账户留空）") },
+            onValueChange = onCredDomainChange,
+            label = { Text(if (isUnixHost) "域（$hostOsLabel 本地账号留空）" else "域（可选，本地账户留空）") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
           )
           Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.clickable { credElevatedChecked = !credElevatedChecked },
+            modifier = Modifier.clickable { onCredElevatedChange(!credElevatedChecked) },
           ) {
-            Checkbox(checked = credElevatedChecked, onCheckedChange = { credElevatedChecked = it })
+            Checkbox(checked = credElevatedChecked, onCheckedChange = onCredElevatedChange)
             Text(if (isUnixHost) "以 root 身份运行终端" else "以管理员身份运行终端", style = MaterialTheme.typography.bodySmall)
           }
           Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.clickable { credSaveChecked = !credSaveChecked },
+            modifier = Modifier.clickable { onCredSaveChange(!credSaveChecked) },
           ) {
-            Checkbox(checked = credSaveChecked, onCheckedChange = { credSaveChecked = it })
+            Checkbox(checked = credSaveChecked, onCheckedChange = onCredSaveChange)
             Text("在控制端加密保存此登录凭证", style = MaterialTheme.typography.bodySmall)
           }
-          if (profile.terminalUsername.isNotBlank() || profile.terminalPassword.isNotEmpty()) {
+          if (hasSavedCredentials) {
             TextButton(
               onClick = {
                 onSaveCredentials("", "", "")
@@ -4781,37 +4754,15 @@ internal fun RemoteTerminalScreen(
             val p = credPassInput
             val d = credDomainInput.trim()
             if (u.isBlank() || p.isEmpty()) {
-              Toast.makeText(context, "请输入 $hostOsName 用户名和密码", Toast.LENGTH_SHORT).show()
+              Toast.makeText(context, "请输入 $hostOsLabel 用户名和密码", Toast.LENGTH_SHORT).show()
               return@Button
             }
-            if (credSaveChecked) {
-              onSaveCredentials(u, p, d)
-            }
-            val pending = pendingCreateAfterCred
-            showCredDialog = false
-            pendingCreateAfterCred = null
-            if (pending != null) {
-              createNewTab(
-                shell = pending.shell,
-                elevated = credElevatedChecked,
-                username = u,
-                password = p,
-                domain = d,
-                forceLogon = pending.forceLogon,
-              )
-            } else {
-              Toast.makeText(context, "已加密保存终端登录凭证", Toast.LENGTH_SHORT).show()
-            }
+            onConfirmCredDialog(u, p, d)
           },
         ) { Text("确认") }
       },
       dismissButton = {
-        TextButton(
-          onClick = {
-            showCredDialog = false
-            pendingCreateAfterCred = null
-          },
-        ) { Text("取消") }
+        TextButton(onClick = onDismissCredDialog) { Text("取消") }
       },
     )
   }
@@ -4848,5 +4799,543 @@ private fun TerminalFloatingButtonsSlot(
     onToggleKeyboard = onToggleKeyboard,
     prefsKeyPrefix = "terminal_floating",
     topSafeMarginPx = topSafeMarginPx,
+  )
+}
+
+@Composable
+private fun TerminalNewTabSplitButton(
+  enabled: Boolean,
+  menuExpanded: Boolean,
+  onMenuExpandedChange: (Boolean) -> Unit,
+  availableShells: List<RemoteTerminalShellOption>,
+  isDarwinHost: Boolean,
+  isLinuxHost: Boolean,
+  isUnixHost: Boolean,
+  hostOsLabel: String,
+  textPrimaryCol: Color,
+  textMutedCol: Color,
+  dividerCol: Color,
+  defaultElevated: Boolean,
+  onCreateTab: (shell: String, elevated: Boolean) -> Unit,
+  onOpenForceLogon: (elevated: Boolean) -> Unit,
+) {
+  Row(
+    modifier = Modifier
+      .padding(start = 4.dp, bottom = 4.dp)
+      .height(30.dp)
+      .clip(RoundedCornerShape(6.dp)),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    Box(
+      modifier = Modifier
+        .size(30.dp)
+        .clickable(enabled = enabled) { onCreateTab("", defaultElevated) },
+      contentAlignment = Alignment.Center,
+    ) {
+      Text(
+        text = "+",
+        color = if (enabled) textPrimaryCol else textMutedCol.copy(alpha = 0.4f),
+        fontSize = 18.sp,
+        fontWeight = FontWeight.Light,
+      )
+    }
+    Box(
+      modifier = Modifier
+        .width(1.dp)
+        .height(14.dp)
+        .background(dividerCol),
+    )
+    Box {
+      Box(
+        modifier = Modifier
+          .width(26.dp)
+          .fillMaxHeight()
+          .clickable { onMenuExpandedChange(true) },
+        contentAlignment = Alignment.Center,
+      ) {
+        MinimalVectorIcon(
+          glyph = MinimalGlyph.CHEVRON_DOWN,
+          tint = textMutedCol,
+          modifier = Modifier.size(14.dp),
+        )
+      }
+      DropdownMenu(
+        expanded = menuExpanded,
+        onDismissRequest = { onMenuExpandedChange(false) },
+      ) {
+        val shells = availableShells.ifEmpty {
+          when {
+            isDarwinHost -> listOf(
+              RemoteTerminalShellOption("zsh", "Zsh"),
+              RemoteTerminalShellOption("bash", "Bash"),
+              RemoteTerminalShellOption("sh", "sh"),
+            )
+            isLinuxHost -> listOf(
+              RemoteTerminalShellOption("bash", "Bash"),
+              RemoteTerminalShellOption("sh", "sh"),
+              RemoteTerminalShellOption("zsh", "Zsh"),
+            )
+            else -> listOf(
+              RemoteTerminalShellOption("pwsh", "PowerShell 7"),
+              RemoteTerminalShellOption("powershell", "PowerShell"),
+              RemoteTerminalShellOption("cmd", "命令提示符"),
+            )
+          }
+        }
+        if (isUnixHost) {
+          shells.forEachIndexed { i, sh ->
+            DropdownMenuItem(
+              text = { Text("普通用户: ${sh.label}" + if (i == 0) " (默认)" else "") },
+              onClick = {
+                onMenuExpandedChange(false)
+                onCreateTab(sh.id, false)
+              },
+            )
+          }
+          HorizontalDivider()
+          shells.forEach { sh ->
+            DropdownMenuItem(
+              text = { Text("root: ${sh.label}") },
+              onClick = {
+                onMenuExpandedChange(false)
+                onCreateTab(sh.id, true)
+              },
+            )
+          }
+          HorizontalDivider()
+          DropdownMenuItem(
+            text = { Text("使用指定 $hostOsLabel 账号新建...") },
+            onClick = {
+              onMenuExpandedChange(false)
+              onOpenForceLogon(false)
+            },
+          )
+        } else {
+          shells.forEachIndexed { i, sh ->
+            DropdownMenuItem(
+              text = { Text("管理员: ${sh.label}" + if (i == 0) " (默认)" else "") },
+              onClick = {
+                onMenuExpandedChange(false)
+                onCreateTab(sh.id, true)
+              },
+            )
+          }
+          HorizontalDivider()
+          shells.forEach { sh ->
+            DropdownMenuItem(
+              text = { Text("普通用户: ${sh.label}") },
+              onClick = {
+                onMenuExpandedChange(false)
+                onCreateTab(sh.id, false)
+              },
+            )
+          }
+          HorizontalDivider()
+          DropdownMenuItem(
+            text = { Text("使用指定 Windows 账号新建...") },
+            onClick = {
+              onMenuExpandedChange(false)
+              onOpenForceLogon(true)
+            },
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun TerminalTabBarStatusPills(
+  showRimePill: Boolean,
+  rimeReady: Boolean,
+  rimeLoading: Boolean,
+  rimeChineseMode: Boolean,
+  rimeAsciiPunct: Boolean,
+  onToggleRime: () -> Unit,
+  hostDisplayName: String,
+  tunnelHandle: Long,
+  tunnelConnecting: Boolean,
+  routeBadge: String,
+  isLightTheme: Boolean,
+  tabHoverBg: Color,
+  accentColor: Color,
+  textMutedCol: Color,
+) {
+  if (showRimePill) {
+    Surface(
+      modifier = Modifier
+        .padding(start = 4.dp, bottom = 6.dp)
+        .clip(RoundedCornerShape(999.dp))
+        .clickable(enabled = rimeReady, onClick = onToggleRime),
+      shape = RoundedCornerShape(999.dp),
+      color = if (rimeChineseMode) accentColor.copy(alpha = 0.22f) else tabHoverBg,
+      border = if (rimeChineseMode) BorderStroke(1.dp, accentColor.copy(alpha = 0.65f)) else null,
+    ) {
+      Text(
+        text = when {
+          rimeLoading -> "词库…"
+          rimeChineseMode && rimeAsciiPunct -> "中·"
+          rimeChineseMode -> "中"
+          else -> "英"
+        },
+        color = if (rimeChineseMode) accentColor else textMutedCol,
+        fontSize = 10.sp,
+        fontWeight = if (rimeChineseMode) FontWeight.SemiBold else FontWeight.Normal,
+        maxLines = 1,
+        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+      )
+    }
+  }
+
+  val pillDev = hostDisplayName.ifBlank { "远程设备" }
+  val pillConnected = tunnelHandle > 0L && routeBadge != "重连中"
+  val pillText = when {
+    routeBadge.isNotBlank() && routeBadge != pillDev -> "$pillDev  $routeBadge"
+    tunnelConnecting -> "$pillDev  连接中"
+    tunnelHandle <= 0L -> "$pillDev  已断开"
+    else -> pillDev
+  }
+  val pillBg = if (isLightTheme) Color.Black.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.08f)
+  val pillDotColor = if (pillConnected) Color(0xFF22C55E) else Color(0xFFF59E0B)
+  Surface(
+    modifier = Modifier
+      .padding(start = 4.dp, bottom = 6.dp)
+      .widthIn(max = 240.dp),
+    shape = RoundedCornerShape(999.dp),
+    color = pillBg,
+  ) {
+    Row(
+      modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+      Box(
+        modifier = Modifier
+          .size(7.dp)
+          .background(pillDotColor, CircleShape),
+      )
+      Text(
+        text = pillText,
+        color = textMutedCol,
+        fontSize = 10.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+  }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.TerminalViewportOverlays(
+  showQuickActionPill: Boolean,
+  selectionText: String,
+  toolbarExpanded: Boolean,
+  overlayRegistry: OverlayBoundsRegistry,
+  onCopySelection: () -> Unit,
+  onPasteClipboard: () -> Unit,
+  onSelectAll: () -> Unit,
+  onSendCtrlC: () -> Unit,
+  onDismissQuickPill: () -> Unit,
+  pinchFontBadgePt: Float,
+  showStatusCard: Boolean,
+  isConnecting: Boolean,
+  hostDisplayName: String,
+  errorMessage: String,
+  paneBg: Color,
+  stripBg: Color,
+  dividerCol: Color,
+  textPrimaryCol: Color,
+  textMutedCol: Color,
+  accentCol: Color,
+  onBack: () -> Unit,
+  onRetryStatusCard: () -> Unit,
+  showReconnectingPill: Boolean,
+  reconnectingText: String,
+  onRetryReconnect: () -> Unit,
+) {
+  if ((showQuickActionPill || selectionText.isNotEmpty()) && !toolbarExpanded) {
+    Surface(
+      modifier = Modifier
+        .align(Alignment.TopCenter)
+        .padding(top = 10.dp)
+        .registerBlockingOverlay(overlayRegistry, "terminal_context_pill"),
+      shape = RoundedCornerShape(999.dp),
+      color = SurfaceBase.copy(alpha = 0.94f),
+      border = BorderStroke(1.dp, BorderStrong),
+      shadowElevation = 6.dp,
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (selectionText.isNotEmpty()) {
+          MinimalChip(label = "复制", selected = true, onClick = onCopySelection)
+        }
+        MinimalChip(label = "粘贴", selected = false, onClick = onPasteClipboard)
+        MinimalChip(label = "全选", selected = false, onClick = onSelectAll)
+        MinimalChip(label = "Ctrl+C", selected = false, onClick = onSendCtrlC)
+        MinimalChip(label = "关闭", selected = false, onClick = onDismissQuickPill)
+      }
+    }
+  }
+
+  if (pinchFontBadgePt > 0f) {
+    Surface(
+      modifier = Modifier
+        .align(Alignment.Center)
+        .padding(bottom = 48.dp),
+      shape = RoundedCornerShape(999.dp),
+      color = Color(0xCC18181B),
+      border = BorderStroke(1.dp, Color(0x44FFFFFF)),
+    ) {
+      Text(
+        text = "字号 ${formatTerminalFontSizePt(pinchFontBadgePt)}",
+        color = Color.White,
+        fontSize = 13.sp,
+        fontWeight = FontWeight.Medium,
+        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+      )
+    }
+  }
+
+  if (showStatusCard) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(paneBg.copy(alpha = 0.94f)),
+      contentAlignment = Alignment.Center,
+    ) {
+      Surface(
+        modifier = Modifier.padding(horizontal = 24.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = stripBg,
+        border = BorderStroke(1.dp, dividerCol),
+      ) {
+        Column(
+          modifier = Modifier.padding(20.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          if (isConnecting) {
+            CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.4.dp)
+            Text("正在连接 $hostDisplayName 终端...", color = textPrimaryCol, fontWeight = FontWeight.Medium)
+            Text("复用加密长连接隧道，无需开启远控画面", color = textMutedCol, fontSize = 12.sp)
+          } else {
+            Text(text = errorMessage, color = textPrimaryCol, fontSize = 13.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+              OutlinedButton(onClick = onBack) { Text("返回") }
+              Button(onClick = onRetryStatusCard) { Text("重试") }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (showReconnectingPill) {
+    Surface(
+      modifier = Modifier
+        .align(Alignment.TopCenter)
+        .padding(top = 10.dp),
+      shape = RoundedCornerShape(999.dp),
+      color = stripBg,
+      border = BorderStroke(1.dp, dividerCol),
+      shadowElevation = 4.dp,
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.8.dp)
+        Text(
+          text = reconnectingText,
+          color = textPrimaryCol,
+          fontSize = 11.5.sp,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = "重试",
+          color = accentCol,
+          fontSize = 11.5.sp,
+          fontWeight = FontWeight.Medium,
+          modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onRetryReconnect)
+            .padding(horizontal = 4.dp, vertical = 1.dp),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun androidx.compose.foundation.layout.BoxScope.TerminalReleasedPointerPrompt(
+  isConnected: Boolean,
+  hasPhysicalMouse: Boolean,
+  usePointerCapture: Boolean,
+  pointerCaptured: Boolean,
+  overlayBlocksPrompt: Boolean,
+  overlaySuspendsPointerCapture: Boolean,
+  isAnyKeyboardOpen: Boolean,
+  overlayRegistry: OverlayBoundsRegistry,
+  onRequestEligible: () -> Unit,
+  onRequestByUser: () -> Unit,
+) {
+  val rawShow = shouldShowReleasedPointerPrompt(
+    isConnected = isConnected,
+    isExtendMode = false,
+    hasPhysicalMouse = hasPhysicalMouse,
+    usePointerCapture = usePointerCapture,
+    pointerCaptured = pointerCaptured,
+    toolbarExpanded = overlayBlocksPrompt,
+    softKeyboardActive = isAnyKeyboardOpen,
+    viewOnly = false,
+  )
+  var showPill by remember { mutableStateOf(false) }
+  LaunchedEffect(rawShow) {
+    if (!rawShow) {
+      showPill = false
+    } else {
+      delay(RELEASED_POINTER_PROMPT_DELAY_MS)
+      showPill = true
+    }
+  }
+  LaunchedEffect(isConnected, hasPhysicalMouse, usePointerCapture, overlaySuspendsPointerCapture, isAnyKeyboardOpen) {
+    if (isConnected && hasPhysicalMouse && usePointerCapture && !overlaySuspendsPointerCapture && !isAnyKeyboardOpen) {
+      onRequestEligible()
+    }
+  }
+  if (showPill) {
+    Surface(
+      modifier = Modifier
+        .align(Alignment.TopCenter)
+        .statusBarsPadding()
+        .padding(top = 54.dp)
+        .registerBlockingOverlay(overlayRegistry, "terminal_released_pointer_pill")
+        .clickable(onClick = onRequestByUser),
+      shape = RoundedCornerShape(999.dp),
+      color = SurfaceBase.copy(alpha = 0.88f),
+      border = BorderStroke(1.dp, HairlineBorder),
+      shadowElevation = 6.dp,
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        StatusDot(color = StatusWarning)
+        Text(
+          text = "已释放沉浸式鼠标 · 点击画面即可恢复",
+          style = MaterialTheme.typography.labelSmall,
+          color = TextPrimary,
+          maxLines = 1,
+          softWrap = false,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun TerminalTouchAndCursorOverlays(
+  overlayRegistry: OverlayBoundsRegistry,
+  viewportBoundsProvider: () -> ComposeRect,
+  pointerController: PointerCaptureController,
+  cursorOverlayProvider: () -> CursorOverlayView?,
+  onPointerMoveCss: (Float, Float, Int) -> Unit,
+  onPointerButtonCss: (RdpMouseButton, Boolean, Float, Float) -> Unit,
+  onPointerWheelCss: (Float, Float, Int) -> Unit,
+  onShortcutAction: (VirtualTouchpadController.RemoteShortcut) -> Unit,
+  onCursorInputSourceChanged: (Boolean) -> Unit,
+  onCaptureStateChanged: (Boolean) -> Unit,
+  isControlPanelOpenProvider: () -> Boolean,
+  onDismissControlPanel: () -> Unit,
+  settings: TerminalUiSettings,
+  hasPhysicalMouse: Boolean,
+  overlaySuspendsPointerCapture: Boolean,
+  isAnyKeyboardOpen: Boolean,
+  cursorSuppressedByFinger: Boolean,
+  densityValue: Float,
+  onAttachTouchOverlay: (TerminalTouchOverlayView) -> Unit,
+  onAttachCursorOverlay: (CursorOverlayView) -> Unit,
+) {
+  AndroidView(
+    modifier = Modifier.fillMaxSize(),
+    factory = { ctx ->
+      TerminalTouchOverlayView(
+        context = ctx,
+        overlayRegistry = overlayRegistry,
+        viewportBoundsProvider = viewportBoundsProvider,
+        pointerController = pointerController,
+        cursorOverlayProvider = cursorOverlayProvider,
+        cssScaleProvider = { 1f },
+        onPointerMoveCss = onPointerMoveCss,
+        onPointerButtonCss = onPointerButtonCss,
+        onPointerWheelCss = onPointerWheelCss,
+        onShortcutAction = onShortcutAction,
+        onCursorInputSourceChanged = onCursorInputSourceChanged,
+        onCaptureStateChanged = onCaptureStateChanged,
+        isControlPanelOpenProvider = isControlPanelOpenProvider,
+        onDismissControlPanel = onDismissControlPanel,
+      ).apply {
+        layoutParams = ViewGroup.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        updateConfig(
+          mode = settings.touchInputMode,
+          naturalScroll = settings.naturalScroll,
+          threeFingerDrag = settings.threeFingerDrag,
+          pointerAcceleration = settings.pointerAcceleration,
+          touchpadSensitivity = settings.mouseSensitivity,
+          usePointerCapture = settings.usePointerCapture,
+          physicalMouseSensitivity = settings.physicalMouseSensitivity,
+          physicalMouseConnected = hasPhysicalMouse,
+        )
+        onAttachTouchOverlay(this)
+      }
+    },
+    update = { view ->
+      view.updateConfig(
+        mode = settings.touchInputMode,
+        naturalScroll = settings.naturalScroll,
+        threeFingerDrag = settings.threeFingerDrag,
+        pointerAcceleration = settings.pointerAcceleration,
+        touchpadSensitivity = settings.mouseSensitivity,
+        usePointerCapture = settings.usePointerCapture,
+        physicalMouseSensitivity = settings.physicalMouseSensitivity,
+        physicalMouseConnected = hasPhysicalMouse,
+      )
+      view.setOverlaySuspended(overlaySuspendsPointerCapture)
+      view.setAnyOnScreenKeyboardActive(isAnyKeyboardOpen)
+    },
+  )
+
+  val effectiveCursorScalePercent = (settings.cursorScalePercent * (densityValue / 1.35f).coerceAtLeast(1f))
+    .roundToInt()
+    .coerceIn(100, 500)
+  val suppressOverlayCursor =
+    overlaySuspendsPointerCapture ||
+      (settings.touchInputMode == TouchInputMode.DIRECT_TOUCH && cursorSuppressedByFinger && !hasPhysicalMouse)
+  AndroidView(
+    modifier = Modifier.fillMaxSize(),
+    factory = { ctx ->
+      CursorOverlayView(ctx).apply {
+        layoutParams = ViewGroup.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        setRemoteScalePercent(effectiveCursorScalePercent)
+        setSuppressedByDirectTouch(suppressOverlayCursor)
+        onAttachCursorOverlay(this)
+      }
+    },
+    update = { overlay ->
+      overlay.setRemoteScalePercent(effectiveCursorScalePercent)
+      overlay.setSuppressedByDirectTouch(suppressOverlayCursor)
+    },
   )
 }

@@ -3768,11 +3768,12 @@ internal fun StatsDetailGrid(
 }
 
 @Composable
-private fun MultiPathProbeCard(
+internal fun MultiPathProbeCard(
   activeRoute: String,
   activeAddr: String,
   candidates: List<com.ldq.rdp.tunnel.RouteQualitySnapshot>,
   fallbackSummary: String,
+  onSelectRoute: ((com.ldq.rdp.tunnel.RouteQualitySnapshot) -> Unit)? = null,
 ) {
   Surface(
     modifier = Modifier.fillMaxWidth(),
@@ -3821,7 +3822,15 @@ private fun MultiPathProbeCard(
               ""
             }
             Surface(
-              modifier = Modifier.fillMaxWidth(),
+              modifier = Modifier
+                .fillMaxWidth()
+                .let { mod ->
+                  if (onSelectRoute != null && !isActive && cand.reachable) {
+                    mod.clickable { onSelectRoute(cand) }
+                  } else {
+                    mod
+                  }
+                },
               shape = RoundedCornerShape(8.dp),
               color = if (isActive) StatusSuccess.copy(alpha = 0.14f) else SurfaceSubtle,
               border = BorderStroke(
@@ -3892,7 +3901,7 @@ private fun MultiPathProbeCard(
 }
 
 @Composable
-private fun MetricTile(
+internal fun MetricTile(
   label: String,
   value: String,
   detail: String = "",

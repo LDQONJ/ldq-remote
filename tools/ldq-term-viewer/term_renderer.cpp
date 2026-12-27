@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -25,6 +26,7 @@ enum TermSvgIcon {
   kSvgRefresh = 2,
   kSvgNavDisplay = 3,
   kSvgNavSecurity = 4,
+  kSvgNavNetwork = 5,
 };
 
 std::wstring trimLowerWide(const std::wstring& src) {
@@ -217,6 +219,11 @@ struct ViewerHudPalette {
   uint32_t segHoverBg;
   float segHoverAlpha;
   uint32_t chipHoverBg;
+  uint32_t routeHoverBg;
+  uint32_t routeActiveBg;
+  float routeActiveBgAlpha;
+  uint32_t routeActiveBorder;
+  float routeActiveBorderAlpha;
   uint32_t dangerBtnBg;
   float dangerBtnAlpha;
   float dangerBtnHoverAlpha;
@@ -231,6 +238,7 @@ const ViewerHudPalette& viewerHudPalette(bool light) {
       0x34C759u, 0xF59E0Bu, 0xEF4444u,
       0x111116u, 0.96f, 0x3A3A44u, 0.72f,
       0x27272Eu, 0.35f, 0x27272Eu, 0.50f, 0x26262Eu,
+      0x24242Cu, 0x34C759u, 0.14f, 0x34C759u, 0.58f,
       0xEF4444u, 0.10f, 0.22f, 0.55f,
   };
   static const ViewerHudPalette kLight{
@@ -240,6 +248,7 @@ const ViewerHudPalette& viewerHudPalette(bool light) {
       0x16A34Au, 0xD97706u, 0xDC2626u,
       0xFFFFFFu, 0.97f, 0xCBD0D8u, 0.92f,
       0x0F172Au, 0.05f, 0x0F172Au, 0.07f, 0xE5E7EBu,
+      0xEBEEF3u, 0x16A34Au, 0.10f, 0x16A34Au, 0.45f,
       0xDC2626u, 0.08f, 0.16f, 0.42f,
   };
   return light ? kLight : kDark;
@@ -1809,7 +1818,7 @@ void TermRenderer::drawScrollbar(const RenderFrameState& st) {
 }
 
 void TermRenderer::drawSvgIcon(int iconIdx, float cx, float cy, float size, uint32_t color, float alpha) {
-  if (!d2dFactory_ || !rt_ || !brush_ || iconIdx < 0 || iconIdx >= 5 || size <= 1.0f) return;
+  if (!d2dFactory_ || !rt_ || !brush_ || iconIdx < 0 || iconIdx >= 6 || size <= 1.0f) return;
   auto& cachedStroke = svgStrokeIcons_[iconIdx];
   auto& cachedFill = svgFillIcons_[iconIdx];
   if (!cachedStroke) {
@@ -1820,6 +1829,7 @@ void TermRenderer::drawSvgIcon(int iconIdx, float cx, float cy, float size, uint
       case kSvgRefresh: spec = &ldq_viewer::kSvgIconRefresh; break;
       case kSvgNavDisplay: spec = &ldq_viewer::kSvgIconNavDisplay; break;
       case kSvgNavSecurity: spec = &ldq_viewer::kSvgIconNavSecurity; break;
+      case kSvgNavNetwork: spec = &ldq_viewer::kSvgIconNavNetwork; break;
       default: return;
     }
     cachedStroke = buildSvgGeom(d2dFactory_.get(), spec->strokePaths, spec->strokeCount);
@@ -1967,11 +1977,10 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
 
   float panelW = std::min(352.0f, std::max(276.0f, viewW_ - 68.0f));
   // Exact 12px uniform padding on left/right/top-below-divider/bottom:
-  // Home: 56 + 12 + 60 + 12 + 50 + 12 + 92 + 12 = 306
-  // Display: 56 + 1 (divider) + 12 + 277 + 12 + 244 + 12 + 1 (bottom border) = 615 (zero spurious scrollbar)
-  // Session: 56 + 12 + 102 + 12 + 96 + 12 = 290
-  float wantH = st.panelPage == PanelPage::Home ? 306.0f
+  float homeH = st.localMode ? 306.0f : 350.0f;
+  float wantH = st.panelPage == PanelPage::Home ? homeH
               : st.panelPage == PanelPage::Display ? 615.0f
+              : st.panelPage == PanelPage::Network ? 540.0f
               : st.panelPage == PanelPage::Session ? 290.0f : 440.0f;
   float maxH = std::max(200.0f, viewH_ - kTitlebarDip - 20.0f);
   float panelH = std::min(wantH, maxH);
@@ -2059,6 +2068,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     hits_.push_back({rBack, HitKind::PanelBack, 0, {}});
 
     const wchar_t* title = st.panelPage == PanelPage::Display ? L"显示与外观"
+                         : st.panelPage == PanelPage::Network ? L"网络与线路"
                          : st.panelPage == PanelPage::Session ? L"账户与会话"
                          : st.panelPage == PanelPage::FontLatin ? L"选择英文字体"
                          : L"选择中文字体";
@@ -2137,7 +2147,50 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
                            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
   float scrollY = 0.0f;
-  if (st.panelPage == PanelPage::Display || isFontPage) {
+  float netContentH = 0.0f;
+  if (st.panelPage == PanelPage::Network) {
+    auto fmtRate = [](uint64_t bps) -> std::string {
+      char buf[48];
+      double bits = static_cast<double>(bps) * 8.0;
+      if (bits >= 1e6) std::snprintf(buf, sizeof(buf), "%.2f Mbps", bits / 1e6);
+      else if (bits >= 1e3) std::snprintf(buf, sizeof(buf), "%.1f Kbps", bits / 1e3);
+      else std::snprintf(buf, sizeof(buf), "%.0f bps", bits);
+      return buf;
+    };
+    (void)fmtRate;
+    // Pre-estimate scrollable height dynamically to match cards below.
+    float h = 12.0f + 34.0f + 12.0f; // quick row
+    if (!st.net.notice.empty()) h += 38.0f;
+    h += 22.0f + 3.0f * 62.0f + 2.0f * 8.0f + 12.0f; // 2x3 metrics
+    size_t routeCnt = std::min<size_t>(st.net.routes.size(), 8);
+    if (routeCnt > 0) h += 32.0f + static_cast<float>(routeCnt) * 34.0f + 14.0f;
+    h += 46.0f + 12.0f; // collapsed proto card
+    if (st.netProtoExpanded) {
+      h += 12.0f + 34.0f + 10.0f; // segmented mode
+      if (st.netDraftMode != "RELAY_ONLY") h += 52.0f;
+      if (!st.net.relayPool.empty()) {
+        h += 38.0f;
+        float rowW = iw - 24.0f;
+        float cx = 0.0f;
+        int lines = 1;
+        for (const auto& rp : st.net.relayPool) {
+          std::string lbl = rp.name.empty() ? rp.addr : rp.name;
+          float cw = std::min(rowW, std::max(58.0f, static_cast<float>(lbl.size()) * 7.5f + 28.0f));
+          if (cx > 0.0f && cx + cw > rowW) {
+            ++lines;
+            cx = 0.0f;
+          }
+          cx += cw + 6.0f;
+        }
+        h += static_cast<float>(lines) * 32.0f + 8.0f;
+      }
+      if (st.netDraftDirty) h += 46.0f;
+      h += 14.0f;
+    }
+    netContentH = h;
+    panelMaxScrollY_ = std::max(0.0f, netContentH - bodyH);
+    scrollY = std::clamp(st.panelScrollY, 0.0f, panelMaxScrollY_);
+  } else if (st.panelPage == PanelPage::Display || isFontPage) {
     float contentH = 0.0f;
     if (st.panelPage == PanelPage::Display) {
       contentH = 678.0f; // 12 + 312 + 12 + 330 + 12
@@ -2227,7 +2280,8 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     }
     cy += 62.0f;
 
-    D2D1_RECT_F rNav = D2D1::RectF(ix0, cy, ix1, cy + 92.0f);
+    float navH = st.localMode ? 92.0f : 136.0f;
+    D2D1_RECT_F rNav = D2D1::RectF(ix0, cy, ix1, cy + navH);
     fillRoundRect(rNav, 12.0f, th.surfaceSubtle);
     drawRoundRect(rNav, 12.0f, th.hairlineBorder, 1.0f);
     auto drawNavRow = [&](float ry, float rh, int svgIcon, const wchar_t* label, const std::wstring& val, HitKind hk) {
@@ -2246,7 +2300,355 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     std::wstring dispVal = formatFontSizePtWide(st.prefs.fontSizePt) + L" · " + utf8ToWide(st.scheme.name);
     drawNavRow(cy + 2.0f, 44.0f, kSvgNavDisplay, L"显示与外观", dispVal, HitKind::NavDisplay);
     fillRect(D2D1::RectF(ix0 + 12.0f, cy + 46.0f, ix1 - 12.0f, cy + 47.0f), th.hairlineBorder);
-    drawNavRow(cy + 47.0f, 43.0f, kSvgNavSecurity, L"账户与会话", st.credLabel, HitKind::NavSession);
+    if (!st.localMode) {
+      std::wstring netVal = st.routeBadge.empty()
+                                ? (st.tunnelConnected ? L"已连接" : L"未连接")
+                                : st.routeBadge;
+      drawNavRow(cy + 47.0f, 44.0f, kSvgNavNetwork, L"网络与线路", netVal, HitKind::NavNetwork);
+      fillRect(D2D1::RectF(ix0 + 12.0f, cy + 91.0f, ix1 - 12.0f, cy + 92.0f), th.hairlineBorder);
+      drawNavRow(cy + 92.0f, 42.0f, kSvgNavSecurity, L"账户与会话", st.credLabel, HitKind::NavSession);
+    } else {
+      drawNavRow(cy + 47.0f, 43.0f, kSvgNavSecurity, L"账户与会话", st.credLabel, HitKind::NavSession);
+    }
+  } else if (st.panelPage == PanelPage::Network) {
+    auto fmtBytes = [](uint64_t b) -> std::string {
+      char buf[48];
+      if (b >= 1024ULL * 1024ULL * 1024ULL) std::snprintf(buf, sizeof(buf), "%.2f GB", b / 1073741824.0);
+      else if (b >= 1024ULL * 1024ULL) std::snprintf(buf, sizeof(buf), "%.2f MB", b / 1048576.0);
+      else if (b >= 1024ULL) std::snprintf(buf, sizeof(buf), "%.1f KB", b / 1024.0);
+      else std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(b));
+      return buf;
+    };
+    auto fmtRate = [](uint64_t bps) -> std::string {
+      char buf[48];
+      double bits = static_cast<double>(bps) * 8.0;
+      if (bits >= 1e6) std::snprintf(buf, sizeof(buf), "%.2f Mbps", bits / 1e6);
+      else if (bits >= 1e3) std::snprintf(buf, sizeof(buf), "%.1f Kbps", bits / 1e3);
+      else std::snprintf(buf, sizeof(buf), "%.0f bps", bits);
+      return buf;
+    };
+    auto fmtElapsed = [](int64_t startedMs) -> std::string {
+      if (startedMs <= 0) return "00:00";
+      int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+      int64_t sec = std::max<int64_t>(0, (nowMs - startedMs) / 1000);
+      char buf[32];
+      if (sec >= 3600) std::snprintf(buf, sizeof(buf), "%lld:%02lld:%02lld",
+                                     static_cast<long long>(sec / 3600),
+                                     static_cast<long long>((sec % 3600) / 60),
+                                     static_cast<long long>(sec % 60));
+      else std::snprintf(buf, sizeof(buf), "%02lld:%02lld",
+                         static_cast<long long>(sec / 60),
+                         static_cast<long long>(sec % 60));
+      return buf;
+    };
+    auto isRelayActive = [&]() {
+      const std::string& r = st.net.activeRoute;
+      if (r.find("relay") != std::string::npos || r.find("RELAY") != std::string::npos) return true;
+      return r.empty() && st.net.transportMode == "RELAY_ONLY";
+    };
+    bool relayAct = isRelayActive();
+    const wchar_t* quickLbl = relayAct
+                                  ? (st.net.transportMode == "P2P_FIRST" ? L"切回 P2P" : L"切至 P2P")
+                                  : L"切至中继";
+    float actGap = 8.0f;
+    float halfW = (iw - actGap) * 0.5f;
+    D2D1_RECT_F rQuick = D2D1::RectF(ix0, cy, ix0 + halfW, cy + 34.0f);
+    D2D1_RECT_F rRecon = D2D1::RectF(ix0 + halfW + actGap, cy, ix1, cy + 34.0f);
+    auto measureW = [&](const std::wstring& s, IDWriteTextFormat* fmt) -> float {
+      if (s.empty() || !dwFactory_ || !fmt) return static_cast<float>(s.size()) * 11.0f;
+      ComRef<IDWriteTextLayout> lay;
+      if (SUCCEEDED(dwFactory_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, 400.0f, 24.0f, lay.put()))) {
+        lay->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        DWRITE_TEXT_METRICS tm{};
+        if (SUCCEEDED(lay->GetMetrics(&tm))) return std::ceil(tm.widthIncludingTrailingWhitespace);
+      }
+      return static_cast<float>(s.size()) * 11.0f;
+    };
+    auto drawActBtn = [&](const D2D1_RECT_F& r, const wchar_t* lbl, HitKind hk, const std::string& data = {}) {
+      bool hov = (st.hoveredKind == hk);
+      fillRoundRect(r, 8.0f, hov ? th.chipHoverBg : th.surfaceElevated);
+      drawRoundRect(r, 8.0f, hov ? th.textSecondary : th.hairlineBorder, 1.0f);
+      drawText(lbl, r, uiSmallFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+      pushClippedHit(r, hk, data);
+    };
+    drawActBtn(rQuick, quickLbl, HitKind::NetQuickSwitch, relayAct ? "p2p" : "relay-v4");
+    drawActBtn(rRecon, L"重新连接", HitKind::NetReconnect);
+    cy += 46.0f;
+
+    if (!st.net.notice.empty()) {
+      D2D1_RECT_F rBanner = D2D1::RectF(ix0, cy, ix1, cy + 30.0f);
+      fillRoundRect(rBanner, 8.0f, th.statusWarning, 0.14f);
+      drawRoundRect(rBanner, 8.0f, th.statusWarning, 1.0f, 0.45f);
+      drawText(utf8ToWide(st.net.notice), D2D1::RectF(rBanner.left + 8.0f, rBanner.top, rBanner.right - 8.0f, rBanner.bottom),
+               uiTinyFmt_.get(), th.statusWarning);
+      cy += 38.0f;
+    }
+
+    drawText(L"实时连接状态", D2D1::RectF(ix0 + 2.0f, cy, ix1, cy + 18.0f), uiSmallFmt_.get(), th.textSecondary);
+    cy += 22.0f;
+    int cols = st.activeBuffer ? st.activeBuffer->cols() : 80;
+    int rows = st.activeBuffer ? st.activeBuffer->rows() : 24;
+    char rttBuf[32], minRttBuf[32], jlBuf[48];
+    if (st.net.rttMs >= 0.0) std::snprintf(rttBuf, sizeof(rttBuf), "%.1f ms", st.net.rttMs);
+    else std::snprintf(rttBuf, sizeof(rttBuf), "--");
+    if (st.net.minRttMs >= 0.0) std::snprintf(minRttBuf, sizeof(minRttBuf), "最小 %.1f ms", st.net.minRttMs);
+    else std::snprintf(minRttBuf, sizeof(minRttBuf), "最小 --");
+    if (st.net.rttMs >= 0.0) std::snprintf(jlBuf, sizeof(jlBuf), "%.2f%% · ±%.1f ms", st.net.lossPct, st.net.jitterMs);
+    else std::snprintf(jlBuf, sizeof(jlBuf), "%.2f%% · --", st.net.lossPct);
+    auto fmtRouteAddr = [](const std::string& raw) -> std::string {
+      size_t b = 0, e = raw.size();
+      while (b < e && (raw[b] == ' ' || raw[b] == '\t' || raw[b] == '\r' || raw[b] == '\n')) ++b;
+      while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t' || raw[e - 1] == '\r' || raw[e - 1] == '\n')) --e;
+      if (b >= e) return "";
+      std::string s = raw.substr(b, e - b);
+      if (s.front() == '[') {
+        size_t closeIdx = s.find(']');
+        if (closeIdx != std::string::npos && closeIdx > 1) return s.substr(1, closeIdx - 1);
+      }
+      size_t firstColon = s.find(':'), lastColon = s.rfind(':');
+      if (firstColon != std::string::npos && firstColon == lastColon && firstColon > 0 && firstColon + 1 < s.size()) {
+        bool allDigits = true;
+        for (size_t i = firstColon + 1; i < s.size(); ++i) {
+          if (s[i] < '0' || s[i] > '9') { allDigits = false; break; }
+        }
+        if (allDigits) return s.substr(0, firstColon);
+      }
+      return s;
+    };
+    auto fmtRouteNode = [&](const TermNetRoute& rt) -> std::string {
+      size_t b = 0, e = rt.nodeName.size();
+      while (b < e && (rt.nodeName[b] == ' ' || rt.nodeName[b] == '\t' || rt.nodeName[b] == '\r' || rt.nodeName[b] == '\n')) ++b;
+      while (e > b && (rt.nodeName[e - 1] == ' ' || rt.nodeName[e - 1] == '\t' || rt.nodeName[e - 1] == '\r' || rt.nodeName[e - 1] == '\n')) --e;
+      if (e > b) return rt.nodeName.substr(b, e - b);
+      return fmtRouteAddr(rt.addr);
+    };
+    std::string modeDisp = st.net.modeLabel.empty() ? (st.tunnelConnected ? "已连接" : "未连接") : st.net.modeLabel;
+    std::string activeClean = fmtRouteAddr(st.net.activeAddr);
+    std::string peerDet = activeClean.empty() ? modeDisp : activeClean;
+
+    struct MetTile { const wchar_t* lbl; std::wstring val; std::wstring det; uint32_t col; };
+    MetTile tiles[6] = {
+        {L"网络延迟", utf8ToWide(rttBuf), utf8ToWide(minRttBuf), st.net.rttMs > 150.0 ? th.statusDanger : th.textPrimary},
+        {L"抖动丢包", utf8ToWide(jlBuf), relayAct ? L"中继通道" : L"直连通道", st.net.lossPct > 3.0 ? th.statusDanger : th.textPrimary},
+        {L"实时下载", utf8ToWide(fmtRate(st.net.rxBytesPerSec)), utf8ToWide("累计 " + fmtBytes(st.net.totalRxBytes)), th.textPrimary},
+        {L"实时上行", utf8ToWide(fmtRate(st.net.txBytesPerSec)), utf8ToWide("累计 " + fmtBytes(st.net.totalTxBytes)), th.textPrimary},
+        {L"终端参数", std::to_wstring(cols) + L"×" + std::to_wstring(rows), std::to_wstring(st.tabs.size()) + L" 个标签", th.textPrimary},
+        {L"连接信息", utf8ToWide(fmtElapsed(st.net.startedAtMs) + " · " + modeDisp), utf8ToWide(peerDet), th.textPrimary},
+    };
+    float tGap = 8.0f;
+    float tW = (iw - tGap) * 0.5f;
+    float tH = 62.0f;
+    for (int i = 0; i < 6; ++i) {
+      int r = i / 2, c = i % 2;
+      float tx = ix0 + c * (tW + tGap), ty = cy + r * (tH + tGap);
+      D2D1_RECT_F rt = D2D1::RectF(tx, ty, tx + tW, ty + tH);
+      fillRoundRect(rt, 10.0f, th.surfaceElevated);
+      drawRoundRect(rt, 10.0f, th.hairlineBorder, 1.0f);
+      drawText(tiles[i].lbl, D2D1::RectF(tx + 10.0f, ty + 6.0f, tx + tW - 10.0f, ty + 20.0f), uiTinyFmt_.get(), th.textMuted);
+      drawText(tiles[i].val, D2D1::RectF(tx + 10.0f, ty + 21.0f, tx + tW - 10.0f, ty + 41.0f), uiSemiFmt_.get(), tiles[i].col);
+      drawText(tiles[i].det, D2D1::RectF(tx + 10.0f, ty + 42.0f, tx + tW - 10.0f, ty + tH - 5.0f), uiTinyFmt_.get(), th.textSecondary);
+    }
+    cy += 3.0f * tH + 2.0f * tGap + 12.0f;
+
+    // Route quality monitor card
+    size_t routeLimit = std::min<size_t>(st.net.routes.size(), 8);
+    if (routeLimit > 0) {
+      int reachCnt = 0;
+      for (size_t i = 0; i < routeLimit; ++i) if (st.net.routes[i].reachable) ++reachCnt;
+      float rcH = 34.0f + static_cast<float>(routeLimit) * 34.0f + 4.0f;
+      D2D1_RECT_F rCard = D2D1::RectF(ix0, cy, ix1, cy + rcH);
+      fillRoundRect(rCard, 10.0f, th.surfaceElevated);
+      drawRoundRect(rCard, 10.0f, th.hairlineBorder, 1.0f);
+      drawText(L"线路质量监测", D2D1::RectF(ix0 + 10.0f, cy + 8.0f, ix1 - 80.0f, cy + 26.0f), uiTinyFmt_.get(), th.textMuted);
+      drawText(std::to_wstring(reachCnt) + L" 条可达", D2D1::RectF(ix1 - 80.0f, cy + 8.0f, ix1 - 10.0f, cy + 26.0f),
+               uiTinyFmt_.get(), th.textSecondary, 1.0f, DWRITE_TEXT_ALIGNMENT_TRAILING);
+      float ry = cy + 30.0f;
+      for (size_t i = 0; i < routeLimit; ++i) {
+        const auto& rt = st.net.routes[i];
+        D2D1_RECT_F rr = D2D1::RectF(ix0 + 10.0f, ry, ix1 - 10.0f, ry + 28.0f);
+        std::string payload = rt.kind + "\t" + rt.addr;
+        bool clickable = rt.reachable && !rt.current;
+        bool rowHov = clickable && (st.hoveredKind == HitKind::NetRouteRow && st.hoveredData == payload);
+        if (rt.current) {
+          fillRoundRect(rr, 8.0f, th.routeActiveBg, th.routeActiveBgAlpha);
+          drawRoundRect(rr, 8.0f, th.routeActiveBorder, 1.0f, th.routeActiveBorderAlpha);
+        } else {
+          fillRoundRect(rr, 8.0f, rowHov ? th.routeHoverBg : th.surfaceSubtle);
+          drawRoundRect(rr, 8.0f, rowHov ? th.borderStrong : th.hairlineBorder, 1.0f);
+        }
+        uint32_t dotCol = rt.current ? th.statusSuccess : (rt.reachable ? th.textMuted : th.statusDanger);
+        brush_->SetColor(rgb(dotCol));
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(rr.left + 12.0f, (rr.top + rr.bottom) * 0.5f), 3.0f, 3.0f), brush_.get());
+        std::string title = rt.label.empty() ? rt.kind : rt.label;
+        std::string displayNode = fmtRouteNode(rt);
+        if (!displayNode.empty()) title += " · " + displayNode;
+        char mb[64];
+        if (rt.reachable) {
+          if (rt.lossPct >= 0.1) std::snprintf(mb, sizeof(mb), "%.0fms · %.1f%%", rt.rttMs, rt.lossPct);
+          else std::snprintf(mb, sizeof(mb), "%.0fms", rt.rttMs);
+          if (rt.current) std::strcat(mb, "  当前");
+        } else {
+          std::snprintf(mb, sizeof(mb), "不可达");
+        }
+        std::wstring wMet = utf8ToWide(mb);
+        float metW = std::max(36.0f, measureW(wMet, uiTinyFmt_.get()) + 4.0f);
+        float metLeft = std::max(rr.left + 26.0f, rr.right - 9.0f - metW);
+        drawText(utf8ToWide(title), D2D1::RectF(rr.left + 21.0f, rr.top, metLeft - 6.0f, rr.bottom),
+                 uiTinyFmt_.get(), rt.current ? th.textPrimary : (rowHov ? th.textPrimary : (rt.reachable ? th.textSecondary : th.textMuted)));
+        drawText(wMet, D2D1::RectF(metLeft, rr.top, rr.right - 9.0f, rr.bottom),
+                 uiTinyFmt_.get(), rt.current ? th.statusSuccess : (rowHov ? th.textPrimary : th.textMuted), 1.0f, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        if (clickable) pushClippedHit(rr, HitKind::NetRouteRow, payload);
+        ry += 34.0f;
+      }
+      cy += rcH + 12.0f;
+    }
+
+    // Collapsible Protocol & Transport card (matching hud_overlay.cpp)
+    const bool isRelay = (st.netDraftMode == "RELAY_ONLY");
+    std::wstring blockerMsg;
+    if (st.netDraftDirty && st.netDraftPoolIds.empty() && st.net.tunnelServer.empty()) {
+      if (isRelay) blockerMsg = L"当前为「中继模式」，请至少选择一个中转节点";
+      else if (!st.net.hasTunnelToken) blockerMsg = L"未配对主机请至少选择一个中转节点";
+    }
+    const float chipChromeW = 9.0f + 12.0f + 4.0f + 9.0f;
+    float pCardStart = cy;
+    float pInnerY = cy + 4.0f;
+    float pCardEnd = pInnerY + 38.0f + 4.0f;
+    float pContentH = 0.0f;
+    if (st.netProtoExpanded) {
+      pContentH += 10.0f + 28.0f + 10.0f;
+      if (!isRelay) pContentH += 46.0f;
+      if (!st.net.relayPool.empty()) {
+        pContentH += 40.0f;
+        float rowW = iw - 24.0f;
+        float cx = 0.0f;
+        int lines = 1;
+        for (const auto& rp : st.net.relayPool) {
+          std::wstring wLbl = utf8ToWide(rp.name.empty() ? rp.addr : rp.name);
+          float cw = std::min(rowW, chipChromeW + measureW(wLbl, uiTinyFmt_.get()) + 4.0f);
+          if (cx > 0.0f && cx + cw > rowW) { ++lines; cx = 0.0f; }
+          cx += cw + 8.0f;
+        }
+        pContentH += static_cast<float>(lines) * 38.0f;
+      }
+      if (st.netDraftDirty) {
+        pContentH += 12.0f + (blockerMsg.empty() ? 0.0f : 24.0f) + 38.0f;
+      }
+      pContentH += 8.0f;
+      pCardEnd += pContentH;
+    }
+    D2D1_RECT_F rProtoCard = D2D1::RectF(ix0, pCardStart, ix1, pCardEnd);
+    fillRoundRect(rProtoCard, 12.0f, th.surfaceSubtle);
+    drawRoundRect(rProtoCard, 12.0f, th.hairlineBorder, 1.0f);
+
+    D2D1_RECT_F rProtoHdr = D2D1::RectF(ix0 + 4.0f, pInnerY, ix1 - 4.0f, pInnerY + 38.0f);
+    if (st.hoveredKind == HitKind::NetToggleProto) fillRoundRect(rProtoHdr, 8.0f, th.rowHoverBg, th.rowHoverAlpha);
+    drawText(L"协议与通道参数", D2D1::RectF(ix0 + 12.0f, pInnerY, ix0 + 140.0f, pInnerY + 38.0f), uiFmt_.get(), th.textPrimary);
+    std::wstring modeSum = isRelay ? L"终端模式 · 中继" : L"终端模式 · P2P";
+    drawText(modeSum, D2D1::RectF(ix0 + 128.0f, pInnerY, ix1 - 28.0f, pInnerY + 38.0f), uiTinyFmt_.get(),
+             th.textSecondary, 1.0f, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    drawChevron(ix1 - 16.0f, pInnerY + 19.0f, 10.0f, st.netProtoExpanded, th.textMuted);
+    pushClippedHit(rProtoHdr, HitKind::NetToggleProto);
+
+    if (st.netProtoExpanded) {
+      float py2 = pInnerY + 42.0f;
+      fillRect(D2D1::RectF(ix0 + 12.0f, py2, ix1 - 12.0f, py2 + 1.0f), th.hairlineBorder);
+      py2 += 10.0f;
+
+      // Wrap mode chips (matches hud_overlay.cpp Style::CHIP)
+      float mx = ix0 + 12.0f;
+      struct ModeChip { const wchar_t* lbl; bool sel; HitKind hk; };
+      ModeChip mChips[2] = {
+          {L"UDP P2P", !isRelay, HitKind::NetModeP2P},
+          {L"服务器中继", isRelay, HitKind::NetModeRelay},
+      };
+      for (const auto& mc : mChips) {
+        float cw = measureW(mc.lbl, uiTinyFmt_.get()) + 22.0f;
+        D2D1_RECT_F rc = D2D1::RectF(mx, py2, mx + cw, py2 + 28.0f);
+        bool hov = (st.hoveredKind == mc.hk);
+        fillRoundRect(rc, 8.0f, mc.sel ? th.accentPrimary : (hov ? th.surfaceElevated : th.appBg));
+        drawRoundRect(rc, 8.0f, mc.sel ? th.accentPrimary : (hov ? th.borderStrong : th.hairlineBorder), 1.0f);
+        drawText(mc.lbl, rc, uiTinyFmt_.get(), mc.sel ? th.accentOnPrimary : (hov ? th.textPrimary : th.textSecondary),
+                 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+        pushClippedHit(rc, mc.hk);
+        mx += cw + 6.0f;
+      }
+      py2 += 38.0f;
+
+      if (!isRelay) {
+        D2D1_RECT_F rSwRow = D2D1::RectF(ix0 + 12.0f, py2, ix1 - 12.0f, py2 + 38.0f);
+        if (st.hoveredKind == HitKind::NetToggleAutoSwitch) {
+          fillRoundRect(rSwRow, 8.0f, th.rowHoverBg, th.rowHoverAlpha);
+        }
+        drawText(L"卡顿时自动切中继", D2D1::RectF(rSwRow.left + 2.0f, rSwRow.top, rSwRow.right - 52.0f, rSwRow.top + 20.0f), uiSmallFmt_.get(), th.textPrimary);
+        drawText(L"关闭后锁定 P2P 直连", D2D1::RectF(rSwRow.left + 2.0f, rSwRow.top + 19.0f, rSwRow.right - 52.0f, rSwRow.bottom), uiTinyFmt_.get(), th.textMuted);
+        D2D1_RECT_F rPill = D2D1::RectF(rSwRow.right - 42.0f, rSwRow.top + 8.0f, rSwRow.right - 2.0f, rSwRow.top + 30.0f);
+        fillRoundRect(rPill, 11.0f, st.net.autoSwitchRelay ? th.accentPrimary : th.appBg);
+        drawRoundRect(rPill, 11.0f, st.net.autoSwitchRelay ? th.accentPrimary : th.borderStrong, 1.0f);
+        float kx = st.net.autoSwitchRelay ? (rPill.right - 11.0f) : (rPill.left + 11.0f);
+        brush_->SetColor(rgb(st.net.autoSwitchRelay ? th.accentOnPrimary : th.textSecondary));
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, rPill.top + 11.0f), 7.0f, 7.0f), brush_.get());
+        pushClippedHit(rSwRow, HitKind::NetToggleAutoSwitch);
+        py2 += 46.0f;
+      }
+
+      if (!st.net.relayPool.empty()) {
+        drawText(L"中转节点", D2D1::RectF(ix0 + 12.0f, py2, ix1 - 12.0f, py2 + 18.0f), uiSmallFmt_.get(), th.textSecondary);
+        drawText(isRelay ? L"中继模式需至少选择一个节点" : L"可全不选以仅局域网直连（需已配对）",
+                 D2D1::RectF(ix0 + 12.0f, py2 + 18.0f, ix1 - 12.0f, py2 + 34.0f), uiTinyFmt_.get(), th.textMuted);
+        py2 += 40.0f;
+        float rowW = iw - 24.0f;
+        float cx = ix0 + 12.0f;
+        for (const auto& rp : st.net.relayPool) {
+          std::wstring wLbl = utf8ToWide(rp.name.empty() ? rp.addr : rp.name);
+          bool sel = std::find(st.netDraftPoolIds.begin(), st.netDraftPoolIds.end(), rp.id) != st.netDraftPoolIds.end();
+          bool hov = (st.hoveredKind == HitKind::NetRelayChip && st.hoveredData == rp.id);
+          float cw = std::min(rowW, chipChromeW + measureW(wLbl, uiTinyFmt_.get()) + 4.0f);
+          if (cx > ix0 + 12.0f && cx + cw > ix0 + 12.0f + rowW) {
+            py2 += 38.0f;
+            cx = ix0 + 12.0f;
+          }
+          D2D1_RECT_F rc = D2D1::RectF(cx, py2, cx + cw, py2 + 30.0f);
+          fillRoundRect(rc, 9.0f, (sel || hov) ? th.surfaceElevated : th.appBg);
+          drawRoundRect(rc, 9.0f, sel ? th.accentPrimary : (hov ? th.borderStrong : th.hairlineBorder), 1.0f);
+          float pfxX = rc.left + 9.0f;
+          drawText(sel ? L"✓" : L"+", D2D1::RectF(pfxX, rc.top, pfxX + 12.0f, rc.bottom),
+                   uiTinyFmt_.get(), sel ? th.statusSuccess : th.textMuted, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+          drawText(wLbl, D2D1::RectF(pfxX + 16.0f, rc.top, rc.right - 9.0f, rc.bottom),
+                   uiTinyFmt_.get(), sel ? th.textPrimary : th.textSecondary);
+          pushClippedHit(rc, HitKind::NetRelayChip, rp.id);
+          cx += cw + 8.0f;
+        }
+        py2 += 38.0f;
+      }
+
+      if (st.netDraftDirty) {
+        fillRect(D2D1::RectF(ix0 + 12.0f, py2 + 4.0f, ix1 - 12.0f, py2 + 5.0f), th.hairlineBorder);
+        py2 += 12.0f;
+        if (!blockerMsg.empty()) {
+          drawText(blockerMsg, D2D1::RectF(ix0 + 12.0f, py2, ix1 - 12.0f, py2 + 18.0f), uiTinyFmt_.get(), th.statusWarning);
+          py2 += 24.0f;
+        }
+        bool blocked = !blockerMsg.empty();
+        float bgap = 8.0f;
+        float wReset = (iw - 24.0f - bgap) * 4.0f / 11.0f;
+        D2D1_RECT_F rCancel = D2D1::RectF(ix0 + 12.0f, py2, ix0 + 12.0f + wReset, py2 + 34.0f);
+        D2D1_RECT_F rApply = D2D1::RectF(rCancel.right + bgap, py2, ix1 - 12.0f, py2 + 34.0f);
+        bool cHov = (st.hoveredKind == HitKind::NetCancel);
+        bool aHov = !blocked && (st.hoveredKind == HitKind::NetApply);
+        fillRoundRect(rCancel, 8.0f, cHov ? th.chipHoverBg : th.surfaceElevated);
+        drawRoundRect(rCancel, 8.0f, cHov ? th.textSecondary : th.hairlineBorder, 1.0f);
+        drawText(L"还原", rCancel, uiSmallFmt_.get(), th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+        pushClippedHit(rCancel, HitKind::NetCancel);
+
+        fillRoundRect(rApply, 10.0f, blocked ? th.surfaceElevated : (aHov ? th.accentPrimaryHover : th.accentPrimary));
+        if (blocked) drawRoundRect(rApply, 10.0f, th.hairlineBorder, 1.0f);
+        drawText(L"应用并重连", rApply, uiSmallFmt_.get(), blocked ? th.textMuted : th.accentOnPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_CENTER);
+        if (!blocked) pushClippedHit(rApply, HitKind::NetApply);
+      }
+    }
   } else if (st.panelPage == PanelPage::Display) {
     // Card 1: Font size, Line height, Cell width, Latin/CJK font pickers, Cursor & Auto-copy (height = 312px)
     D2D1_RECT_F rC1 = D2D1::RectF(ix0, cy, ix1, cy + 312.0f);

@@ -28,7 +28,8 @@ const (
 	termUIMsgTabError    byte = 0x09
 	termUIMsgFocus       byte = 0x0A
 	termUIMsgClose       byte = 0x0B
-	termUIMsgCredsResult byte = 0x0C
+	termUIMsgCredsResult   byte = 0x0C
+	termUIMsgNetworkStatus byte = 0x0D
 
 	termUIMsgOpenTab      byte = 0x11
 	termUIMsgTabInput     byte = 0x12
@@ -39,6 +40,9 @@ const (
 	termUIMsgSyncSessions byte = 0x17
 	termUIMsgSaveCreds    byte = 0x18
 	termUIMsgTabReorder   byte = 0x19
+	termUIMsgSwitchRoute  byte = 0x1A
+	termUIMsgReconnect    byte = 0x1B
+	termUIMsgApplyNetCfg  byte = 0x1C
 )
 
 type termUIConn interface {
@@ -99,14 +103,164 @@ func writeTermUIFrameLocked(w io.Writer, msgType byte, payload []byte) error {
 }
 
 type nativeTermUIProc struct {
-	bridge    *desktopTerminalBridge
-	profileID string
-	pipeName  string
-	mu        sync.Mutex
-	pipe      termUIConn
-	tabs      map[uint32]*tunnel.RemoteTerminalClient
-	tabGen    map[uint32]uint64
-	closed    bool
+	bridge          *desktopTerminalBridge
+	profileID       string
+	pipeName        string
+	mu              sync.Mutex
+	pipe            termUIConn
+	tabs            map[uint32]*tunnel.RemoteTerminalClient
+	tabGen          map[uint32]uint64
+	closed          bool
+	startedAtMs     int64
+	lastSampleAt    time.Time
+	lastRxBytes     uint64
+	lastTxBytes     uint64
+	lastNotice      string
+	lastNoticeUntil time.Time
+}
+
+func (n *nativeTermUIProc) setNotice(msg string, ttl time.Duration) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	clean := strings.TrimSpace(msg)
+	n.lastNotice = clean
+	if clean == "" || ttl <= 0 {
+		n.lastNoticeUntil = time.Time{}
+	} else {
+		n.lastNoticeUntil = time.Now().Add(ttl)
+	}
+}
+
+func (n *nativeTermUIProc) buildNetworkStatusPayload() map[string]any {
+	app := n.bridge.app
+	profile, pErr := app.findRemoteProfileByID(n.profileID)
+	transportMode := string(TransportP2PFirst)
+	autoSwitchRelay := true
+	hasTunnelToken := false
+	tunnelServer := ""
+	tunnelRoom := ""
+	var rawPoolIDs []string
+	if pErr == nil {
+		transportMode = string(normalizeTransportMode(profile.TransportMode))
+		autoSwitchRelay = profile.AutoSwitchRelay
+		hasTunnelToken = strings.TrimSpace(profile.TunnelToken) != ""
+		tunnelServer = profile.TunnelServer
+		tunnelRoom = profile.TunnelRoom
+		rawPoolIDs = profile.RelayPoolIDs
+	}
+
+	poolEntries := app.viewerRelayPoolEntries()
+	if poolEntries == nil {
+		poolEntries = []viewerRelayPoolEntry{}
+	}
+	poolIDs := app.viewerRelayPoolIDs(rawPoolIDs)
+	if poolIDs == nil {
+		poolIDs = []string{}
+	}
+
+	sess := app.getHealthySharedSession(n.profileID)
+	connected := false
+	modeLabel := "未连接"
+	activeRoute := ""
+	activeAddr := ""
+	rttMs := -1.0
+	minRttMs := -1.0
+	jitterMs := 0.0
+	lossPct := 0.0
+	totalRx := uint64(0)
+	totalTx := uint64(0)
+	relayDisabled := false
+	errMsg := ""
+	routes := []viewerRoutePayload{}
+
+	if sess != nil {
+		st := sess.Status()
+		connected = st.Connected
+		modeLabel = st.ModeLabel
+		activeRoute = st.ActiveRoute
+		activeAddr = st.ActiveAddr
+		rttMs = st.RttMs
+		minRttMs = st.MinRttMs
+		jitterMs = st.JitterMs
+		lossPct = st.LossPercent
+		totalRx = st.BytesReceived
+		totalTx = st.BytesSent
+		relayDisabled = st.RelayDisabled
+		if !st.Connected && st.Error != "" {
+			errMsg = st.Error
+		}
+		routes = make([]viewerRoutePayload, 0, len(st.CandidateStats))
+		for _, c := range st.CandidateStats {
+			isCur := c.Kind == st.ActiveRoute && (c.Addr == "" || st.ActiveAddr == "" || c.Addr == st.ActiveAddr)
+			routes = append(routes, viewerRoutePayload{
+				Kind:          c.Kind,
+				Label:         c.Label,
+				NodeName:      c.NodeName,
+				Addr:          c.Addr,
+				Reachable:     c.Reachable,
+				RelayDisabled: c.RelayDisabled,
+				RttMs:         c.RttMs,
+				LossPct:       c.LossPct,
+				Current:       isCur,
+			})
+		}
+	}
+
+	now := time.Now()
+	n.mu.Lock()
+	if n.startedAtMs == 0 {
+		n.startedAtMs = now.UnixMilli()
+	}
+	startedAt := n.startedAtMs
+	var rxBps, txBps uint64
+	if !n.lastSampleAt.IsZero() && now.After(n.lastSampleAt) {
+		dt := now.Sub(n.lastSampleAt).Seconds()
+		if dt >= 0.15 {
+			if totalRx >= n.lastRxBytes {
+				rxBps = uint64(float64(totalRx-n.lastRxBytes) / dt)
+			}
+			if totalTx >= n.lastTxBytes {
+				txBps = uint64(float64(totalTx-n.lastTxBytes) / dt)
+			}
+		}
+	}
+	n.lastSampleAt = now
+	n.lastRxBytes = totalRx
+	n.lastTxBytes = totalTx
+	notice := n.lastNotice
+	if notice != "" && !n.lastNoticeUntil.IsZero() && now.After(n.lastNoticeUntil) {
+		n.lastNotice = ""
+		n.lastNoticeUntil = time.Time{}
+		notice = ""
+	}
+	n.mu.Unlock()
+
+	return map[string]any{
+		"connected":       connected,
+		"transportMode":   transportMode,
+		"autoSwitchRelay": autoSwitchRelay,
+		"hasTunnelToken":  hasTunnelToken,
+		"tunnelServer":    tunnelServer,
+		"tunnelRoom":      tunnelRoom,
+		"relayPoolIds":    poolIDs,
+		"relayPool":       poolEntries,
+		"modeLabel":       modeLabel,
+		"activeRoute":     activeRoute,
+		"activeAddr":      activeAddr,
+		"rttMs":           rttMs,
+		"minRttMs":        minRttMs,
+		"jitterMs":        jitterMs,
+		"lossPct":         lossPct,
+		"rxBytesPerSec":   rxBps,
+		"txBytesPerSec":   txBps,
+		"totalRxBytes":    totalRx,
+		"totalTxBytes":    totalTx,
+		"startedAtMs":     startedAt,
+		"relayDisabled":   relayDisabled,
+		"notice":          notice,
+		"error":           errMsg,
+		"routes":          routes,
+	}
 }
 
 func (n *nativeTermUIProc) sendControlEvent(ev map[string]any) {
@@ -233,12 +387,13 @@ func (b *desktopTerminalBridge) serveNativeTermUI(n *nativeTermUIProc, p termUIC
 		"savedDomain":     savedDomain,
 		"defaultUsername": defaultUser,
 	})
+	_ = p.writeJSON(termUIMsgNetworkStatus, n.buildNetworkStatusPayload())
 
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 
 	go func() {
-		ticker := time.NewTicker(2 * time.Second)
+		ticker := time.NewTicker(1500 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
@@ -257,6 +412,9 @@ func (b *desktopTerminalBridge) serveNativeTermUI(n *nativeTermUIProc, p termUIC
 					"theme":      th,
 				}); wErr != nil {
 					log.Printf("[term-pipe] route status write stopped: profile=%s err=%v", n.profileID, wErr)
+					return
+				}
+				if wErr := p.writeJSON(termUIMsgNetworkStatus, n.buildNetworkStatusPayload()); wErr != nil {
 					return
 				}
 			}
@@ -429,6 +587,52 @@ func (b *desktopTerminalBridge) serveNativeTermUI(n *nativeTermUIProc, p termUIC
 			}
 			if json.Unmarshal(payload, &body) == nil {
 				go n.handleSaveCreds(p, body.Username, body.Password, body.Domain, body.Clear)
+			}
+
+		case termUIMsgSwitchRoute:
+			var req struct {
+				Kind string `json:"kind"`
+				Addr string `json:"addr"`
+			}
+			if json.Unmarshal(payload, &req) == nil {
+				go func(kind, addr string) {
+					n.setNotice("正在切换通信线路...", 5*time.Second)
+					_ = p.writeJSON(termUIMsgNetworkStatus, n.buildNetworkStatusPayload())
+					if err := b.app.switchTerminalRoute(n.profileID, kind, addr); err != nil {
+						n.setNotice(err.Error(), 6*time.Second)
+					} else {
+						n.setNotice("已切换通信线路，终端会话将自动恢复", 4*time.Second)
+						go n.handleSyncSessions(p, true)
+					}
+					_ = p.writeJSON(termUIMsgNetworkStatus, n.buildNetworkStatusPayload())
+				}(req.Kind, req.Addr)
+			}
+
+		case termUIMsgReconnect:
+			go func() {
+				n.setNotice("正在重新建立连接...", 5*time.Second)
+				_ = p.writeJSON(termUIMsgNetworkStatus, n.buildNetworkStatusPayload())
+				if err := b.app.reconnectTerminalTunnel(n.profileID); err != nil {
+					n.setNotice(err.Error(), 6*time.Second)
+				} else {
+					n.setNotice("已重新连接", 3*time.Second)
+					go n.handleSyncSessions(p, true)
+				}
+				_ = p.writeJSON(termUIMsgNetworkStatus, n.buildNetworkStatusPayload())
+			}()
+
+		case termUIMsgApplyNetCfg:
+			var req viewerInboundCmd
+			if json.Unmarshal(payload, &req) == nil {
+				go func(cmd viewerInboundCmd) {
+					if err := b.app.applyTerminalNetworkConfig(n.profileID, cmd); err != nil {
+						n.setNotice(err.Error(), 6*time.Second)
+					} else if cmd.ReconnectNow {
+						n.setNotice("已应用新通道参数，正在重新连接", 4*time.Second)
+						go n.handleSyncSessions(p, true)
+					}
+					_ = p.writeJSON(termUIMsgNetworkStatus, n.buildNetworkStatusPayload())
+				}(req)
 			}
 		}
 	}

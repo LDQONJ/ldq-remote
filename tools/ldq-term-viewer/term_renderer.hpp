@@ -55,7 +55,51 @@ struct TabViewItem {
   bool editing = false;
 };
 
-enum class PanelPage { Home, Display, Session, FontLatin, FontCjk };
+enum class PanelPage { Home, Display, Network, Session, FontLatin, FontCjk };
+
+struct TermNetRoute {
+  std::string kind;
+  std::string label;
+  std::string nodeName;
+  std::string addr;
+  bool reachable = false;
+  bool relayDisabled = false;
+  double rttMs = 0.0;
+  double lossPct = 0.0;
+  bool current = false;
+};
+
+struct TermNetRelayEntry {
+  std::string id;
+  std::string name;
+  std::string addr;
+};
+
+struct TermNetState {
+  bool connected = false;
+  std::string transportMode = "P2P_FIRST";
+  bool autoSwitchRelay = true;
+  bool hasTunnelToken = false;
+  std::string tunnelServer;
+  std::vector<std::string> relayPoolIds;
+  std::vector<TermNetRelayEntry> relayPool;
+  std::string modeLabel = "未连接";
+  std::string activeRoute;
+  std::string activeAddr;
+  double rttMs = -1.0;
+  double minRttMs = -1.0;
+  double jitterMs = 0.0;
+  double lossPct = 0.0;
+  uint64_t rxBytesPerSec = 0;
+  uint64_t txBytesPerSec = 0;
+  uint64_t totalRxBytes = 0;
+  uint64_t totalTxBytes = 0;
+  int64_t startedAtMs = 0;
+  bool relayDisabled = false;
+  std::string notice;
+  std::string error;
+  std::vector<TermNetRoute> routes;
+};
 
 struct SystemFontItem {
   std::string family;       // canonical family name ("" = auto)
@@ -91,7 +135,18 @@ enum class HitKind {
   ChipPaste,
   ChipSelectAll,
   NavDisplay,
+  NavNetwork,
   NavSession,
+  NetQuickSwitch,
+  NetReconnect,
+  NetRouteRow,
+  NetToggleProto,
+  NetModeP2P,
+  NetModeRelay,
+  NetToggleAutoSwitch,
+  NetRelayChip,
+  NetApply,
+  NetCancel,
   FontDec,
   FontInc,
   FontSlider,
@@ -140,7 +195,13 @@ struct RenderFrameState {
   std::wstring credLabel;
   bool isDarwinHost = false;
   bool isLinuxHost = false;
+  bool localMode = false;
   bool tunnelConnected = false;
+  TermNetState net;
+  bool netProtoExpanded = false;
+  bool netDraftDirty = false;
+  std::string netDraftMode = "P2P_FIRST";
+  std::vector<std::string> netDraftPoolIds;
   bool showReconnectBanner = false;
   bool reconnectShowRetry = true;
   std::wstring reconnectText;
@@ -160,6 +221,7 @@ struct RenderFrameState {
   float dragOffsetX = 0.0f;
   float tabScrollX = 0.0f;
   HitKind hoveredKind = HitKind::None;
+  std::string hoveredData;
   bool panelOpen = false;
   PanelPage panelPage = PanelPage::Home;
   float panelScrollY = 0.0f;
@@ -311,9 +373,9 @@ private:
   ComRef<ID2D1SolidColorBrush> brush_;
   ComRef<ID2D1StrokeStyle> dashedStyle_;
   ComRef<ID2D1StrokeStyle> roundStyle_;
-  ComRef<ID2D1PathGeometry> svgStrokeIcons_[5];
-  ComRef<ID2D1PathGeometry> svgFillIcons_[5];
-  float svgStrokeWidths_[5]{};
+  ComRef<ID2D1PathGeometry> svgStrokeIcons_[6];
+  ComRef<ID2D1PathGeometry> svgFillIcons_[6];
+  float svgStrokeWidths_[6]{};
 
   ComRef<IDWriteTextFormat> termFmt_;
   ComRef<IDWriteTextFormat> termBoldFmt_;

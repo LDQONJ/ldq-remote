@@ -984,26 +984,6 @@
           <span>备注名称</span>
           <input id="reNameInput" type="text" maxlength="48" placeholder="例如：公司台式机 / ARM 云主机" />
         </label>
-        <div id="reRdpCredSection" class="form-section" style="padding:0; gap:10px;">
-          <div class="form-row two-col">
-            <label class="field">
-              <span>RDP 用户名</span>
-              <input id="reUsernameInput" type="text" placeholder="如 Administrator / 用户名 / 邮箱" />
-            </label>
-            <label class="field">
-              <span>域（可选）</span>
-              <input id="reDomainInput" type="text" placeholder="本地账户留空" />
-            </label>
-          </div>
-          <label class="field">
-            <span>RDP 密码</span>
-            <div class="input-with-btn">
-              <input id="rePasswordInput" type="password" placeholder="填写后可免弹窗一键登录 RDP" />
-              <button id="reTogglePassBtn" type="button" class="btn btn-xs btn-outline">显示</button>
-            </div>
-          </label>
-          <div id="reCredHint" class="inline-banner warn hidden">未填写完整的用户名或密码，启动 RDP 时将由 Windows 弹窗询问登录凭据。</div>
-        </div>
 
         <div class="divider"></div>
         <div class="section-label">连接方式与传输</div>
@@ -1247,6 +1227,26 @@
             <input id="reBlockHostInputCheck" type="checkbox" />
             <span class="slider-pill"></span>
           </label>
+        </div>
+        <div id="reRdpCredSection" class="form-section" style="padding:0; gap:10px;">
+          <div class="form-row two-col">
+            <label class="field">
+              <span>RDP 用户名</span>
+              <input id="reUsernameInput" type="text" placeholder="如 Administrator / 用户名 / 邮箱" />
+            </label>
+            <label class="field">
+              <span>域（可选）</span>
+              <input id="reDomainInput" type="text" placeholder="本地账户留空" />
+            </label>
+          </div>
+          <label class="field">
+            <span>RDP 密码</span>
+            <div class="input-with-btn">
+              <input id="rePasswordInput" type="password" placeholder="填写后可免弹窗一键登录 RDP" />
+              <button id="reTogglePassBtn" type="button" class="btn btn-xs btn-outline">显示</button>
+            </div>
+          </label>
+          <div id="reCredHint" class="inline-banner warn hidden">未填写完整的用户名或密码，启动 RDP 时将由 Windows 弹窗询问登录凭据。</div>
         </div>
         <div id="reTunnelSection" class="form-section" style="padding:0; gap:10px;">
           <div class="collapsed-cred-box">

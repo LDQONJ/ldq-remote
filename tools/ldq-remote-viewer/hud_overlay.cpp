@@ -2871,7 +2871,8 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       cy = innerY + scalePx(12, dpi);
     }
   } else if (activeTab_ == 2) {
-    // --- PAGE 2: 安全与隐私 (Synced with Android: only 隐私与锁屏 switches; mTLS card removed) ---
+    // --- PAGE 2: 安全与隐私 (隐私与锁屏 + Windows RDP 登录凭据) ---
+    syncNetworkDraftFromConfig(false);
     addSecTitle(L"隐私与锁屏");
     int cardStart = cy;
     int cardPadX = scalePx(12, dpi);
@@ -2936,6 +2937,71 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + msgH},
                              msg, 2, 2, false, false, true, true});
       innerY += msgH + scalePx(8, dpi);
+
+      if (!cfg_.isStreamOnlyHost()) {
+        const int inLeft = pad + cardPadX;
+        const int inRight = panelW_ - pad - cardPadX;
+        panelDividers_.push_back({inLeft, inRight, innerY});
+        innerY += scalePx(10, dpi);
+        int boxTop = innerY;
+        int btnW = scalePx(76, dpi);
+        int btnH = scalePx(28, dpi);
+        std::string credSummary = draftUsername_.empty() ? "未设置用户名" : draftUsername_;
+        if (!draftDomain_.empty()) credSummary += " (" + draftDomain_ + ")";
+        credSummary += draftHasPassword_ ? " · 密码已填" : " · 密码未填";
+        panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(6, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(22, dpi)},
+                               L"Windows RDP 登录凭据", 2, 2, false});
+        panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(23, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(41, dpi)},
+                               utf8ToWide(credSummary), 1, 0, false});
+        HitItem credBtn{};
+        credBtn.rc = {inRight - scalePx(10, dpi) - btnW, boxTop + scalePx(10, dpi), inRight - scalePx(10, dpi), boxTop + scalePx(10, dpi) + btnH};
+        credBtn.action = HitItem::Action::EDIT_NETWORK_TEXT_PARAMS;
+        credBtn.style = HitItem::Style::ACTION_CHIP;
+        credBtn.arg1 = 1;
+        credBtn.label = L"编辑凭据";
+        panelHits_.push_back(credBtn);
+        int boxBottom = boxTop + scalePx(48, dpi);
+        panelCards_.push_back({{inLeft, boxTop, inRight, boxBottom}, scalePx(9, dpi), true});
+        innerY = boxBottom + scalePx(8, dpi);
+
+        if (draftUsername_.empty() || !draftHasPassword_) {
+          std::wstring warnTxt = L"切换或连接 RDP 模式前请先填写用户名和登录密码";
+          int wh = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(warnTxt, fmtSubWrapPanel.Get(), static_cast<float>(msgW)));
+          panelTexts_.push_back({{inLeft, innerY, inRight, innerY + wh}, warnTxt, 2, 4, false, false, true, true});
+          innerY += wh + scalePx(8, dpi);
+        }
+
+        if (hasPendingNetworkChanges()) {
+          panelDividers_.push_back({inLeft, inRight, innerY + scalePx(2, dpi)});
+          innerY += scalePx(10, dpi);
+          std::wstring blocker = currentNetworkBlockerMessage();
+          if (!blocker.empty()) {
+            int bh = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(blocker, fmtSubWrapPanel.Get(), static_cast<float>(msgW)));
+            panelTexts_.push_back({{inLeft, innerY, inRight, innerY + bh}, blocker, 2, 4, false, false, true, true});
+            innerY += bh + scalePx(8, dpi);
+          }
+          int bGap = scalePx(8, dpi);
+          int wReset = (msgW - bGap) * 4 / 11;
+          int fBtnH = scalePx(34, dpi);
+
+          HitItem rstBtn{};
+          rstBtn.rc = {inLeft, innerY, inLeft + wReset, innerY + fBtnH};
+          rstBtn.action = HitItem::Action::RESET_NETWORK_DRAFT;
+          rstBtn.style = HitItem::Style::ACTION_CHIP;
+          rstBtn.label = L"还原";
+          panelHits_.push_back(rstBtn);
+
+          HitItem appBtn{};
+          appBtn.rc = {inLeft + wReset + bGap, innerY, inRight, innerY + fBtnH};
+          appBtn.action = HitItem::Action::APPLY_NETWORK_DRAFT;
+          appBtn.style = HitItem::Style::PRIMARY_BTN;
+          appBtn.label = L"应用并重连";
+          appBtn.enabled = blocker.empty();
+          panelHits_.push_back(appBtn);
+
+          innerY += fBtnH + scalePx(8, dpi);
+        }
+      }
     }
 
     panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
@@ -3165,34 +3231,11 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           }
           innerY += segH + scalePx(10, dpi);
 
-          if (draftProtocol_ == "RDP") {
-            int boxTop = innerY;
-            int btnW = scalePx(76, dpi);
-            int btnH = scalePx(28, dpi);
-            std::string credSummary = draftUsername_.empty() ? "未设置用户名" : draftUsername_;
-            if (!draftDomain_.empty()) credSummary += " (" + draftDomain_ + ")";
-            credSummary += draftHasPassword_ ? " · 密码已填" : " · 密码未填";
-            panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(6, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(22, dpi)},
-                                   L"Windows RDP 登录凭据", 2, 2, false});
-            panelTexts_.push_back({{inLeft + scalePx(10, dpi), boxTop + scalePx(23, dpi), inRight - btnW - scalePx(16, dpi), boxTop + scalePx(41, dpi)},
-                                   utf8ToWide(credSummary), 1, 0, false});
-            HitItem credBtn{};
-            credBtn.rc = {inRight - scalePx(10, dpi) - btnW, boxTop + scalePx(10, dpi), inRight - scalePx(10, dpi), boxTop + scalePx(10, dpi) + btnH};
-            credBtn.action = HitItem::Action::EDIT_NETWORK_TEXT_PARAMS;
-            credBtn.style = HitItem::Style::ACTION_CHIP;
-            credBtn.arg1 = 1;
-            credBtn.label = L"编辑凭据";
-            panelHits_.push_back(credBtn);
-            int boxBottom = boxTop + scalePx(48, dpi);
-            panelCards_.push_back({{inLeft, boxTop, inRight, boxBottom}, scalePx(9, dpi), true});
-            innerY = boxBottom + scalePx(8, dpi);
-
-            if (draftUsername_.empty() || !draftHasPassword_) {
-              std::wstring warnTxt = L"切换为 RDP 模式前请先填写用户名和登录密码";
-              int wh = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(warnTxt, fmtSubWrap.Get(), static_cast<float>(innerW)));
-              panelTexts_.push_back({{inLeft, innerY, inRight, innerY + wh}, warnTxt, 2, 4, false, false, true, true});
-              innerY += wh + scalePx(8, dpi);
-            }
+          if (draftProtocol_ == "RDP" && (draftUsername_.empty() || !draftHasPassword_)) {
+            std::wstring warnTxt = L"切换为 RDP 模式前请前往「安全与隐私」填写用户名和登录密码";
+            int wh = max(scalePx(18, dpi), measureWrappedTextHeightPxDWrite(warnTxt, fmtSubWrap.Get(), static_cast<float>(innerW)));
+            panelTexts_.push_back({{inLeft, innerY, inRight, innerY + wh}, warnTxt, 2, 4, false, false, true, true});
+            innerY += wh + scalePx(8, dpi);
           }
         } else {
           panelTexts_.push_back({{inLeft, innerY, inRight, innerY + scalePx(20, dpi)},

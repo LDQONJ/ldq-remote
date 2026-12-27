@@ -6,9 +6,54 @@ import LdqStreamerCore
 enum TermPanelPage {
     case home
     case display
+    case network
     case session
     case fontLatin
     case fontCjk
+}
+
+struct TermNetRoute {
+    var kind = ""
+    var label = ""
+    var nodeName = ""
+    var addr = ""
+    var reachable = false
+    var relayDisabled = false
+    var rttMs = 0.0
+    var lossPct = 0.0
+    var current = false
+}
+
+struct TermNetRelayEntry {
+    var id = ""
+    var name = ""
+    var addr = ""
+}
+
+struct TermNetState {
+    var connected = false
+    var transportMode = "P2P_FIRST"
+    var autoSwitchRelay = true
+    var hasTunnelToken = false
+    var tunnelServer = ""
+    var relayPoolIds: [String] = []
+    var relayPool: [TermNetRelayEntry] = []
+    var modeLabel = "未连接"
+    var activeRoute = ""
+    var activeAddr = ""
+    var rttMs = -1.0
+    var minRttMs = -1.0
+    var jitterMs = 0.0
+    var lossPct = 0.0
+    var rxBytesPerSec: UInt64 = 0
+    var txBytesPerSec: UInt64 = 0
+    var totalRxBytes: UInt64 = 0
+    var totalTxBytes: UInt64 = 0
+    var startedAtMs: Int64 = 0
+    var relayDisabled = false
+    var notice = ""
+    var error = ""
+    var routes: [TermNetRoute] = []
 }
 
 struct TermSystemFontItem {
@@ -29,6 +74,9 @@ protocol TermHudOverlayDelegate: AnyObject {
     func hudDidRequestSelectAll()
     func hudDidRequestManageCreds()
     func hudDidRequestForceLogonTab()
+    func hudDidRequestSwitchRoute(kind: String, addr: String)
+    func hudDidRequestReconnectTunnel()
+    func hudDidRequestApplyNetworkConfig(transportMode: String?, autoSwitchRelay: Bool?, relayPoolIds: [String]?, reconnectNow: Bool)
     func hudDidTogglePanel(open: Bool)
 }
 
@@ -51,6 +99,12 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
     private var credLabel = ""
     private var isDarwinHost = false
     private var isLinuxHost = false
+    private var localMode = false
+    private var netState = TermNetState()
+    private var netProtoExpanded = false
+    private var netDraftDirty = false
+    private var netDraftMode = "P2P_FIRST"
+    private var netDraftPoolIds: [String] = []
     private var resolvedLatinFamily = "Menlo"
 
     private(set) var panelOpen = false
@@ -76,7 +130,10 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         case none, orb, backdrop, surface, scrollbar, collapse, back
         case tileExit, tileNewTab, tileSync
         case chipCtrlC, chipCopy, chipPaste, chipSelectAll
-        case navDisplay, navSession
+        case navDisplay, navNetwork, navSession
+        case netQuickSwitch(String), netReconnect, netRouteRow(String, String)
+        case netToggleProto, netModeP2P, netModeRelay, netToggleAutoSwitch
+        case netRelayChip(String), netApply, netCancel
         case fontDec, fontInc, fontSlider, lhDec, lhInc, lhReset, cwDec, cwInc, cwReset
         case navFontLatin, navFontCjk, searchClear
         case fontItemLatin(String), fontItemCjk(String)
@@ -204,7 +261,9 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
     func updateState(prefs: TermPrefs, scheme: TermColorScheme, deviceName: String,
                      routeBadge: String, tunnelConnected: Bool, tabCount: Int,
                      gridCols: Int, gridRows: Int, credLabel: String,
-                     isDarwinHost: Bool, isLinuxHost: Bool = false, resolvedLatinFamily: String) {
+                     isDarwinHost: Bool, isLinuxHost: Bool = false, localMode: Bool = false,
+                     netState: TermNetState = TermNetState(),
+                     resolvedLatinFamily: String) {
         self.prefs = prefs
         self.scheme = scheme
         self.deviceName = deviceName
@@ -216,6 +275,12 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         self.credLabel = credLabel
         self.isDarwinHost = isDarwinHost
         self.isLinuxHost = isLinuxHost
+        self.localMode = localMode
+        self.netState = netState
+        if !netDraftDirty {
+            self.netDraftMode = netState.transportMode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST"
+            self.netDraftPoolIds = netState.relayPoolIds
+        }
         self.resolvedLatinFamily = resolvedLatinFamily
         syncSearchFieldVisibility()
         needsDisplay = true
@@ -310,8 +375,9 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         let panelW = min(352.0, max(276.0, bounds.width - 68.0))
         let wantH: CGFloat
         switch panelPage {
-        case .home: wantH = 306.0
+        case .home: wantH = localMode ? 306.0 : 350.0
         case .display: wantH = 615.0
+        case .network: wantH = 540.0
         case .session: wantH = 290.0
         case .fontLatin, .fontCjk: wantH = 440.0
         }
@@ -510,8 +576,52 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             delegate?.hudDidRequestSelectAll()
         case .navDisplay:
             setPanelPage(.display)
+        case .navNetwork:
+            netDraftDirty = false
+            netDraftMode = netState.transportMode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST"
+            netDraftPoolIds = netState.relayPoolIds
+            setPanelPage(.network)
         case .navSession:
             setPanelPage(.session)
+        case .netQuickSwitch(let kind):
+            delegate?.hudDidRequestSwitchRoute(kind: kind, addr: "")
+        case .netReconnect:
+            delegate?.hudDidRequestReconnectTunnel()
+        case .netRouteRow(let kind, let addr):
+            delegate?.hudDidRequestSwitchRoute(kind: kind, addr: addr)
+        case .netToggleProto:
+            netProtoExpanded.toggle()
+            needsDisplay = true
+        case .netModeP2P:
+            netDraftMode = "P2P_FIRST"
+            netDraftDirty = true
+            needsDisplay = true
+        case .netModeRelay:
+            netDraftMode = "RELAY_ONLY"
+            netDraftDirty = true
+            needsDisplay = true
+        case .netToggleAutoSwitch:
+            let nextVal = !netState.autoSwitchRelay
+            netState.autoSwitchRelay = nextVal
+            delegate?.hudDidRequestApplyNetworkConfig(transportMode: nil, autoSwitchRelay: nextVal, relayPoolIds: nil, reconnectNow: false)
+            needsDisplay = true
+        case .netRelayChip(let id):
+            if let idx = netDraftPoolIds.firstIndex(of: id) {
+                netDraftPoolIds.remove(at: idx)
+            } else {
+                netDraftPoolIds.append(id)
+            }
+            netDraftDirty = true
+            needsDisplay = true
+        case .netCancel:
+            netDraftDirty = false
+            netDraftMode = netState.transportMode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST"
+            netDraftPoolIds = netState.relayPoolIds
+            needsDisplay = true
+        case .netApply:
+            delegate?.hudDidRequestApplyNetworkConfig(transportMode: netDraftMode, autoSwitchRelay: nil, relayPoolIds: netDraftPoolIds, reconnectNow: true)
+            netDraftDirty = false
+            needsDisplay = true
         case .fontDec:
             updatePrefs { $0.fontSizePt = clampSnapFontSizePt($0.fontSizePt - 0.5) }
         case .fontInc:
@@ -817,16 +927,22 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         ns.draw(in: NSRect(x: rect.minX, y: y, width: rect.width, height: sz.height + 1.0), withAttributes: attrs)
     }
 
-    private func drawChevron(ctx: CGContext, cx: CGFloat, cy: CGFloat, color: NSColor, left: Bool = false) {
+    private func drawChevron(ctx: CGContext, cx: CGFloat, cy: CGFloat, color: NSColor, left: Bool = false, down: Bool = false) {
         ctx.saveGState()
         ctx.setStrokeColor(color.cgColor)
         ctx.setLineWidth(1.35)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
-        let dir: CGFloat = left ? -1.0 : 1.0
-        ctx.move(to: CGPoint(x: cx - 2.0 * dir, y: cy - 4.0))
-        ctx.addLine(to: CGPoint(x: cx + 2.0 * dir, y: cy))
-        ctx.addLine(to: CGPoint(x: cx - 2.0 * dir, y: cy + 4.0))
+        if down {
+            ctx.move(to: CGPoint(x: cx - 4.0, y: cy - 2.0))
+            ctx.addLine(to: CGPoint(x: cx, y: cy + 2.0))
+            ctx.addLine(to: CGPoint(x: cx + 4.0, y: cy - 2.0))
+        } else {
+            let dir: CGFloat = left ? -1.0 : 1.0
+            ctx.move(to: CGPoint(x: cx - 2.0 * dir, y: cy - 4.0))
+            ctx.addLine(to: CGPoint(x: cx + 2.0 * dir, y: cy))
+            ctx.addLine(to: CGPoint(x: cx - 2.0 * dir, y: cy + 4.0))
+        }
         ctx.strokePath()
         ctx.restoreGState()
     }
@@ -887,6 +1003,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             let title: String
             switch panelPage {
             case .display: title = "显示与外观"
+            case .network: title = "网络与线路"
             case .session: title = "账户与会话"
             case .fontLatin: title = "选择英文字体"
             case .fontCjk: title = "选择中文字体"
@@ -956,7 +1073,35 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
 
         let bodyH = max(1.0, bodyBottom - bodyTop)
         var scrollY: CGFloat = 0.0
-        if panelPage == .display || isFontPage {
+        if panelPage == .network {
+            var h: CGFloat = 12.0 + 34.0 + 12.0
+            if !netState.notice.isEmpty { h += 38.0 }
+            h += 22.0 + 3.0 * 62.0 + 2.0 * 8.0 + 12.0
+            let rCnt = min(netState.routes.count, 8)
+            if rCnt > 0 { h += 34.0 + CGFloat(rCnt) * 34.0 + 14.0 }
+            h += 46.0 + 12.0
+            if netProtoExpanded {
+                h += 12.0 + 34.0 + 10.0
+                if netDraftMode != "RELAY_ONLY" { h += 46.0 }
+                if !netState.relayPool.isEmpty {
+                    h += 36.0
+                    let rowW = iw - 24.0
+                    var cx: CGFloat = 0.0
+                    var lines = 1
+                    for rp in netState.relayPool {
+                        let lbl = rp.name.isEmpty ? rp.addr : rp.name
+                        let cw = min(rowW, max(58.0, CGFloat(lbl.count) * 11.0 + 28.0))
+                        if cx > 0.0 && cx + cw > rowW { lines += 1; cx = 0.0 }
+                        cx += cw + 6.0
+                    }
+                    h += CGFloat(lines) * 32.0 + 8.0
+                }
+                if netDraftDirty { h += 46.0 }
+                h += 12.0
+            }
+            panelMaxScrollY = max(0.0, h - bodyH)
+            scrollY = min(panelMaxScrollY, max(0.0, panelScrollY))
+        } else if panelPage == .display || isFontPage {
             let contentH: CGFloat
             if panelPage == .display {
                 contentH = 678.0
@@ -1062,12 +1207,19 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             }
             cy += 62.0
 
-            let rNav = NSRect(x: ix0, y: cy, width: iw, height: 92.0)
+            let rNav = NSRect(x: ix0, y: cy, width: iw, height: localMode ? 92.0 : 136.0)
             drawRoundRect(ctx: ctx, rect: rNav, radius: 12.0, fill: pal.surfaceSubtle, stroke: pal.hairlineBorder)
-            let rows: [(CGFloat, CGFloat, HudIconId, String, String, HitKind)] = [
-                (cy + 2.0, 44.0, .navDisplay, "显示与外观", "\(formatFontSizePt(prefs.fontSizePt)) · \(scheme.name)", .navDisplay),
-                (cy + 47.0, 43.0, .navSecurity, "账户与会话", credLabel, .navSession),
-            ]
+            let netVal = routeBadge.isEmpty ? (tunnelConnected ? "已连接" : "未连接") : routeBadge
+            let rows: [(CGFloat, CGFloat, HudIconId, String, String, HitKind)] = localMode
+                ? [
+                    (cy + 2.0, 44.0, .navDisplay, "显示与外观", "\(formatFontSizePt(prefs.fontSizePt)) · \(scheme.name)", .navDisplay),
+                    (cy + 47.0, 43.0, .navSecurity, "账户与会话", credLabel, .navSession),
+                ]
+                : [
+                    (cy + 2.0, 44.0, .navDisplay, "显示与外观", "\(formatFontSizePt(prefs.fontSizePt)) · \(scheme.name)", .navDisplay),
+                    (cy + 47.0, 44.0, .navNetwork, "网络与线路", netVal, .navNetwork),
+                    (cy + 92.0, 42.0, .navSecurity, "账户与会话", credLabel, .navSession),
+                ]
             for (idx, row) in rows.enumerated() {
                 let rr = NSRect(x: ix0 + 4.0, y: row.0, width: iw - 8.0, height: row.1)
                 let hov = (hoveredKind == row.5)
@@ -1080,11 +1232,309 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
                     drawText(row.4, in: NSRect(x: ix0 + 150.0, y: row.0, width: iw - 178.0, height: row.1),
                              size: 11.5, color: hov ? pal.textPrimary : pal.textSecondary, align: .right)
                 }
-                if idx == 0 {
+                if idx + 1 < rows.count {
                     pal.hairlineBorder.setFill()
-                    NSRect(x: ix0 + 12.0, y: cy + 46.0, width: iw - 24.0, height: 1.0).fill()
+                    NSRect(x: ix0 + 12.0, y: row.0 + row.1, width: iw - 24.0, height: 1.0).fill()
                 }
                 pushClippedHit(rr, row.5)
+            }
+
+        case .network:
+            let fmtBytes: (UInt64) -> String = { b in
+                if b >= 1_073_741_824 { return String(format: "%.2f GB", Double(b) / 1_073_741_824.0) }
+                if b >= 1_048_576 { return String(format: "%.2f MB", Double(b) / 1_048_576.0) }
+                if b >= 1024 { return String(format: "%.1f KB", Double(b) / 1024.0) }
+                return "\(b) B"
+            }
+            let fmtRate: (UInt64) -> String = { bps in
+                let bits = Double(bps) * 8.0
+                if bits >= 1e6 { return String(format: "%.2f Mbps", bits / 1e6) }
+                if bits >= 1e3 { return String(format: "%.1f Kbps", bits / 1e3) }
+                return String(format: "%.0f bps", bits)
+            }
+            let fmtElapsed: (Int64) -> String = { startMs in
+                guard startMs > 0 else { return "00:00" }
+                let sec = max(0, (Int64(Date().timeIntervalSince1970 * 1000.0) - startMs) / 1000)
+                if sec >= 3600 { return String(format: "%lld:%02lld:%02lld", sec / 3600, (sec % 3600) / 60, sec % 60) }
+                return String(format: "%02lld:%02lld", sec / 60, sec % 60)
+            }
+            let isRelayActive = netState.activeRoute.lowercased().contains("relay") ||
+                (netState.activeRoute.isEmpty && netState.transportMode == "RELAY_ONLY")
+            let quickLbl = isRelayActive
+                ? (netState.transportMode == "P2P_FIRST" ? "切回 P2P" : "切至 P2P")
+                : "切至中继"
+            let actGap: CGFloat = 8.0
+            let halfW = (iw - actGap) * 0.5
+            let rQuick = NSRect(x: ix0, y: cy, width: halfW, height: 32.0)
+            let rRecon = NSRect(x: ix0 + halfW + actGap, y: cy, width: halfW, height: 32.0)
+            let drawBtn: (NSRect, String, HitKind) -> Void = { r, lbl, hk in
+                let hov = (self.hoveredKind == hk)
+                self.drawRoundRect(ctx: ctx, rect: r, radius: 9.0,
+                                   fill: hov ? pal.chipHoverBg : pal.surfaceElevated,
+                                   stroke: hov ? pal.textSecondary : pal.hairlineBorder)
+                self.drawText(lbl, in: r, size: 12.0, weight: .medium, color: pal.textPrimary, align: .center)
+                pushClippedHit(r, hk)
+            }
+            drawBtn(rQuick, quickLbl, .netQuickSwitch(isRelayActive ? "p2p" : "relay-v4"))
+            drawBtn(rRecon, "重新连接", .netReconnect)
+            cy += 42.0
+
+            if !netState.notice.isEmpty {
+                let rBanner = NSRect(x: ix0, y: cy, width: iw, height: 30.0)
+                drawRoundRect(ctx: ctx, rect: rBanner, radius: 8.0,
+                              fill: pal.statusWarning.withAlphaComponent(0.14),
+                              stroke: pal.statusWarning.withAlphaComponent(0.45))
+                drawText(netState.notice, in: rBanner.insetBy(dx: 8, dy: 0), size: 11.0, color: pal.statusWarning)
+                cy += 38.0
+            }
+
+            drawText("实时连接状态", in: NSRect(x: ix0 + 2, y: cy, width: iw, height: 18), size: 11.5, weight: .medium, color: pal.textSecondary)
+            cy += 22.0
+            let rttStr = netState.rttMs >= 0 ? String(format: "%.1f ms", netState.rttMs) : "--"
+            let minRttStr = netState.minRttMs >= 0 ? String(format: "最小 %.1f ms", netState.minRttMs) : "最小 --"
+            let jlStr = netState.rttMs >= 0
+                ? String(format: "%.2f%% · ±%.1f ms", netState.lossPct, netState.jitterMs)
+                : String(format: "%.2f%% · --", netState.lossPct)
+            let fmtRouteAddr: (String) -> String = { raw in
+                let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if s.isEmpty { return "" }
+                if s.hasPrefix("["), let closeIdx = s.firstIndex(of: "]"), closeIdx > s.index(after: s.startIndex) {
+                    return String(s[s.index(after: s.startIndex)..<closeIdx])
+                }
+                if let first = s.firstIndex(of: ":"), let last = s.lastIndex(of: ":"), first == last,
+                   first > s.startIndex, s.index(after: first) < s.endIndex {
+                    let port = s[s.index(after: first)...]
+                    if port.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+                        return String(s[..<first])
+                    }
+                }
+                return s
+            }
+            let fmtRouteNode: (TermNetRoute) -> String = { rt in
+                let clean = rt.nodeName.trimmingCharacters(in: .whitespacesAndNewlines)
+                return clean.isEmpty ? fmtRouteAddr(rt.addr) : clean
+            }
+            let modeDisp = netState.modeLabel.isEmpty ? (tunnelConnected ? "已连接" : "未连接") : netState.modeLabel
+            let activeClean = fmtRouteAddr(netState.activeAddr)
+            let peerDet = activeClean.isEmpty ? modeDisp : activeClean
+            let tiles: [(String, String, String, NSColor)] = [
+                ("网络延迟", rttStr, minRttStr, netState.rttMs > 150 ? pal.statusDanger : pal.textPrimary),
+                ("抖动丢包", jlStr, isRelayActive ? "中继通道" : "直连通道", netState.lossPct > 3 ? pal.statusDanger : pal.textPrimary),
+                ("实时下载", fmtRate(netState.rxBytesPerSec), "累计 \(fmtBytes(netState.totalRxBytes))", pal.textPrimary),
+                ("实时上行", fmtRate(netState.txBytesPerSec), "累计 \(fmtBytes(netState.totalTxBytes))", pal.textPrimary),
+                ("终端参数", "\(gridCols)×\(gridRows)", "\(tabCount) 个标签", pal.textPrimary),
+                ("连接信息", "\(fmtElapsed(netState.startedAtMs)) · \(modeDisp)", peerDet, pal.textPrimary),
+            ]
+            let tGap: CGFloat = 8.0
+            let tW = (iw - tGap) * 0.5
+            let tH: CGFloat = 62.0
+            let monoValFont = NSFont.monospacedDigitSystemFont(ofSize: 14.0, weight: .semibold)
+            for (i, t) in tiles.enumerated() {
+                let r = i / 2, c = i % 2
+                let tx = ix0 + CGFloat(c) * (tW + tGap)
+                let ty = cy + CGFloat(r) * (tH + tGap)
+                let rt = NSRect(x: tx, y: ty, width: tW, height: tH)
+                drawRoundRect(ctx: ctx, rect: rt, radius: 10.0, fill: pal.surfaceElevated, stroke: pal.hairlineBorder)
+                drawText(t.0, in: NSRect(x: tx + 10, y: ty + 6, width: tW - 20, height: 15), size: 11.0, color: pal.textMuted)
+                let valAttrs: [NSAttributedString.Key: Any] = [.font: monoValFont, .foregroundColor: t.3]
+                let nsVal = t.1 as NSString
+                let vSz = nsVal.size(withAttributes: valAttrs)
+                nsVal.draw(in: NSRect(x: tx + 10, y: ty + 22 + (20 - vSz.height) * 0.5, width: tW - 20, height: vSz.height + 1), withAttributes: valAttrs)
+                drawText(t.2, in: NSRect(x: tx + 10, y: ty + 42, width: tW - 20, height: 15), size: 11.0, color: pal.textSecondary)
+            }
+            cy += 3.0 * tH + 2.0 * tGap + 12.0
+
+            let routes = Array(netState.routes.prefix(8))
+            if !routes.isEmpty {
+                let reachCnt = routes.filter(\.reachable).count
+                let rcH = 34.0 + CGFloat(routes.count) * 34.0 + 4.0
+                let rCard = NSRect(x: ix0, y: cy, width: iw, height: rcH)
+                drawRoundRect(ctx: ctx, rect: rCard, radius: 10.0, fill: pal.surfaceElevated, stroke: pal.hairlineBorder)
+                drawText("线路质量监测", in: NSRect(x: ix0 + 10, y: cy + 8, width: iw - 90, height: 18), size: 11.5, weight: .medium, color: pal.textMuted)
+                drawText("\(reachCnt) 条可达", in: NSRect(x: ix0 + iw - 90, y: cy + 8, width: 80, height: 18), size: 11.5, weight: .medium, color: pal.textSecondary, align: .right)
+                var ry = cy + 30.0
+                let metFont = NSFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .medium)
+                for rt in routes {
+                    let rr = NSRect(x: ix0 + 10, y: ry, width: iw - 20, height: 28)
+                    let hk = HitKind.netRouteRow(rt.kind, rt.addr)
+                    let hov = rt.reachable && !rt.current && (hoveredKind == hk)
+                    if rt.current {
+                        drawRoundRect(ctx: ctx, rect: rr, radius: 8.0, fill: pal.routeActiveBg, stroke: pal.routeActiveBorder)
+                    } else {
+                        drawRoundRect(ctx: ctx, rect: rr, radius: 8.0,
+                                      fill: hov ? pal.routeHoverBg : pal.surfaceSubtle,
+                                      stroke: hov ? pal.borderStrong : pal.hairlineBorder)
+                    }
+                    let dotCol = rt.current ? pal.statusSuccess : (rt.reachable ? pal.textMuted : pal.statusDanger)
+                    ctx.saveGState()
+                    ctx.setFillColor(dotCol.cgColor)
+                    ctx.fillEllipse(in: CGRect(x: rr.minX + 9, y: rr.midY - 3, width: 6, height: 6))
+                    ctx.restoreGState()
+                    var title = rt.label.isEmpty ? rt.kind : rt.label
+                    let displayNode = fmtRouteNode(rt)
+                    if !displayNode.isEmpty { title += " · \(displayNode)" }
+                    var met = "不可达"
+                    if rt.reachable {
+                        met = rt.lossPct >= 0.1 ? String(format: "%.0fms · %.1f%%", rt.rttMs, rt.lossPct) : String(format: "%.0fms", rt.rttMs)
+                        if rt.current { met += "  当前" }
+                    }
+                    let mAttrs: [NSAttributedString.Key: Any] = [
+                        .font: metFont,
+                        .foregroundColor: rt.current ? pal.statusSuccess : (hov ? pal.textPrimary : pal.textMuted),
+                    ]
+                    let mW = max(36.0, ceil((met as NSString).size(withAttributes: mAttrs).width) + 4.0)
+                    let mLeft = max(rr.minX + 24.0, rr.maxX - 9.0 - mW)
+                    drawText(title, in: NSRect(x: rr.minX + 21, y: rr.minY, width: mLeft - (rr.minX + 27), height: rr.height),
+                             size: 11.5, weight: .medium, color: rt.current ? pal.textPrimary : (hov ? pal.textPrimary : (rt.reachable ? pal.textSecondary : pal.textMuted)))
+                    let mSz = (met as NSString).size(withAttributes: mAttrs)
+                    (met as NSString).draw(in: NSRect(x: mLeft, y: rr.midY - mSz.height * 0.5, width: mW, height: mSz.height + 1), withAttributes: mAttrs)
+                    if rt.reachable && !rt.current {
+                        pushClippedHit(rr, hk)
+                    }
+                    ry += 34.0
+                }
+                cy += rcH + 12.0
+            }
+
+            let isRelayDraft = (netDraftMode == "RELAY_ONLY")
+            let blockerMsg: String? = (netDraftDirty && netDraftPoolIds.isEmpty && netState.tunnelServer.isEmpty)
+                ? (isRelayDraft ? "当前为「中继模式」，请至少选择一个中转节点" : (netState.hasTunnelToken ? nil : "未配对主机请至少选择一个中转节点"))
+                : nil
+            let chipFont = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+            let measureChipW: (String) -> CGFloat = { txt in
+                min(iw - 20.0, ceil((txt as NSString).size(withAttributes: [.font: chipFont]).width) + 24.0)
+            }
+            var pCardH: CGFloat = 50.0
+            if netProtoExpanded {
+                pCardH += 10.0 + 34.0 + 12.0
+                if !isRelayDraft { pCardH += 50.0 }
+                if !netState.relayPool.isEmpty {
+                    pCardH += 34.0
+                    let rowW = iw - 20.0
+                    var cx: CGFloat = 0.0
+                    var lines = 1
+                    for rp in netState.relayPool {
+                        let baseName = rp.name.isEmpty ? rp.addr : rp.name
+                        let sel = netDraftPoolIds.contains(rp.id)
+                        let cw = measureChipW("\(sel ? "✓" : "+") \(baseName)")
+                        if cx > 0.0 && cx + 6.0 + cw > rowW { lines += 1; cx = 0.0 }
+                        cx += (cx > 0.0 ? 6.0 : 0.0) + cw
+                    }
+                    pCardH += CGFloat(lines) * 34.0 + 4.0
+                }
+                if netDraftDirty {
+                    pCardH += 12.0 + (blockerMsg != nil ? 22.0 : 0.0) + 40.0
+                }
+                pCardH += 8.0
+            }
+            let rProtoCard = NSRect(x: ix0, y: cy, width: iw, height: pCardH)
+            drawRoundRect(ctx: ctx, rect: rProtoCard, radius: 10.0, fill: pal.surfaceElevated, stroke: pal.hairlineBorder)
+            let rProtoHdr = NSRect(x: ix0 + 4, y: cy + 6, width: iw - 8, height: 38)
+            if hoveredKind == .netToggleProto { drawRoundRect(ctx: ctx, rect: rProtoHdr, radius: 8.0, fill: pal.rowHoverBg) }
+            drawText("协议与通道参数", in: NSRect(x: ix0 + 10, y: cy + 6, width: 130, height: 38), size: 12.5, weight: .medium, color: pal.textPrimary)
+            drawText(isRelayDraft ? "终端模式 · 中继" : "终端模式 · P2P",
+                     in: NSRect(x: ix0 + 130, y: cy + 6, width: iw - 156, height: 38), size: 11.5, color: pal.textSecondary, align: .right)
+            drawChevron(ctx: ctx, cx: ix0 + iw - 16, cy: cy + 25, color: pal.textMuted, down: netProtoExpanded)
+            pushClippedHit(rProtoHdr, .netToggleProto)
+
+            if netProtoExpanded {
+                var py2 = cy + 48.0
+                pal.hairlineBorder.setFill()
+                NSRect(x: ix0 + 10, y: py2, width: iw - 20, height: 1).fill()
+                py2 += 10.0
+                let rSeg = NSRect(x: ix0 + 10, y: py2, width: iw - 20, height: 32)
+                drawRoundRect(ctx: ctx, rect: rSeg, radius: 9.0, fill: pal.appBg, stroke: pal.hairlineBorder)
+                let sw = (rSeg.width - 9.0) * 0.5
+                let rP2P = NSRect(x: rSeg.minX + 3, y: rSeg.minY + 3, width: sw, height: rSeg.height - 6)
+                let rRel = NSRect(x: rP2P.maxX + 3, y: rSeg.minY + 3, width: sw, height: rSeg.height - 6)
+                if !isRelayDraft { drawRoundRect(ctx: ctx, rect: rP2P, radius: 7.0, fill: pal.accentPrimary) }
+                if isRelayDraft { drawRoundRect(ctx: ctx, rect: rRel, radius: 7.0, fill: pal.accentPrimary) }
+                drawText("UDP P2P", in: rP2P, size: 11.5, weight: !isRelayDraft ? .semibold : .medium,
+                         color: !isRelayDraft ? pal.accentOnPrimary : pal.textSecondary, align: .center)
+                drawText("服务器中继", in: rRel, size: 11.5, weight: isRelayDraft ? .semibold : .medium,
+                         color: isRelayDraft ? pal.accentOnPrimary : pal.textSecondary, align: .center)
+                pushClippedHit(rP2P, .netModeP2P)
+                pushClippedHit(rRel, .netModeRelay)
+                py2 += 42.0
+
+                if !isRelayDraft {
+                    pal.hairlineBorder.setFill()
+                    NSRect(x: ix0 + 10, y: py2, width: iw - 20, height: 1).fill()
+                    py2 += 6.0
+                    let rSwRow = NSRect(x: ix0 + 10, y: py2, width: iw - 20, height: 40)
+                    if hoveredKind == .netToggleAutoSwitch { drawRoundRect(ctx: ctx, rect: rSwRow, radius: 8.0, fill: pal.rowHoverBg) }
+                    drawText("卡顿时自动切中继", in: NSRect(x: rSwRow.minX + 2, y: rSwRow.minY + 2, width: rSwRow.width - 52, height: 19), size: 12.0, weight: .medium, color: pal.textPrimary)
+                    drawText("关闭后锁定 P2P 直连", in: NSRect(x: rSwRow.minX + 2, y: rSwRow.minY + 21, width: rSwRow.width - 52, height: 16), size: 10.5, color: pal.textMuted)
+                    let rPill = NSRect(x: rSwRow.maxX - 42, y: rSwRow.midY - 11, width: 40, height: 22)
+                    drawRoundRect(ctx: ctx, rect: rPill, radius: 11.0,
+                                  fill: netState.autoSwitchRelay ? pal.accentPrimary : pal.appBg,
+                                  stroke: netState.autoSwitchRelay ? pal.accentPrimary : pal.borderStrong)
+                    let kx = netState.autoSwitchRelay ? (rPill.maxX - 11.0) : (rPill.minX + 11.0)
+                    ctx.saveGState()
+                    ctx.setFillColor((netState.autoSwitchRelay ? pal.accentOnPrimary : pal.textSecondary).cgColor)
+                    ctx.fillEllipse(in: CGRect(x: kx - 7, y: rPill.midY - 7, width: 14, height: 14))
+                    ctx.restoreGState()
+                    pushClippedHit(rSwRow, .netToggleAutoSwitch)
+                    py2 += 44.0
+                }
+
+                if !netState.relayPool.isEmpty {
+                    pal.hairlineBorder.setFill()
+                    NSRect(x: ix0 + 10, y: py2, width: iw - 20, height: 1).fill()
+                    py2 += 8.0
+                    drawText("中转节点", in: NSRect(x: ix0 + 10, y: py2, width: iw - 100, height: 17), size: 11.5, weight: .medium, color: pal.textMuted)
+                    drawText("已选 \(netDraftPoolIds.count)/\(netState.relayPool.count)",
+                             in: NSRect(x: ix0 + iw - 96, y: py2, width: 86, height: 17), size: 11.0, weight: .medium, color: pal.textSecondary, align: .right)
+                    py2 += 24.0
+                    let rowW = iw - 20.0
+                    var cx = ix0 + 10.0
+                    for rp in netState.relayPool {
+                        let baseName = rp.name.isEmpty ? rp.addr : rp.name
+                        let sel = netDraftPoolIds.contains(rp.id)
+                        let chipTxt = "\(sel ? "✓" : "+") \(baseName)"
+                        let cw = measureChipW(chipTxt)
+                        let hk = HitKind.netRelayChip(rp.id)
+                        let hov = (hoveredKind == hk)
+                        if cx > ix0 + 10.0 && cx + cw > ix0 + 10.0 + rowW { py2 += 34.0; cx = ix0 + 10.0 }
+                        let rc = NSRect(x: cx, y: py2, width: cw, height: 28)
+                        drawRoundRect(ctx: ctx, rect: rc, radius: 8.0,
+                                      fill: sel ? (hov ? pal.selectedTileHoverBg : pal.accentPrimary) : (hov ? pal.surfaceElevated : pal.appBg),
+                                      stroke: sel ? pal.accentPrimary : (hov ? pal.borderStrong : pal.hairlineBorder))
+                        drawText(chipTxt, in: rc, size: 11.5, weight: sel ? .semibold : .medium,
+                                 color: sel ? pal.accentOnPrimary : (hov ? pal.textPrimary : pal.textSecondary), align: .center)
+                        pushClippedHit(rc, hk)
+                        cx += cw + 6.0
+                    }
+                    py2 += 34.0
+                }
+
+                if netDraftDirty {
+                    pal.hairlineBorder.setFill()
+                    NSRect(x: ix0 + 10, y: py2 + 4, width: iw - 20, height: 1).fill()
+                    py2 += 12.0
+                    if let blockerMsg {
+                        drawText(blockerMsg, in: NSRect(x: ix0 + 10, y: py2, width: iw - 20, height: 18), size: 11.0, weight: .medium, color: pal.statusWarning)
+                        py2 += 22.0
+                    }
+                    let blocked = (blockerMsg != nil)
+                    let bgap: CGFloat = 8.0
+                    let wReset = (iw - 20.0 - bgap) / 2.55
+                    let rCancel = NSRect(x: ix0 + 10, y: py2, width: wReset, height: 34)
+                    let rApply = NSRect(x: rCancel.maxX + bgap, y: py2, width: iw - 20.0 - bgap - wReset, height: 34)
+                    let cHov = (hoveredKind == .netCancel)
+                    let aHov = !blocked && (hoveredKind == .netApply)
+                    drawRoundRect(ctx: ctx, rect: rCancel, radius: 9.0,
+                                  fill: cHov ? pal.chipHoverBg : pal.surfaceElevated,
+                                  stroke: cHov ? pal.textSecondary : pal.hairlineBorder)
+                    drawText("还原", in: rCancel, size: 12.0, weight: .medium, color: pal.textPrimary, align: .center)
+                    pushClippedHit(rCancel, .netCancel)
+                    drawRoundRect(ctx: ctx, rect: rApply, radius: 9.0,
+                                  fill: blocked ? pal.surfaceSubtle : (aHov ? pal.accentPrimaryHover : pal.accentPrimary),
+                                  stroke: blocked ? pal.hairlineBorder : pal.accentPrimary)
+                    drawText("应用并重连", in: rApply, size: 12.0, weight: .semibold,
+                             color: blocked ? pal.textMuted : pal.accentOnPrimary, align: .center)
+                    if !blocked { pushClippedHit(rApply, .netApply) }
+                }
             }
 
         case .display:

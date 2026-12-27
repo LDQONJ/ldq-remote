@@ -1121,6 +1121,64 @@ private:
         repaint();
         break;
       }
+      case kMsgNetworkStatus: {
+        ldq::json::Value v;
+        if (!ldq::json::parse(std::string(payload.begin(), payload.end()), v)) break;
+        netState_.connected = v.getBool("connected", false);
+        netState_.transportMode = v.getString("transportMode", "P2P_FIRST");
+        netState_.autoSwitchRelay = v.getBool("autoSwitchRelay", true);
+        netState_.hasTunnelToken = v.getBool("hasTunnelToken", false);
+        netState_.tunnelServer = v.getString("tunnelServer");
+        netState_.modeLabel = v.getString("modeLabel", "未连接");
+        netState_.activeRoute = v.getString("activeRoute");
+        netState_.activeAddr = v.getString("activeAddr");
+        netState_.rttMs = v.getNumber("rttMs", -1.0);
+        netState_.minRttMs = v.getNumber("minRttMs", -1.0);
+        netState_.jitterMs = v.getNumber("jitterMs", 0.0);
+        netState_.lossPct = v.getNumber("lossPct", 0.0);
+        netState_.rxBytesPerSec = static_cast<uint64_t>(std::max(0.0, v.getNumber("rxBytesPerSec", 0.0)));
+        netState_.txBytesPerSec = static_cast<uint64_t>(std::max(0.0, v.getNumber("txBytesPerSec", 0.0)));
+        netState_.totalRxBytes = static_cast<uint64_t>(std::max(0.0, v.getNumber("totalRxBytes", 0.0)));
+        netState_.totalTxBytes = static_cast<uint64_t>(std::max(0.0, v.getNumber("totalTxBytes", 0.0)));
+        netState_.startedAtMs = static_cast<int64_t>(v.getNumber("startedAtMs", 0.0));
+        netState_.relayDisabled = v.getBool("relayDisabled", false);
+        netState_.notice = v.getString("notice");
+        netState_.error = v.getString("error");
+        netState_.relayPoolIds.clear();
+        if (auto* arr = v.get("relayPoolIds"); arr && arr->isArray()) {
+          for (const auto& item : arr->arrVal) {
+            if (item.isString() && !item.strVal.empty()) netState_.relayPoolIds.push_back(item.strVal);
+          }
+        }
+        netState_.relayPool.clear();
+        if (auto* arr = v.get("relayPool"); arr && arr->isArray()) {
+          for (const auto& item : arr->arrVal) {
+            netState_.relayPool.push_back({item.getString("id"), item.getString("name"), item.getString("addr")});
+          }
+        }
+        netState_.routes.clear();
+        if (auto* arr = v.get("routes"); arr && arr->isArray()) {
+          for (const auto& item : arr->arrVal) {
+            TermNetRoute rt;
+            rt.kind = item.getString("kind");
+            rt.label = item.getString("label");
+            rt.nodeName = item.getString("nodeName");
+            rt.addr = item.getString("addr");
+            rt.reachable = item.getBool("reachable", false);
+            rt.relayDisabled = item.getBool("relayDisabled", false);
+            rt.rttMs = item.getNumber("rttMs", 0.0);
+            rt.lossPct = item.getNumber("lossPct", 0.0);
+            rt.current = item.getBool("current", false);
+            netState_.routes.push_back(std::move(rt));
+          }
+        }
+        if (!netDraftDirty_) {
+          netDraftMode_ = netState_.transportMode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST";
+          netDraftPoolIds_ = netState_.relayPoolIds;
+        }
+        repaint();
+        break;
+      }
       case kMsgSessions: {
         ldq::json::Value v;
         if (!ldq::json::parse(std::string(payload.begin(), payload.end()), v)) break;
@@ -1994,10 +2052,94 @@ private:
         setPanelPage(PanelPage::Display);
         repaint();
         break;
+      case HitKind::NavNetwork:
+        netDraftDirty_ = false;
+        netDraftMode_ = netState_.transportMode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST";
+        netDraftPoolIds_ = netState_.relayPoolIds;
+        setPanelPage(PanelPage::Network);
+        repaint();
+        break;
       case HitKind::NavSession:
         setPanelPage(PanelPage::Session);
         repaint();
         break;
+      case HitKind::NetQuickSwitch: {
+        auto obj = ldq::json::Value::object();
+        obj.objVal["kind"] = ldq::json::Value::string(hr.data);
+        obj.objVal["addr"] = ldq::json::Value::string("");
+        pipe_.sendJson(kMsgSwitchRoute, ldq::json::stringify(obj));
+        showToast(L"正在切换通信线路...");
+        repaint();
+        break;
+      }
+      case HitKind::NetReconnect:
+        pipe_.sendJson(kMsgReconnect, "{}");
+        showToast(L"正在重新连接...");
+        repaint();
+        break;
+      case HitKind::NetRouteRow: {
+        size_t tab = hr.data.find('\t');
+        std::string kind = (tab == std::string::npos) ? hr.data : hr.data.substr(0, tab);
+        std::string addr = (tab == std::string::npos) ? "" : hr.data.substr(tab + 1);
+        auto obj = ldq::json::Value::object();
+        obj.objVal["kind"] = ldq::json::Value::string(kind);
+        obj.objVal["addr"] = ldq::json::Value::string(addr);
+        pipe_.sendJson(kMsgSwitchRoute, ldq::json::stringify(obj));
+        showToast(L"正在切换通信线路...");
+        repaint();
+        break;
+      }
+      case HitKind::NetToggleProto:
+        netProtoExpanded_ = !netProtoExpanded_;
+        repaint();
+        break;
+      case HitKind::NetModeP2P:
+        netDraftMode_ = "P2P_FIRST";
+        netDraftDirty_ = true;
+        repaint();
+        break;
+      case HitKind::NetModeRelay:
+        netDraftMode_ = "RELAY_ONLY";
+        netDraftDirty_ = true;
+        repaint();
+        break;
+      case HitKind::NetToggleAutoSwitch: {
+        bool nextVal = !netState_.autoSwitchRelay;
+        netState_.autoSwitchRelay = nextVal;
+        auto obj = ldq::json::Value::object();
+        obj.objVal["autoSwitchRelay"] = ldq::json::Value::boolean(nextVal);
+        obj.objVal["reconnectNow"] = ldq::json::Value::boolean(false);
+        pipe_.sendJson(kMsgApplyNetCfg, ldq::json::stringify(obj));
+        repaint();
+        break;
+      }
+      case HitKind::NetRelayChip: {
+        auto it = std::find(netDraftPoolIds_.begin(), netDraftPoolIds_.end(), hr.data);
+        if (it != netDraftPoolIds_.end()) netDraftPoolIds_.erase(it);
+        else netDraftPoolIds_.push_back(hr.data);
+        netDraftDirty_ = true;
+        repaint();
+        break;
+      }
+      case HitKind::NetCancel:
+        netDraftDirty_ = false;
+        netDraftMode_ = netState_.transportMode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST";
+        netDraftPoolIds_ = netState_.relayPoolIds;
+        repaint();
+        break;
+      case HitKind::NetApply: {
+        auto obj = ldq::json::Value::object();
+        obj.objVal["transportMode"] = ldq::json::Value::string(netDraftMode_);
+        auto arr = ldq::json::Value::array();
+        for (const auto& id : netDraftPoolIds_) arr.arrVal.push_back(ldq::json::Value::string(id));
+        obj.objVal["relayPoolIds"] = arr;
+        obj.objVal["reconnectNow"] = ldq::json::Value::boolean(true);
+        pipe_.sendJson(kMsgApplyNetCfg, ldq::json::stringify(obj));
+        netDraftDirty_ = false;
+        showToast(L"已应用新通道参数，正在重连...");
+        repaint();
+        break;
+      }
       case HitKind::NavFontLatin:
         setPanelPage(PanelPage::FontLatin);
         repaint();
@@ -2518,7 +2660,13 @@ private:
         st.credLabel = utf8ToWideStr(savedUser_.empty() ? defaultUser_ : savedUser_);
         st.isDarwinHost = isDarwinHost();
         st.isLinuxHost = isLinuxHost();
+        st.localMode = localMode_;
         st.tunnelConnected = tunnelConnected_;
+        st.net = netState_;
+        st.netProtoExpanded = netProtoExpanded_;
+        st.netDraftDirty = netDraftDirty_;
+        st.netDraftMode = netDraftMode_;
+        st.netDraftPoolIds = netDraftPoolIds_;
         st.showReconnectBanner = pipeDisconnected_ ||
                                  (act && act->status == TabStatus::Reconnecting) ||
                                  (!tabs_.empty() && initSyncDone_ && !tunnelConnected_);
@@ -2550,6 +2698,7 @@ private:
         tabScrollX_ = std::clamp(tabScrollX_, 0.0f, renderer_.tabMaxScrollX() > 0.0f ? renderer_.tabMaxScrollX() : std::max(0.0f, tabScrollX_));
         st.tabScrollX = tabScrollX_;
         st.hoveredKind = hoveredKind_;
+        st.hoveredData = hoveredData_;
         ensureTermTileOrderLoaded();
         st.panelOpen = panelOpen_;
         st.panelPage = panelPage_;
@@ -2922,9 +3071,11 @@ private:
 
         HitRegion hr = renderer_.hitTest(dx, dy);
         HitKind prevKind = hoveredKind_;
+        std::string prevData = hoveredData_;
         int prevTab = hoveredTabIdx_;
         bool prevClose = hoveredTabClose_;
         hoveredKind_ = hr.kind;
+        hoveredData_ = hr.data;
         hoveredTabIdx_ = -1;
         hoveredTabClose_ = false;
         if (hr.kind == HitKind::TabItem || hr.kind == HitKind::TabClose) {
@@ -2946,7 +3097,7 @@ private:
             t->buf->sendMouseMove(r, c, currentVTermMod());
           }
         }
-        if (prevKind != hoveredKind_ || prevTab != hoveredTabIdx_ || prevClose != hoveredTabClose_ || scrollbarHovered_) {
+        if (prevKind != hoveredKind_ || prevData != hoveredData_ || prevTab != hoveredTabIdx_ || prevClose != hoveredTabClose_ || scrollbarHovered_) {
           repaint();
         }
         return 0;
@@ -2955,6 +3106,7 @@ private:
       case WM_MOUSELEAVE:
         mouseTracking_ = false;
         hoveredKind_ = HitKind::None;
+        hoveredData_.clear();
         hoveredTabIdx_ = -1;
         hoveredTabClose_ = false;
         scrollbarHovered_ = false;
@@ -3488,6 +3640,7 @@ private:
   int hoveredTabIdx_ = -1;
   bool hoveredTabClose_ = false;
   HitKind hoveredKind_ = HitKind::None;
+  std::string hoveredData_;
 
   bool panelOpen_ = false;
   PanelPage panelPage_ = PanelPage::Home;
@@ -3512,6 +3665,11 @@ private:
   float termTileOffsetX_ = 0.0f;
   float termTileWidthDip_ = 80.0f;
   bool scrollbarDragging_ = false;
+  TermNetState netState_{};
+  bool netProtoExpanded_ = false;
+  bool netDraftDirty_ = false;
+  std::string netDraftMode_ = "P2P_FIRST";
+  std::vector<std::string> netDraftPoolIds_;
   HitKind pressedTitleBtnKind_ = HitKind::None;
   uint32_t pressedTabCloseId_ = 0;
   uint32_t dragTabCandidateId_ = 0;

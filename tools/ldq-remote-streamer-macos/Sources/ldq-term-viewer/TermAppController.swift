@@ -188,6 +188,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var nextLocalId: UInt32 = 1
     private var shells: [TermShellOption] = []
     private var hostOs: String = ""
+    private var netState = TermNetState()
 
     private var isDarwinHost: Bool { hostOs == "darwin" }
     private var isLinuxHost: Bool { hostOs == "linux" }
@@ -774,6 +775,8 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             credLabel: credSummaryLabel(),
             isDarwinHost: isDarwinHost,
             isLinuxHost: isLinuxHost,
+            localMode: localMode,
+            netState: netState,
             resolvedLatinFamily: canvas.resolvedLatinFamily
         )
     }
@@ -844,6 +847,8 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
                 handleInit(json)
             case TermUIMsg.routeStatus:
                 handleRouteStatus(json)
+            case TermUIMsg.networkStatus:
+                handleNetworkStatus(json)
             case TermUIMsg.sessions:
                 handleSessions(json)
             case TermUIMsg.tabOpened:
@@ -1506,6 +1511,74 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         self.prefs = prefs
         self.prefs.save()
         refreshUI()
+    }
+
+    private func handleNetworkStatus(_ v: [String: Any]) {
+        netState.connected = (v["connected"] as? Bool) ?? false
+        netState.transportMode = (v["transportMode"] as? String) ?? "P2P_FIRST"
+        netState.autoSwitchRelay = (v["autoSwitchRelay"] as? Bool) ?? true
+        netState.hasTunnelToken = (v["hasTunnelToken"] as? Bool) ?? false
+        netState.tunnelServer = (v["tunnelServer"] as? String) ?? ""
+        netState.modeLabel = (v["modeLabel"] as? String) ?? "未连接"
+        netState.activeRoute = (v["activeRoute"] as? String) ?? ""
+        netState.activeAddr = (v["activeAddr"] as? String) ?? ""
+        netState.rttMs = (v["rttMs"] as? Double) ?? -1.0
+        netState.minRttMs = (v["minRttMs"] as? Double) ?? -1.0
+        netState.jitterMs = (v["jitterMs"] as? Double) ?? 0.0
+        netState.lossPct = (v["lossPct"] as? Double) ?? 0.0
+        netState.rxBytesPerSec = UInt64(max(0.0, (v["rxBytesPerSec"] as? Double) ?? 0.0))
+        netState.txBytesPerSec = UInt64(max(0.0, (v["txBytesPerSec"] as? Double) ?? 0.0))
+        netState.totalRxBytes = UInt64(max(0.0, (v["totalRxBytes"] as? Double) ?? 0.0))
+        netState.totalTxBytes = UInt64(max(0.0, (v["totalTxBytes"] as? Double) ?? 0.0))
+        netState.startedAtMs = Int64((v["startedAtMs"] as? Double) ?? 0.0)
+        netState.relayDisabled = (v["relayDisabled"] as? Bool) ?? false
+        netState.notice = (v["notice"] as? String) ?? ""
+        netState.error = (v["error"] as? String) ?? ""
+        netState.relayPoolIds = (v["relayPoolIds"] as? [String]) ?? []
+        if let arr = v["relayPool"] as? [[String: Any]] {
+            netState.relayPool = arr.map {
+                TermNetRelayEntry(
+                    id: ($0["id"] as? String) ?? "",
+                    name: ($0["name"] as? String) ?? "",
+                    addr: ($0["addr"] as? String) ?? ""
+                )
+            }
+        }
+        if let arr = v["routes"] as? [[String: Any]] {
+            netState.routes = arr.map {
+                TermNetRoute(
+                    kind: ($0["kind"] as? String) ?? "",
+                    label: ($0["label"] as? String) ?? "",
+                    nodeName: ($0["nodeName"] as? String) ?? "",
+                    addr: ($0["addr"] as? String) ?? "",
+                    reachable: ($0["reachable"] as? Bool) ?? false,
+                    relayDisabled: ($0["relayDisabled"] as? Bool) ?? false,
+                    rttMs: ($0["rttMs"] as? Double) ?? 0.0,
+                    lossPct: ($0["lossPct"] as? Double) ?? 0.0,
+                    current: ($0["current"] as? Bool) ?? false
+                )
+            }
+        }
+        refreshUI()
+    }
+
+    func hudDidRequestSwitchRoute(kind: String, addr: String) {
+        socket.sendJSON(TermUIMsg.switchRoute, object: ["kind": kind, "addr": addr])
+        showToast("正在切换通信线路...")
+    }
+
+    func hudDidRequestReconnectTunnel() {
+        socket.sendJSON(TermUIMsg.reconnect, object: [:])
+        showToast("正在重新连接...")
+    }
+
+    func hudDidRequestApplyNetworkConfig(transportMode: String?, autoSwitchRelay: Bool?, relayPoolIds: [String]?, reconnectNow: Bool) {
+        var body: [String: Any] = ["reconnectNow": reconnectNow]
+        if let transportMode { body["transportMode"] = transportMode }
+        if let autoSwitchRelay { body["autoSwitchRelay"] = autoSwitchRelay }
+        if let relayPoolIds { body["relayPoolIds"] = relayPoolIds }
+        socket.sendJSON(TermUIMsg.applyNetCfg, object: body)
+        if reconnectNow { showToast("已应用新通道参数，正在重连...") }
     }
 
     func hudDidRequestExitBackground() {

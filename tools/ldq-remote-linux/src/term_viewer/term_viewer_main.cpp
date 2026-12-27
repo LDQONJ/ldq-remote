@@ -570,6 +570,117 @@ void drawIconShield(cairo_t* cr, double w, double h, uint32_t fg) {
   cairo_stroke(cr);
 }
 
+void drawIconNetwork(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5;
+  double cy = h * 0.5;
+  double r = std::min(w, h) * 0.39;
+  cairo_set_line_width(cr, 1.3);
+  cairoSetRgb(cr, fg);
+  cairo_arc(cr, cx, cy, r, 0.0, M_PI * 2.0);
+  cairo_stroke(cr);
+  cairo_save(cr);
+  cairo_translate(cr, cx, cy);
+  cairo_scale(cr, 0.48, 1.0);
+  cairo_arc(cr, 0.0, 0.0, r, 0.0, M_PI * 2.0);
+  cairo_restore(cr);
+  cairo_stroke(cr);
+  cairo_move_to(cr, cx - r, cy);
+  cairo_line_to(cr, cx + r, cy);
+  cairo_stroke(cr);
+}
+
+void drawIconChevronDown(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5;
+  double cy = h * 0.5;
+  cairo_set_line_width(cr, 1.4);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+  cairoSetRgb(cr, fg);
+  cairo_move_to(cr, cx - 3.8, cy - 1.8);
+  cairo_line_to(cr, cx, cy + 2.0);
+  cairo_line_to(cr, cx + 3.8, cy - 1.8);
+  cairo_stroke(cr);
+}
+
+std::string formatNetBytes(uint64_t b) {
+  char buf[48]{};
+  if (b >= 1024ULL * 1024ULL * 1024ULL) std::snprintf(buf, sizeof(buf), "%.2f GB", b / 1073741824.0);
+  else if (b >= 1024ULL * 1024ULL) std::snprintf(buf, sizeof(buf), "%.2f MB", b / 1048576.0);
+  else if (b >= 1024ULL) std::snprintf(buf, sizeof(buf), "%.1f KB", b / 1024.0);
+  else std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(b));
+  return buf;
+}
+
+std::string formatNetRate(uint64_t bps) {
+  char buf[48]{};
+  double bits = static_cast<double>(bps) * 8.0;
+  if (bits >= 1e6) std::snprintf(buf, sizeof(buf), "%.2f Mbps", bits / 1e6);
+  else if (bits >= 1e3) std::snprintf(buf, sizeof(buf), "%.1f Kbps", bits / 1e3);
+  else std::snprintf(buf, sizeof(buf), "%.0f bps", bits);
+  return buf;
+}
+
+std::string formatNetElapsed(int64_t started_ms) {
+  if (started_ms <= 0) return "00:00";
+  int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count();
+  int64_t sec = std::max<int64_t>(0, (now_ms - started_ms) / 1000);
+  char buf[32]{};
+  if (sec >= 3600) {
+    std::snprintf(buf, sizeof(buf), "%lld:%02lld:%02lld",
+                  static_cast<long long>(sec / 3600),
+                  static_cast<long long>((sec % 3600) / 60),
+                  static_cast<long long>(sec % 60));
+  } else {
+    std::snprintf(buf, sizeof(buf), "%02lld:%02lld",
+                  static_cast<long long>(sec / 60),
+                  static_cast<long long>(sec % 60));
+  }
+  return buf;
+}
+
+int estimateNetChipWidth(const std::string& utf8) {
+  double w = 32.0; // padding + "+ / ✓ "
+  for (size_t i = 0; i < utf8.size();) {
+    unsigned char c = static_cast<unsigned char>(utf8[i]);
+    if (c < 0x80) {
+      w += 6.8;
+      i += 1;
+    } else if ((c & 0xE0) == 0xC0) {
+      w += 8.0;
+      i += 2;
+    } else if ((c & 0xF0) == 0xE0) {
+      w += 11.8;
+      i += 3;
+    } else {
+      w += 12.5;
+      i += 4;
+    }
+  }
+  return std::max(56, static_cast<int>(std::ceil(w)));
+}
+
+GtkWidget* makeNetDotWidget(uint32_t rgb) {
+  GtkWidget* da = gtk_drawing_area_new();
+  gtk_widget_set_size_request(da, 8, 8);
+  gtk_widget_set_halign(da, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign(da, GTK_ALIGN_CENTER);
+  auto* col = new uint32_t(rgb);
+  g_object_set_data_full(G_OBJECT(da), "ldq-dot-col", col, +[](gpointer p) { delete static_cast<uint32_t*>(p); });
+  g_signal_connect(da, "draw", G_CALLBACK(+[](GtkWidget* w, cairo_t* cr, gpointer) -> gboolean {
+    auto* c = static_cast<uint32_t*>(g_object_get_data(G_OBJECT(w), "ldq-dot-col"));
+    if (!c) return FALSE;
+    double aw = gtk_widget_get_allocated_width(w);
+    double ah = gtk_widget_get_allocated_height(w);
+    cairoSetRgb(cr, *c, 1.0);
+    cairo_arc(cr, aw * 0.5, ah * 0.5, 3.0, 0.0, M_PI * 2.0);
+    cairo_fill(cr);
+    return FALSE;
+  }), nullptr);
+  return da;
+}
+
 struct IconDrawCtx {
   void (*fn)(cairo_t*, double, double, uint32_t);
   uint32_t color;
@@ -640,6 +751,90 @@ struct RemoteSessionInfo {
   bool custom_title = false;
   int attached_count = 0;
 };
+
+struct TermNetRoute {
+  std::string kind;
+  std::string label;
+  std::string node_name;
+  std::string addr;
+  bool reachable = false;
+  bool relay_disabled = false;
+  double rtt_ms = 0.0;
+  double loss_pct = 0.0;
+  bool current = false;
+};
+
+struct TermNetRelayEntry {
+  std::string id;
+  std::string name;
+  std::string addr;
+};
+
+struct TermNetState {
+  bool connected = false;
+  std::string transport_mode = "P2P_FIRST";
+  bool auto_switch_relay = true;
+  bool has_tunnel_token = false;
+  std::string tunnel_server;
+  std::vector<std::string> relay_pool_ids;
+  std::vector<TermNetRelayEntry> relay_pool;
+  std::string mode_label = "连接中";
+  std::string active_route;
+  std::string active_addr;
+  double rtt_ms = -1.0;
+  double min_rtt_ms = -1.0;
+  double jitter_ms = 0.0;
+  double loss_pct = 0.0;
+  uint64_t rx_bytes_per_sec = 0;
+  uint64_t tx_bytes_per_sec = 0;
+  uint64_t total_rx_bytes = 0;
+  uint64_t total_tx_bytes = 0;
+  int64_t started_at_ms = 0;
+  bool relay_disabled = false;
+  std::string notice;
+  std::string error;
+  std::vector<TermNetRoute> routes;
+};
+
+std::string formatNetRouteRightText(const TermNetRoute& rt) {
+  if (!rt.reachable) return "不可达";
+  char mb[64]{};
+  if (rt.loss_pct >= 0.1) std::snprintf(mb, sizeof(mb), "%.0fms · %.1f%%", rt.rtt_ms, rt.loss_pct);
+  else std::snprintf(mb, sizeof(mb), "%.0fms", rt.rtt_ms);
+  std::string out(mb);
+  if (rt.current) out += "  当前";
+  return out;
+}
+
+std::string formatNetRouteAddrForDisplay(const std::string& raw) {
+  size_t b = 0, e = raw.size();
+  while (b < e && (raw[b] == ' ' || raw[b] == '\t' || raw[b] == '\r' || raw[b] == '\n')) ++b;
+  while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t' || raw[e - 1] == '\r' || raw[e - 1] == '\n')) --e;
+  if (b >= e) return "";
+  std::string s = raw.substr(b, e - b);
+  if (s.front() == '[') {
+    size_t close_idx = s.find(']');
+    if (close_idx != std::string::npos && close_idx > 1) return s.substr(1, close_idx - 1);
+  }
+  size_t first_colon = s.find(':');
+  size_t last_colon = s.rfind(':');
+  if (first_colon != std::string::npos && first_colon == last_colon && first_colon > 0 && first_colon + 1 < s.size()) {
+    bool all_digits = true;
+    for (size_t i = first_colon + 1; i < s.size(); ++i) {
+      if (s[i] < '0' || s[i] > '9') { all_digits = false; break; }
+    }
+    if (all_digits) return s.substr(0, first_colon);
+  }
+  return s;
+}
+
+std::string formatNetRouteNodeDisplay(const TermNetRoute& rt) {
+  size_t b = 0, e = rt.node_name.size();
+  while (b < e && (rt.node_name[b] == ' ' || rt.node_name[b] == '\t' || rt.node_name[b] == '\r' || rt.node_name[b] == '\n')) ++b;
+  while (e > b && (rt.node_name[e - 1] == ' ' || rt.node_name[e - 1] == '\t' || rt.node_name[e - 1] == '\r' || rt.node_name[e - 1] == '\n')) --e;
+  if (e > b) return rt.node_name.substr(b, e - b);
+  return formatNetRouteAddrForDisplay(rt.addr);
+}
 
 enum class TabStatus { Connecting, Connected, Reconnecting, Exited, Error };
 
@@ -790,7 +985,33 @@ class TermViewerApp {
   bool cred_dialog_open_ = false;
   bool shutting_down_ = false;
   bool hud_open_ = false;
-  std::string hud_page_ = "main"; // "main" | "display" | "account" | "font-latin" | "font-cjk"
+  std::string hud_page_ = "main"; // "main" | "display" | "network" | "account" | "font-latin" | "font-cjk"
+  TermNetState net_state_;
+  bool net_proto_expanded_ = false;
+  bool net_draft_dirty_ = false;
+  std::string net_draft_mode_ = "P2P_FIRST";
+  std::vector<std::string> net_draft_pool_ids_;
+  std::string net_draft_err_;
+  std::string net_struct_sig_;
+  GtkWidget* net_rtt_val_ = nullptr;
+  GtkWidget* net_rtt_sub_ = nullptr;
+  GtkWidget* net_loss_val_ = nullptr;
+  GtkWidget* net_loss_sub_ = nullptr;
+  GtkWidget* net_rx_val_ = nullptr;
+  GtkWidget* net_rx_sub_ = nullptr;
+  GtkWidget* net_tx_val_ = nullptr;
+  GtkWidget* net_tx_sub_ = nullptr;
+  GtkWidget* net_param_val_ = nullptr;
+  GtkWidget* net_param_sub_ = nullptr;
+  GtkWidget* net_info_val_ = nullptr;
+  GtkWidget* net_info_sub_ = nullptr;
+  GtkWidget* net_reach_cnt_lbl_ = nullptr;
+  struct LiveNetRouteRow {
+    std::string key;
+    GtkWidget* metric_lbl = nullptr;
+    GtkWidget* dot_da = nullptr;
+  };
+  std::vector<LiveNetRouteRow> net_live_routes_;
   std::string hud_font_search_;
   bool hud_search_focused_ = false;
   bool win_maximized_ = false;
@@ -1885,7 +2106,37 @@ class TermViewerApp {
         << ".hud-font-row-active label { color: " << accent_fg << "; font-size: 12.5px; }\n"
         << ".hud-font-row-active .hud-font-check { color: " << accent_fg << "; font-size: 12.5px; font-weight: 700; }\n"
         << ".hud-font-divider { background: " << border << "; opacity: 0.7; min-height: 1px; margin: 0 8px; }\n"
-        << ".hud-font-empty { color: " << muted_fg << "; font-size: 11.5px; min-height: 68px; }\n";
+        << ".hud-font-empty { color: " << muted_fg << "; font-size: 11.5px; min-height: 68px; }\n"
+        << ".hud-metric-card { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 10px; padding: 7px 10px; min-height: 46px; }\n"
+        << ".hud-metric-lbl { color: " << muted_fg << "; font-size: 11px; }\n"
+        << ".hud-metric-val { color: " << text_fg << "; font-size: 14px; font-weight: 600; font-feature-settings: \"tnum\"; }\n"
+        << ".hud-metric-val-danger { color: " << danger_fg << "; font-size: 14px; font-weight: 600; font-feature-settings: \"tnum\"; }\n"
+        << ".hud-metric-sub { color: " << muted_fg << "; font-size: 11px; }\n"
+        << ".hud-net-section-title { color: " << sec_fg << "; font-size: 12.5px; font-weight: 600; padding-left: 2px; }\n"
+        << ".hud-net-action-btn { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 9px; padding: 0 10px; min-height: 33px; color: " << text_fg << "; font-size: 12px; font-weight: 500; box-shadow: none; }\n"
+        << ".hud-net-action-btn:hover { background: " << hud_.chipHover << "; border-color: " << border_strong << "; }\n"
+        << ".hud-net-card { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 10px; padding: 10px; }\n"
+        << ".hud-net-card-flush { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 10px; padding: 4px 10px; }\n"
+        << ".hud-notice-banner { background: " << (is_light_ ? "rgba(217,119,6,0.10)" : "rgba(245,158,11,0.14)") << "; border: 1px solid " << (is_light_ ? "rgba(217,119,6,0.42)" : "rgba(245,158,11,0.55)") << "; border-radius: 10px; padding: 7px 10px; color: " << hexColor(hud_.statusWarning) << "; font-size: 11.5px; font-weight: 500; }\n"
+        << ".hud-route-row { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 8px; padding: 4px 9px; min-height: 22px; color: " << sec_fg << "; box-shadow: none; }\n"
+        << ".hud-route-row:hover { background: " << (is_light_ ? "#EBEEF3" : "#24242C") << "; border-color: " << border_strong << "; }\n"
+        << ".hud-route-row:disabled { opacity: 0.78; }\n"
+        << ".hud-route-active { background: " << (is_light_ ? "rgba(22,163,74,0.10)" : "rgba(52,199,89,0.14)") << "; border: 1px solid " << (is_light_ ? "rgba(22,163,74,0.45)" : "rgba(52,199,89,0.58)") << "; border-radius: 8px; padding: 4px 9px; min-height: 22px; color: " << text_fg << "; box-shadow: none; }\n"
+        << ".hud-route-title-act { color: " << text_fg << "; font-size: 11.5px; font-weight: 500; }\n"
+        << ".hud-route-title-std { color: " << sec_fg << "; font-size: 11.5px; font-weight: 500; }\n"
+        << ".hud-route-title-off { color: " << muted_fg << "; font-size: 11.5px; font-weight: 500; }\n"
+        << ".hud-route-met-act { color: " << hexColor(hud_.statusSuccess) << "; font-size: 11px; font-weight: 600; font-feature-settings: \"tnum\"; }\n"
+        << ".hud-route-met-std { color: " << muted_fg << "; font-size: 11px; font-weight: 500; font-feature-settings: \"tnum\"; }\n"
+        << ".hud-net-chip { background: " << hexColor(hud_.appBg) << "; border: 1px solid " << border << "; border-radius: 8px; padding: 2px 9px; min-height: 28px; color: " << sec_fg << "; font-size: 11.5px; font-weight: 500; box-shadow: none; }\n"
+        << ".hud-net-chip:hover { background: " << hexColor(hud_.surfaceElevated) << "; border-color: " << border_strong << "; color: " << text_fg << "; }\n"
+        << ".hud-net-chip-active { background: " << (is_light_ ? "#FFFFFF" : "#1B1B20") << "; border: 1px solid " << accent_bg << "; border-radius: 8px; padding: 2px 9px; min-height: 28px; color: " << text_fg << "; font-size: 11.5px; font-weight: 600; box-shadow: none; }\n"
+        << ".hud-relay-plus { color: " << muted_fg << "; font-size: 12px; font-weight: 500; }\n"
+        << ".hud-relay-check { color: " << hexColor(hud_.statusSuccess) << "; font-size: 12px; font-weight: 700; }\n"
+        << ".hud-primary-btn { background: " << accent_bg << "; border: 1px solid " << accent_bg << "; border-radius: 9px; color: " << accent_fg << "; font-size: 12px; font-weight: 600; min-height: 33px; padding: 0 12px; box-shadow: none; }\n"
+        << ".hud-primary-btn:hover { background: " << (is_light_ ? "#27272A" : "#FFFFFF") << "; }\n"
+        << ".hud-warn-lbl { color: " << hexColor(hud_.statusWarning) << "; font-size: 11.5px; font-weight: 500; }\n"
+        << ".hud-expand-hdr { background: transparent; border: none; border-radius: 8px; padding: 2px 4px; min-height: 38px; box-shadow: none; }\n"
+        << ".hud-expand-hdr:hover { background: " << hud_.rowHoverRgba << "; }\n";
 
     std::string s = css.str();
     gtk_css_provider_load_from_data(css_provider_, s.c_str(), static_cast<gssize>(s.size()), nullptr);
@@ -1989,9 +2240,25 @@ class TermViewerApp {
     hud_last_built_page_ = hud_page_;
     clearContainer(hud_body_);
     hud_summary_lbl_ = nullptr;
+    net_rtt_val_ = nullptr;
+    net_rtt_sub_ = nullptr;
+    net_loss_val_ = nullptr;
+    net_loss_sub_ = nullptr;
+    net_rx_val_ = nullptr;
+    net_rx_sub_ = nullptr;
+    net_tx_val_ = nullptr;
+    net_tx_sub_ = nullptr;
+    net_param_val_ = nullptr;
+    net_param_sub_ = nullptr;
+    net_info_val_ = nullptr;
+    net_info_sub_ = nullptr;
+    net_reach_cnt_lbl_ = nullptr;
+    net_live_routes_.clear();
 
     if (hud_page_ == "display") {
       buildHudDisplayPage();
+    } else if (hud_page_ == "network") {
+      buildHudNetworkPage();
     } else if (hud_page_ == "account") {
       buildHudAccountPage();
     } else if (hud_page_ == "font-latin") {
@@ -2260,6 +2527,28 @@ class TermViewerApp {
       s->hud_page_ = "display";
       s->rebuildHudPanel();
     }), FALSE, FALSE, 0);
+    if (!local_mode) {
+      std::string net_summary = route_label_.empty() ? (route_connected_ ? "已连接" : "未连接") : route_label_;
+      if (rtt_ms_ > 0.0) {
+        char rb[24]{};
+        std::snprintf(rb, sizeof(rb), " · %.0fms", rtt_ms_);
+        net_summary += rb;
+      }
+      GtkWidget* div_net = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+      gtk_style_context_add_class(gtk_widget_get_style_context(div_net), "hud-divider");
+      gtk_widget_set_margin_start(div_net, 10);
+      gtk_widget_set_margin_end(div_net, 10);
+      gtk_box_pack_start(GTK_BOX(nav), div_net, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(nav), makeNavRow("网络与线路", net_summary, drawIconNetwork, +[](GtkWidget*, gpointer d) {
+        auto* s = static_cast<TermViewerApp*>(d);
+        s->net_draft_dirty_ = false;
+        s->net_draft_err_.clear();
+        s->net_draft_mode_ = s->net_state_.transport_mode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST";
+        s->net_draft_pool_ids_ = s->net_state_.relay_pool_ids;
+        s->hud_page_ = "network";
+        s->rebuildHudPanel();
+      }), FALSE, FALSE, 0);
+    }
     GtkWidget* div = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
     gtk_style_context_add_class(gtk_widget_get_style_context(div), "hud-divider");
     gtk_widget_set_margin_start(div, 10);
@@ -2272,6 +2561,472 @@ class TermViewerApp {
       s->rebuildHudPanel();
     }), FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(content), nav, FALSE, FALSE, 0);
+  }
+
+  bool isNetRelayActive() const {
+    if (net_state_.active_route.find("relay") != std::string::npos ||
+        net_state_.active_route.find("RELAY") != std::string::npos) {
+      return true;
+    }
+    return net_state_.active_route.empty() && net_state_.transport_mode == "RELAY_ONLY";
+  }
+
+  std::string computeNetStructSig() const {
+    std::ostringstream oss;
+    oss << (isNetRelayActive() ? "R" : "P") << "|"
+        << net_state_.transport_mode << "|"
+        << (net_state_.auto_switch_relay ? "1" : "0") << "|"
+        << net_state_.notice << "|";
+    size_t limit = std::min<size_t>(net_state_.routes.size(), 8);
+    oss << limit << ":";
+    for (size_t i = 0; i < limit; ++i) {
+      const auto& rt = net_state_.routes[i];
+      oss << rt.kind << "," << rt.addr << "," << (rt.current ? "1" : "0") << "," << (rt.reachable ? "1" : "0") << ";";
+    }
+    oss << "|RP:";
+    for (const auto& rp : net_state_.relay_pool) {
+      oss << rp.id << "," << rp.name << "," << rp.addr << ";";
+    }
+    return oss.str();
+  }
+
+  void updateHudNetworkLiveLabels() {
+    auto setLbl = [](GtkWidget* w, const std::string& txt) {
+      if (w) gtk_label_set_text(GTK_LABEL(w), txt.c_str());
+    };
+    auto setDangerClass = [](GtkWidget* w, bool danger) {
+      if (!w) return;
+      GtkStyleContext* ctx = gtk_widget_get_style_context(w);
+      if (danger) {
+        gtk_style_context_remove_class(ctx, "hud-metric-val");
+        gtk_style_context_add_class(ctx, "hud-metric-val-danger");
+      } else {
+        gtk_style_context_remove_class(ctx, "hud-metric-val-danger");
+        gtk_style_context_add_class(ctx, "hud-metric-val");
+      }
+    };
+    char rtt_buf[32]{};
+    char min_rtt_buf[48]{};
+    char jl_buf[64]{};
+    if (net_state_.rtt_ms >= 0.0) std::snprintf(rtt_buf, sizeof(rtt_buf), "%.1f ms", net_state_.rtt_ms);
+    else std::snprintf(rtt_buf, sizeof(rtt_buf), "--");
+    if (net_state_.min_rtt_ms >= 0.0) std::snprintf(min_rtt_buf, sizeof(min_rtt_buf), "最小 %.1f ms", net_state_.min_rtt_ms);
+    else std::snprintf(min_rtt_buf, sizeof(min_rtt_buf), "最小 --");
+    if (net_state_.rtt_ms >= 0.0) std::snprintf(jl_buf, sizeof(jl_buf), "%.2f%% · ±%.1f ms", net_state_.loss_pct, net_state_.jitter_ms);
+    else std::snprintf(jl_buf, sizeof(jl_buf), "%.2f%% · --", net_state_.loss_pct);
+
+    bool relay_act = isNetRelayActive();
+    setLbl(net_rtt_val_, rtt_buf);
+    setDangerClass(net_rtt_val_, net_state_.rtt_ms > 150.0);
+    setLbl(net_rtt_sub_, min_rtt_buf);
+    setLbl(net_loss_val_, jl_buf);
+    setDangerClass(net_loss_val_, net_state_.loss_pct > 3.0);
+    setLbl(net_loss_sub_, relay_act ? "中继通道" : "直连通道");
+    setLbl(net_rx_val_, formatNetRate(net_state_.rx_bytes_per_sec));
+    setLbl(net_rx_sub_, "累计 " + formatNetBytes(net_state_.total_rx_bytes));
+    setLbl(net_tx_val_, formatNetRate(net_state_.tx_bytes_per_sec));
+    setLbl(net_tx_sub_, "累计 " + formatNetBytes(net_state_.total_tx_bytes));
+
+    int cols = grid_cols_;
+    int rows = grid_rows_;
+    if (auto* t = activeTab(); t && t->buffer) {
+      cols = t->buffer->cols();
+      rows = t->buffer->rows();
+    }
+    setLbl(net_param_val_, std::to_string(cols) + "×" + std::to_string(rows));
+    setLbl(net_param_sub_, std::to_string(tabs_.size()) + " 个标签");
+
+    std::string mode_disp = net_state_.mode_label.empty() ? (route_connected_ ? "已连接" : "未连接") : net_state_.mode_label;
+    std::string active_clean = formatNetRouteAddrForDisplay(net_state_.active_addr);
+    std::string peer_det = active_clean.empty() ? mode_disp : active_clean;
+    setLbl(net_info_val_, formatNetElapsed(net_state_.started_at_ms) + " · " + mode_disp);
+    setLbl(net_info_sub_, peer_det);
+
+    int reach_cnt = 0;
+    size_t limit = std::min<size_t>(net_state_.routes.size(), 8);
+    for (size_t i = 0; i < limit; ++i) {
+      const auto& rt = net_state_.routes[i];
+      if (rt.reachable) ++reach_cnt;
+      std::string key = rt.kind + "\t" + rt.addr;
+      for (const auto& lr : net_live_routes_) {
+        if (lr.key == key) {
+          setLbl(lr.metric_lbl, formatNetRouteRightText(rt));
+          break;
+        }
+      }
+    }
+    setLbl(net_reach_cnt_lbl_, std::to_string(reach_cnt) + " 条可达");
+  }
+
+  void buildHudNetworkPage() {
+    gtk_box_pack_start(GTK_BOX(hud_body_), makeHudHeader("网络与线路", true), FALSE, FALSE, 0);
+
+    GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_widget_set_name(scroll, "ldq-hud-scroll");
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll), GTK_SHADOW_NONE);
+    int ov_h = overlay_ ? gtk_widget_get_allocated_height(overlay_) : 600;
+    int max_scroll_h = std::max(220, ov_h - 86);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), max_scroll_h);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    hookHudScroll(scroll);
+    gtk_box_pack_start(GTK_BOX(hud_body_), scroll, TRUE, TRUE, 0);
+
+    GtkWidget* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_container_set_border_width(GTK_CONTAINER(content), 11);
+    gtk_container_add(GTK_CONTAINER(scroll), content);
+
+    // 1. Top 2 quick action buttons
+    const bool relay_act = isNetRelayActive();
+    const char* quick_lbl = relay_act
+                                ? (net_state_.transport_mode == "P2P_FIRST" ? "切回 P2P" : "切至 P2P")
+                                : "切至中继";
+    const std::string quick_kind = relay_act ? "p2p" : "relay-v4";
+    GtkWidget* top_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_box_set_homogeneous(GTK_BOX(top_btns), TRUE);
+
+    GtkWidget* quick_btn = gtk_button_new_with_label(quick_lbl);
+    gtk_style_context_add_class(gtk_widget_get_style_context(quick_btn), "hud-net-action-btn");
+    struct QuickCtx { TermViewerApp* app; std::string kind; };
+    g_signal_connect_data(quick_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+      auto* c = static_cast<QuickCtx*>(d);
+      auto obj = ldq::json::Value::object();
+      obj.objVal["kind"] = ldq::json::Value::string(c->kind);
+      obj.objVal["addr"] = ldq::json::Value::string("");
+      c->app->client_.send_json(kMsgSwitchRoute, ldq::json::stringify(obj));
+    }), new QuickCtx{this, quick_kind}, +[](gpointer p, GClosure*) { delete static_cast<QuickCtx*>(p); }, static_cast<GConnectFlags>(0));
+    gtk_box_pack_start(GTK_BOX(top_btns), quick_btn, TRUE, TRUE, 0);
+
+    GtkWidget* recon_btn = gtk_button_new_with_label("重新连接");
+    gtk_style_context_add_class(gtk_widget_get_style_context(recon_btn), "hud-net-action-btn");
+    g_signal_connect(recon_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+      static_cast<TermViewerApp*>(d)->client_.send_json(kMsgReconnect, "{}");
+    }), this);
+    gtk_box_pack_start(GTK_BOX(top_btns), recon_btn, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(content), top_btns, FALSE, FALSE, 0);
+
+    // 2. Notice banner
+    if (!net_state_.notice.empty()) {
+      GtkWidget* banner = gtk_label_new(net_state_.notice.c_str());
+      gtk_label_set_xalign(GTK_LABEL(banner), 0.0f);
+      gtk_label_set_line_wrap(GTK_LABEL(banner), TRUE);
+      gtk_style_context_add_class(gtk_widget_get_style_context(banner), "hud-notice-banner");
+      gtk_box_pack_start(GTK_BOX(content), banner, FALSE, FALSE, 0);
+    }
+
+    // 3. Real-time metrics 2x3 grid
+    GtkWidget* sec_lbl = gtk_label_new("实时连接状态");
+    gtk_style_context_add_class(gtk_widget_get_style_context(sec_lbl), "hud-net-section-title");
+    gtk_label_set_xalign(GTK_LABEL(sec_lbl), 0.0f);
+    gtk_box_pack_start(GTK_BOX(content), sec_lbl, FALSE, FALSE, 0);
+
+    GtkWidget* grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 7);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 7);
+    gtk_grid_set_column_homogeneous(GTK_GRID(grid), TRUE);
+    auto addMetric = [&](int col, int row, const char* title, GtkWidget*& val_lbl, GtkWidget*& sub_lbl) {
+      GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+      gtk_style_context_add_class(gtk_widget_get_style_context(box), "hud-metric-card");
+      GtkWidget* t = gtk_label_new(title);
+      gtk_label_set_xalign(GTK_LABEL(t), 0.0f);
+      gtk_style_context_add_class(gtk_widget_get_style_context(t), "hud-metric-lbl");
+      val_lbl = gtk_label_new("--");
+      gtk_label_set_xalign(GTK_LABEL(val_lbl), 0.0f);
+      gtk_label_set_ellipsize(GTK_LABEL(val_lbl), PANGO_ELLIPSIZE_END);
+      gtk_style_context_add_class(gtk_widget_get_style_context(val_lbl), "hud-metric-val");
+      sub_lbl = gtk_label_new("--");
+      gtk_label_set_xalign(GTK_LABEL(sub_lbl), 0.0f);
+      gtk_label_set_ellipsize(GTK_LABEL(sub_lbl), PANGO_ELLIPSIZE_END);
+      gtk_style_context_add_class(gtk_widget_get_style_context(sub_lbl), "hud-metric-sub");
+      gtk_box_pack_start(GTK_BOX(box), t, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(box), val_lbl, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(box), sub_lbl, FALSE, FALSE, 0);
+      gtk_grid_attach(GTK_GRID(grid), box, col, row, 1, 1);
+    };
+    addMetric(0, 0, "网络延迟", net_rtt_val_, net_rtt_sub_);
+    addMetric(1, 0, "抖动丢包", net_loss_val_, net_loss_sub_);
+    addMetric(0, 1, "实时下载", net_rx_val_, net_rx_sub_);
+    addMetric(1, 1, "实时上行", net_tx_val_, net_tx_sub_);
+    addMetric(0, 2, "终端参数", net_param_val_, net_param_sub_);
+    addMetric(1, 2, "连接信息", net_info_val_, net_info_sub_);
+    gtk_box_pack_start(GTK_BOX(content), grid, FALSE, FALSE, 0);
+
+    // 4. Route Quality Monitor card
+    size_t route_limit = std::min<size_t>(net_state_.routes.size(), 8);
+    if (route_limit > 0) {
+      GtkWidget* rt_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+      gtk_style_context_add_class(gtk_widget_get_style_context(rt_card), "hud-net-card");
+
+      GtkWidget* hdr_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+      GtkWidget* rt_title = gtk_label_new("线路质量监测");
+      gtk_label_set_xalign(GTK_LABEL(rt_title), 0.0f);
+      gtk_style_context_add_class(gtk_widget_get_style_context(rt_title), "hud-metric-lbl");
+      gtk_box_pack_start(GTK_BOX(hdr_row), rt_title, TRUE, TRUE, 0);
+      net_reach_cnt_lbl_ = gtk_label_new("0 条可达");
+      gtk_style_context_add_class(gtk_widget_get_style_context(net_reach_cnt_lbl_), "hud-metric-sub");
+      gtk_box_pack_end(GTK_BOX(hdr_row), net_reach_cnt_lbl_, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(rt_card), hdr_row, FALSE, FALSE, 2);
+
+      struct RouteClickCtx { TermViewerApp* app; std::string kind; std::string addr; };
+      for (size_t i = 0; i < route_limit; ++i) {
+        const auto& rt = net_state_.routes[i];
+        GtkWidget* btn = gtk_button_new();
+        gtk_style_context_add_class(gtk_widget_get_style_context(btn),
+                                    rt.current ? "hud-route-active" : "hud-route-row");
+        gtk_widget_set_sensitive(btn, (!rt.current && rt.reachable) ? TRUE : FALSE);
+
+        GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        uint32_t dot_col = rt.current ? hud_.statusSuccess : (rt.reachable ? hud_.textMuted : hud_.statusDanger);
+        GtkWidget* dot = makeNetDotWidget(dot_col);
+        gtk_box_pack_start(GTK_BOX(row), dot, FALSE, FALSE, 0);
+
+        std::string title_txt = rt.label.empty() ? rt.kind : rt.label;
+        std::string display_node = formatNetRouteNodeDisplay(rt);
+        if (!display_node.empty()) title_txt += " · " + display_node;
+        GtkWidget* t_lbl = gtk_label_new(title_txt.c_str());
+        gtk_label_set_xalign(GTK_LABEL(t_lbl), 0.0f);
+        gtk_label_set_ellipsize(GTK_LABEL(t_lbl), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(t_lbl, TRUE);
+        gtk_style_context_add_class(gtk_widget_get_style_context(t_lbl),
+                                    rt.current ? "hud-route-title-act"
+                                               : (rt.reachable ? "hud-route-title-std" : "hud-route-title-off"));
+        gtk_box_pack_start(GTK_BOX(row), t_lbl, TRUE, TRUE, 0);
+
+        GtkWidget* m_lbl = gtk_label_new(formatNetRouteRightText(rt).c_str());
+        gtk_style_context_add_class(gtk_widget_get_style_context(m_lbl),
+                                    rt.current ? "hud-route-met-act" : "hud-route-met-std");
+        gtk_box_pack_end(GTK_BOX(row), m_lbl, FALSE, FALSE, 0);
+        gtk_container_add(GTK_CONTAINER(btn), row);
+
+        net_live_routes_.push_back({rt.kind + "\t" + rt.addr, m_lbl, dot});
+
+        if (!rt.current && rt.reachable) {
+          g_signal_connect_data(btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+            auto* c = static_cast<RouteClickCtx*>(d);
+            auto obj = ldq::json::Value::object();
+            obj.objVal["kind"] = ldq::json::Value::string(c->kind);
+            obj.objVal["addr"] = ldq::json::Value::string(c->addr);
+            c->app->client_.send_json(kMsgSwitchRoute, ldq::json::stringify(obj));
+          }), new RouteClickCtx{this, rt.kind, rt.addr}, +[](gpointer p, GClosure*) { delete static_cast<RouteClickCtx*>(p); }, static_cast<GConnectFlags>(0));
+        }
+        gtk_box_pack_start(GTK_BOX(rt_card), btn, FALSE, FALSE, 0);
+      }
+      gtk_box_pack_start(GTK_BOX(content), rt_card, FALSE, FALSE, 0);
+    }
+
+    updateHudNetworkLiveLabels();
+    net_struct_sig_ = computeNetStructSig();
+
+    // 5. Collapsible Protocol & Transport card
+    if (!net_draft_dirty_) {
+      net_draft_mode_ = net_state_.transport_mode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST";
+      net_draft_pool_ids_ = net_state_.relay_pool_ids;
+    }
+    const bool is_relay_draft = (net_draft_mode_ == "RELAY_ONLY");
+
+    GtkWidget* ch_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(ch_card), "hud-net-card-flush");
+
+    GtkWidget* hdr_btn = gtk_button_new();
+    gtk_style_context_add_class(gtk_widget_get_style_context(hdr_btn), "hud-expand-hdr");
+    GtkWidget* hdr_hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* ch_title = gtk_label_new("协议与通道参数");
+    gtk_label_set_xalign(GTK_LABEL(ch_title), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(ch_title), "hud-row-title");
+    gtk_box_pack_start(GTK_BOX(hdr_hbox), ch_title, TRUE, TRUE, 0);
+    GtkWidget* ch_sum = gtk_label_new(is_relay_draft ? "终端模式 · 中继" : "终端模式 · P2P");
+    gtk_style_context_add_class(gtk_widget_get_style_context(ch_sum), "hud-row-val");
+    gtk_box_pack_end(GTK_BOX(hdr_hbox), makeIconWidget(12, 12, net_proto_expanded_ ? drawIconChevronDown : +[](cairo_t* cr, double w, double h, uint32_t fg) {
+      drawIconChevron(cr, w, h, fg, false);
+    }, &hud_.textMuted), FALSE, FALSE, 0);
+    gtk_box_pack_end(GTK_BOX(hdr_hbox), ch_sum, FALSE, FALSE, 0);
+    gtk_container_add(GTK_CONTAINER(hdr_btn), hdr_hbox);
+    g_signal_connect(hdr_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      s->net_proto_expanded_ = !s->net_proto_expanded_;
+      s->rebuildHudPanel();
+    }), this);
+    gtk_box_pack_start(GTK_BOX(ch_card), hdr_btn, FALSE, FALSE, 0);
+
+    if (net_proto_expanded_) {
+      GtkWidget* div_p = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+      gtk_style_context_add_class(gtk_widget_get_style_context(div_p), "hud-divider");
+      gtk_widget_set_margin_start(div_p, 11);
+      gtk_widget_set_margin_end(div_p, 11);
+      gtk_box_pack_start(GTK_BOX(ch_card), div_p, FALSE, FALSE, 0);
+
+      GtkWidget* body = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+      gtk_container_set_border_width(GTK_CONTAINER(body), 11);
+
+      // Segmented mode toggle: UDP P2P | 服务器中继
+      gtk_box_pack_start(GTK_BOX(body),
+          makeSegmentedControl({{"P2P_FIRST", "UDP P2P"}, {"RELAY_ONLY", "服务器中继"}}, net_draft_mode_,
+              +[](TermViewerApp* s, const std::string& val) {
+                s->net_draft_dirty_ = true;
+                s->net_draft_mode_ = val;
+                s->net_draft_err_.clear();
+                s->rebuildHudPanel();
+              }), FALSE, FALSE, 0);
+
+      if (!is_relay_draft) {
+        GtkWidget* as_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget* as_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+        GtkWidget* as_t = gtk_label_new("卡顿时自动切中继");
+        gtk_label_set_xalign(GTK_LABEL(as_t), 0.0f);
+        gtk_style_context_add_class(gtk_widget_get_style_context(as_t), "hud-row-title");
+        GtkWidget* as_sub = gtk_label_new("关闭后锁定 P2P 直连");
+        gtk_label_set_xalign(GTK_LABEL(as_sub), 0.0f);
+        gtk_style_context_add_class(gtk_widget_get_style_context(as_sub), "hud-hint-lbl");
+        gtk_box_pack_start(GTK_BOX(as_col), as_t, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(as_col), as_sub, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(as_row), as_col, TRUE, TRUE, 0);
+
+        GtkWidget* sw = gtk_switch_new();
+        gtk_widget_set_name(sw, "ldq-hud-switch");
+        gtk_widget_set_valign(sw, GTK_ALIGN_CENTER);
+        gtk_switch_set_active(GTK_SWITCH(sw), net_state_.auto_switch_relay ? TRUE : FALSE);
+        g_signal_connect(sw, "notify::active", G_CALLBACK(+[](GtkSwitch* w, GParamSpec*, gpointer d) {
+          auto* s = static_cast<TermViewerApp*>(d);
+          bool next_val = (gtk_switch_get_active(w) != FALSE);
+          if (next_val == s->net_state_.auto_switch_relay) return;
+          s->net_state_.auto_switch_relay = next_val;
+          s->net_struct_sig_ = s->computeNetStructSig();
+          auto obj = ldq::json::Value::object();
+          obj.objVal["autoSwitchRelay"] = ldq::json::Value::boolean(next_val);
+          obj.objVal["reconnectNow"] = ldq::json::Value::boolean(false);
+          s->client_.send_json(kMsgApplyNetCfg, ldq::json::stringify(obj));
+        }), this);
+        gtk_box_pack_end(GTK_BOX(as_row), sw, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(body), as_row, FALSE, FALSE, 0);
+      }
+
+      if (!net_state_.relay_pool.empty()) {
+        GtkWidget* rp_hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget* rp_t = gtk_label_new("中转节点");
+        gtk_label_set_xalign(GTK_LABEL(rp_t), 0.0f);
+        gtk_style_context_add_class(gtk_widget_get_style_context(rp_t), "hud-section-lbl");
+        gtk_box_pack_start(GTK_BOX(rp_hdr), rp_t, TRUE, TRUE, 0);
+        std::string cnt_str = "已选 " + std::to_string(net_draft_pool_ids_.size()) + "/" + std::to_string(net_state_.relay_pool.size());
+        GtkWidget* rp_cnt = gtk_label_new(cnt_str.c_str());
+        gtk_style_context_add_class(gtk_widget_get_style_context(rp_cnt), "hud-metric-sub");
+        gtk_box_pack_end(GTK_BOX(rp_hdr), rp_cnt, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(body), rp_hdr, FALSE, FALSE, 0);
+
+        GtkWidget* rp_sub = gtk_label_new(is_relay_draft
+                                              ? "中继模式需至少选择一个节点"
+                                              : "可全不选以仅局域网直连（需已配对）");
+        gtk_label_set_xalign(GTK_LABEL(rp_sub), 0.0f);
+        gtk_style_context_add_class(gtk_widget_get_style_context(rp_sub), "hud-hint-lbl");
+        gtk_box_pack_start(GTK_BOX(body), rp_sub, FALSE, FALSE, 0);
+
+        // Wrap multi-select relay chips (matching hud_panel.cpp .ldq-relay-chip: white/elev + border + green ✓)
+        const int max_row_w = kHudWidth - 48;
+        GtkWidget* chips_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        GtkWidget* cur_row = nullptr;
+        int cur_w = 0;
+        struct ChipCtx { TermViewerApp* app; std::string id; };
+        for (const auto& entry : net_state_.relay_pool) {
+          std::string lbl = !entry.name.empty() ? entry.name : entry.addr;
+          int cw = estimateNetChipWidth(lbl);
+          if (!cur_row || (cur_w > 0 && cur_w + 6 + cw > max_row_w)) {
+            cur_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+            gtk_box_pack_start(GTK_BOX(chips_col), cur_row, FALSE, FALSE, 0);
+            cur_w = 0;
+          }
+          bool sel = std::find(net_draft_pool_ids_.begin(), net_draft_pool_ids_.end(), entry.id) != net_draft_pool_ids_.end();
+          GtkWidget* cbtn = gtk_button_new();
+          gtk_style_context_add_class(gtk_widget_get_style_context(cbtn),
+                                      sel ? "hud-net-chip-active" : "hud-net-chip");
+          GtkWidget* chbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+          GtkWidget* mark = gtk_label_new(sel ? "✓" : "+");
+          gtk_style_context_add_class(gtk_widget_get_style_context(mark),
+                                      sel ? "hud-relay-check" : "hud-relay-plus");
+          GtkWidget* nlbl = gtk_label_new(lbl.c_str());
+          gtk_box_pack_start(GTK_BOX(chbox), mark, FALSE, FALSE, 0);
+          gtk_box_pack_start(GTK_BOX(chbox), nlbl, FALSE, FALSE, 0);
+          gtk_container_add(GTK_CONTAINER(cbtn), chbox);
+          g_signal_connect_data(cbtn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+            auto* c = static_cast<ChipCtx*>(d);
+            auto* s = c->app;
+            s->net_draft_dirty_ = true;
+            s->net_draft_err_.clear();
+            auto it = std::find(s->net_draft_pool_ids_.begin(), s->net_draft_pool_ids_.end(), c->id);
+            if (it != s->net_draft_pool_ids_.end()) s->net_draft_pool_ids_.erase(it);
+            else s->net_draft_pool_ids_.push_back(c->id);
+            s->rebuildHudPanel();
+          }), new ChipCtx{this, entry.id}, +[](gpointer p, GClosure*) { delete static_cast<ChipCtx*>(p); }, static_cast<GConnectFlags>(0));
+          gtk_box_pack_start(GTK_BOX(cur_row), cbtn, FALSE, FALSE, 0);
+          cur_w += (cur_w > 0 ? 6 : 0) + cw;
+        }
+        gtk_box_pack_start(GTK_BOX(body), chips_col, FALSE, FALSE, 0);
+      }
+
+      if (!net_draft_err_.empty()) {
+        GtkWidget* err_lbl = gtk_label_new(net_draft_err_.c_str());
+        gtk_label_set_line_wrap(GTK_LABEL(err_lbl), TRUE);
+        gtk_label_set_xalign(GTK_LABEL(err_lbl), 0.0f);
+        gtk_style_context_add_class(gtk_widget_get_style_context(err_lbl), "hud-warn-lbl");
+        gtk_box_pack_start(GTK_BOX(body), err_lbl, FALSE, FALSE, 0);
+      }
+
+      bool actually_dirty = net_draft_dirty_ &&
+                            ((net_draft_mode_ != (net_state_.transport_mode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST")) ||
+                             (net_draft_pool_ids_ != net_state_.relay_pool_ids));
+      if (actually_dirty) {
+        GtkWidget* div_a = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+        gtk_style_context_add_class(gtk_widget_get_style_context(div_a), "hud-divider");
+        gtk_box_pack_start(GTK_BOX(body), div_a, FALSE, FALSE, 2);
+
+        GtkWidget* act_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        GtkWidget* cancel_btn = gtk_button_new_with_label("还原");
+        gtk_style_context_add_class(gtk_widget_get_style_context(cancel_btn), "hud-net-action-btn");
+        g_signal_connect(cancel_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+          auto* s = static_cast<TermViewerApp*>(d);
+          s->net_draft_dirty_ = false;
+          s->net_draft_err_.clear();
+          s->net_draft_mode_ = s->net_state_.transport_mode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST";
+          s->net_draft_pool_ids_ = s->net_state_.relay_pool_ids;
+          s->rebuildHudPanel();
+        }), this);
+        gtk_box_pack_start(GTK_BOX(act_row), cancel_btn, TRUE, TRUE, 0);
+
+        GtkWidget* apply_btn = gtk_button_new_with_label("应用并重连");
+        gtk_style_context_add_class(gtk_widget_get_style_context(apply_btn), "hud-primary-btn");
+        g_signal_connect(apply_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer d) {
+          auto* s = static_cast<TermViewerApp*>(d);
+          bool has_legacy = !s->net_state_.tunnel_server.empty();
+          if (s->net_draft_pool_ids_.empty() && !has_legacy) {
+            if (s->net_draft_mode_ == "RELAY_ONLY") {
+              s->net_draft_err_ = "当前为「中继模式」，请至少选择一个中转节点";
+              s->rebuildHudPanel();
+              return;
+            }
+            if (!s->net_state_.has_tunnel_token) {
+              s->net_draft_err_ = "未配对主机请至少选择一个中转节点";
+              s->rebuildHudPanel();
+              return;
+            }
+          }
+          auto obj = ldq::json::Value::object();
+          obj.objVal["transportMode"] = ldq::json::Value::string(s->net_draft_mode_);
+          auto arr = ldq::json::Value::array();
+          for (const auto& id : s->net_draft_pool_ids_) arr.arrVal.push_back(ldq::json::Value::string(id));
+          obj.objVal["relayPoolIds"] = arr;
+          obj.objVal["reconnectNow"] = ldq::json::Value::boolean(true);
+          s->client_.send_json(kMsgApplyNetCfg, ldq::json::stringify(obj));
+          s->net_draft_dirty_ = false;
+          s->net_draft_err_.clear();
+          s->rebuildHudPanel();
+        }), this);
+        gtk_box_pack_start(GTK_BOX(act_row), apply_btn, TRUE, TRUE, 0);
+        gtk_box_pack_start(GTK_BOX(body), act_row, FALSE, FALSE, 0);
+      }
+
+      gtk_box_pack_start(GTK_BOX(ch_card), body, FALSE, FALSE, 0);
+    }
+
+    gtk_box_pack_start(GTK_BOX(content), ch_card, FALSE, FALSE, 0);
   }
 
   void buildHudDisplayPage() {
@@ -3872,6 +4627,70 @@ class TermViewerApp {
           }
         }
         updateStatusPill();
+        break;
+      }
+
+      case kMsgNetworkStatus: {
+        net_state_.connected = root.getBool("connected", false);
+        net_state_.transport_mode = root.getString("transportMode", "P2P_FIRST");
+        net_state_.auto_switch_relay = root.getBool("autoSwitchRelay", true);
+        net_state_.has_tunnel_token = root.getBool("hasTunnelToken", false);
+        net_state_.tunnel_server = root.getString("tunnelServer");
+        net_state_.mode_label = root.getString("modeLabel", "未连接");
+        net_state_.active_route = root.getString("activeRoute");
+        net_state_.active_addr = root.getString("activeAddr");
+        net_state_.rtt_ms = root.getNumber("rttMs", -1.0);
+        net_state_.min_rtt_ms = root.getNumber("minRttMs", -1.0);
+        net_state_.jitter_ms = root.getNumber("jitterMs", 0.0);
+        net_state_.loss_pct = root.getNumber("lossPct", 0.0);
+        net_state_.rx_bytes_per_sec = static_cast<uint64_t>(std::max(0.0, root.getNumber("rxBytesPerSec", 0.0)));
+        net_state_.tx_bytes_per_sec = static_cast<uint64_t>(std::max(0.0, root.getNumber("txBytesPerSec", 0.0)));
+        net_state_.total_rx_bytes = static_cast<uint64_t>(std::max(0.0, root.getNumber("totalRxBytes", 0.0)));
+        net_state_.total_tx_bytes = static_cast<uint64_t>(std::max(0.0, root.getNumber("totalTxBytes", 0.0)));
+        net_state_.started_at_ms = static_cast<int64_t>(root.getNumber("startedAtMs", 0.0));
+        net_state_.relay_disabled = root.getBool("relayDisabled", false);
+        net_state_.notice = root.getString("notice");
+        net_state_.error = root.getString("error");
+        net_state_.relay_pool_ids.clear();
+        if (const auto* arr = root.get("relayPoolIds"); arr && arr->isArray()) {
+          for (const auto& item : arr->arrVal) {
+            if (item.isString() && !item.strVal.empty()) net_state_.relay_pool_ids.push_back(item.strVal);
+          }
+        }
+        net_state_.relay_pool.clear();
+        if (const auto* arr = root.get("relayPool"); arr && arr->isArray()) {
+          for (const auto& item : arr->arrVal) {
+            net_state_.relay_pool.push_back({item.getString("id"), item.getString("name"), item.getString("addr")});
+          }
+        }
+        net_state_.routes.clear();
+        if (const auto* arr = root.get("routes"); arr && arr->isArray()) {
+          for (const auto& item : arr->arrVal) {
+            TermNetRoute rt;
+            rt.kind = item.getString("kind");
+            rt.label = item.getString("label");
+            rt.node_name = item.getString("nodeName");
+            rt.addr = item.getString("addr");
+            rt.reachable = item.getBool("reachable", false);
+            rt.relay_disabled = item.getBool("relayDisabled", false);
+            rt.rtt_ms = item.getNumber("rttMs", 0.0);
+            rt.loss_pct = item.getNumber("lossPct", 0.0);
+            rt.current = item.getBool("current", false);
+            net_state_.routes.push_back(std::move(rt));
+          }
+        }
+        if (!net_draft_dirty_) {
+          net_draft_mode_ = net_state_.transport_mode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST";
+          net_draft_pool_ids_ = net_state_.relay_pool_ids;
+        }
+        if (hud_open_ && hud_page_ == "network") {
+          std::string sig = computeNetStructSig();
+          if (sig == net_struct_sig_ && net_rtt_val_) {
+            updateHudNetworkLiveLabels();
+          } else {
+            rebuildHudPanel();
+          }
+        }
         break;
       }
 

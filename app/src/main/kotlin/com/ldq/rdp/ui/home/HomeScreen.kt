@@ -1364,7 +1364,13 @@ fun HomeScreen(
     val syncedTarget = standaloneTerminalProfile
     StandaloneRemoteTerminalRoute(
       profile = syncedTarget,
+      relayPool = relayPoolState.entries,
       identityDir = tunnelIdentityDir,
+      onUpdateProfile = { updated ->
+        val nextList = profiles.map { if (it.id == updated.id) updated else it }
+        profiles = nextList
+        repository.saveProfiles(nextList)
+      },
       onSaveCredentials = { user, pass, domain ->
         val updated = syncedTarget.copy(
           terminalUsername = user,
@@ -5895,6 +5901,42 @@ private fun ProfileSectionEditorFields(
           style = MaterialTheme.typography.bodySmall,
           color = TextMuted,
         )
+        if (form.sessionProtocol == SessionProtocol.RDP) {
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+              value = form.username,
+              onValueChange = { form.username = it },
+              label = { Text("RDP 用户名") },
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.weight(1f),
+            )
+            OutlinedTextField(
+              value = form.domain,
+              onValueChange = { form.domain = it },
+              label = { Text("域（可选）") },
+              singleLine = true,
+              colors = textFieldColors,
+              modifier = Modifier.weight(1f),
+            )
+          }
+          OutlinedTextField(
+            value = form.password,
+            onValueChange = { form.password = it },
+            label = { Text("RDP 密码") },
+            visualTransformation = PasswordVisualTransformation(),
+            singleLine = true,
+            colors = textFieldColors,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          if (form.username.isBlank() || form.password.isBlank()) {
+            Text(
+              text = "RDP 模式需填写 Windows 用户名和登录密码，否则 NLA 认证会被取消",
+              style = MaterialTheme.typography.bodySmall,
+              color = StatusWarning,
+            )
+          }
+        }
       }
       if (form.transportMode != TransportMode.DIRECT_TCP) {
         HorizontalDivider(color = HairlineBorder)
@@ -6029,42 +6071,6 @@ private fun ProfileSectionEditorFields(
               },
             )
           }
-        }
-      }
-      if (form.sessionProtocol == SessionProtocol.RDP) {
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          OutlinedTextField(
-            value = form.username,
-            onValueChange = { form.username = it },
-            label = { Text("RDP 用户名") },
-            singleLine = true,
-            colors = textFieldColors,
-            modifier = Modifier.weight(1f),
-          )
-          OutlinedTextField(
-            value = form.domain,
-            onValueChange = { form.domain = it },
-            label = { Text("域（可选）") },
-            singleLine = true,
-            colors = textFieldColors,
-            modifier = Modifier.weight(1f),
-          )
-        }
-        OutlinedTextField(
-          value = form.password,
-          onValueChange = { form.password = it },
-          label = { Text("RDP 密码") },
-          visualTransformation = PasswordVisualTransformation(),
-          singleLine = true,
-          colors = textFieldColors,
-          modifier = Modifier.fillMaxWidth(),
-        )
-        if (form.username.isBlank() || form.password.isBlank()) {
-          Text(
-            text = "RDP 模式需填写 Windows 用户名和登录密码，否则 NLA 认证会被取消",
-            style = MaterialTheme.typography.bodySmall,
-            color = StatusWarning,
-          )
         }
       }
       Text("传输模式", style = MaterialTheme.typography.labelMedium, color = TextSecondary)

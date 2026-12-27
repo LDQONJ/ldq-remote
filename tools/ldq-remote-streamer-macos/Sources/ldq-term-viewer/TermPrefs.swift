@@ -260,6 +260,10 @@ struct TermHudPalette {
     let rowHoverBg: NSColor
     let segHoverBg: NSColor
     let chipHoverBg: NSColor
+    let routeHoverBg: NSColor
+    let routeActiveBg: NSColor
+    let routeActiveBorder: NSColor
+    let selectedTileHoverBg: NSColor
     let dangerBtnBg: NSColor
     let dangerBtnHoverBg: NSColor
     let dangerBorder: NSColor
@@ -285,6 +289,10 @@ struct TermHudPalette {
         rowHoverBg: nsColor(rgb: 0x27272E, alpha: 0.35),
         segHoverBg: nsColor(rgb: 0x27272E, alpha: 0.50),
         chipHoverBg: nsColor(rgb: 0x26262E),
+        routeHoverBg: nsColor(rgb: 0x24242C),
+        routeActiveBg: nsColor(rgb: 0x34C759, alpha: 0.14),
+        routeActiveBorder: nsColor(rgb: 0x34C759, alpha: 0.58),
+        selectedTileHoverBg: nsColor(rgb: 0xFAFAFA, alpha: 0.92),
         dangerBtnBg: nsColor(rgb: 0xEF4444, alpha: 0.10),
         dangerBtnHoverBg: nsColor(rgb: 0xEF4444, alpha: 0.22),
         dangerBorder: nsColor(rgb: 0xEF4444, alpha: 0.55)
@@ -311,6 +319,10 @@ struct TermHudPalette {
         rowHoverBg: nsColor(rgb: 0x0F172A, alpha: 0.05),
         segHoverBg: nsColor(rgb: 0x0F172A, alpha: 0.07),
         chipHoverBg: nsColor(rgb: 0xE5E7EB),
+        routeHoverBg: nsColor(rgb: 0xEBEEF3),
+        routeActiveBg: nsColor(rgb: 0x16A34A, alpha: 0.10),
+        routeActiveBorder: nsColor(rgb: 0x16A34A, alpha: 0.45),
+        selectedTileHoverBg: nsColor(rgb: 0x27272A, alpha: 0.92),
         dangerBtnBg: nsColor(rgb: 0xDC2626, alpha: 0.08),
         dangerBtnHoverBg: nsColor(rgb: 0xDC2626, alpha: 0.16),
         dangerBorder: nsColor(rgb: 0xDC2626, alpha: 0.42)

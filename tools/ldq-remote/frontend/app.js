@@ -5442,11 +5442,12 @@ function applyRemoteEditorSectionScope(sectionKey, isStream, isHeadless = false)
           rdpNotice = document.createElement("div");
           rdpNotice.id = "reSecurityRdpNotice";
           rdpNotice.className = "inline-banner warn";
-          rdpNotice.textContent = "隐私屏、锁屏自动解锁、断开后自动锁屏及阻止被控端输入仅在「视频串流」模式下生效；如需修改 RDP 登录密码，请前往「网络线路」。";
+          rdpNotice.textContent = "隐私屏、锁屏自动解锁、断开后自动锁屏及阻止被控端输入仅在「视频串流」模式下生效。";
           scrollBox.prepend(rdpNotice);
         }
         rdpNotice.classList.remove("hidden");
         allow(rdpNotice);
+        allow(document.getElementById("reRdpCredSection"));
       }
     }
     if (!isDirectTcp) {
@@ -5455,7 +5456,6 @@ function applyRemoteEditorSectionScope(sectionKey, isStream, isHeadless = false)
   } else if (sectionKey === "NETWORK") {
     if (!isHeadless) {
       allow(document.getElementById("reProtocolChips")?.closest(".field"));
-      allow(document.getElementById("reRdpCredSection"));
     }
     allow(document.getElementById("reTransportChips")?.closest(".field"));
     allow(document.getElementById("reAutoSwitchRow"));
