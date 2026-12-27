@@ -2346,6 +2346,8 @@ private:
 
       case WM_CAPTURECHANGED:
         if (reinterpret_cast<HWND>(lp) != hwnd) {
+          pressedTitleBtnKind_ = HitKind::None;
+          pressedTabCloseId_ = 0;
           selecting_ = false;
           selectMode_ = SelectMode::None;
           dragTabCandidateId_ = 0;
@@ -2985,12 +2987,20 @@ private:
           SetCapture(hwnd);
           return 0;
         }
-        if (hr.kind == HitKind::CaptionMin) { ShowWindow(hwnd, SW_MINIMIZE); return 0; }
-        if (hr.kind == HitKind::CaptionMax) { ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
-        if (hr.kind == HitKind::CaptionClose) { PostMessageW(hwnd, WM_CLOSE, 0, 0); return 0; }
+        if (hr.kind == HitKind::CaptionMin || hr.kind == HitKind::CaptionMax || hr.kind == HitKind::CaptionClose) {
+          pressedTitleBtnKind_ = hr.kind;
+          pressedTabCloseId_ = 0;
+          SetCapture(hwnd);
+          return 0;
+        }
         if (hr.kind == HitKind::TabScrollLeft) { scrollTabStripBy(-renderer_.tabScrollStepX()); return 0; }
         if (hr.kind == HitKind::TabScrollRight) { scrollTabStripBy(renderer_.tabScrollStepX()); return 0; }
-        if (hr.kind == HitKind::TabClose) { closeAndKillTab(hr.tabId); return 0; }
+        if (hr.kind == HitKind::TabClose) {
+          pressedTitleBtnKind_ = hr.kind;
+          pressedTabCloseId_ = hr.tabId;
+          SetCapture(hwnd);
+          return 0;
+        }
         if (hr.kind == HitKind::TabItem) {
           activateTab(hr.tabId);
           if (editingTabId_ == 0 && tabs_.size() > 1) {
@@ -3119,6 +3129,24 @@ private:
         float s = renderer_.dpiScale();
         float dx = GET_X_LPARAM(lp) / s;
         float dy = GET_Y_LPARAM(lp) / s;
+        if (pressedTitleBtnKind_ != HitKind::None) {
+          HitKind pk = pressedTitleBtnKind_;
+          uint32_t tabId = pressedTabCloseId_;
+          pressedTitleBtnKind_ = HitKind::None;
+          pressedTabCloseId_ = 0;
+          ReleaseCapture();
+          HitRegion hr = renderer_.hitTest(dx, dy);
+          if (pk == HitKind::CaptionMin && hr.kind == HitKind::CaptionMin) {
+            ShowWindow(hwnd, SW_MINIMIZE);
+          } else if (pk == HitKind::CaptionMax && hr.kind == HitKind::CaptionMax) {
+            ShowWindow(hwnd, IsZoomed(hwnd) ? SW_RESTORE : SW_MAXIMIZE);
+          } else if (pk == HitKind::CaptionClose && hr.kind == HitKind::CaptionClose) {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+          } else if (pk == HitKind::TabClose && hr.kind == HitKind::TabClose && hr.tabId == tabId) {
+            closeAndKillTab(tabId);
+          }
+          return 0;
+        }
         if (dragTabCandidateId_ != 0) {
           bool didReorder = tabDragging_ && tabReordered_;
           dragTabCandidateId_ = 0;
@@ -3484,6 +3512,8 @@ private:
   float termTileOffsetX_ = 0.0f;
   float termTileWidthDip_ = 80.0f;
   bool scrollbarDragging_ = false;
+  HitKind pressedTitleBtnKind_ = HitKind::None;
+  uint32_t pressedTabCloseId_ = 0;
   uint32_t dragTabCandidateId_ = 0;
   bool tabDragging_ = false;
   bool tabReordered_ = false;

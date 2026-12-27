@@ -77,6 +77,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
     private var lastTabClickPoint: NSPoint = .zero
     private var swallowTabMouseUp = false
     private var swallowTabDrag = false
+    private var pressedCloseLocalId: UInt32 = 0
     private var dragCandidateLocalId: UInt32 = 0
     private var tabDragging = false
     private var tabReordered = false
@@ -152,6 +153,20 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
             }
             if swallowTabDrag { return true }
         } else if event.type == .leftMouseUp {
+            if pressedCloseLocalId != 0 {
+                let targetId = pressedCloseLocalId
+                pressedCloseLocalId = 0
+                swallowTabMouseUp = false
+                swallowTabDrag = false
+                let pt = convert(event.locationInWindow, from: nil)
+                computeLayout()
+                if bounds.contains(pt), pt.x >= leadingTrafficLightInset,
+                   let entry = tabRects.first(where: { $0.localId == targetId }),
+                   entry.rect.contains(pt), tabViewRect.contains(pt), entry.closeRect.contains(pt) {
+                    delegate?.tabBarDidClose(localId: targetId)
+                }
+                return true
+            }
             if dragCandidateLocalId != 0 {
                 let didReorder = tabDragging && tabReordered
                 dragCandidateLocalId = 0
@@ -209,6 +224,7 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
         guard event.type == .leftMouseDown else {
             return false
         }
+        pressedCloseLocalId = 0
         swallowTabMouseUp = false
         swallowTabDrag = false
         if let win = window, !win.isKeyWindow {
@@ -271,9 +287,9 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
             if entry.closeRect.contains(pt) {
                 lastTabClickLocalId = 0
                 lastTabClickTime = 0
+                pressedCloseLocalId = entry.localId
                 swallowTabMouseUp = true
                 swallowTabDrag = true
-                delegate?.tabBarDidClose(localId: entry.localId)
                 return true
             }
             let now = event.timestamp

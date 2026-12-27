@@ -797,6 +797,7 @@ class TermViewerApp {
   bool close_hover_ = false;
   bool min_hover_ = false;
   bool max_hover_ = false;
+  int win_ctrl_pressed_ = -1;
   bool fab_hover_ = false;
   bool fab_dragging_ = false;
   bool spacer_pressed_ = false;
@@ -1098,7 +1099,8 @@ class TermViewerApp {
   GtkWidget* makeWinCtrlButton(int kind) {
     GtkWidget* da = gtk_drawing_area_new();
     gtk_widget_set_size_request(da, 42, 34);
-    gtk_widget_add_events(da, GDK_BUTTON_PRESS_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+    gtk_widget_add_events(da, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
+                              GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
     auto* ctx = new std::pair<TermViewerApp*, int>(this, kind);
     g_object_set_data_full(G_OBJECT(da), "ldq-wc", ctx, +[](gpointer p) {
       delete static_cast<std::pair<TermViewerApp*, int>*>(p);
@@ -1171,23 +1173,39 @@ class TermViewerApp {
       }
       return FALSE;
     };
-    auto clickCb = +[](GtkWidget* w, GdkEventButton* ev, gpointer) -> gboolean {
+    auto pressCb = +[](GtkWidget* w, GdkEventButton* ev, gpointer) -> gboolean {
       if (ev->button != 1) return FALSE;
       auto* p = static_cast<std::pair<TermViewerApp*, int>*>(g_object_get_data(G_OBJECT(w), "ldq-wc"));
       if (!p) return FALSE;
-      if (p->second == 0) gtk_window_iconify(GTK_WINDOW(p->first->window_));
-      else if (p->second == 1) {
-        if (p->first->win_maximized_) gtk_window_unmaximize(GTK_WINDOW(p->first->window_));
-        else gtk_window_maximize(GTK_WINDOW(p->first->window_));
+      p->first->win_ctrl_pressed_ = p->second;
+      return TRUE;
+    };
+    auto releaseCb = +[](GtkWidget* w, GdkEventButton* ev, gpointer) -> gboolean {
+      if (ev->button != 1) return FALSE;
+      auto* p = static_cast<std::pair<TermViewerApp*, int>*>(g_object_get_data(G_OBJECT(w), "ldq-wc"));
+      if (!p) return FALSE;
+      auto* self = p->first;
+      int kind = p->second;
+      int pressed = self->win_ctrl_pressed_;
+      self->win_ctrl_pressed_ = -1;
+      if (pressed != kind) return TRUE;
+      double bw = gtk_widget_get_allocated_width(w);
+      double bh = gtk_widget_get_allocated_height(w);
+      if (ev->x < 0.0 || ev->y < 0.0 || ev->x >= bw || ev->y >= bh) return TRUE;
+      if (kind == 0) gtk_window_iconify(GTK_WINDOW(self->window_));
+      else if (kind == 1) {
+        if (self->win_maximized_) gtk_window_unmaximize(GTK_WINDOW(self->window_));
+        else gtk_window_maximize(GTK_WINDOW(self->window_));
       } else {
-        gtk_widget_destroy(p->first->window_);
+        gtk_widget_destroy(self->window_);
       }
       return TRUE;
     };
     g_signal_connect(da, "draw", G_CALLBACK(drawCb), nullptr);
     g_signal_connect(da, "enter-notify-event", G_CALLBACK(enterCb), nullptr);
     g_signal_connect(da, "leave-notify-event", G_CALLBACK(leaveCb), nullptr);
-    g_signal_connect(da, "button-press-event", G_CALLBACK(clickCb), nullptr);
+    g_signal_connect(da, "button-press-event", G_CALLBACK(pressCb), nullptr);
+    g_signal_connect(da, "button-release-event", G_CALLBACK(releaseCb), nullptr);
     return da;
   }
 
