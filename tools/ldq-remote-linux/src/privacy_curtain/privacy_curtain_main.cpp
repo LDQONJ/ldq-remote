@@ -78,13 +78,17 @@ struct CurtainApp {
   std::string stdin_buf;
   guint reload_timer_id = 0;
   guint rebuild_timer_id = 0;
+  guint ready_poll_timer_id = 0;
   guint stdin_watch_id = 0;
   bool quitting = false;
 };
 
 void maybe_send_ready_ack(CurtainApp& app);
+void dump_curtain_state(const CurtainApp& app, const char* tag);
 void on_window_after_paint(GdkFrameClock*, gpointer user_data);
 void detach_frame_clock(CurtainWindowEntry& entry);
+void ensure_ready_poll_timer(CurtainApp& app);
+void stop_ready_poll_timer(CurtainApp& app);
 
 CurtainApp* g_app = nullptr;
 
@@ -258,7 +262,10 @@ gboolean on_curtain_draw(GtkWidget* widget, cairo_t* cr, gpointer user_data) {
   const double exp_sc = std::max(1.0, static_cast<double>(entry->scale_percent) / 100.0);
   const double exp_w = entry->phys_w > 0 ? (static_cast<double>(entry->phys_w) / exp_sc) : w;
   const double exp_h = entry->phys_h > 0 ? (static_cast<double>(entry->phys_h) / exp_sc) : h;
-  entry->size_ok = (w >= exp_w * 0.85 && h >= exp_h * 0.85);
+  const bool orient_ok =
+      (entry->phys_w == 0 || entry->phys_h == 0 || entry->phys_w == entry->phys_h) ||
+      ((alloc.height > alloc.width) == (entry->phys_h > entry->phys_w));
+  entry->size_ok = orient_ok && (w >= exp_w * 0.85 && h >= exp_h * 0.85);
   if (g_app->wait_token != 0 && entry->size_ok && entry->drawn_token != g_app->wait_token) {
     entry->drawn_token = g_app->wait_token;
     entry->commit_count = 0;
@@ -279,8 +286,11 @@ gboolean on_curtain_draw(GtkWidget* widget, cairo_t* cr, gpointer user_data) {
   if (pb) {
     const double src_w = std::max(1.0, static_cast<double>(gdk_pixbuf_get_width(pb)));
     const double src_h = std::max(1.0, static_cast<double>(gdk_pixbuf_get_height(pb)));
-    const double dst_px_w = entry->phys_w > 0 ? static_cast<double>(entry->phys_w) : w;
-    const double dst_px_h = entry->phys_h > 0 ? static_cast<double>(entry->phys_h) : h;
+    const bool use_spec_px =
+        entry->phys_w > 0 && entry->phys_h > 0 &&
+        ((entry->phys_w == entry->phys_h) || ((h > w) == (entry->phys_h > entry->phys_w)));
+    const double dst_px_w = use_spec_px ? static_cast<double>(entry->phys_w) : w;
+    const double dst_px_h = use_spec_px ? static_cast<double>(entry->phys_h) : h;
     const PrivacyRect px_rect = compute_privacy_fit_rect(
         dst_px_w, dst_px_h, src_w, src_h,
         dcfg.fit_mode, dcfg.cover_offset_x, dcfg.cover_offset_y);
@@ -324,6 +334,65 @@ void maybe_attach_frame_clock(CurtainWindowEntry& entry) {
       g_signal_connect(fc, "after-paint", G_CALLBACK(on_window_after_paint), &entry);
 }
 
+void dump_curtain_state(const CurtainApp& app, const char* tag) {
+  std::printf("[privacy-curtain] dump(%s) vis=%d tok=%llu acked=%llu specs=%zu wins=%zu\n",
+              tag ? tag : "-", app.visible ? 1 : 0,
+              static_cast<unsigned long long>(app.wait_token),
+              static_cast<unsigned long long>(app.acked_token),
+              app.display_specs.size(), app.windows.size());
+  for (const auto& w : app.windows) {
+    if (!w) continue;
+    GdkWindow* gw = w->window ? gtk_widget_get_window(w->window) : nullptr;
+    unsigned st = gw ? static_cast<unsigned>(gdk_window_get_state(gw)) : 0U;
+    std::printf("[privacy-curtain]   win disp=%s idx=%d alloc=%dx%d phys=%ux%u scale=%d%% ok=%d dtok=%llu ctok=%llu commits=%d state=0x%x\n",
+                w->display_id.c_str(), w->monitor_index, w->last_alloc_w, w->last_alloc_h,
+                w->phys_w, w->phys_h, w->scale_percent, w->size_ok ? 1 : 0,
+                static_cast<unsigned long long>(w->drawn_token),
+                static_cast<unsigned long long>(w->committed_token),
+                w->commit_count, st);
+  }
+  std::fflush(stdout);
+}
+
+void stop_ready_poll_timer(CurtainApp& app) {
+  if (app.ready_poll_timer_id != 0) {
+    g_source_remove(app.ready_poll_timer_id);
+    app.ready_poll_timer_id = 0;
+  }
+}
+
+gboolean on_ready_poll_timer(gpointer) {
+  if (!g_app || !g_app->visible || g_app->wait_token == 0 || g_app->acked_token == g_app->wait_token) {
+    if (g_app) g_app->ready_poll_timer_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  GdkDisplay* dpy = gdk_display_get_default();
+  GdkScreen* screen = dpy ? gdk_display_get_default_screen(dpy) : nullptr;
+  for (const auto& w : g_app->windows) {
+    if (!w || !w->window) continue;
+    if (!w->size_ok && screen && w->monitor_index >= 0) {
+      gtk_window_fullscreen_on_monitor(GTK_WINDOW(w->window), screen, w->monitor_index);
+    }
+    if (GdkWindow* gw = gtk_widget_get_window(w->window)) {
+      gdk_window_raise(gw);
+    }
+    if (w->area && (!w->size_ok || w->committed_token != g_app->wait_token || w->commit_count < 2)) {
+      gtk_widget_queue_draw(w->area);
+    }
+  }
+  maybe_send_ready_ack(*g_app);
+  if (g_app->acked_token == g_app->wait_token) {
+    g_app->ready_poll_timer_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+void ensure_ready_poll_timer(CurtainApp& app) {
+  if (app.ready_poll_timer_id != 0) return;
+  app.ready_poll_timer_id = g_timeout_add(120, on_ready_poll_timer, nullptr);
+}
+
 void maybe_send_ready_ack(CurtainApp& app) {
   if (app.ack_fd < 0 || app.wait_token == 0 || app.acked_token == app.wait_token) return;
   const size_t expected = app.display_specs.empty() ? 1 : app.display_specs.size();
@@ -334,6 +403,7 @@ void maybe_send_ready_ack(CurtainApp& app) {
     }
   }
   app.acked_token = app.wait_token;
+  stop_ready_poll_timer(app);
   for (const auto& w : app.windows) {
     if (!w) continue;
     GdkWindow* gw = w->window ? gtk_widget_get_window(w->window) : nullptr;
@@ -718,15 +788,22 @@ void handle_command(CurtainApp& app, const std::string& raw_line) {
         if (w->area) gtk_widget_queue_draw(w->area);
       }
     }
+    ensure_ready_poll_timer(app);
     maybe_send_ready_ack(app);
+  } else if (line == "DUMP") {
+    dump_curtain_state(app, "cmd");
   } else if (line == "APPLY") {
     app.visible = true;
     reload_config_if_changed(app, true);
     rebuild_curtain_windows(app);
+    if (app.wait_token != 0 && app.acked_token != app.wait_token) {
+      ensure_ready_poll_timer(app);
+    }
   } else if (line == "HIDE") {
     app.visible = false;
     app.wait_token = 0;
     app.acked_token = 0;
+    stop_ready_poll_timer(app);
     if (app.rebuild_timer_id != 0) {
       g_source_remove(app.rebuild_timer_id);
       app.rebuild_timer_id = 0;
@@ -880,6 +957,7 @@ int main(int argc, char** argv) {
 
   if (app.reload_timer_id != 0) g_source_remove(app.reload_timer_id);
   if (app.rebuild_timer_id != 0) g_source_remove(app.rebuild_timer_id);
+  stop_ready_poll_timer(app);
   if (app.stdin_watch_id != 0) g_source_remove(app.stdin_watch_id);
   destroy_all_windows(app);
   app.image_cache.clear();

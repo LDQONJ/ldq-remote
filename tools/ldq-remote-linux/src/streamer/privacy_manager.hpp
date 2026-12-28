@@ -31,6 +31,7 @@ class PrivacyCurtainClient {
       uint64_t ready_token = 0);
 
   bool wait_ready(uint64_t ready_token, int timeout_ms);
+  void dump_state();
   uint64_t next_ready_token() { return ++ready_seq_; }
 
   void hide();

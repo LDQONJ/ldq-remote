@@ -66,14 +66,27 @@ class WaylandMutterBackend final : public IDisplayBackend {
   void reset_cursor_tracking() override;
   bool has_damage() const override { return true; }
   bool is_alive() const override;
+  bool is_session_locked() const override { return session_locked_.load(); }
+  bool is_session_lost() const override { return session_lost_.load(); }
+  bool was_open_failed_locked() const override { return open_failed_locked_.load(); }
+  void set_stay_open_when_locked(bool enabled) override { stay_open_when_locked_.store(enabled); }
   void set_privacy_screen(bool enabled) override;
   void tick_privacy() override;
 
   // Persistent-keeper integration helpers.
-  bool has_active_session() const { return session_started_; }
-  bool is_virtual_session_active() const { return session_started_ && stream_is_virtual_; }
-  bool is_privacy_active() const { return privacy_screen_enabled_ && stream_is_virtual_; }
+  bool has_active_session() const { return session_started_.load(); }
+  bool is_virtual_session_active() const { return session_started_.load() && stream_is_virtual_.load(); }
+  bool is_privacy_active() const { return privacy_screen_enabled_.load() && stream_is_virtual_.load(); }
   bool is_curtain_visible() const { return privacy_curtain_.is_visible(); }
+  bool is_session_inhibited() const { return session_inhibited_.load(); }
+  bool last_error_was_locked() const { return last_error_locked_.load(); }
+  bool is_unlock_settled() const;
+  bool is_in_lock_cooldown() const;
+  bool has_pending_unlock_restore() const { return pending_unlock_restore_.load(); }
+  void refresh_lock_state();
+  void handle_session_lost_standby();
+  void reset_after_session_loss();
+  void perform_deferred_unlock_restore();
   std::string virtual_connector() const;
   void set_capture_paused(bool paused) { capture_paused_.store(paused); }
   void set_display_backup_path(const std::string& path);
@@ -139,7 +152,7 @@ class WaylandMutterBackend final : public IDisplayBackend {
 
   struct DisplayState {
     uint32_t serial = 0;
-    int layout_mode = 2;  // 1=physical, 2=logical
+    int layout_mode = 2;  // Mutter DisplayConfig enum: 1=logical, 2=physical
     std::string renderer;
     std::vector<MonitorInfo> monitors;
     std::vector<LogicalMonitorInfo> logical_monitors;
@@ -157,6 +170,23 @@ class WaylandMutterBackend final : public IDisplayBackend {
   bool get_mutter_power_save_mode(int& out_mode) const;
   bool set_mutter_power_save_mode(int mode) const;
   bool pulse_mutter_power_save_mode(const std::vector<std::string>& phys_conns);
+  bool is_gnome_overlay_available() const;
+  bool gnome_overlay_show(
+      const std::string& mode,
+      const std::string& conf_path,
+      const std::vector<std::string>& phys_conns,
+      uint32_t& out_count,
+      uint32_t& out_seq) const;
+  bool gnome_overlay_ping(bool& out_active, uint32_t& out_count, std::string& out_mode, uint32_t& out_seq) const;
+  bool gnome_overlay_get_state_json(std::string& out_json) const;
+  bool wait_gnome_overlay_committed(
+      const std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& expected_specs,
+      uint32_t base_seq,
+      int timeout_ms) const;
+  bool verify_applied_physical_layout(
+      const std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>>& layout,
+      int timeout_ms) const;
+  void gnome_overlay_hide() const;
   bool build_virtual_plus_physical_layout(
       const DisplayState& cur,
       const std::string& vconn,
@@ -180,10 +210,13 @@ class WaylandMutterBackend final : public IDisplayBackend {
       uint32_t aligned_w,
       uint32_t aligned_h,
       double chosen_sc);
-  void save_initial_display_config_once(const DisplayState& st);
+  void save_initial_display_config_once(const DisplayState& st, bool allow_refresh = false);
   void save_display_backup_to_disk(const DisplayState& st, int power_save_mode) const;
   void remove_display_backup_file() const;
   void restore_saved_display_config();
+  bool ensure_fractional_scaling_enabled(double target_scale);
+  void restore_saved_experimental_features();
+  bool query_screensaver_active(bool& out_active) const;
   void schedule_monitors_changed_reconcile();
   void handle_monitors_changed_timer();
   static bool extract_monitor_layout_state(
@@ -235,6 +268,15 @@ class WaylandMutterBackend final : public IDisplayBackend {
   std::atomic<bool> shutting_down_{false};
   std::atomic<bool> session_lost_{false};
   std::atomic<bool> pw_tearing_down_{false};
+  std::atomic<bool> stay_open_when_locked_{false};
+  std::atomic<bool> session_locked_{false};
+  std::atomic<bool> session_inhibited_{false};
+  std::atomic<bool> open_failed_locked_{false};
+  std::atomic<bool> last_error_locked_{false};
+  std::atomic<bool> pending_unlock_restore_{false};
+  std::atomic<uint64_t> lock_cooldown_until_ms_{0};
+  std::atomic<uint64_t> unlock_settle_until_ms_{0};
+  bool display_probed_ = false;
 
   _GMainContext* gctx_ = nullptr;
   _GMainLoop* gloop_ = nullptr;
@@ -245,14 +287,15 @@ class WaylandMutterBackend final : public IDisplayBackend {
   uint32_t sub_sel_xfer_ = 0;
   uint32_t sub_rd_props_ = 0;
   uint32_t sub_mon_changed_ = 0;
+  uint32_t sub_screensaver_ = 0;
   uint32_t mon_reconcile_timer_id_ = 0;
 
   std::string rd_session_path_;
   std::string rd_session_id_;
   std::string sc_session_path_;
   std::string sc_stream_path_;
-  bool session_started_ = false;
-  bool stream_is_virtual_ = false;
+  std::atomic<bool> session_started_{false};
+  std::atomic<bool> stream_is_virtual_{false};
   std::atomic<bool> stream_is_virtual_atomic_{false};
   std::string stream_connector_;
 
@@ -318,17 +361,24 @@ class WaylandMutterBackend final : public IDisplayBackend {
   bool headless_virtual_host_ = false;
   bool has_saved_config_ = false;
   DisplayState saved_config_{};
+  bool has_saved_experimental_features_ = false;
+  std::vector<std::string> saved_experimental_features_;
   std::string display_backup_path_;
 
   // Privacy screen state.
-  bool privacy_screen_enabled_ = false;
-  bool privacy_applied_initialized_ = false;
+  std::atomic<bool> privacy_screen_enabled_{false};
+  std::atomic<bool> privacy_applied_initialized_{false};
   bool privacy_applied_screensaver_ = false;
   bool privacy_fallback_black_ = false;
-  bool privacy_frozen_screensaver_ = false;
+  std::atomic<bool> privacy_frozen_screensaver_{false};
   bool privacy_used_powersave_pulse_ = false;
+  bool privacy_using_gnome_overlay_ = false;
+  bool privacy_overlay_missing_logged_ = false;
+  uint64_t last_privacy_mon_gen_ = 0;
+  uint64_t last_privacy_heal_ms_ = 0;
   ldq::linux_privacy::PrivacyFileStamp privacy_conf_stamp_{};
   ldq::linux_privacy::PrivacyFileStamp privacy_json_stamp_{};
+  std::string privacy_applied_conf_content_;
   PrivacyCurtainClient privacy_curtain_;
 
   // Input state.

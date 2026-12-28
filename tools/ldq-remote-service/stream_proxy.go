@@ -1086,13 +1086,14 @@ func proxyStreamHostWithExtend(
 	mHostMu.Unlock()
 
 	var (
-		frameSeqOffset   uint32
-		maxAdjFrameSeq   uint32
-		prevRawFrameSeq  uint32
-		hasPrevRawSeq    bool
-		gotVideoFrame    bool
-		rebindCount      int
-		preFrameRebinds  int
+		frameSeqOffset  uint32
+		maxAdjFrameSeq  uint32
+		prevRawFrameSeq uint32
+		hasPrevRawSeq   bool
+		gotVideoFrame   bool
+		rebindCount     int
+		rebindStreak    int
+		preFrameRebinds int
 	)
 
 	replayCachedConfig := func(dst net.Conn) error {
@@ -1137,6 +1138,7 @@ func proxyStreamHostWithExtend(
 	}
 
 	sConn := streamerConn
+	sawSessionEnded := false
 	for {
 		var st quic.ConnectionStats
 		var maxQueue int64
@@ -1161,10 +1163,12 @@ func proxyStreamHostWithExtend(
 
 		msgType, payload, err := readFramedPacket(sConn)
 		if err != nil {
-			canRebind := gotVideoFrame || (!gotStreamerFirstPkt.Load() && preFrameRebinds < 1)
+			canRebind := !sawSessionEnded && rebindStreak < 2 &&
+				(gotVideoFrame || (!gotStreamerFirstPkt.Load() && preFrameRebinds < 1))
 			if canRebind && rebindStreamer != nil && !clientDiscLock.Load() && !closedFlag.Load() &&
 				conn.Context().Err() == nil && rebindCount < 8 {
 				rebindCount++
+				rebindStreak++
 				if !gotVideoFrame {
 					preFrameRebinds++
 				}
@@ -1172,6 +1176,15 @@ func proxyStreamHostWithExtend(
 				closeGop(false)
 				awaitingIDR = false
 				idrAbortStreak = 0
+				backoff := time.Duration(rebindStreak) * 250 * time.Millisecond
+				select {
+				case <-conn.Context().Done():
+					return
+				case <-time.After(backoff):
+				}
+				if clientDiscLock.Load() || closedFlag.Load() || conn.Context().Err() != nil {
+					return
+				}
 				nextConn, rErr := rebindStreamer(conn.Context())
 				if rErr == nil && nextConn != nil {
 					if tc, ok := nextConn.(*net.TCPConn); ok {
@@ -1183,7 +1196,8 @@ func proxyStreamHostWithExtend(
 						hasPrevRawSeq = false
 						setStreamer(nextConn)
 						sConn = nextConn
-						log.Printf("[host] ✅ 已无缝迁移串流捕获端至当前控制台会话 (seqOffset=%d)", frameSeqOffset)
+						log.Printf("[host] 🔁 已重连串流捕获端，等待首帧 (attempt=%d streak=%d seqOffset=%d)",
+							rebindCount, rebindStreak, frameSeqOffset)
 						continue
 					}
 					_ = nextConn.Close()
@@ -1196,6 +1210,7 @@ func proxyStreamHostWithExtend(
 		gotStreamerFirstPkt.Store(true)
 		if msgType == streamMsgVideoFrame {
 			gotVideoFrame = true
+			rebindStreak = 0
 		}
 		if msgType == streamMsgVideoFrame && len(payload) >= 13 {
 			rawSeq := binary.BigEndian.Uint32(payload[9:13])
@@ -1211,6 +1226,9 @@ func proxyStreamHostWithExtend(
 			}
 		}
 		if msgType != streamMsgVideoFrame {
+			if msgType == streamMsgSessionEnded {
+				sawSessionEnded = true
+			}
 			if msgType == streamMsgCursorState && len(payload) <= 64 && (len(payload) == 0 || (payload[0]&0x02) == 0) {
 				if activeMedia != nil {
 					activeMedia.EnqueueCursor(payload)

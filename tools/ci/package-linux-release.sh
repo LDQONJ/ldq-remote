@@ -144,6 +144,12 @@ for icon_name in ldq-remote-viewer.png ldq-term-viewer.png; do
   fi
 done
 
+if [[ -d "${REPO_ROOT}/tools/ldq-remote-linux/gnome-extension/ldq-privacy-overlay@ldq.li" ]]; then
+  mkdir -p "${STAGE_DIR}/deploy/gnome-extension"
+  cp -a "${REPO_ROOT}/tools/ldq-remote-linux/gnome-extension/ldq-privacy-overlay@ldq.li" \
+    "${STAGE_DIR}/deploy/gnome-extension/"
+fi
+
 if [[ -d "${REPO_ROOT}/tools/ldq-term-viewer/fonts" ]]; then
   mkdir -p "${STAGE_DIR}/fonts"
   cp -f "${REPO_ROOT}/tools/ldq-term-viewer/fonts/"* "${STAGE_DIR}/fonts/"
@@ -619,8 +625,54 @@ do_post_install_cutover() {
     esac
   done
 
+  # Best-effort enable GNOME Shell compositor privacy overlay extension for active desktop user(s).
+  if [ -d "/usr/share/gnome-shell/extensions/ldq-privacy-overlay@ldq.li" ] && command -v gnome-extensions >/dev/null 2>&1; then
+    for i in "${!SVC_PIDS[@]}"; do
+      s_uid="${SVC_UIDS[$i]}"
+      s_user="${SVC_USERS[$i]}"
+      s_rt="${SVC_RUNTIMES[$i]}"
+      s_bus="${SVC_DBUS[$i]}"
+      if [ -n "$s_uid" ] && [ "$s_uid" -gt 0 ] && [ -n "$s_bus" ]; then
+        run_as_user_env "$s_uid" "$s_user" "XDG_RUNTIME_DIR=$s_rt" "DBUS_SESSION_BUS_ADDRESS=$s_bus" \
+          gnome-extensions enable ldq-privacy-overlay@ldq.li </dev/null >/dev/null 2>&1 || true
+      fi
+    done
+  fi
+
+  # Inspect running ldq-vdd-keeper processes:
+  # - Keep compatible active keepers (active=1, ver=1) alive with HOLD 20s so physical screens
+  #   never flash desktop during live upgrades (and they auto-exit on release when exe is deleted).
+  # - Automatically shut down idle (active=0), incompatible (ver!=1), or unresponsive keepers so
+  #   users never have to run --shutdown manually.
+  KEPT_KEEPER_PIDS=()
+  STOP_KEEPER_PIDS=()
+  for exe_link in /proc/[0-9]*/exe; do
+    pid="${exe_link#/proc/}"
+    pid="${pid%/exe}"
+    exe="$(readlink "$exe_link" 2>/dev/null || true)"
+    exe="${exe% (deleted)}"
+    [ "$exe" = "$INSTALL_DIR/ldq-vdd-keeper" ] || continue
+    k_uid="$(stat -c '%u' "/proc/$pid" 2>/dev/null || echo "")"
+    k_user="$(id -un "$k_uid" 2>/dev/null || echo "")"
+    k_rt="$(read_proc_env "$pid" XDG_RUNTIME_DIR)"
+    [ -z "$k_rt" ] && [ -n "$k_uid" ] && [ "$k_uid" -gt 0 ] && k_rt="/run/user/$k_uid"
+    k_status=""
+    if [ -x "$INSTALL_DIR/ldq-vdd-keeper" ] && [ -n "$k_uid" ]; then
+      k_status="$(run_as_user_env "$k_uid" "$k_user" "XDG_RUNTIME_DIR=$k_rt" "$INSTALL_DIR/ldq-vdd-keeper" --status </dev/null 2>/dev/null || true)"
+    fi
+    if echo "$k_status" | grep -q "ver=1" && echo "$k_status" | grep -q "active=1"; then
+      KEPT_KEEPER_PIDS+=("$pid")
+      run_as_user_env "$k_uid" "$k_user" "XDG_RUNTIME_DIR=$k_rt" "$INSTALL_DIR/ldq-vdd-keeper" --hold-ms 20000 </dev/null >/dev/null 2>&1 || true
+    else
+      if [ -x "$INSTALL_DIR/ldq-vdd-keeper" ] && [ -n "$k_uid" ]; then
+        run_as_user_env "$k_uid" "$k_user" "XDG_RUNTIME_DIR=$k_rt" "$INSTALL_DIR/ldq-vdd-keeper" --shutdown </dev/null >/dev/null 2>&1 || true
+      fi
+      STOP_KEEPER_PIDS+=("$pid")
+    fi
+  done
+
   # Notify active remote clients cleanly before restarting (cutover only starts after unpack finishes!).
-  if [ -x "$INSTALL_DIR/ldq-remote-service" ] || [ -x "$INSTALL_DIR/ldq-vdd-keeper" ]; then
+  if [ -x "$INSTALL_DIR/ldq-remote-service" ]; then
     for i in "${!SVC_PIDS[@]}"; do
       s_uid="${SVC_UIDS[$i]}"
       s_user="${SVC_USERS[$i]}"
@@ -631,23 +683,18 @@ do_post_install_cutover() {
       n_env=("HOME=$s_home")
       [ -n "$s_xdg" ] && n_env+=("XDG_CONFIG_HOME=$s_xdg")
       [ -n "$s_rt" ] && n_env+=("XDG_RUNTIME_DIR=$s_rt")
-      if [ -x "$INSTALL_DIR/ldq-vdd-keeper" ]; then
-        run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$INSTALL_DIR/ldq-vdd-keeper" --hold-ms 20000 </dev/null >/dev/null 2>&1 || true
-      fi
-      if [ -x "$INSTALL_DIR/ldq-remote-service" ]; then
-        if [ -n "$s_state" ]; then
-          run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$INSTALL_DIR/ldq-remote-service" service notify-updating -state-dir="$s_state" </dev/null >/dev/null 2>&1 || true
-        else
-          run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$INSTALL_DIR/ldq-remote-service" service notify-updating </dev/null >/dev/null 2>&1 || true
-        fi
+      if [ -n "$s_state" ]; then
+        run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$INSTALL_DIR/ldq-remote-service" service notify-updating -state-dir="$s_state" </dev/null >/dev/null 2>&1 || true
+      else
+        run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$INSTALL_DIR/ldq-remote-service" service notify-updating </dev/null >/dev/null 2>&1 || true
       fi
     done
     [ "${#SVC_PIDS[@]}" -gt 0 ] && sleep 0.25
   fi
 
-  # Keep ldq-term-host and ldq-vdd-keeper (plus keeper-owned ldq-privacy-curtain) alive so
-  # terminal sessions, Meta-0, and privacy curtains survive upgrade with zero desktop flash!
-  STREAMER_PIDS=()
+  # Keep ldq-term-host and kept active ldq-vdd-keeper (plus its child ldq-privacy-curtain) alive
+  # so terminal sessions, Meta-0, and privacy curtains survive upgrade with zero desktop flash!
+  STREAMER_PIDS=("${STOP_KEEPER_PIDS[@]}")
   for exe_link in /proc/[0-9]*/exe; do
     pid="${exe_link#/proc/}"
     pid="${pid%/exe}"
@@ -657,12 +704,11 @@ do_post_install_cutover() {
       STREAMER_PIDS+=("$pid")
     elif [ "$exe" = "$INSTALL_DIR/ldq-privacy-curtain" ]; then
       ppid="$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null || true)"
-      pexe=""
-      if [ -n "$ppid" ]; then
-        pexe="$(readlink "/proc/$ppid/exe" 2>/dev/null || true)"
-        pexe="${pexe% (deleted)}"
-      fi
-      if [ "$pexe" != "$INSTALL_DIR/ldq-vdd-keeper" ]; then
+      keep_curtain=0
+      for kpid in "${KEPT_KEEPER_PIDS[@]}"; do
+        [ -n "$ppid" ] && [ "$ppid" = "$kpid" ] && keep_curtain=1 && break
+      done
+      if [ "$keep_curtain" = "0" ]; then
         STREAMER_PIDS+=("$pid")
       fi
     fi
@@ -791,6 +837,10 @@ do_pre_remove_stop() {
             run_as_user_env "$p_uid" "$p_user" "XDG_RUNTIME_DIR=$p_rt" "DBUS_SESSION_BUS_ADDRESS=$p_bus" systemctl --user stop "$p_unit" >/dev/null 2>&1 || true
           fi
         fi
+        if [ "$exe" = "$INSTALL_DIR/ldq-remote-service" ] && [ "${p_uid:-0}" -gt 0 ] && [ -n "$p_bus" ] && command -v gnome-extensions >/dev/null 2>&1; then
+          run_as_user_env "$p_uid" "$p_user" "XDG_RUNTIME_DIR=$p_rt" "DBUS_SESSION_BUS_ADDRESS=$p_bus" \
+            gnome-extensions disable ldq-privacy-overlay@ldq.li </dev/null >/dev/null 2>&1 || true
+        fi
         kill -TERM "$pid" >/dev/null 2>&1 || true
         ;;
     esac
@@ -821,6 +871,13 @@ if has_format "deb"; then
   printf 'deb\n' > "${DEB_ROOT}/${prefix_rel}/.ldq-pkg-manager"
   chmod 0644 "${DEB_ROOT}/${prefix_rel}/.ldq-pkg-manager"
   write_pkg_desktop_and_icons "$DEB_ROOT"
+  if [[ -d "${STAGE_DIR}/deploy/gnome-extension/ldq-privacy-overlay@ldq.li" ]]; then
+    mkdir -p "${DEB_ROOT}/usr/share/gnome-shell/extensions"
+    cp -a "${STAGE_DIR}/deploy/gnome-extension/ldq-privacy-overlay@ldq.li" \
+      "${DEB_ROOT}/usr/share/gnome-shell/extensions/"
+    chmod 0755 "${DEB_ROOT}/usr/share/gnome-shell/extensions/ldq-privacy-overlay@ldq.li"
+    chmod 0644 "${DEB_ROOT}/usr/share/gnome-shell/extensions/ldq-privacy-overlay@ldq.li/"*
+  fi
 
   INSTALLED_KB="$(du -sk "${DEB_ROOT}/${prefix_rel}" | awk '{print $1}')"
   cat > "${DEB_ROOT}/DEBIAN/control" <<CONTROL

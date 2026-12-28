@@ -137,6 +137,10 @@ class IDisplayBackend {
   virtual void reset_cursor_tracking() = 0;
   virtual bool has_damage() const = 0;
   virtual bool is_alive() const { return true; }
+  virtual bool is_session_locked() const { return false; }
+  virtual bool is_session_lost() const { return false; }
+  virtual bool was_open_failed_locked() const { return false; }
+  virtual void set_stay_open_when_locked(bool enabled) { (void)enabled; }
 
   // Privacy screen mode (paired with virtual display). Backends attempt hardware
   // display-off when mode=off and fall back to black/screensaver curtain overlays.

@@ -222,6 +222,11 @@ bool PrivacyCurtainClient::show(
   return true;
 }
 
+void PrivacyCurtainClient::dump_state() {
+  if (!is_running()) return;
+  (void)write_line("DUMP\n");
+}
+
 void PrivacyCurtainClient::hide() {
   if (!is_running()) {
     visible_ = false;

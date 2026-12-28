@@ -27,7 +27,8 @@ constexpr uint32_t kMaxHoldMs = 30000;
 constexpr uint32_t kIdleExitMs = 60000;
 constexpr uint32_t kShmMagic = 0x4651444CU;  // 'LDQF'
 constexpr uint32_t kShmVersion = 1;
-constexpr size_t kMaxCommandLineLen = 65536;
+// Must fit base64-encoded kMaxClipboardUtf8Bytes (512 KiB * 4/3 ≈ 683 KiB) plus command prefix.
+constexpr size_t kMaxCommandLineLen = 1024 * 1024;
 constexpr size_t kMaxCursorDim = 256;
 constexpr size_t kMaxCursorBytes = kMaxCursorDim * kMaxCursorDim * 4;
 
@@ -81,7 +82,24 @@ inline std::string runtime_dir() {
   if (uid > 0) {
     return "/run/user/" + std::to_string(static_cast<unsigned long>(uid)) + "/ldq-remote";
   }
+  if (const char* sudo_uid = std::getenv("SUDO_UID"); sudo_uid && sudo_uid[0] != '\0') {
+    unsigned long su = std::strtoul(sudo_uid, nullptr, 10);
+    if (su > 0) {
+      return "/run/user/" + std::to_string(su) + "/ldq-remote";
+    }
+  }
   return "/tmp/ldq-remote-" + std::to_string(static_cast<unsigned long>(uid));
+}
+
+inline bool is_self_exe_deleted() {
+  char buf[4096]{};
+  ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  const std::string p(buf, static_cast<size_t>(n));
+  static constexpr const char kSuffix[] = " (deleted)";
+  constexpr size_t kSuffixLen = sizeof(kSuffix) - 1;
+  return p.size() >= kSuffixLen && p.compare(p.size() - kSuffixLen, kSuffixLen, kSuffix) == 0;
 }
 
 inline std::string socket_path() {

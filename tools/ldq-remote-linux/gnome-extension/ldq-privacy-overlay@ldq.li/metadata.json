@@ -1,0 +1,13 @@
+{
+  "uuid": "ldq-privacy-overlay@ldq.li",
+  "name": "LDQ Remote Privacy Overlay",
+  "description": "Compositor-topmost privacy black/screensaver overlay for LDQ Remote on GNOME Wayland.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48"
+  ],
+  "version": 1,
+  "url": "https://ldq.li"
+}

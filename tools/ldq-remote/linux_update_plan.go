@@ -431,6 +431,34 @@ done
 # 3) Notify active controllers cleanly BEFORE stopping services (stage is ready!).
 echo "=== $(date '+%Y-%m-%d %H:%M:%S') stage ready, notifying active controllers ==="
 NOTIFY_BIN="$PAYLOAD_DIR/ldq-remote-service"
+KEPT_KEEPER_PIDS=()
+STOP_KEEPER_PIDS=()
+for exe_link in /proc/[0-9]*/exe; do
+  pid="${exe_link#/proc/}"
+  pid="${pid%/exe}"
+  exe="$(readlink -f "$exe_link" 2>/dev/null || true)"
+  exe="${exe% (deleted)}"
+  if [ "$exe" = "$TARGET_DIR/ldq-vdd-keeper" ]; then
+    k_uid="$(stat -c '%u' "/proc/$pid" 2>/dev/null || echo "")"
+    k_user="$(id -un "$k_uid" 2>/dev/null || echo "")"
+    k_rt="$(read_proc_env "$pid" XDG_RUNTIME_DIR)"
+    [ -z "$k_rt" ] && [ -n "$k_uid" ] && [ "$k_uid" -gt 0 ] && k_rt="/run/user/$k_uid"
+    k_status=""
+    if [ -x "$PAYLOAD_DIR/ldq-vdd-keeper" ] && [ -n "$k_uid" ]; then
+      k_status="$(run_as_user_env "$k_uid" "$k_user" "XDG_RUNTIME_DIR=$k_rt" "$PAYLOAD_DIR/ldq-vdd-keeper" --status </dev/null 2>/dev/null || true)"
+    fi
+    if echo "$k_status" | grep -q "ver=1" && echo "$k_status" | grep -q "active=1"; then
+      KEPT_KEEPER_PIDS+=("$pid")
+      run_as_user_env "$k_uid" "$k_user" "XDG_RUNTIME_DIR=$k_rt" "$PAYLOAD_DIR/ldq-vdd-keeper" --hold-ms 20000 </dev/null >/dev/null 2>&1 || true
+    else
+      if [ -x "$PAYLOAD_DIR/ldq-vdd-keeper" ] && [ -n "$k_uid" ]; then
+        run_as_user_env "$k_uid" "$k_user" "XDG_RUNTIME_DIR=$k_rt" "$PAYLOAD_DIR/ldq-vdd-keeper" --shutdown </dev/null >/dev/null 2>&1 || true
+      fi
+      STOP_KEEPER_PIDS+=("$pid")
+    fi
+  fi
+done
+
 for i in "${!SVC_PIDS[@]}"; do
   s_uid="${SVC_UIDS[$i]}"
   s_user="${SVC_USERS[$i]}"
@@ -441,9 +469,6 @@ for i in "${!SVC_PIDS[@]}"; do
   n_env=("HOME=$s_home")
   [ -n "$s_xdg" ] && n_env+=("XDG_CONFIG_HOME=$s_xdg")
   [ -n "$s_rt" ] && n_env+=("XDG_RUNTIME_DIR=$s_rt")
-  if [ -x "$PAYLOAD_DIR/ldq-vdd-keeper" ]; then
-    run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$PAYLOAD_DIR/ldq-vdd-keeper" --hold-ms 20000 >/dev/null 2>&1 || true
-  fi
   if [ -n "$s_state" ]; then
     run_as_user_env "$s_uid" "$s_user" "${n_env[@]}" "$NOTIFY_BIN" service notify-updating -state-dir="$s_state" >/dev/null 2>&1 || true
   else
@@ -501,7 +526,7 @@ for i in "${!SVC_PIDS[@]}"; do
   fi
 done
 
-STREAMER_PIDS=()
+STREAMER_PIDS=("${STOP_KEEPER_PIDS[@]}")
 for exe_link in /proc/[0-9]*/exe; do
   pid="${exe_link#/proc/}"
   pid="${pid%/exe}"

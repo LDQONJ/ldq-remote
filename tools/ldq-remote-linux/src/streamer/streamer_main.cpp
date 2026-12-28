@@ -596,7 +596,20 @@ bool is_pure_ascii_text(const std::string& s) {
   return true;
 }
 
-std::unique_ptr<IDisplayBackend> create_display_backend(const std::string& pref) {
+bool send_session_ended_fd(int sock, const char* reason, const char* by = "") {
+  std::string js = std::string("{\"reason\":\"") + json_escape(reason ? reason : "") +
+                   "\",\"by\":\"" + json_escape(by ? by : "") + "\"}";
+  return send_packet(sock, MSG_SESSION_ENDED,
+                     reinterpret_cast<const uint8_t*>(js.data()), js.size());
+}
+
+bool send_session_ended(SessionShared& s, const char* reason, const char* by = "") {
+  std::lock_guard<std::mutex> lk(s.send_mu);
+  return send_session_ended_fd(s.sock, reason, by);
+}
+
+std::unique_ptr<IDisplayBackend> create_display_backend(const std::string& pref, bool& out_locked) {
+  out_locked = false;
   std::string norm = pref;
   std::transform(norm.begin(), norm.end(), norm.begin(),
                  [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
@@ -616,9 +629,17 @@ std::unique_ptr<IDisplayBackend> create_display_backend(const std::string& pref)
       if (keeper->open()) {
         return keeper;
       }
+      if (keeper->was_open_failed_locked()) {
+        out_locked = true;
+        return nullptr;
+      }
       auto wl = std::make_unique<WaylandMutterBackend>();
       if (wl->open()) {
         return wl;
+      }
+      if (wl->was_open_failed_locked()) {
+        out_locked = true;
+        return nullptr;
       }
       if (norm == "mutter") {
         std::fprintf(stderr, "[session] explicit Mutter Wayland backend requested but failed to open\n");
@@ -845,8 +866,16 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
   std::printf("[main] client connected\n");
   std::fflush(stdout);
 
-  auto backend = create_display_backend(backend_pref);
+  bool open_locked = false;
+  auto backend = create_display_backend(backend_pref, open_locked);
   if (!backend) {
+    if (open_locked) {
+      std::fprintf(stderr, "[session] host session locked/inhibited; sending host_locked without fallback\n");
+      std::fflush(stderr);
+      (void)send_session_ended_fd(client_fd, "host_locked");
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      return;
+    }
     std::fprintf(stderr, "[session] failed to open display backend (pref=%s)\n", backend_pref.c_str());
     std::fflush(stderr);
     return;
@@ -900,8 +929,11 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
   });
 
   // Drain initial HELLO / SET_VIDEO_CONFIG / SELECT_DISPLAY / SET_VIDEO_ENCODER before opening encoder.
+  // Wait longer if SET_VIDEO_CONFIG has not arrived yet so we do not transiently disable privacy screen.
+  bool saw_video_cfg = false;
   for (int i = 0; i < 8; ++i) {
-    if (!wait_fd_readable(client_fd, i == 0 ? 500 : 25)) break;
+    const int wait_ms = (i == 0) ? 500 : (saw_video_cfg ? 25 : 150);
+    if (!wait_fd_readable(client_fd, wait_ms)) break;
     uint8_t hdr[5]{};
     if (!recv_exact(client_fd, hdr, sizeof(hdr))) return;
     uint32_t msg_len = read_u32be(hdr);
@@ -914,6 +946,7 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
       bool dummy_br = false;
       bool dummy_au = false;
       shared.cfg.apply_video_config(body.data(), body.size(), dummy_br, dummy_au);
+      if (msg_type == MSG_SET_VIDEO_CONFIG) saw_video_cfg = true;
     } else if (msg_type == MSG_SELECT_DISPLAY) {
       (void)shared.cfg.apply_select_display(body.data(), body.size());
     } else if (msg_type == MSG_SET_VIDEO_ENCODER) {
@@ -992,6 +1025,13 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
   };
 
   if (!init_pipeline(true)) {
+    if (backend->is_session_locked()) {
+      std::fprintf(stderr, "[session] host session locked during pipeline init; sending host_locked\n");
+      std::fflush(stderr);
+      (void)send_session_ended(shared, "host_locked");
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      return;
+    }
     std::fprintf(stderr, "[session] failed to initialize capture/encode pipeline\n");
     std::fflush(stderr);
     return;
@@ -1047,13 +1087,26 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
 
   while (!shared.stop.load() && !g_shutdown.load()) {
     if (!backend->is_alive()) {
-      std::fprintf(stderr, "[session] display backend disconnected; closing session cleanly\n");
-      std::fflush(stderr);
+      if (backend->is_session_locked()) {
+        std::fprintf(stderr, "[session] host session locked; sending host_locked and closing session cleanly\n");
+        std::fflush(stderr);
+        (void)send_session_ended(shared, "host_locked");
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+      } else {
+        std::fprintf(stderr, "[session] display backend disconnected; closing session cleanly\n");
+        std::fflush(stderr);
+      }
       shared.stop.store(true);
       break;
     }
     if (shared.config_dirty.exchange(false)) {
       if (!init_pipeline(true)) {
+        if (backend->is_session_locked()) {
+          std::fprintf(stderr, "[session] host session locked during reconfig; sending host_locked\n");
+          std::fflush(stderr);
+          (void)send_session_ended(shared, "host_locked");
+          std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
         shared.stop.store(true);
         break;
       }

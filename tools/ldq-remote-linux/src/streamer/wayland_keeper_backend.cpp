@@ -228,7 +228,7 @@ bool WaylandKeeperBackend::connect_or_spawn() {
     return false;
   }
   struct timeval tv{};
-  tv.tv_sec = 10;
+  tv.tv_sec = 35;
   tv.tv_usec = 0;
   (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -275,6 +275,8 @@ bool WaylandKeeperBackend::transact_fd(const std::string& cmd, std::string& out_
 bool WaylandKeeperBackend::open(const std::string& display_name) {
   (void)display_name;
   detach_on_disconnect();
+  session_locked_.store(false);
+  open_failed_locked_.store(false);
 
   if (!connect_or_spawn()) {
     return false;
@@ -293,6 +295,11 @@ bool WaylandKeeperBackend::open(const std::string& display_name) {
     return false;
   }
   if (!transact("STREAM_OPEN", reply) || reply.rfind("OK ", 0) != 0) {
+    if (reply.rfind("ERR code=session_locked", 0) == 0 ||
+        reply.rfind("ERR code=session_settling", 0) == 0) {
+      session_locked_.store(true);
+      open_failed_locked_.store(true);
+    }
     detach_on_disconnect();
     return false;
   }
@@ -479,8 +486,13 @@ bool WaylandKeeperBackend::configure_stream(
 
   std::string reply;
   if (!transact(cmd, reply) || reply.rfind("OK ", 0) != 0) {
+    if (reply.rfind("ERR code=session_locked", 0) == 0 ||
+        reply.rfind("ERR code=session_settling", 0) == 0) {
+      session_locked_.store(true);
+    }
     return false;
   }
+  session_locked_.store(false);
 
   uint32_t w = 0, h = 0, virt = 0, shm_gen = 0;
   (void)proto::parse_kv_uint(reply, "w", w);
@@ -652,6 +664,10 @@ bool WaylandKeeperBackend::is_alive() const {
   if (lost_.load()) return false;
   std::string reply;
   if (!transact("IS_ALIVE", reply)) return false;
+  if (reply.find("locked=1") != std::string::npos) {
+    session_locked_.store(true);
+    return false;
+  }
   return reply.find("alive=1") != std::string::npos;
 }
 

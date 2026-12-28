@@ -58,6 +58,8 @@ class WaylandKeeperBackend final : public IDisplayBackend {
   void reset_cursor_tracking() override;
   bool has_damage() const override { return true; }
   bool is_alive() const override;
+  bool is_session_locked() const override { return session_locked_.load(); }
+  bool was_open_failed_locked() const override { return open_failed_locked_.load(); }
   void set_privacy_screen(bool enabled) override;
   void tick_privacy() override;
 
@@ -110,6 +112,8 @@ class WaylandKeeperBackend final : public IDisplayBackend {
   mutable std::mutex rpc_mu_;
   mutable int sock_fd_ = -1;
   mutable std::atomic<bool> lost_{false};
+  mutable std::atomic<bool> session_locked_{false};
+  std::atomic<bool> open_failed_locked_{false};
 
   std::mutex shm_mu_;
   void* shm_ptr_ = nullptr;
