@@ -166,6 +166,23 @@
             <div id="activePortForwardList" class="active-pf-list"></div>
           </div>
 
+          <div id="activeDiskMountCard" class="card active-pf-card hidden">
+            <div id="activeDiskMountCardHead" class="active-pf-card-head top-banner-collapsible-head active-pf-head" title="点击收起磁盘挂载列表">
+              <div class="utility-title-row">
+                <span id="activeDiskMountIcon" class="active-pf-icon" aria-hidden="true"></span>
+                <span id="activeDiskMountTitle" class="card-title active-pf-title">磁盘挂载运行中</span>
+                <span id="activeDiskMountCountTag" class="tag tag-info hidden">1 项</span>
+              </div>
+              <div class="btn-row">
+                <button id="stopAllDiskMountBtn" type="button" class="btn btn-xs btn-danger-outline hidden">全部卸载</button>
+                <button id="toggleActiveDiskMountBtn" type="button" class="banner-toggle-btn active-pf-toggle-btn" aria-expanded="true" aria-controls="activeDiskMountList" aria-label="收起磁盘挂载列表" title="收起列表">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
+                </button>
+              </div>
+            </div>
+            <div id="activeDiskMountList" class="active-pf-list"></div>
+          </div>
+
           <div id="dockPendingFilesBanner" class="card dock-pending-banner hidden">
             <div class="dock-pending-main">
               <span class="dock-pending-icon" aria-hidden="true">
@@ -923,6 +940,14 @@
             <span class="dd-tile-label">端口映射</span>
           </button>
 
+          <button type="button" class="dd-tile" data-tile="DISK_MOUNT">
+            <span id="ddDiskMountDot" class="dd-tile-dot hidden" aria-hidden="true"></span>
+            <span class="dd-tile-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M 3.0 9.6 L 5.3 4.0 Q 5.9 2.6 7.5 2.6 H 16.5 Q 18.1 2.6 18.7 4.0 L 21.0 9.6"/><path d="M 3.0 9.6 H 21.0 V 12.8 Q 21.0 14.5 19.3 14.5 H 4.7 Q 3.0 14.5 3.0 12.8 Z"/><path d="M 6.4 12.0 H 9.8"/><circle cx="15.0" cy="12.0" r="0.85" fill="currentColor" stroke="none"/><circle cx="17.8" cy="12.0" r="0.85" fill="currentColor" stroke="none"/><path d="M 12.0 14.5 V 18.0"/><rect x="10.0" y="18.0" width="4.0" height="3.2" rx="0.8"/><path d="M 3.0 19.6 H 10.0"/><path d="M 14.0 19.6 H 21.0"/></svg>
+            </span>
+            <span class="dd-tile-label">磁盘挂载</span>
+          </button>
+
           <button type="button" class="dd-tile" data-tile="P2P">
             <span class="dd-tile-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.64" stroke-linecap="round" stroke-linejoin="round"><path d="M 14.8 5.2 A 2 2 0 1 0 18.8 5.2 A 2 2 0 1 0 14.8 5.2 Z"/><path d="M 13.2 11.5 A 3.6 3.6 0 0 1 20.4 11.5"/><path d="M 5.2 13.2 A 2 2 0 1 0 9.2 13.2 A 2 2 0 1 0 5.2 13.2 Z"/><path d="M 3.6 19.5 A 3.6 3.6 0 0 1 10.8 19.5"/><path d="M 3.6 9.2 V 6.6 A 3.0 3.0 0 0 1 6.6 3.6 H 9.6"/><path d="M 20.4 14.8 V 17.4 A 3.0 3.0 0 0 1 17.4 20.4 H 14.4"/></svg>
@@ -1446,6 +1471,93 @@
           <div class="btn-row" style="justify-content:flex-end; margin-top:4px;">
             <button id="pfEdCancelBtn" type="button" class="btn btn-outline">取消</button>
             <button id="pfEdSaveBtn" type="button" class="btn btn-primary">保存规则</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Disk Mount Modal -->
+  <div id="diskMountModal" class="modal-backdrop hidden">
+    <div class="card modal-card modal-card-wide" style="max-width:560px;">
+      <div class="modal-header">
+        <div>
+          <div id="dmModalTitle" class="card-title">磁盘挂载</div>
+          <p id="dmModalSubtitle" class="subtitle">不依赖远控状态，与 ldq mount CLI 实时同步</p>
+        </div>
+        <button id="dmModalCloseBtn" type="button" class="btn btn-xs btn-ghost">关闭</button>
+      </div>
+
+      <div class="modal-scroll" style="gap:12px;">
+        <label id="dmSwitchRow" class="switch-row dd-perm-card">
+          <div>
+            <div class="switch-title">开启磁盘挂载</div>
+            <div id="dmSwitchDesc" class="switch-sub">开启后无需连接远控桌面即可挂载远端文件系统，断开远控也不会中断</div>
+          </div>
+          <input id="dmMasterToggle" type="checkbox" />
+          <span class="slider-pill"></span>
+        </label>
+
+        <div id="dmStatusBanner" class="inline-banner hidden"></div>
+        <div id="dmDirectTcpBanner" class="inline-banner warn hidden">直连 TCP 模式未使用加密隧道，暂不支持远程磁盘挂载。</div>
+
+        <div id="dmRulesSection" class="pf-rules-section">
+          <div class="utility-head">
+            <div>
+              <div class="section-label" style="margin-bottom:2px;">挂载配置列表</div>
+              <div id="dmBackendHint" class="switch-sub">与 ldq mount 命令实时同步</div>
+            </div>
+            <button id="dmAddRuleBtn" type="button" class="btn btn-xs btn-primary">+ 新增挂载</button>
+          </div>
+          <div id="dmRuleList" class="pf-rule-list"></div>
+        </div>
+
+        <div id="dmRuleEditorCard" class="card pf-editor-card hidden">
+          <div class="utility-head">
+            <div id="dmEditorTitle" class="card-title" style="font-size:14px;">新增磁盘挂载</div>
+          </div>
+          <label class="field">
+            <span>名称备注（可选）</span>
+            <input id="dmEdName" type="text" maxlength="36" placeholder="如 工作盘 / 下载目录" />
+          </label>
+          <div class="form-row two-col">
+            <label class="field">
+              <span id="dmEdMountPointLabel">本地挂载点</span>
+              <input id="dmEdMountPoint" type="text" class="mono" placeholder="留空自动选择" />
+            </label>
+            <label class="field">
+              <span>远端目录（可选）</span>
+              <input id="dmEdRemotePath" type="text" class="mono" placeholder="留空挂载整台设备" />
+            </label>
+          </div>
+          <label class="switch-row" style="padding:8px 10px;">
+            <div>
+              <div class="switch-title" style="font-size:13px;">只读挂载</div>
+              <div class="switch-sub">防止误改远端文件</div>
+            </div>
+            <input id="dmEdReadOnly" type="checkbox" />
+            <span class="slider-pill"></span>
+          </label>
+          <label id="dmEdAllowOtherRow" class="switch-row hidden" style="padding:8px 10px;">
+            <div>
+              <div class="switch-title" style="font-size:13px;">允许其他本机用户访问</div>
+              <div class="switch-sub">Linux FUSE allow_other 选项</div>
+            </div>
+            <input id="dmEdAllowOther" type="checkbox" />
+            <span class="slider-pill"></span>
+          </label>
+          <label class="switch-row" style="padding:8px 10px;">
+            <div>
+              <div class="switch-title" style="font-size:13px;">启动时自动挂载</div>
+              <div class="switch-sub">打开桌面端时自动连接并挂载此配置</div>
+            </div>
+            <input id="dmEdAutoStart" type="checkbox" />
+            <span class="slider-pill"></span>
+          </label>
+          <div id="dmEdValidationBanner" class="inline-banner error hidden"></div>
+          <div class="btn-row" style="justify-content:flex-end; margin-top:4px;">
+            <button id="dmEdCancelBtn" type="button" class="btn btn-outline">取消</button>
+            <button id="dmEdSaveBtn" type="button" class="btn btn-primary">保存配置</button>
           </div>
         </div>
       </div>

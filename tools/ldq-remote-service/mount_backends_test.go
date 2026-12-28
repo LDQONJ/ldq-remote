@@ -365,3 +365,40 @@ func TestLocalBillyFSAndNFSHandler(t *testing.T) {
 		t.Fatalf("expected nil Change handler for read-only mount")
 	}
 }
+
+func TestNormalizeAndValidateMountRuleForOS(t *testing.T) {
+	winAuto := NormalizeMountRuleForOS(MountRule{MountPoint: ""}, "Mac Mini", "windows")
+	if winAuto.MountPoint != "" {
+		t.Fatalf("expected blank windows mountpoint for auto drive, got %q", winAuto.MountPoint)
+	}
+	if err := ValidateMountRuleForOS(winAuto, "windows"); err != nil {
+		t.Fatalf("unexpected error for auto windows mountpoint: %v", err)
+	}
+	winLetter := NormalizeMountRuleForOS(MountRule{MountPoint: `z\`}, "Mac Mini", "windows")
+	if winLetter.MountPoint != "Z:" {
+		t.Fatalf("expected normalized drive Z:, got %q", winLetter.MountPoint)
+	}
+	if err := ValidateMountRuleForOS(winLetter, "windows"); err != nil {
+		t.Fatalf("unexpected error for Z:: %v", err)
+	}
+	if err := ValidateMountRuleForOS(MountRule{MountPoint: "bad-dir"}, "windows"); err == nil {
+		t.Fatalf("expected error for invalid windows drive letter")
+	}
+
+	dir := t.TempDir()
+	r := MountRule{ID: "mnt-test-1", Name: "work", RemotePath: "/work", MountPoint: "Y:", Enabled: true}
+	if err := SaveDesktopMountRules(dir, "peer-a", []MountRule{r}); err != nil {
+		t.Fatalf("SaveDesktopMountRules: %v", err)
+	}
+	loaded, err := LoadDesktopMounts(dir)
+	if err != nil || len(loaded["peer-a"]) != 1 || loaded["peer-a"][0].MountPoint != "Y:" {
+		t.Fatalf("unexpected loaded mounts: %+v err=%v", loaded, err)
+	}
+	if err := RemoveDesktopMountsForPeer(dir, "peer-a"); err != nil {
+		t.Fatalf("RemoveDesktopMountsForPeer: %v", err)
+	}
+	loaded, err = LoadDesktopMounts(dir)
+	if err != nil || len(loaded) != 0 {
+		t.Fatalf("expected empty mounts after remove, got %+v err=%v", loaded, err)
+	}
+}

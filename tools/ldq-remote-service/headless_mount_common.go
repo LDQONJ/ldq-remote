@@ -1,6 +1,7 @@
 package tunnel
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -37,6 +39,7 @@ type HeadlessMountStatus struct {
 	Name                 string  `json:"name,omitempty"`
 	RemotePath           string  `json:"remotePath,omitempty"`
 	MountPoint           string  `json:"mountPoint"`
+	AutoMountPoint       bool    `json:"autoMountPoint,omitempty"`
 	ReadOnly             bool    `json:"readOnly,omitempty"`
 	AllowOther           bool    `json:"allowOther,omitempty"`
 	AutoStart            bool    `json:"autoStart,omitempty"`
@@ -61,22 +64,29 @@ type HeadlessMountOpRequest struct {
 	ReuseExisting bool       `json:"reuseExisting,omitempty"`
 }
 
-// ForegroundMountOptions configures a standalone foreground FUSE remote mount session.
+// MountStatusFunc reports live tunnel status for an active mount session.
+type MountStatusFunc func() (connected, connecting bool, modeLabel, activeRoute string, rttMs float64, errStr string)
+
+// ForegroundMountOptions configures a standalone remote mount session (WebDAV / NFSv3 / FUSE).
 type ForegroundMountOptions struct {
-	Peer            HeadlessPeerProfile
-	StateDir        string
-	ModeOverride    string
-	DisableOverlay  bool
-	BindIP          string
-	RemotePath      string
-	MountPoint      string
-	ReadOnly        bool
-	AllowOther      bool
-	CacheTTL        time.Duration
-	DiskCacheMaxMiB int
-	OnReady         func(info ForegroundMountReadyInfo)
-	OnUnmounting    func()
-	OnUnmounted     func(lazy bool)
+	Peer              HeadlessPeerProfile
+	StateDir          string
+	ModeOverride      string
+	DisableOverlay    bool
+	BindIP            string
+	RemotePath        string
+	MountPoint        string
+	ReadOnly          bool
+	AllowOther        bool
+	CacheTTL          time.Duration
+	DiskCacheMaxMiB   int
+	AcquireSession    func(ctx context.Context, peer HeadlessPeerProfile) (*ClientSession, error)
+	ReleaseSession    func(peer HeadlessPeerProfile, sess *ClientSession)
+	InvalidateSession func(peer HeadlessPeerProfile, sess *ClientSession)
+	OnStatusFn        func(fn MountStatusFunc)
+	OnReady           func(info ForegroundMountReadyInfo)
+	OnUnmounting      func()
+	OnUnmounted       func(lazy bool)
 }
 
 type ForegroundMountReadyInfo struct {
@@ -135,6 +145,10 @@ func DefaultMountPointForPeer(peerName string) string {
 }
 
 func NormalizeMountRule(r MountRule, peerName string) MountRule {
+	return NormalizeMountRuleForOS(r, peerName, runtime.GOOS)
+}
+
+func NormalizeMountRuleForOS(r MountRule, peerName, goos string) MountRule {
 	r.ID = strings.TrimSpace(r.ID)
 	if r.ID == "" {
 		r.ID = NewMountRuleID()
@@ -142,6 +156,17 @@ func NormalizeMountRule(r MountRule, peerName string) MountRule {
 	r.Name = strings.TrimSpace(r.Name)
 	r.RemotePath = strings.TrimSpace(r.RemotePath)
 	r.MountPoint = strings.TrimSpace(r.MountPoint)
+	if strings.EqualFold(strings.TrimSpace(goos), "windows") {
+		if r.MountPoint != "" {
+			d := strings.TrimRight(r.MountPoint, `\/`)
+			if len(d) == 1 && isASCIILetter(d[0]) {
+				r.MountPoint = strings.ToUpper(d) + ":"
+			} else if len(d) == 2 && isASCIILetter(d[0]) && d[1] == ':' {
+				r.MountPoint = strings.ToUpper(d[:1]) + ":"
+			}
+		}
+		return r
+	}
 	if r.MountPoint == "" {
 		r.MountPoint = DefaultMountPointForPeer(peerName)
 	}
@@ -154,12 +179,26 @@ func NormalizeMountRule(r MountRule, peerName string) MountRule {
 }
 
 func ValidateMountRule(r MountRule) error {
+	return ValidateMountRuleForOS(r, runtime.GOOS)
+}
+
+func ValidateMountRuleForOS(r MountRule, goos string) error {
 	mp := strings.TrimSpace(r.MountPoint)
+	if strings.ContainsRune(mp, 0) {
+		return errors.New("挂载目标不能包含空字符")
+	}
+	if strings.EqualFold(strings.TrimSpace(goos), "windows") {
+		if mp == "" {
+			return nil
+		}
+		d := strings.TrimRight(mp, `\/`)
+		if len(d) == 2 && isASCIILetter(d[0]) && d[1] == ':' {
+			return nil
+		}
+		return fmt.Errorf("Windows 挂载目标请填写盘符（如 Z:），或留空自动选择空闲盘符；当前值: %q", r.MountPoint)
+	}
 	if mp == "" || mp == "/" || mp == "." {
 		return fmt.Errorf("无效的挂载目录: %q", r.MountPoint)
-	}
-	if strings.ContainsRune(mp, 0) {
-		return errors.New("挂载目录不能包含空字符")
 	}
 	return nil
 }
@@ -738,11 +777,36 @@ func saveDesktopMountsUnlocked(stateDir string, byPeer map[string][]MountRule) e
 	return nil
 }
 
-// LoadDesktopMounts returns persisted Linux mount rules for desktop profiles, keyed by profile ID.
+// LoadDesktopMounts returns persisted mount rules for desktop profiles, keyed by profile ID.
 func LoadDesktopMounts(stateDir string) (map[string][]MountRule, error) {
 	desktopMountsFileMu.Lock()
 	defer desktopMountsFileMu.Unlock()
 	return loadDesktopMountsUnlocked(stateDir)
+}
+
+// SaveDesktopMountRules replaces persisted mount rules for a single desktop profile ID.
+func SaveDesktopMountRules(stateDir, peerID string, rules []MountRule) error {
+	id := strings.TrimSpace(peerID)
+	if id == "" {
+		return errors.New("设备 ID 不能为空")
+	}
+	desktopMountsFileMu.Lock()
+	defer desktopMountsFileMu.Unlock()
+	byPeer, err := loadDesktopMountsUnlocked(stateDir)
+	if err != nil {
+		return err
+	}
+	if len(rules) == 0 {
+		delete(byPeer, id)
+	} else {
+		byPeer[id] = append([]MountRule(nil), rules...)
+	}
+	return saveDesktopMountsUnlocked(stateDir, byPeer)
+}
+
+// RemoveDesktopMountsForPeer deletes all persisted mount rules for a removed desktop profile.
+func RemoveDesktopMountsForPeer(stateDir, peerID string) error {
+	return SaveDesktopMountRules(stateDir, peerID, nil)
 }
 
 // LoadMountPeersForMode loads peers together with their saved mount rules for either
@@ -810,6 +874,10 @@ func MutateMountPeersForMode(
 		return nil, err
 	}
 	return nextPeers, nil
+}
+
+func ResolveSavedMountRule(peers []HeadlessPeerProfile, peerSel, sel string) (peerIdx int, ruleIdx int, err error) {
+	return resolveSavedMountRule(peers, peerSel, sel)
 }
 
 func resolveSavedMountRule(peers []HeadlessPeerProfile, peerSel, sel string) (peerIdx int, ruleIdx int, err error) {

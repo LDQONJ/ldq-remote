@@ -319,6 +319,8 @@ type RemoteClientSnapshot struct {
 	Sessions               []RemoteClientSessionView       `json:"sessions"`
 	StandaloneFilePeer     *tunnel.FilePeerSummary         `json:"standaloneFilePeer,omitempty"`
 	StandalonePortForwards []StandalonePortForwardView     `json:"standalonePortForwards,omitempty"`
+	StandaloneMounts       []tunnel.HeadlessMountStatus    `json:"standaloneMounts,omitempty"`
+	LocalOS                string                          `json:"localOs,omitempty"`
 	OpenTerminalProfileIDs []string                        `json:"openTerminalProfileIds,omitempty"`
 	HostStatuses           map[string]RemoteHostLiveStatus `json:"hostStatuses"`
 	Wallpapers          map[string]string               `json:"wallpapers"`
@@ -1236,6 +1238,8 @@ func (a *App) GetRemoteClientSnapshot() (RemoteClientSnapshot, error) {
 		Sessions:               sessionViews,
 		StandaloneFilePeer:     standalonePeer,
 		StandalonePortForwards: standalonePortForwards,
+		StandaloneMounts:       a.buildDesktopMountStatuses(),
+		LocalOS:                runtime.GOOS,
 		OpenTerminalProfileIDs: a.listOpenTerminalProfileIDs(),
 		HostStatuses:           statuses,
 		Wallpapers:             wallpapers,
@@ -1499,6 +1503,7 @@ func (a *App) applyPassiveUnpair(matchFn func(RemoteHostProfile) bool, unpairedA
 		a.teardownStandalonePortForwardSession(spf)
 	}
 	for _, rp := range removed {
+		a.stopAndRemoveDesktopMountsForProfile(rp.ID)
 		a.CloseSharedTunnelForProfile(rp.ID)
 	}
 	if len(removed) > 0 {

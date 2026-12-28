@@ -53,7 +53,7 @@ func main() {
 	case "mount":
 		runMountCmd(ctx, os.Args[2:])
 	case "umount", "unmount":
-		runUmountCmd(os.Args[2:])
+		runUmountCmd(ctx, os.Args[2:])
 	case "relay":
 		runRelayCmd(os.Args[2:])
 	case "config":

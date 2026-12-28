@@ -326,6 +326,35 @@ func (a *App) handleDesktopCLIBridgeConn(req tunnel.DesktopCLIBridgeRequest, con
 			ForwardStatuses: statuses,
 		})
 
+	case "mount_status":
+		statuses := a.buildDesktopMountStatuses()
+		_ = tunnel.WriteDesktopCLIJSON(conn, 0x01, tunnel.DesktopCLIBridgeResponse{
+			OK:            true,
+			MountStatuses: statuses,
+		})
+
+	case "mount_op":
+		if req.MountOp == nil {
+			replyErr("缺少磁盘挂载操作参数")
+			return
+		}
+		snap, statuses, opErr := a.handleDesktopMountOp(*req.MountOp)
+		if opErr != nil {
+			_ = tunnel.WriteDesktopCLIJSON(conn, 0x01, tunnel.DesktopCLIBridgeResponse{
+				OK:            false,
+				Error:         opErr.Error(),
+				MountStatuses: statuses,
+			})
+			return
+		}
+		if a.ctx != nil {
+			wailsruntime.EventsEmit(a.ctx, "ldq:remote-hosts-updated", snap)
+		}
+		_ = tunnel.WriteDesktopCLIJSON(conn, 0x01, tunnel.DesktopCLIBridgeResponse{
+			OK:            true,
+			MountStatuses: statuses,
+		})
+
 	default:
 		replyErr("未知桌面端桥接动作: " + req.Action)
 	}

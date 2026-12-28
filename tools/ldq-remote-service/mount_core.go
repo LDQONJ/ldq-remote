@@ -71,6 +71,9 @@ type reconnectingMountConnProvider struct {
 	disableOverlay bool
 	bindIP         string
 	dialClientFn   func(context.Context, ClientConfig) (*ClientSession, error)
+	acquireFn      func(context.Context, HeadlessPeerProfile) (*ClientSession, error)
+	releaseFn      func(HeadlessPeerProfile, *ClientSession)
+	invalidateFn   func(HeadlessPeerProfile, *ClientSession)
 	pool           *HeadlessTunnelPool
 	holderKey      string
 
@@ -114,6 +117,36 @@ func newReconnectingMountConnProvider(
 	return p
 }
 
+func newReconnectingMountConnProviderWithHooks(
+	parentCtx context.Context,
+	peer HeadlessPeerProfile,
+	stateDir, modeOverride string,
+	disableOverlay bool,
+	bindIP string,
+	acquireFn func(context.Context, HeadlessPeerProfile) (*ClientSession, error),
+	releaseFn func(HeadlessPeerProfile, *ClientSession),
+	invalidateFn func(HeadlessPeerProfile, *ClientSession),
+) *reconnectingMountConnProvider {
+	ctx, cancel := context.WithCancel(parentCtx)
+	p := &reconnectingMountConnProvider{
+		stateDir:       stateDir,
+		modeOverride:   modeOverride,
+		disableOverlay: disableOverlay,
+		bindIP:         bindIP,
+		dialClientFn:   StartClient,
+		acquireFn:      acquireFn,
+		releaseFn:      releaseFn,
+		invalidateFn:   invalidateFn,
+		ctx:            ctx,
+		cancel:         cancel,
+		done:           make(chan struct{}),
+		peer:           NormalizeHeadlessPeer(peer),
+		readyCh:        make(chan struct{}),
+	}
+	go p.superviseLoop()
+	return p
+}
+
 func (p *reconnectingMountConnProvider) SetPeer(peer HeadlessPeerProfile) {
 	p.mu.Lock()
 	p.peer = NormalizeHeadlessPeer(peer)
@@ -138,7 +171,9 @@ func (p *reconnectingMountConnProvider) superviseLoop() {
 			sess *ClientSession
 			err  error
 		)
-		if p.pool != nil {
+		if p.acquireFn != nil {
+			sess, err = p.acquireFn(p.ctx, peer)
+		} else if p.pool != nil {
 			sess, _, _, err = p.pool.Acquire(p.ctx, peer, p.holderKey, p.modeOverride)
 		} else {
 			cfg := BuildClientConfigForHeadlessPeer(peer, p.stateDir, p.modeOverride, nil, p.disableOverlay)
@@ -185,7 +220,9 @@ func (p *reconnectingMountConnProvider) superviseLoop() {
 		if conn != nil {
 			select {
 			case <-p.ctx.Done():
-				if p.pool != nil {
+				if p.releaseFn != nil {
+					p.releaseFn(peer, sess)
+				} else if p.pool != nil {
 					p.pool.Release(peer, sess, p.holderKey)
 				} else {
 					_ = sess.Close()
@@ -197,7 +234,9 @@ func (p *reconnectingMountConnProvider) superviseLoop() {
 		} else {
 			select {
 			case <-p.ctx.Done():
-				if p.pool != nil {
+				if p.releaseFn != nil {
+					p.releaseFn(peer, sess)
+				} else if p.pool != nil {
 					p.pool.Release(peer, sess, p.holderKey)
 				} else {
 					_ = sess.Close()
@@ -208,8 +247,14 @@ func (p *reconnectingMountConnProvider) superviseLoop() {
 			}
 		}
 
-		if p.pool != nil {
+		if p.invalidateFn != nil {
+			p.invalidateFn(peer, sess)
+		} else if p.pool != nil {
 			p.pool.InvalidateSession(peer, sess)
+		}
+		if p.releaseFn != nil {
+			p.releaseFn(peer, sess)
+		} else if p.pool != nil {
 			p.pool.Release(peer, sess, p.holderKey)
 		} else {
 			_ = sess.Close()
@@ -314,9 +359,10 @@ func (p *reconnectingMountConnProvider) Close() {
 	p.mu.Lock()
 	sess := p.sess
 	pool := p.pool
+	hasHooks := p.acquireFn != nil || p.releaseFn != nil
 	p.sess = nil
 	p.mu.Unlock()
-	if sess != nil && pool == nil {
+	if sess != nil && pool == nil && !hasHooks {
 		_ = sess.Close()
 	}
 	<-p.done
@@ -1437,15 +1483,20 @@ func initRemoteMountCore(ctx context.Context, opts ForegroundMountOptions) (*ldq
 	if err != nil {
 		return nil, nil, nil, FileRootsResponse{}, fmt.Errorf("初始化本地缓存目录失败: %w", err)
 	}
-	provider := newReconnectingMountConnProvider(
+	provider := newReconnectingMountConnProviderWithHooks(
 		ctx,
 		peer,
 		opts.StateDir,
 		opts.ModeOverride,
 		opts.DisableOverlay,
 		opts.BindIP,
-		StartClient,
+		opts.AcquireSession,
+		opts.ReleaseSession,
+		opts.InvalidateSession,
 	)
+	if opts.OnStatusFn != nil {
+		opts.OnStatusFn(provider.Status)
+	}
 
 	initCtx, initCancel := context.WithTimeout(ctx, 25*time.Second)
 	defer initCancel()

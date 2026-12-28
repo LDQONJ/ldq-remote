@@ -22,6 +22,7 @@ const (
 	holderPortForward
 	holderQuickSend
 	holderTerminal
+	holderDiskMount
 	holderCLI
 )
 

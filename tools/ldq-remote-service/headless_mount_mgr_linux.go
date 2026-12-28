@@ -40,15 +40,20 @@ func RunForegroundRemoteMount(ctx context.Context, opts ForegroundMountOptions) 
 	}
 	defer diskCache.Close()
 
-	provider := newReconnectingMountConnProvider(
+	provider := newReconnectingMountConnProviderWithHooks(
 		ctx,
 		peer,
 		opts.StateDir,
 		opts.ModeOverride,
 		opts.DisableOverlay,
 		opts.BindIP,
-		StartClient,
+		opts.AcquireSession,
+		opts.ReleaseSession,
+		opts.InvalidateSession,
 	)
+	if opts.OnStatusFn != nil {
+		opts.OnStatusFn(provider.Status)
+	}
 	defer provider.Close()
 
 	initCtx, initCancel := context.WithTimeout(ctx, 25*time.Second)

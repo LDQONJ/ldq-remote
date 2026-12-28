@@ -54,13 +54,14 @@ type DesktopCLIForwardRunEvent struct {
 }
 
 type DesktopCLIBridgeRequest struct {
-	Action    string                   `json:"action"` // "ping" | "term_list" | "term_open" | "term_kill" | "term_rename" | "forward_run" | "forward_status" | "forward_op"
-	ProfileID string                   `json:"profileId,omitempty"`
-	SessionID string                   `json:"sessionId,omitempty"`
-	Title     string                   `json:"title,omitempty"`
-	TermReq   *TerminalOpenRequest     `json:"termReq,omitempty"`
-	Rules     []PortForwardRule        `json:"rules,omitempty"`
+	Action    string                    `json:"action"` // "ping" | "term_list" | "term_open" | "term_kill" | "term_rename" | "forward_run" | "forward_status" | "forward_op" | "mount_status" | "mount_op"
+	ProfileID string                    `json:"profileId,omitempty"`
+	SessionID string                    `json:"sessionId,omitempty"`
+	Title     string                    `json:"title,omitempty"`
+	TermReq   *TerminalOpenRequest      `json:"termReq,omitempty"`
+	Rules     []PortForwardRule         `json:"rules,omitempty"`
 	ForwardOp *HeadlessForwardOpRequest `json:"forwardOp,omitempty"`
+	MountOp   *HeadlessMountOpRequest   `json:"mountOp,omitempty"`
 }
 
 type DesktopCLIBridgeResponse struct {
@@ -70,6 +71,7 @@ type DesktopCLIBridgeResponse struct {
 	Tunnels                   map[string]DesktopCLITunnelSummary  `json:"tunnels,omitempty"`
 	Forwards                  map[string]DesktopCLIForwardSummary `json:"forwards,omitempty"`
 	ForwardStatuses           []HeadlessForwardPeerStatus         `json:"forwardStatuses,omitempty"`
+	MountStatuses             []HeadlessMountStatus               `json:"mountStatuses,omitempty"`
 	Tunnel                    *DesktopCLITunnelSummary            `json:"tunnel,omitempty"`
 	TermResp                  *TerminalOpenResponse               `json:"termResp,omitempty"`
 	Statuses                  []PortForwardRuleStatus             `json:"statuses,omitempty"`

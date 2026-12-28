@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -26,10 +27,18 @@ var (
 )
 
 const (
-	shcneUpdateItem = 0x00002000
-	shcneUpdateDir  = 0x00001000
-	shcnfPathW      = 0x0005
+	shcneUpdateItem      = 0x00002000
+	shcneUpdateDir       = 0x00001000
+	shcnfPathW           = 0x0005
+	mountCreateNoWindow  = 0x08000000
 )
+
+func hideMountCmdWindow(cmd *exec.Cmd) *exec.Cmd {
+	if cmd != nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: mountCreateNoWindow}
+	}
+	return cmd
+}
 
 func notifyExplorerDriveUpdated(drive string) {
 	root := strings.TrimRight(strings.TrimSpace(drive), `\/`) + `\`
@@ -63,7 +72,7 @@ func parseStaleLDQWebDAVPort(netUseOut string) (int, bool) {
 }
 
 func reclaimStaleLDQDrive(drive string) {
-	out, err := exec.Command("net", "use", drive).CombinedOutput()
+	out, err := hideMountCmdWindow(exec.Command("net", "use", drive)).CombinedOutput()
 	if err != nil {
 		return
 	}
@@ -196,7 +205,7 @@ func unmountWindowsDrive(drive string) error {
 	if d == "" {
 		return errors.New("请指定要卸载的盘符（如 Z:）")
 	}
-	cmd := exec.Command("net", "use", d, "/delete", "/y")
+	cmd := hideMountCmdWindow(exec.Command("net", "use", d, "/delete", "/y"))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		msg := strings.Join(strings.Fields(string(out)), " ")
@@ -257,7 +266,7 @@ func RunForegroundRemoteMount(ctx context.Context, opts ForegroundMountOptions) 
 		defer removeWindowsWebDAVDriveLabels(labelKeyPaths)
 	}
 
-	mountCmd := exec.CommandContext(ctx, "net", "use", drive, shareURL, "/persistent:no")
+	mountCmd := hideMountCmdWindow(exec.CommandContext(ctx, "net", "use", drive, shareURL, "/persistent:no"))
 	out, mErr := mountCmd.CombinedOutput()
 	if mErr != nil {
 		msg := strings.Join(strings.Fields(string(out)), " ")

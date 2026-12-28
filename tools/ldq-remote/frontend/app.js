@@ -45,6 +45,11 @@ let pfEditingNewRule = false;
 let pfEditorDirection = "forward";
 let pfStandalonePending = false;
 let pfSavingRules = false;
+let dmModalProfileId = "";
+let dmEditingRuleId = "";
+let dmEditingNewRule = false;
+let dmTogglePending = false;
+let dmSavingRules = false;
 const announcedPfLoopKeys = new Set();
 let pendingTakeoverConfirmFn = null;
 let pendingStopServiceConfirmFn = null;
@@ -2484,6 +2489,9 @@ async function probeRemoteHosts(force = false) {
         if (pfModalProfileId && !findRemoteProfileById(pfModalProfileId, snap)) {
           closePortForwardModal();
         }
+        if (dmModalProfileId && !findRemoteProfileById(dmModalProfileId, snap)) {
+          closeDiskMountModal();
+        }
         if (editingRemoteProfileId && !findRemoteProfileById(editingRemoteProfileId, snap)) {
           closeRemoteEditorModal();
         }
@@ -2521,13 +2529,15 @@ function renderRemoteClientUI(snap) {
   if (!snap) return;
   const sessions = getActiveSessions(snap);
   const standalonePFs = getStandalonePortForwards(snap);
+  const activeMounts = getStandaloneMounts(snap).filter((m) => m.mounted || m.connecting);
   const liveDot = document.getElementById("navRemoteLiveDot");
   if (liveDot) {
-    liveDot.classList.toggle("hidden", sessions.length === 0 && standalonePFs.length === 0);
+    liveDot.classList.toggle("hidden", sessions.length === 0 && standalonePFs.length === 0 && activeMounts.length === 0);
   }
 
   renderActiveRemoteCard(sessions);
   renderActivePortForwardCard(standalonePFs);
+  renderActiveDiskMountCard(activeMounts);
   renderRemoteHostList(
     snap.profiles || [],
     sessions,
@@ -2556,6 +2566,16 @@ function renderRemoteClientUI(snap) {
         closePortForwardModal();
       } else {
         renderPortForwardModal(true);
+      }
+    }
+  }
+  if (dmModalProfileId) {
+    const dmModal = document.getElementById("diskMountModal");
+    if (dmModal && !dmModal.classList.contains("hidden")) {
+      if (!findRemoteProfileById(dmModalProfileId, snap)) {
+        closeDiskMountModal();
+      } else {
+        renderDiskMountModal(true);
       }
     }
   }
@@ -2829,6 +2849,7 @@ function applyBannerCollapseUI({ cardId, headId, listId, toggleId, collapsed, it
 let localControlledCollapsed = readStoredCollapseFlag("ldq_local_controlled_collapsed");
 let activeRemoteCollapsed = readStoredCollapseFlag("ldq_active_remote_collapsed");
 let activePortForwardCollapsed = readStoredCollapseFlag("ldq_active_port_forward_collapsed");
+let activeDiskMountCollapsed = readStoredCollapseFlag("ldq_active_disk_mount_collapsed");
 
 function applyLocalControlledCollapseUI() {
   applyBannerCollapseUI({
@@ -2885,6 +2906,23 @@ function toggleActivePortForwardCollapsed() {
   activePortForwardCollapsed = !activePortForwardCollapsed;
   writeStoredCollapseFlag("ldq_active_port_forward_collapsed", activePortForwardCollapsed);
   applyActivePortForwardCollapseUI();
+}
+
+function applyActiveDiskMountCollapseUI() {
+  applyBannerCollapseUI({
+    cardId: "activeDiskMountCard",
+    headId: "activeDiskMountCardHead",
+    listId: "activeDiskMountList",
+    toggleId: "toggleActiveDiskMountBtn",
+    collapsed: activeDiskMountCollapsed,
+    itemLabel: "磁盘挂载列表",
+  });
+}
+
+function toggleActiveDiskMountCollapsed() {
+  activeDiskMountCollapsed = !activeDiskMountCollapsed;
+  writeStoredCollapseFlag("ldq_active_disk_mount_collapsed", activeDiskMountCollapsed);
+  applyActiveDiskMountCollapseUI();
 }
 
 function renderLocalControlledCard(snap) {
@@ -3977,6 +4015,12 @@ function renderDeviceDetailCard() {
   if (pfDot) {
     pfDot.classList.toggle("hidden", !pfEntry);
   }
+  const dmEntries = findStandaloneMountsByProfile(p.id);
+  const dmActiveCount = dmEntries.filter((m) => m.mounted || m.connecting).length;
+  const dmDot = document.getElementById("ddDiskMountDot");
+  if (dmDot) {
+    dmDot.classList.toggle("hidden", dmActiveCount === 0);
+  }
   document.querySelectorAll("#ddTilesRow .dd-tile").forEach((tileBtn) => {
     const kind = tileBtn.dataset.tile;
     const hideForHeadless = isHeadless && (kind === "DISPLAY" || kind === "INPUT");
@@ -4021,6 +4065,15 @@ function renderDeviceDetailCard() {
         tileBtn.title = "IP 直连模式暂不支持 TCP 端口映射";
       } else {
         tileBtn.title = "配置或独立开启 TCP 端口映射";
+      }
+    } else if (kind === "DISK_MOUNT") {
+      tileBtn.disabled = ddFileConnecting;
+      if (dmActiveCount > 0) {
+        tileBtn.title = `磁盘挂载运行中（${dmActiveCount} 项）· 点击管理配置或卸载`;
+      } else if (!canFileBase) {
+        tileBtn.title = "IP 直连模式暂不支持远程磁盘挂载";
+      } else {
+        tileBtn.title = "配置或开启远程磁盘挂载（与 ldq mount 同步）";
       }
     } else {
       tileBtn.disabled = ddFileConnecting;
@@ -4313,7 +4366,7 @@ function renderActivePortForwardCard(list) {
     countTag.classList.remove("hidden");
   }
   if (stopAllBtn) {
-    stopAllBtn.classList.toggle("hidden", items.length <= 1);
+    stopAllBtn.classList.toggle("hidden", items.length === 0);
   }
   applyActivePortForwardCollapseUI();
 
@@ -4747,6 +4800,327 @@ async function savePortForwardRulesFromModal(nextRules) {
   }
 }
 
+function getLocalOSClient() {
+  return normalizeHostOSClient(currentClientSnap?.localOs || currentSnapshot?.hostOs) || (/mac/i.test(navigator.platform || navigator.userAgent || "") ? "darwin" : (/linux/i.test(navigator.platform || navigator.userAgent || "") ? "linux" : "windows"));
+}
+
+function getStandaloneMounts(snap = currentClientSnap) {
+  return Array.isArray(snap?.standaloneMounts) ? snap.standaloneMounts.filter((x) => x && x.id) : [];
+}
+
+function findStandaloneMountsByProfile(profileId, snap = currentClientSnap) {
+  if (!profileId) return [];
+  return getStandaloneMounts(snap).filter((x) => x.peerId === profileId);
+}
+
+function formatMountRuleFromStatus(m) {
+  return {
+    id: String(m?.id || ""),
+    name: String(m?.name || ""),
+    remotePath: String(m?.remotePath || ""),
+    mountPoint: m?.autoMountPoint ? "" : String(m?.mountPoint || ""),
+    readOnly: Boolean(m?.readOnly),
+    allowOther: Boolean(m?.allowOther),
+    autoStart: Boolean(m?.autoStart),
+    enabled: Boolean(m?.enabled),
+  };
+}
+
+function formatMountRemoteDisplay(m, profile) {
+  const rp = String(m?.remotePath || "").trim();
+  if (rp) return rp;
+  const ros = normalizeHostOSClient(m?.remoteOs || profile?.hostOs);
+  if (ros === "windows") return "全部磁盘";
+  if (ros === "android") return "内部存储";
+  return "/";
+}
+
+function openDiskMountRuleEditor(rule = null) {
+  const card = document.getElementById("dmRuleEditorCard");
+  const titleEl = document.getElementById("dmEditorTitle");
+  const errBanner = document.getElementById("dmEdValidationBanner");
+  if (!card) return;
+  const localOs = getLocalOSClient();
+  dmEditingNewRule = !rule;
+  dmEditingRuleId = rule ? rule.id : "";
+  if (titleEl) titleEl.textContent = rule ? "编辑磁盘挂载" : "新增磁盘挂载";
+  const mpLabel = document.getElementById("dmEdMountPointLabel");
+  const mpInput = document.getElementById("dmEdMountPoint");
+  if (localOs === "windows") {
+    if (mpLabel) mpLabel.textContent = "本地盘符（可选）";
+    if (mpInput) mpInput.placeholder = "留空自动选择，如 Z:";
+  } else {
+    if (mpLabel) mpLabel.textContent = "本地挂载目录（可选）";
+    if (mpInput) mpInput.placeholder = "留空默认 ~/ldq-mounts/<设备>";
+  }
+  document.getElementById("dmEdAllowOtherRow")?.classList.toggle("hidden", localOs !== "linux");
+  document.getElementById("dmEdName").value = rule?.name || "";
+  document.getElementById("dmEdMountPoint").value = rule?.mountPoint || "";
+  document.getElementById("dmEdRemotePath").value = rule?.remotePath || "";
+  document.getElementById("dmEdReadOnly").checked = Boolean(rule?.readOnly);
+  document.getElementById("dmEdAllowOther").checked = Boolean(rule?.allowOther);
+  document.getElementById("dmEdAutoStart").checked = Boolean(rule?.autoStart);
+  if (errBanner) {
+    errBanner.textContent = "";
+    errBanner.classList.add("hidden");
+  }
+  card.classList.remove("hidden");
+}
+
+function closeDiskMountRuleEditor() {
+  dmEditingNewRule = false;
+  dmEditingRuleId = "";
+  document.getElementById("dmRuleEditorCard")?.classList.add("hidden");
+  const errBanner = document.getElementById("dmEdValidationBanner");
+  if (errBanner) {
+    errBanner.textContent = "";
+    errBanner.classList.add("hidden");
+  }
+}
+
+function openDiskMountModal(profile) {
+  if (!profile?.id) return;
+  dmModalProfileId = profile.id;
+  closeDiskMountRuleEditor();
+  renderDiskMountModal(false);
+  document.getElementById("diskMountModal")?.classList.remove("hidden");
+}
+
+function closeDiskMountModal() {
+  dmModalProfileId = "";
+  closeDiskMountRuleEditor();
+  document.getElementById("diskMountModal")?.classList.add("hidden");
+}
+
+function renderDiskMountModal(preserveEditor = false) {
+  const modal = document.getElementById("diskMountModal");
+  const p = findRemoteProfileById(dmModalProfileId);
+  if (!modal || !p) {
+    if (dmModalProfileId) closeDiskMountModal();
+    return;
+  }
+
+  const localOs = getLocalOSClient();
+  const entries = findStandaloneMountsByProfile(p.id);
+  const mountedEntries = entries.filter((m) => m.mounted);
+  const connectingEntries = entries.filter((m) => !m.mounted && m.connecting);
+  const errEntry = entries.find((m) => m.error);
+  const anyActive = mountedEntries.length > 0 || connectingEntries.length > 0;
+  const rcSess = findActiveSessionByProfileId(p.id);
+  const st = currentClientSnap?.hostStatuses?.[p.id] || null;
+  const controlDenied = isProfileControlDenied(p, st, Boolean(rcSess));
+  const idleAccessDenied = isProfileIdleAccessDenied(p, st, false);
+  const isDirectTcp = p.transportMode === "DIRECT_TCP";
+
+  const titleEl = document.getElementById("dmModalTitle");
+  const subEl = document.getElementById("dmModalSubtitle");
+  if (titleEl) titleEl.textContent = `磁盘挂载 · ${p.name || p.tunnelRoom || "远端主机"}`;
+  if (subEl) {
+    if (mountedEntries.length > 0) {
+      const mps = mountedEntries.map((m) => m.mountPoint || (localOs === "windows" ? "自动盘符" : "默认目录")).join("、");
+      const route = mountedEntries[0].modeLabel || "";
+      subEl.textContent = `已挂载 ${mps}${route ? ` (${route})` : ""}`;
+    } else if (connectingEntries.length > 0) {
+      subEl.textContent = "正在连接并挂载远端文件系统...";
+    } else {
+      subEl.textContent = "不依赖远控状态，与 ldq mount CLI 实时同步";
+    }
+  }
+
+  const backendHint = document.getElementById("dmBackendHint");
+  if (backendHint) {
+    if (localOs === "windows") {
+      backendHint.textContent = "零驱动本地回环 WebDAV · 与 ldq mount 实时同步";
+    } else if (localOs === "darwin") {
+      backendHint.textContent = "零驱动本地回环 NFSv3 · 与 ldq mount 实时同步";
+    } else {
+      backendHint.textContent = "纯 Go FUSE 挂载 · 与 ldq mount 实时同步";
+    }
+  }
+
+  const sw = document.getElementById("dmMasterToggle");
+  const swSub = document.getElementById("dmSwitchDesc");
+  if (sw) {
+    sw.checked = anyActive;
+    sw.disabled = dmTogglePending || dmSavingRules || isDirectTcp || ((controlDenied || idleAccessDenied) && !anyActive);
+  }
+  if (swSub) {
+    if (isDirectTcp) {
+      swSub.textContent = "IP 直连模式未使用加密隧道，无法开启远程磁盘挂载";
+    } else if (controlDenied && !anyActive) {
+      swSub.textContent = "对方未允许你控制此设备，无法挂载远端磁盘";
+    } else if (idleAccessDenied && !anyActive) {
+      swSub.textContent = "对方未开启“允许未远控本机时查看文件或转发端口”，无法挂载远端磁盘";
+    } else if (anyActive) {
+      swSub.textContent = "已开启：远端磁盘正在后台挂载，断开远控也不会中断；关闭将卸载全部";
+    } else if (entries.length === 0) {
+      swSub.textContent = "开启后将自动创建默认整盘挂载配置并立即挂载";
+    } else {
+      swSub.textContent = "开启后挂载已启用的配置，与 ldq mount 命令实时同步";
+    }
+  }
+
+  const statusBanner = document.getElementById("dmStatusBanner");
+  if (statusBanner) {
+    if (dmTogglePending) {
+      statusBanner.textContent = "正在执行挂载/卸载操作...";
+      statusBanner.className = "inline-banner";
+    } else if (errEntry?.error) {
+      statusBanner.textContent = errEntry.error;
+      statusBanner.className = "inline-banner error";
+    } else if (connectingEntries.length > 0 && mountedEntries.length === 0) {
+      statusBanner.textContent = "正在建立安全隧道并挂载远端文件系统...";
+      statusBanner.className = "inline-banner warn";
+    } else {
+      statusBanner.textContent = "";
+      statusBanner.className = "inline-banner hidden";
+    }
+  }
+
+  document.getElementById("dmDirectTcpBanner")?.classList.toggle("hidden", !isDirectTcp);
+  const addBtn = document.getElementById("dmAddRuleBtn");
+  if (addBtn) addBtn.disabled = isDirectTcp || dmSavingRules || dmTogglePending;
+  if (!preserveEditor) {
+    closeDiskMountRuleEditor();
+  }
+
+  const listEl = document.getElementById("dmRuleList");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+  if (isDirectTcp) return;
+  if (entries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "switch-sub";
+    empty.textContent = "暂无挂载配置，可直接打开上方开关一键挂载整台设备，或点击「+ 新增挂载」自定义盘符、目录和选项。";
+    listEl.appendChild(empty);
+    return;
+  }
+
+  entries.forEach((m, idx) => {
+    const card = document.createElement("div");
+    card.className = "pf-rule-card";
+
+    const switchLabel = document.createElement("label");
+    switchLabel.className = "switch-row";
+    switchLabel.style.padding = "0";
+    switchLabel.style.border = "none";
+    switchLabel.style.background = "transparent";
+
+    const txtCol = document.createElement("div");
+    const tags = [m.readOnly ? "只读" : "读写"];
+    if (m.autoStart && m.enabled) tags.push("自启");
+    const rTitle = document.createElement("div");
+    rTitle.className = "switch-title";
+    rTitle.textContent = `${m.name || `挂载 ${idx + 1}`} · ${tags.join(" · ")}`;
+    const rSub = document.createElement("div");
+    rSub.className = "switch-sub mono-small";
+    const mpDisplay = m.mountPoint || (localOs === "windows" ? "自动盘符" : "默认目录");
+    rSub.textContent = `${formatMountRemoteDisplay(m, p)}  →  ${mpDisplay}`;
+    txtCol.appendChild(rTitle);
+    txtCol.appendChild(rSub);
+
+    const chk = document.createElement("input");
+    chk.type = "checkbox";
+    chk.checked = Boolean(m.mounted || m.connecting);
+    chk.disabled = dmTogglePending || dmSavingRules || ((controlDenied || idleAccessDenied) && !chk.checked);
+    chk.onchange = async () => {
+      if (!dmModalProfileId || dmTogglePending) return;
+      const enable = chk.checked;
+      dmTogglePending = true;
+      renderDiskMountModal(true);
+      try {
+        const next = enable
+          ? await appApi().StartDesktopMountRule(dmModalProfileId, m.id)
+          : await appApi().StopDesktopMountRule(dmModalProfileId, m.id);
+        currentClientSnap = next;
+        renderRemoteClientUI(next);
+        showToast(enable ? "已挂载远端磁盘" : "已卸载远端磁盘");
+      } catch (err) {
+        if (!isAuthCanceledError(err)) {
+          showToast(`${enable ? "挂载" : "卸载"}失败：${err?.message || err}`, true);
+        }
+      } finally {
+        dmTogglePending = false;
+        if (dmModalProfileId) renderDiskMountModal(true);
+      }
+    };
+    const pill = document.createElement("span");
+    pill.className = "slider-pill";
+    switchLabel.appendChild(txtCol);
+    switchLabel.appendChild(chk);
+    switchLabel.appendChild(pill);
+
+    const foot = document.createElement("div");
+    foot.className = "pf-rule-foot";
+
+    const stEl = document.createElement("div");
+    if (m.mounted && m.connected) {
+      stEl.className = "pf-rule-status is-active";
+      const rttTxt = m.rttMs > 0 ? ` ${Math.round(m.rttMs)}ms` : "";
+      const routeTxt = m.modeLabel ? ` · ${m.modeLabel}${rttTxt}` : "";
+      stEl.textContent = `已挂载${routeTxt}`;
+    } else if (m.mounted && !m.connected) {
+      stEl.className = "pf-rule-status is-pending";
+      stEl.textContent = "隧道重连中（挂载保留）";
+    } else if (m.connecting) {
+      stEl.className = "pf-rule-status is-pending";
+      stEl.textContent = "正在连接并挂载...";
+    } else if (m.error) {
+      stEl.className = "pf-rule-status is-error";
+      stEl.textContent = m.error;
+    } else {
+      stEl.className = "pf-rule-status";
+      stEl.textContent = m.enabled ? "未挂载" : "已停用";
+    }
+
+    const btnRow = document.createElement("div");
+    btnRow.className = "btn-row";
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn btn-xs btn-outline";
+    editBtn.textContent = "编辑";
+    editBtn.disabled = dmSavingRules || dmTogglePending;
+    editBtn.onclick = () => openDiskMountRuleEditor(formatMountRuleFromStatus(m));
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn btn-xs btn-danger-outline";
+    delBtn.textContent = "删除";
+    delBtn.disabled = dmSavingRules || dmTogglePending;
+    delBtn.onclick = async () => {
+      const nextRules = entries.filter((x) => x.id !== m.id).map(formatMountRuleFromStatus);
+      await saveMountRulesFromModal(nextRules);
+    };
+    btnRow.appendChild(editBtn);
+    btnRow.appendChild(delBtn);
+
+    foot.appendChild(stEl);
+    foot.appendChild(btnRow);
+
+    card.appendChild(switchLabel);
+    card.appendChild(foot);
+    listEl.appendChild(card);
+  });
+}
+
+async function saveMountRulesFromModal(nextRules) {
+  if (!dmModalProfileId || dmSavingRules) return false;
+  dmSavingRules = true;
+  renderDiskMountModal(true);
+  try {
+    const next = await appApi().SaveProfileMountRules(dmModalProfileId, nextRules);
+    currentClientSnap = next;
+    renderRemoteClientUI(next);
+    return true;
+  } catch (err) {
+    showToast(`保存磁盘挂载配置失败：${err?.message || err}`, true);
+    return false;
+  } finally {
+    dmSavingRules = false;
+    if (dmModalProfileId) renderDiskMountModal(true);
+  }
+}
+
 function normalizeHostOSClient(raw) {
   const s = String(raw || "").trim().toLowerCase();
   if (s === "darwin" || s === "mac" || s === "macos" || s === "osx") return "darwin";
@@ -4806,6 +5180,125 @@ function controlledSvgIcon(size = 12) {
 
 function portForwardSvgIcon(size = 13) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M 14.8 3.8 H 19.6 A 1.2 1.2 0 0 1 20.8 5 V 8.4 A 1.2 1.2 0 0 1 19.6 9.6 H 14.8 A 1.2 1.2 0 0 1 13.6 8.4 V 5 A 1.2 1.2 0 0 1 14.8 3.8 Z"/><path d="M 15.8 3.8 V 2.8 H 18.6 V 3.8"/><path d="M 4.4 14.4 H 9.2 A 1.2 1.2 0 0 1 10.4 15.6 V 19 A 1.2 1.2 0 0 1 9.2 20.2 H 4.4 A 1.2 1.2 0 0 1 3.2 19 V 15.6 A 1.2 1.2 0 0 1 4.4 14.4 Z"/><path d="M 5.4 14.4 V 13.4 H 8.2 V 14.4"/><path d="M 10.4 4.8 C 6.8 5 4.6 7 4.6 10"/><path d="M 3 8.2 L 4.6 10.2 L 6.2 8.2"/><path d="M 13.6 19.2 C 17.2 19 19.4 17 19.4 14"/><path d="M 17.8 15.8 L 19.4 13.8 L 21 15.8"/></svg>`;
+}
+
+function diskMountSvgIcon(size = 13) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M 3.0 9.6 L 5.3 4.0 Q 5.9 2.6 7.5 2.6 H 16.5 Q 18.1 2.6 18.7 4.0 L 21.0 9.6"/><path d="M 3.0 9.6 H 21.0 V 12.8 Q 21.0 14.5 19.3 14.5 H 4.7 Q 3.0 14.5 3.0 12.8 Z"/><path d="M 6.4 12.0 H 9.8"/><circle cx="15.0" cy="12.0" r="0.85" fill="currentColor" stroke="none"/><circle cx="17.8" cy="12.0" r="0.85" fill="currentColor" stroke="none"/><path d="M 12.0 14.5 V 18.0"/><rect x="10.0" y="18.0" width="4.0" height="3.2" rx="0.8"/><path d="M 3.0 19.6 H 10.0"/><path d="M 14.0 19.6 H 21.0"/></svg>`;
+}
+
+function renderActiveDiskMountCard(list) {
+  const card = document.getElementById("activeDiskMountCard");
+  const iconEl = document.getElementById("activeDiskMountIcon");
+  const listEl = document.getElementById("activeDiskMountList");
+  const countTag = document.getElementById("activeDiskMountCountTag");
+  const stopAllBtn = document.getElementById("stopAllDiskMountBtn");
+  if (!card || !listEl) return;
+
+  const items = Array.isArray(list) ? list.filter((x) => x && x.id && (x.mounted || x.connecting)) : [];
+  if (items.length === 0) {
+    card.classList.add("hidden");
+    listEl.innerHTML = "";
+    if (countTag) countTag.classList.add("hidden");
+    if (stopAllBtn) stopAllBtn.classList.add("hidden");
+    return;
+  }
+
+  const localOs = getLocalOSClient();
+  card.classList.remove("hidden");
+  if (iconEl) {
+    iconEl.innerHTML = diskMountSvgIcon(15);
+  }
+  if (countTag) {
+    countTag.textContent = `${items.length} 项`;
+    countTag.classList.remove("hidden");
+  }
+  if (stopAllBtn) {
+    stopAllBtn.classList.toggle("hidden", items.length === 0);
+  }
+  applyActiveDiskMountCollapseUI();
+
+  listEl.innerHTML = "";
+  items.forEach((m) => {
+    const row = document.createElement("div");
+    row.className = "active-pf-item";
+
+    const meta = document.createElement("div");
+    meta.className = "active-pf-meta";
+
+    const topRow = document.createElement("div");
+    topRow.className = "utility-title-row";
+    const dot = document.createElement("span");
+    dot.className = `dot ${m.mounted && m.connected ? "dot-success" : (m.connecting || m.mounted ? "dot-warn" : "dot-danger")}`;
+    topRow.appendChild(dot);
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "active-remote-session-name";
+    nameSpan.textContent = m.name ? `${m.peerName || m.peerId} · ${m.name}` : (m.peerName || m.peerId);
+    topRow.appendChild(nameSpan);
+
+    const statusTag = document.createElement("span");
+    statusTag.className = `tag ${m.mounted && m.connected ? "tag-info" : ""}`;
+    if (m.mounted && m.connected) {
+      statusTag.textContent = m.modeLabel || "已挂载";
+    } else if (m.mounted && !m.connected) {
+      statusTag.textContent = "重连中";
+    } else {
+      statusTag.textContent = "连接中";
+    }
+    topRow.appendChild(statusTag);
+
+    const subRow = document.createElement("div");
+    subRow.className = "switch-sub mono-small";
+    const prof = findRemoteProfileById(m.peerId);
+    const mpDisplay = m.mountPoint || (localOs === "windows" ? "自动盘符" : "默认目录");
+    const permTxt = m.readOnly ? "只读" : "读写";
+    const rttTxt = m.mounted && m.connected && m.rttMs > 0 ? ` · ${Math.round(m.rttMs)}ms` : "";
+    if (m.error) {
+      subRow.classList.add("is-error");
+      subRow.textContent = `${m.error} · ${mpDisplay}`;
+    } else {
+      subRow.textContent = `${formatMountRemoteDisplay(m, prof)} → ${mpDisplay} · ${permTxt}${rttTxt}`;
+    }
+
+    meta.appendChild(topRow);
+    meta.appendChild(subRow);
+
+    const actions = document.createElement("div");
+    actions.className = "btn-row";
+
+    const manageBtn = document.createElement("button");
+    manageBtn.type = "button";
+    manageBtn.className = "btn btn-xs btn-outline";
+    manageBtn.textContent = "管理";
+    manageBtn.onclick = () => {
+      const targetProf = findRemoteProfileById(m.peerId);
+      if (targetProf) openDiskMountModal(targetProf);
+    };
+    actions.appendChild(manageBtn);
+
+    const stopBtn = document.createElement("button");
+    stopBtn.type = "button";
+    stopBtn.className = "btn btn-xs btn-danger-outline";
+    stopBtn.textContent = "卸载";
+    stopBtn.onclick = async () => {
+      stopBtn.disabled = true;
+      try {
+        const next = await appApi().StopDesktopMountRule(m.peerId, m.id);
+        currentClientSnap = next;
+        renderRemoteClientUI(next);
+        showToast(`已卸载 ${m.peerName || "设备"}${mpDisplay ? ` (${mpDisplay})` : ""}`);
+      } catch (err) {
+        showToast(`卸载失败：${err?.message || err}`, true);
+      } finally {
+        stopBtn.disabled = false;
+      }
+    };
+    actions.appendChild(stopBtn);
+
+    row.appendChild(meta);
+    row.appendChild(actions);
+    listEl.appendChild(row);
+  });
 }
 
 function renderRemoteHostList(profiles, sessionsOrSession, hostStatuses = {}, wallpapers = {}) {
@@ -5796,10 +6289,15 @@ function wireRemoteClientEvents() {
     if (ev.target && ev.target.closest("#stopAllPortForwardBtn")) return;
     toggleActivePortForwardCollapsed();
   });
+  document.getElementById("activeDiskMountCardHead")?.addEventListener("click", (ev) => {
+    if (ev.target && ev.target.closest("#stopAllDiskMountBtn")) return;
+    toggleActiveDiskMountCollapsed();
+  });
   applyLocalControlledCollapseUI();
   applyLocalTerminalsCollapseUI();
   applyActiveRemoteCollapseUI();
   applyActivePortForwardCollapseUI();
+  applyActiveDiskMountCollapseUI();
 
   // Pairing modal handlers
   document.querySelectorAll("#addDeviceTabChips .chip").forEach((c) => {
@@ -6133,6 +6631,10 @@ function wireRemoteClientEvents() {
         if (p) openPortForwardModal(p);
         return;
       }
+      if (tile === "DISK_MOUNT") {
+        if (p) openDiskMountModal(p);
+        return;
+      }
       if (p) {
         openRemoteEditorModal(p, tile);
       }
@@ -6149,6 +6651,21 @@ function wireRemoteClientEvents() {
       showToast("已断开全部独立端口映射");
     } catch (err) {
       showToast(`全部断开失败：${err?.message || err}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("stopAllDiskMountBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const next = await appApi().StopAllDesktopMounts();
+      currentClientSnap = next;
+      renderRemoteClientUI(next);
+      showToast("已卸载全部远程磁盘挂载");
+    } catch (err) {
+      showToast(`全部卸载失败：${err?.message || err}`, true);
     } finally {
       btn.disabled = false;
     }
@@ -6219,6 +6736,69 @@ function wireRemoteClientEvents() {
     const ok = await savePortForwardRulesFromModal(nextRules);
     if (ok) {
       closePortForwardRuleEditor();
+    }
+  });
+
+  document.getElementById("dmModalCloseBtn")?.addEventListener("click", closeDiskMountModal);
+  bindModalBackdropDismiss("diskMountModal", closeDiskMountModal);
+  document.getElementById("dmMasterToggle")?.addEventListener("change", async (ev) => {
+    if (!dmModalProfileId || dmTogglePending) return;
+    const enable = Boolean(ev.target.checked);
+    dmTogglePending = true;
+    renderDiskMountModal(true);
+    try {
+      const next = enable
+        ? await appApi().StartDesktopMountsForProfile(dmModalProfileId)
+        : await appApi().StopDesktopMountsForProfile(dmModalProfileId);
+      currentClientSnap = next;
+      renderRemoteClientUI(next);
+      showToast(enable ? "已开启磁盘挂载" : "已卸载全部挂载");
+    } catch (err) {
+      if (!isAuthCanceledError(err)) {
+        showToast(`${enable ? "挂载" : "卸载"}失败：${err?.message || err}`, true);
+      }
+    } finally {
+      dmTogglePending = false;
+      if (dmModalProfileId) renderDiskMountModal(true);
+    }
+  });
+  document.getElementById("dmAddRuleBtn")?.addEventListener("click", () => {
+    openDiskMountRuleEditor(null);
+  });
+  document.getElementById("dmEdCancelBtn")?.addEventListener("click", closeDiskMountRuleEditor);
+  document.getElementById("dmEdSaveBtn")?.addEventListener("click", async () => {
+    const p = findRemoteProfileById(dmModalProfileId);
+    if (!p) return;
+    const localOs = getLocalOSClient();
+    const rawMP = (document.getElementById("dmEdMountPoint")?.value || "").trim();
+    const errBanner = document.getElementById("dmEdValidationBanner");
+    if (localOs === "windows" && rawMP) {
+      const cleaned = rawMP.replace(/[\\/]+$/, "");
+      if (!/^[a-zA-Z]:?$/.test(cleaned)) {
+        if (errBanner) {
+          errBanner.textContent = "Windows 本地盘符格式如 Z:（或留空自动选择）";
+          errBanner.classList.remove("hidden");
+        }
+        return;
+      }
+    }
+    const candidate = {
+      id: dmEditingRuleId || "",
+      name: (document.getElementById("dmEdName")?.value || "").trim(),
+      mountPoint: rawMP,
+      remotePath: (document.getElementById("dmEdRemotePath")?.value || "").trim(),
+      readOnly: Boolean(document.getElementById("dmEdReadOnly")?.checked),
+      allowOther: localOs === "linux" ? Boolean(document.getElementById("dmEdAllowOther")?.checked) : false,
+      autoStart: Boolean(document.getElementById("dmEdAutoStart")?.checked),
+      enabled: true,
+    };
+    const existing = findStandaloneMountsByProfile(p.id).map(formatMountRuleFromStatus);
+    const nextRules = dmEditingNewRule
+      ? [...existing, candidate]
+      : existing.map((r) => (r.id === candidate.id ? { ...candidate, enabled: r.enabled } : r));
+    const ok = await saveMountRulesFromModal(nextRules);
+    if (ok) {
+      closeDiskMountRuleEditor();
     }
   });
 
@@ -6435,7 +7015,7 @@ function scheduleNextPoll(delayMs = null) {
     // Window is hidden in system tray and no remote session is active: zero idle polling.
     return;
   }
-  const waitMs = delayMs != null ? delayMs : (pfModalProfileId ? 1500 : (uiVisible ? 3000 : 2500));
+  const waitMs = delayMs != null ? delayMs : (pfModalProfileId || dmModalProfileId ? 1500 : (uiVisible ? 3000 : 2500));
   pollTimer = setTimeout(() => {
     void runPollCycle(false);
   }, waitMs);
@@ -6518,6 +7098,9 @@ async function bootstrap() {
         }
         if (pfModalProfileId && !findRemoteProfileById(pfModalProfileId, snap)) {
           closePortForwardModal();
+        }
+        if (dmModalProfileId && !findRemoteProfileById(dmModalProfileId, snap)) {
+          closeDiskMountModal();
         }
         if (editingRemoteProfileId && !findRemoteProfileById(editingRemoteProfileId, snap)) {
           closeRemoteEditorModal();
