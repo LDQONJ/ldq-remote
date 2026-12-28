@@ -161,6 +161,7 @@ type localUIBridge struct {
 	tabs   map[uint32]*localTermTab
 	tabGen map[uint32]uint64
 	closed bool
+	killWG sync.WaitGroup
 }
 
 func newLocalUIBridge(hostOS string) *localUIBridge {
@@ -269,6 +270,13 @@ func sendLocalSessionRequest(sessionID string, req termhostproto.HelloRequest, t
 		return termhostproto.HelloResponse{}, err
 	}
 	defer conn.Close()
+	if dc, ok := conn.(interface{ SetDeadline(time.Time) error }); ok {
+		dl := timeout
+		if dl <= 0 {
+			dl = 2 * time.Second
+		}
+		_ = dc.SetDeadline(time.Now().Add(dl))
+	}
 	if err := termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, req); err != nil {
 		return termhostproto.HelloResponse{}, err
 	}
@@ -291,6 +299,8 @@ func serveLocalTermUIConn(rw io.ReadWriteCloser, hostOS string, opts uiBridgeOpt
 
 	b := newLocalUIBridge(hostOS)
 	defer b.closeAllTabs()
+	// Wait for in-flight tab kill RPCs before exiting so closing the last tab still terminates its daemon.
+	defer b.killWG.Wait()
 
 	theme := "dark"
 	if strings.EqualFold(strings.TrimSpace(opts.theme), "light") {
@@ -409,7 +419,9 @@ func serveLocalTermUIConn(rw io.ReadWriteCloser, hostOS string, opts uiBridgeOpt
 					if sid == "" {
 						sid = tab.sessionID
 					}
+					b.killWG.Add(1)
 					go func(t *localTermTab, id string) {
+						defer b.killWG.Done()
 						err := t.writeHostFrame(termhostproto.MsgKill, nil)
 						t.close()
 						if err != nil && id != "" {
@@ -417,7 +429,9 @@ func serveLocalTermUIConn(rw io.ReadWriteCloser, hostOS string, opts uiBridgeOpt
 						}
 					}(tab, sid)
 				} else if sid != "" {
+					b.killWG.Add(1)
 					go func(id string) {
+						defer b.killWG.Done()
 						_, _ = sendLocalSessionRequest(id, termhostproto.HelloRequest{Action: "kill"}, 2*time.Second)
 					}(sid)
 				}
@@ -547,6 +561,9 @@ func (b *localUIBridge) handleOpenTab(c *uiFrameConn, localID uint32, action, se
 		return
 	}
 
+	if dc, ok := conn.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = dc.SetDeadline(time.Now().Add(2 * time.Second))
+	}
 	if err := termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, termhostproto.HelloRequest{
 		Action:     "attach",
 		RenderMode: "vt",
@@ -576,6 +593,9 @@ func (b *localUIBridge) handleOpenTab(c *uiFrameConn, localID uint32, action, se
 			})
 		}
 		return
+	}
+	if dc, ok := conn.(interface{ SetDeadline(time.Time) error }); ok {
+		_ = dc.SetDeadline(time.Time{})
 	}
 	if !resp.OK {
 		_ = conn.Close()

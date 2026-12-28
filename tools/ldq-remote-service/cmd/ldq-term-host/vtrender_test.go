@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	"charm.land/cvt"
 	"com.ldq/ldq-tunnel/termhostproto"
@@ -162,5 +163,96 @@ func TestFramedDiffPreservesRightmostColumn(t *testing.T) {
 	_, _ = outer.Write(diff)
 	if c := outer.CellAt(9, 0); c == nil || c.Content != "j" {
 		t.Fatalf("framed diff erased rightmost column char: %#v", c)
+	}
+}
+
+func TestAltSnapshotShowsCursorBefore1049h(t *testing.T) {
+	emu := cvt.NewEmulator(40, 6)
+	defer emu.Close()
+	_, _ = emu.Write([]byte("\x1b[?1049h\x1b[Hnano header"))
+
+	var modes trackedDECModes
+	snap := renderMatchedSnapshot(emu, modes)
+	idxShow := bytes.Index(snap, []byte("\x1b[?25h"))
+	idxAlt := bytes.Index(snap, []byte("\x1b[?1049h"))
+	idxHide := bytes.Index(snap, []byte("\x1b[?25l"))
+	if idxShow < 0 || idxAlt < 0 || idxHide < 0 || !(idxShow < idxAlt && idxAlt < idxHide) {
+		t.Fatalf("alt snapshot must emit ?25h before ?1049h and ?25l after, got %q", string(snap))
+	}
+}
+
+type mockQueryPTY struct {
+	readCh  chan []byte
+	writeCh chan []byte
+}
+
+func (m *mockQueryPTY) Read(buf []byte) (int, error) {
+	d, ok := <-m.readCh
+	if !ok {
+		return 0, bytes.ErrTooLarge
+	}
+	return copy(buf, d), nil
+}
+
+func (m *mockQueryPTY) Write(buf []byte) (int, error) {
+	cp := append([]byte(nil), buf...)
+	select {
+	case m.writeCh <- cp:
+	default:
+	}
+	return len(buf), nil
+}
+
+func (m *mockQueryPTY) Resize(uint16, uint16) error { return nil }
+func (m *mockQueryPTY) Kill()                       {}
+func (m *mockQueryPTY) Wait() int                   { return 0 }
+func (m *mockQueryPTY) Close()                      {}
+func (m *mockQueryPTY) Meta() daemonPTYMeta         { return daemonPTYMeta{ShellID: "sh", ShellLabel: "Sh"} }
+
+func TestDrainEmuResponsesDoesNotDeadlockOnQueryBurst(t *testing.T) {
+	pty := &mockQueryPTY{
+		readCh:  make(chan []byte, 4),
+		writeCh: make(chan []byte, 256),
+	}
+	d := newSessionDaemon("term-deadlock-test", "linux", pty, "", "", "", 120, 25)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.readLoop()
+	}()
+
+	// Emit a burst of DA1/DA2/DSR/CPR/DECRQM queries that write into cvt's unbuffered io.Pipe.
+	var burst bytes.Buffer
+	for i := 0; i < 40; i++ {
+		burst.WriteString("\x1b[c\x1b[>c\x1b[5n\x1b[6n\x1b[?2026$p")
+	}
+	pty.readCh <- burst.Bytes()
+
+	infoCh := make(chan termhostproto.SessionMeta, 1)
+	go func() {
+		infoCh <- d.info()
+	}()
+
+	select {
+	case <-infoCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("daemon deadlocked holding d.mu during terminal query burst")
+	}
+
+	// Drain verification: at least one response must reach PTY stdin.
+	select {
+	case got := <-pty.writeCh:
+		if len(got) == 0 {
+			t.Fatalf("expected non-empty query response")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected emulator query response written back to PTY")
+	}
+
+	close(pty.readCh)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("readLoop did not exit cleanly")
 	}
 }

@@ -197,10 +197,13 @@ func renderMatchedSnapshot(emu *cvt.Emulator, modes trackedDECModes) []byte {
 	curHidden := emu.CursorHidden()
 	curStyle, curBlink := emu.CursorStyle()
 
-	// Always reset attributes, disable stale mouse/paste/wrap before painting.
-	buf.WriteString("\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25l\x1b[?7l")
+	// Always reset attributes and disable stale mouse/paste/wrap before painting.
+	buf.WriteString("\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?7l")
 	if alt {
-		buf.WriteString("\x1b[?1049h\x1b[2J\x1b[H")
+		// Emit ?25h before ?1049h so emulators like libvterm save cursor_visible=1 on alt-screen
+		// entry; hide cursor only after entering alt-screen so exiting nano/vim/agy never restores
+		// a permanently hidden cursor.
+		buf.WriteString("\x1b[?25h\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H")
 		for y := 0; y < h; y++ {
 			if y > 0 {
 				buf.WriteString("\r\n")
@@ -208,7 +211,7 @@ func renderMatchedSnapshot(emu *cvt.Emulator, modes trackedDECModes) []byte {
 			writeCellSlice(&buf, snapshotEmulatorRow(emu, y, w), true)
 		}
 	} else {
-		buf.WriteString("\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")
+		buf.WriteString("\x1b[?25l\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")
 		sb := emu.Scrollback()
 		sbLen := 0
 		if sb != nil {

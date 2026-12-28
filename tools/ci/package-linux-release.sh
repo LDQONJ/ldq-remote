@@ -750,6 +750,28 @@ do_post_install_cutover() {
         run_as_user_env "$s_uid" "$s_user" "XDG_RUNTIME_DIR=$s_rt" "DBUS_SESSION_BUS_ADDRESS=$s_bus" systemctl --user daemon-reload >/dev/null 2>&1 || true
         run_as_user_env "$s_uid" "$s_user" "XDG_RUNTIME_DIR=$s_rt" "DBUS_SESSION_BUS_ADDRESS=$s_bus" timeout 8 systemctl --user restart "$s_unit" </dev/null >/dev/null 2>&1 || true
       fi
+      # Briefly wait for the restarted service's status socket before relaunching GUI
+      # so the console does not flash into "兼容模式" during live upgrades.
+      s_state="${SVC_STATES[$i]}"
+      s_sock=""
+      if [ "$s_uid" -eq 0 ]; then
+        s_sock="/run/ldq-remote/status.sock"
+      elif [ -n "$s_state" ]; then
+        s_sock="$s_state/run/status.sock"
+      fi
+      if [ -n "$s_sock" ]; then
+        for _ in $(seq 1 30); do
+          if [ "$s_uid" -eq 0 ]; then
+            new_pid="$(systemctl show -p MainPID --value "$s_unit" 2>/dev/null || echo "")"
+          else
+            new_pid="$(run_as_user_env "$s_uid" "$s_user" "XDG_RUNTIME_DIR=$s_rt" "DBUS_SESSION_BUS_ADDRESS=$s_bus" systemctl --user show -p MainPID --value "$s_unit" 2>/dev/null || echo "")"
+          fi
+          if [ -n "$new_pid" ] && [ "$new_pid" != "0" ] && [ "$new_pid" != "$s_pid" ] && [ -S "$s_sock" ]; then
+            break
+          fi
+          sleep 0.1
+        done
+      fi
     else
       kill -TERM "$s_pid" >/dev/null 2>&1 || true
       for _ in $(seq 1 15); do

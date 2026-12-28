@@ -921,6 +921,13 @@ class TermViewerApp {
     if (blink_timer_id_ != 0) { g_source_remove(blink_timer_id_); blink_timer_id_ = 0; }
     if (reconnect_timer_id_ != 0) { g_source_remove(reconnect_timer_id_); reconnect_timer_id_ = 0; }
     if (resize_timer_id_ != 0) { g_source_remove(resize_timer_id_); resize_timer_id_ = 0; }
+    if (dpi_recheck_id_ != 0) { g_source_remove(dpi_recheck_id_); dpi_recheck_id_ = 0; }
+    if (settings_xft_handler_id_ != 0) {
+      if (GtkSettings* st = gtk_settings_get_default()) {
+        g_signal_handler_disconnect(st, settings_xft_handler_id_);
+      }
+      settings_xft_handler_id_ = 0;
+    }
     client_.stop();
     stopLocalControlListener();
     if (local_bridge_pid_ > 0) {
@@ -966,6 +973,8 @@ class TermViewerApp {
   double cell_h_ = 18.0;
   double baseline_ = 13.0;
   double glyph_y_offset_ = 0.0;
+  double last_font_dpi_ = 0.0;
+  int last_scale_factor_ = 1;
   int grid_cols_ = 100;
   int grid_rows_ = 30;
 
@@ -1126,6 +1135,8 @@ class TermViewerApp {
   guint blink_timer_id_ = 0;
   guint reconnect_timer_id_ = 0;
   guint resize_timer_id_ = 0;
+  guint dpi_recheck_id_ = 0;
+  gulong settings_xft_handler_id_ = 0;
   int pending_grid_cols_ = 0;
   int pending_grid_rows_ = 0;
 
@@ -1730,6 +1741,17 @@ class TermViewerApp {
     g_signal_connect(canvas_, "draw", G_CALLBACK(&TermViewerApp::onCanvasDraw), this);
     g_signal_connect(canvas_, "configure-event", G_CALLBACK(&TermViewerApp::onCanvasConfigure), this);
     g_signal_connect(canvas_, "realize", G_CALLBACK(&TermViewerApp::onCanvasRealize), this);
+    g_signal_connect(canvas_, "style-updated", G_CALLBACK(+[](GtkWidget*, gpointer data) {
+      static_cast<TermViewerApp*>(data)->checkFontDpiChanged();
+    }), this);
+    g_signal_connect(canvas_, "notify::scale-factor", G_CALLBACK(+[](GObject*, GParamSpec*, gpointer data) {
+      static_cast<TermViewerApp*>(data)->checkFontDpiChanged();
+    }), this);
+    if (GtkSettings* st = gtk_settings_get_default()) {
+      settings_xft_handler_id_ = g_signal_connect(st, "notify::gtk-xft-dpi", G_CALLBACK(+[](GObject*, GParamSpec*, gpointer data) {
+        static_cast<TermViewerApp*>(data)->checkFontDpiChanged();
+      }), this);
+    }
     g_signal_connect(canvas_, "key-press-event", G_CALLBACK(&TermViewerApp::onKeyPress), this);
     g_signal_connect(canvas_, "key-release-event", G_CALLBACK(&TermViewerApp::onKeyRelease), this);
     g_signal_connect(canvas_, "button-press-event", G_CALLBACK(&TermViewerApp::onButtonPress), this);
@@ -3748,6 +3770,28 @@ class TermViewerApp {
     if (canvas_) gtk_widget_queue_draw(canvas_);
   }
 
+  double resolveCanvasDpi(PangoContext* pctx = nullptr) const {
+    if (!pctx && canvas_) pctx = gtk_widget_get_pango_context(canvas_);
+    double dpi = pctx ? pango_cairo_context_get_resolution(pctx) : -1.0;
+    if (dpi <= 0.0) {
+      gint xft_dpi = 0;
+      if (GtkSettings* st = gtk_settings_get_default()) {
+        g_object_get(st, "gtk-xft-dpi", &xft_dpi, nullptr);
+      }
+      dpi = (xft_dpi > 0) ? (static_cast<double>(xft_dpi) / 1024.0) : 96.0;
+    }
+    return dpi;
+  }
+
+  void checkFontDpiChanged() {
+    if (shutting_down_ || !canvas_) return;
+    double dpi = resolveCanvasDpi();
+    int sf = gtk_widget_get_scale_factor(canvas_);
+    if (last_font_dpi_ <= 0.0 || std::abs(dpi - last_font_dpi_) > 0.5 || sf != last_scale_factor_) {
+      updateFontMetrics();
+    }
+  }
+
   void updateFontMetrics() {
     if (!canvas_) return;
     PangoContext* pctx = gtk_widget_get_pango_context(canvas_);
@@ -3764,8 +3808,9 @@ class TermViewerApp {
     double asc = static_cast<double>(pango_font_metrics_get_ascent(metrics)) / PANGO_SCALE;
     double des = static_cast<double>(pango_font_metrics_get_descent(metrics)) / PANGO_SCALE;
     double natural_h = std::max(10.0, std::ceil(asc + des) + 1.0);
-    double dpi = pango_cairo_context_get_resolution(pctx);
-    if (dpi <= 0.0) dpi = 96.0;
+    double dpi = resolveCanvasDpi(pctx);
+    last_font_dpi_ = dpi;
+    last_scale_factor_ = gtk_widget_get_scale_factor(canvas_);
     double font_px = prefs_.fontSizePt * (dpi / 72.0);
 
     cell_w_ = (prefs_.cellWidth > 0.01) ? std::max(4.5, font_px * prefs_.cellWidth) : std::max(5.0, measured_w);
@@ -4309,7 +4354,7 @@ class TermViewerApp {
         gtk_event_box_set_above_child(GTK_EVENT_BOX(tab_ev), TRUE);
         gtk_widget_add_events(tab_ev, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
                                           GDK_POINTER_MOTION_MASK | GDK_BUTTON1_MOTION_MASK);
-        gtk_widget_set_tooltip_text(tab_ev, "单击切换，双击重命名，拖动排序，中键分离");
+        gtk_widget_set_tooltip_text(tab_ev, "单击切换，双击重命名，拖动排序，中键关闭会话");
         gtk_container_add(GTK_CONTAINER(tab_ev), inner);
 
         auto* ctx = new std::tuple<TermViewerApp*, uint32_t, GtkWidget*>(this, lid, pill);
@@ -4323,7 +4368,7 @@ class TermViewerApp {
           uint32_t id = std::get<1>(*p);
           GtkWidget* pill_w = std::get<2>(*p);
           if (ev->button == 2 && ev->type == GDK_BUTTON_PRESS) {
-            self->detachAndCloseTab(id);
+            self->killTab(id);
             return TRUE;
           }
           if (ev->button == 1 && (ev->type == GDK_BUTTON_PRESS || ev->type == GDK_2BUTTON_PRESS)) {
@@ -4478,14 +4523,14 @@ class TermViewerApp {
 
       GtkWidget* close_btn = gtk_button_new_with_label("×");
       gtk_style_context_add_class(gtk_widget_get_style_context(close_btn), "ldq-tab-close");
-      gtk_widget_set_tooltip_text(close_btn, "分离标签页（后台会话保持运行）");
+      gtk_widget_set_tooltip_text(close_btn, "关闭标签页并结束会话 (Ctrl+Shift+W)");
       auto* cctx = new std::pair<TermViewerApp*, uint32_t>(this, lid);
       g_object_set_data_full(G_OBJECT(close_btn), "ldq-cctx", cctx, +[](gpointer d) {
         delete static_cast<std::pair<TermViewerApp*, uint32_t>*>(d);
       });
       auto closeClickCb = +[](GtkWidget* w, gpointer) {
         auto* p = static_cast<std::pair<TermViewerApp*, uint32_t>*>(g_object_get_data(G_OBJECT(w), "ldq-cctx"));
-        if (p) p->first->detachAndCloseTab(p->second);
+        if (p) p->first->killTab(p->second);
       };
       g_signal_connect(close_btn, "clicked", G_CALLBACK(closeClickCb), nullptr);
 
@@ -4949,10 +4994,29 @@ class TermViewerApp {
 
     PangoLayout* layout = gtk_widget_create_pango_layout(canvas_, nullptr);
     pango_cairo_update_layout(cr, layout);
+    double draw_dpi = resolveCanvasDpi(pango_layout_get_context(layout));
+    bool dpi_mismatch = (last_font_dpi_ > 0.0 && draw_dpi > 0.0 && std::abs(draw_dpi - last_font_dpi_) > 0.5);
+    if (dpi_mismatch && dpi_recheck_id_ == 0 && !shutting_down_) {
+      dpi_recheck_id_ = g_idle_add(+[](gpointer data) -> gboolean {
+        auto* self = static_cast<TermViewerApp*>(data);
+        self->dpi_recheck_id_ = 0;
+        self->checkFontDpiChanged();
+        return G_SOURCE_REMOVE;
+      }, this);
+    }
     PangoFontDescription* desc_norm = createFontDesc(false, false);
     PangoFontDescription* desc_bold = createFontDesc(true, false);
     PangoFontDescription* desc_ital = createFontDesc(false, true);
     PangoFontDescription* desc_bi = createFontDesc(true, true);
+    if (dpi_mismatch) {
+      // Keep this single transitional frame locked to last_font_dpi_ so glyphs never overlap cells
+      // before the idle callback recomputes cell_w_/cell_h_ and grid dimensions for draw_dpi.
+      int abs_sz = static_cast<int>(std::llround(prefs_.fontSizePt * (last_font_dpi_ / 72.0) * PANGO_SCALE));
+      pango_font_description_set_absolute_size(desc_norm, abs_sz);
+      pango_font_description_set_absolute_size(desc_bold, abs_sz);
+      pango_font_description_set_absolute_size(desc_ital, abs_sz);
+      pango_font_description_set_absolute_size(desc_bi, abs_sz);
+    }
 
     std::vector<RenderCell> row_cells(static_cast<size_t>(cols));
     for (int r = 0; r < rows; ++r) {
@@ -5348,7 +5412,7 @@ class TermViewerApp {
       if (kv == GDK_KEY_V || kv == GDK_KEY_v) { self->pasteClipboard(); return TRUE; }
       if (kv == GDK_KEY_T || kv == GDK_KEY_t) { self->openNewTab(""); return TRUE; }
       if (kv == GDK_KEY_W || kv == GDK_KEY_w) {
-        if (auto* t = self->activeTab()) self->detachAndCloseTab(t->local_id);
+        if (auto* t = self->activeTab()) self->killTab(t->local_id);
         return TRUE;
       }
       if (kv == GDK_KEY_A || kv == GDK_KEY_a) {

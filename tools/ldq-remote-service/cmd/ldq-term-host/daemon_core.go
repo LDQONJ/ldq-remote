@@ -89,6 +89,7 @@ type sessionDaemon struct {
 	ownerFP      string
 	ownerName    string
 	state        string // "running" | "exited"
+	running      atomic.Bool
 	exitCode     int
 	subs         map[uint64]*daemonSub
 	subSeq       uint64
@@ -130,6 +131,7 @@ func newSessionDaemon(id, goos string, proc daemonPTYProc, titleFlag, ownerFP, o
 		dirtyCh:      make(chan struct{}, 1),
 		stopCh:       make(chan struct{}),
 	}
+	d.running.Store(true)
 	// Callbacks run synchronously inside d.emu.Write while d.mu is already held.
 	emu.SetCallbacks(cvt.Callbacks{
 		Title: func(raw string) {
@@ -419,16 +421,57 @@ func (d *sessionDaemon) flushFramedSubs() {
 }
 
 func (d *sessionDaemon) drainEmuResponses() {
+	// charm.land/cvt uses an unbuffered io.Pipe for query responses (DA1/DA2/DSR/CPR/DECRQM/OSC/InBandResize).
+	// NEVER acquire d.mu here (readLoop/activateSubLocked hold d.mu across emu.Write/emu.Resize —
+	// acquiring d.mu here causes an immediate AB-BA deadlock on TUIs like agy!).
+	// Decouple emu.Read from proc.Write via a bounded 64 KiB queue so PTY backpressure cannot
+	// block emu.Write either.
+	const maxQueuedBytes = 64 * 1024
+	var (
+		qMu     sync.Mutex
+		qCond   = sync.NewCond(&qMu)
+		qBuf    []byte
+		qClosed bool
+	)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		for {
+			qMu.Lock()
+			for len(qBuf) == 0 && !qClosed {
+				qCond.Wait()
+			}
+			if len(qBuf) == 0 && qClosed {
+				qMu.Unlock()
+				return
+			}
+			batch := append([]byte(nil), qBuf...)
+			qBuf = qBuf[:0]
+			qMu.Unlock()
+
+			if d.running.Load() {
+				_, _ = d.proc.Write(batch)
+			}
+		}
+	}()
+	defer func() {
+		qMu.Lock()
+		qClosed = true
+		qCond.Broadcast()
+		qMu.Unlock()
+		<-writerDone
+	}()
+
 	buf := make([]byte, 1024)
 	for {
 		n, err := d.emu.Read(buf)
-		if n > 0 {
-			d.mu.Lock()
-			running := d.state == "running"
-			d.mu.Unlock()
-			if running {
-				_, _ = d.proc.Write(buf[:n])
+		if n > 0 && d.running.Load() {
+			qMu.Lock()
+			if len(qBuf)+n <= maxQueuedBytes {
+				qBuf = append(qBuf, buf[:n]...)
+				qCond.Signal()
 			}
+			qMu.Unlock()
 		}
 		if err != nil {
 			return
@@ -490,6 +533,7 @@ func (d *sessionDaemon) readLoop() {
 		}
 	}
 
+	d.running.Store(false)
 	_ = d.emu.Close()
 	code := d.proc.Wait()
 	d.proc.Close()

@@ -89,6 +89,7 @@ func runAttach(args []string) error {
 	}()
 
 	cols, rows := queryTTYSize(stdoutFD)
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
 	if err := termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, termhostproto.HelloRequest{
 		Action:     "attach",
 		RenderMode: "vt",
@@ -102,6 +103,7 @@ func runAttach(args []string) error {
 	if err := termhostproto.ReadJSONFrame(conn, termhostproto.MsgHelloResp, &resp); err != nil {
 		return err
 	}
+	_ = conn.SetDeadline(time.Time{})
 	if !resp.OK {
 		return errors.New(resp.Error)
 	}
@@ -287,6 +289,7 @@ func runNew(args []string) error {
 	if err != nil {
 		return fmt.Errorf("等待守护终端就绪失败: %w", err)
 	}
+	_ = conn.SetDeadline(time.Now().Add(1 * time.Second))
 	_ = termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, termhostproto.HelloRequest{Action: "info"})
 	var resp termhostproto.HelloResponse
 	_ = termhostproto.ReadJSONFrame(conn, termhostproto.MsgHelloResp, &resp)
@@ -307,6 +310,7 @@ func runList() error {
 			_ = os.Remove(s.Path)
 			continue
 		}
+		_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
 		_ = termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, termhostproto.HelloRequest{Action: "info"})
 		var resp termhostproto.HelloResponse
 		err = termhostproto.ReadJSONFrame(conn, termhostproto.MsgHelloResp, &resp)
@@ -332,6 +336,7 @@ func runRename(args []string) error {
 		return err
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	if err := termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, termhostproto.HelloRequest{
 		Action: "rename",
 		Title:  strings.Join(args[1:], " "),
@@ -357,6 +362,7 @@ func runKill(args []string) error {
 		return err
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 	if err := termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, termhostproto.HelloRequest{Action: "kill"}); err != nil {
 		return err
 	}

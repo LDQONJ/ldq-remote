@@ -127,6 +127,11 @@ func callTermHostRPC(sessionID string, req termhostproto.HelloRequest, timeout t
 		return termhostproto.HelloResponse{}, err
 	}
 	defer conn.Close()
+	rpcTimeout := timeout
+	if rpcTimeout <= 0 {
+		rpcTimeout = 2 * time.Second
+	}
+	_ = conn.SetDeadline(time.Now().Add(rpcTimeout))
 	if err := termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, req); err != nil {
 		return termhostproto.HelloResponse{}, err
 	}
@@ -182,6 +187,9 @@ func attachExternalTermHostSized(sessionID string, cols, rows uint16) (terminalP
 	if err != nil {
 		return nil, termhostproto.SessionMeta{}, err
 	}
+	// Bound the hello handshake so a hung/deadlocked term-host daemon can never stall
+	// get_status, ctl.sock/status.sock, or service shutdown.
+	_ = conn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
 	req := termhostproto.HelloRequest{
 		Action:     "attach",
 		RenderMode: "vt",
@@ -199,6 +207,7 @@ func attachExternalTermHostSized(sessionID string, cols, rows uint16) (terminalP
 		_ = conn.Close()
 		return nil, termhostproto.SessionMeta{}, err
 	}
+	_ = conn.SetDeadline(time.Time{})
 	if !resp.OK || resp.Info == nil {
 		_ = conn.Close()
 		msg := resp.Error

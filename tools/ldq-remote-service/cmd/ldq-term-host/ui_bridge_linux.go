@@ -32,6 +32,7 @@ func listLocalDaemonSessions() []termhostproto.SessionMeta {
 			}
 			continue
 		}
+		_ = conn.SetDeadline(time.Now().Add(400 * time.Millisecond))
 		_ = termhostproto.WriteJSONFrame(conn, termhostproto.MsgHello, termhostproto.HelloRequest{Action: "info"})
 		var resp termhostproto.HelloResponse
 		err = termhostproto.ReadJSONFrame(conn, termhostproto.MsgHelloResp, &resp)
