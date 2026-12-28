@@ -1176,7 +1176,9 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
     bool idr_req_ready = shared.idr_requested.load() &&
                          (now - last_idr_sent_at) >= std::chrono::milliseconds(450);
     bool want_idr = shared.force_idr.load() || idr_req_ready;
-    bool keepalive = (now - last_encoded_at) >= std::chrono::milliseconds(1000);
+    // Emit static-desktop keepalive frames at ~2.5fps (tiny skipped P-frames, ~1 KB/s) so older
+    // clients that truncate integer FPS over >=1.0s stats windows never misclassify idle as a stall.
+    bool keepalive = (now - last_encoded_at) >= std::chrono::milliseconds(400);
     bool slot_due = (now >= next_encode_at);
 
     if (want_idr || warmup_frames > 0 || keepalive || slot_due) {

@@ -2319,8 +2319,10 @@ class DirectStreamEngine(
         val dropInNow = droppedInputFramesCounter.get()
         val feedNsNow = feedTimeNsCounter.get()
         val rxPerSec = ((rxNow - lastRxBytes) / dtSec).toLong().coerceAtLeast(0L)
-        val rxFps = ((rxVidNow - lastRxVideoFrames) / dtSec).toInt().coerceAtLeast(0)
-        val fps = ((fpsNow - lastDecodedFrames) / dtSec).toInt().coerceAtLeast(0)
+        val dRxVid = (rxVidNow - lastRxVideoFrames).coerceAtLeast(0L)
+        val dDecVid = (fpsNow - lastDecodedFrames).coerceAtLeast(0L)
+        val rxFps = (dRxVid / dtSec).toInt().coerceAtLeast(0)
+        val fps = (dDecVid / dtSec).toInt().coerceAtLeast(0)
         val dOut = (dropOutNow - lastDroppedRenderFrames).coerceAtLeast(0L)
         val dIn = (dropInNow - lastDroppedInputFrames).coerceAtLeast(0L)
         val dFeedMs = (feedNsNow - lastFeedTimeNs).coerceAtLeast(0L) / 1_000_000.0
@@ -2341,11 +2343,13 @@ class DirectStreamEngine(
         lastIdrReqs = idrReqsNow
 
         if (socket?.isConnected == true && videoInfoReceived && surface?.isValid == true) {
-          if (fps > 0) {
+          // Use raw frame deltas instead of truncated integer FPS so ~1fps static-desktop
+          // keepalives (1 / 1.02s -> .toInt() == 0) never trigger bogus IDR storms or disconnects.
+          if (dDecVid > 0L) {
             consecutiveZeroVideoSecs = 0
             consecutiveWaitingIdrSecs = 0
           } else {
-            if (rxFps == 0) {
+            if (dRxVid == 0L) {
               consecutiveZeroVideoSecs++
               consecutiveWaitingIdrSecs = 0
             } else {
