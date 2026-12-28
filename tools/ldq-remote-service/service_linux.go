@@ -1008,6 +1008,9 @@ func RunService(hostArgs []string) error {
 		go func() {
 			runDone <- hostSvc.Run(hostCtx)
 		}()
+		if isLinuxSystemMode() && !curCfg.Headless {
+			go startLinuxSessionWatcher(hostCtx, hostSvc)
+		}
 
 		select {
 		case <-ctx.Done():
