@@ -2535,6 +2535,19 @@ final class ViewerCoreTests: XCTestCase {
         let intelPayload = StreamProtocol.encodeSetVideoEncoder(encoderPref: "intel")
         XCTAssertEqual(String(data: intelPayload, encoding: .utf8), #"{"encoder":"gpu:intel"}"#)
 
+        let vaapiPayload = StreamProtocol.encodeSetVideoEncoder(encoderPref: "vaapi")
+        XCTAssertEqual(String(data: vaapiPayload, encoding: .utf8), #"{"encoder":"gpu:vaapi"}"#)
+
+        var linuxCfg = ViewerConfig()
+        linuxCfg.hostOs = "linux"
+        XCTAssertTrue(linuxCfg.supportsHostVideoEncoderSelection)
+        var macCfg = ViewerConfig()
+        macCfg.hostOs = "darwin"
+        XCTAssertFalse(macCfg.supportsHostVideoEncoderSelection)
+        var androidCfg = ViewerConfig()
+        androidCfg.hostOs = "android"
+        XCTAssertFalse(androidCfg.supportsHostVideoEncoderSelection)
+
         let rawList = Data("""
         {"preferredEncoder":"gpu:intel","activeEncoder":"gpu:intel","activeEncoderName":"Intel Quick Sync","activeCodec":"HEVC","activeIsHardware":true,"cpuAvailable":true,"hardwareEncoders":[{"id":"gpu:nvidia","vendor":"nvidia","adapterName":"NVIDIA GeForce GTX 1070","supportsHevc":true,"supportsH264":true},{"id":"gpu:intel","vendor":"intel","adapterName":"Intel(R) HD Graphics 630","supportsHevc":true,"supportsH264":true}]}
         """.utf8)

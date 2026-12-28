@@ -1070,6 +1070,25 @@ class DirectStreamProtocolTest {
     assertTrue(DirectStreamEngine.resolvePreferHevcFlag(preferHevcSetting = true, decoderSupportsHevc = true))
     assertFalse(DirectStreamEngine.resolvePreferHevcFlag(preferHevcSetting = false, decoderSupportsHevc = true))
     assertFalse(DirectStreamEngine.resolvePreferHevcFlag(preferHevcSetting = true, decoderSupportsHevc = false))
+
+    assertEquals("gpu:vaapi", com.ldq.rdp.model.normalizeVideoEncoderPreference("vaapi"))
+    assertEquals("gpu:vaapi", com.ldq.rdp.model.normalizeVideoEncoderPreference("GPU:VAAPI"))
+    val winProfile = com.ldq.rdp.model.ConnectionProfile(
+      id = "p-win",
+      name = "win",
+      host = "127.0.0.1",
+      hostOs = "windows",
+      sessionProtocol = com.ldq.rdp.model.SessionProtocol.DIRECT_STREAM,
+    )
+    val linuxProfile = winProfile.copy(id = "p-lin", name = "linux", hostOs = "linux")
+    val macProfile = winProfile.copy(id = "p-mac", name = "mac", hostOs = "darwin")
+    val androidProfile = winProfile.copy(id = "p-and", name = "android", hostOs = "android")
+    val rdpProfile = winProfile.copy(id = "p-rdp", sessionProtocol = com.ldq.rdp.model.SessionProtocol.RDP)
+    assertTrue(winProfile.supportsHostVideoEncoderSelection)
+    assertTrue(linuxProfile.supportsHostVideoEncoderSelection)
+    assertFalse(macProfile.supportsHostVideoEncoderSelection)
+    assertFalse(androidProfile.supportsHostVideoEncoderSelection)
+    assertFalse(rdpProfile.supportsHostVideoEncoderSelection)
   }
 
   @Test

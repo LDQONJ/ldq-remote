@@ -1783,6 +1783,7 @@ inline std::string normalizeStreamEncoderPreference(const std::string& raw) {
   if (s == "intel" || s == "qsv" || s == "quicksync" || s == "gpu:intel") return "gpu:intel";
   if (s == "amd" || s == "amf" || s == "radeon" || s == "gpu:amd") return "gpu:amd";
   if (s == "qualcomm" || s == "adreno" || s == "qcom" || s == "gpu:qualcomm") return "gpu:qualcomm";
+  if (s == "vaapi" || s == "gpu:vaapi") return "gpu:vaapi";
   if (s.rfind("gpu:", 0) == 0) {
     std::string suffix = s.substr(4);
     if (!suffix.empty() && suffix.size() <= 32) {

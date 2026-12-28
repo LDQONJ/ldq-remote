@@ -1364,7 +1364,19 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
           }
           int64_t pts_us = std::chrono::duration_cast<std::chrono::microseconds>(now - session_start).count();
           pkts.clear();
+          const bool prev_hevc = enc.is_hevc();
+          const std::string prev_enc_id = enc.active_encoder_id();
           if (enc.encode_bgra(frame.data, frame.stride, frame.width, frame.height, pts_us, do_idr, pkts)) {
+            if (enc.is_hevc() != prev_hevc || enc.active_encoder_id() != prev_enc_id) {
+              std::string cur_pref;
+              {
+                std::lock_guard<std::mutex> lk(shared.cfg_mu);
+                cur_pref = shared.cfg.encoder_pref;
+              }
+              (void)send_video_info(shared, backend->active_display(), enc,
+                                    backend->query_cursor_metrics(), shared.virtual_mode_active.load());
+              (void)send_encoder_list(shared, enc_inv, cur_pref, enc, true);
+            }
             for (const auto& ep : pkts) {
               ++frame_seq;
               last_encoded_at = std::chrono::steady_clock::now();
@@ -1453,7 +1465,9 @@ void print_usage() {
       "  --backend <mode>        Display backend: auto | wayland | mutter | portal | x11 (default: auto)\n"
       "  --watch-stdin           Exit automatically when stdin closes\n"
       "  --require-auth-stdin    Read \"AUTH <token>\" from stdin before accepting sessions\n"
+      "  --list-encoders         Probe available hardware/CPU encoders and print JSON\n"
       "  --caret-self-test       Run caret/IME probe self-tests and exit\n"
+      "  --encoder-self-test     Run hardware/CPU video encoder self-tests and exit\n"
       "  --help, -h              Show this help\n");
 }
 
@@ -1475,8 +1489,14 @@ int main(int argc, char** argv) {
       watch_stdin = true;
     } else if (arg == "--require-auth-stdin") {
       require_auth = true;
+    } else if (arg == "--list-encoders") {
+      const EncoderInventory inv = enumerate_available_encoders();
+      std::printf("%s\n", format_encoder_inventory_json(inv).c_str());
+      return 0;
     } else if (arg == "--caret-self-test") {
       return run_caret_probe_self_test();
+    } else if (arg == "--encoder-self-test") {
+      return run_video_encoder_self_test();
     } else if (arg == "--help" || arg == "-h") {
       print_usage();
       return 0;

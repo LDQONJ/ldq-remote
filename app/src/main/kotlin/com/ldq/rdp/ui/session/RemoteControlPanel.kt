@@ -1495,7 +1495,7 @@ internal fun RemoteSessionControlPanelCard(
                       onSelect = { idx -> pendingPreferHevc = (idx == 0) },
                       modifier = Modifier.fillMaxWidth(),
                     )
-                    if (profile.isWindowsHost) {
+                    if (profile.supportsHostVideoEncoderSelection) {
                       val effectiveCaps = if (encoderList.caps.detected) encoderList.caps else profile.hostVideoEncoders
                       val (encOptions, effSelectedEnc) = remember(effectiveCaps, pendingVideoEncoder) {
                         buildVideoEncoderOptions(effectiveCaps, pendingVideoEncoder)

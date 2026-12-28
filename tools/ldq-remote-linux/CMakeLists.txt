@@ -106,6 +106,7 @@ target_compile_options(ldq-remote-streamer PRIVATE
 
 target_link_libraries(ldq-remote-streamer PRIVATE
     Threads::Threads
+    ${CMAKE_DL_LIBS}
     ${X11_LIBRARIES}
     ${XEXT_LIBRARIES}
     ${XTST_LIBRARIES}

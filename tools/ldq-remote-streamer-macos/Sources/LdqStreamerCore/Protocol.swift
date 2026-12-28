@@ -694,6 +694,8 @@ public func normalizeStreamEncoderPreference(_ raw: String?) -> String {
         return "gpu:amd"
     case "qualcomm", "adreno", "qcom", "gpu:qualcomm":
         return "gpu:qualcomm"
+    case "vaapi", "gpu:vaapi":
+        return "gpu:vaapi"
     default:
         if s.hasPrefix("gpu:") {
             let suffix = String(s.dropFirst(4)).trimmingCharacters(in: .whitespacesAndNewlines)

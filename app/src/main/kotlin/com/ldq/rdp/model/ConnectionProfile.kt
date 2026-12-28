@@ -882,6 +882,9 @@ data class ConnectionProfile(
   val isStreamOnlyHost: Boolean
     get() = isMacOsHost || isAndroidHost || isLinuxHost
 
+  val supportsHostVideoEncoderSelection: Boolean
+    get() = (isWindowsHost || isLinuxHost) && sessionProtocol == SessionProtocol.DIRECT_STREAM
+
   val supportsWindowsNativeTouch: Boolean
     get() = isWindowsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
 
@@ -1200,6 +1203,7 @@ fun normalizeVideoEncoderPreference(raw: String?): String {
     s == "intel" || s == "qsv" || s == "quicksync" || s == "gpu:intel" -> "gpu:intel"
     s == "amd" || s == "amf" || s == "radeon" || s == "gpu:amd" -> "gpu:amd"
     s == "qualcomm" || s == "adreno" || s == "qcom" || s == "gpu:qualcomm" -> "gpu:qualcomm"
+    s == "vaapi" || s == "gpu:vaapi" -> "gpu:vaapi"
     s.startsWith("gpu:") -> {
       val suffix = s.removePrefix("gpu:")
       if (suffix.length in 1..32 && suffix.all { it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-' }) {

@@ -484,7 +484,7 @@ final class DirectStreamClient {
 
     func setVideoEncoder(encoderPref: String) {
         stateLock.lock()
-        guard config.isHostWindows else {
+        guard config.supportsHostVideoEncoderSelection else {
             stateLock.unlock()
             return
         }
@@ -963,7 +963,7 @@ final class DirectStreamClient {
         if let initSelectPayload {
             enqueuePacket(type: MsgType.selectDisplay.rawValue, payload: initSelectPayload)
         }
-        if cfgSnapshot.isHostWindows {
+        if cfgSnapshot.supportsHostVideoEncoderSelection {
             let normEnc = normalizeViewerVideoEncoder(cfgSnapshot.videoEncoder)
             if !normEnc.isEmpty {
                 let encPayload = StreamProtocol.encodeSetVideoEncoder(encoderPref: normEnc)

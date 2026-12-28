@@ -2199,7 +2199,7 @@ object RemoteSessionCoordinator {
         }
         val nextEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(mergedUpdated.videoEncoder)
         val prevEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(prevProfile.videoEncoder)
-        if (mergedUpdated.isWindowsHost && !active.isExtendMode && nextEncoder != prevEncoder) {
+        if (mergedUpdated.supportsHostVideoEncoderSelection && !active.isExtendMode && nextEncoder != prevEncoder) {
           active.engine.setDirectStreamVideoEncoder(nextEncoder)
         }
       }

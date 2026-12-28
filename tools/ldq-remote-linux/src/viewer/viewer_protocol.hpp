@@ -146,6 +146,11 @@ struct HostHardwareEncoderItem {
   std::string encoderName;
   bool supportsHevc = true;
   bool supportsH264 = true;
+  bool operator==(const HostHardwareEncoderItem& o) const {
+    return id == o.id && vendor == o.vendor && adapterName == o.adapterName &&
+           encoderName == o.encoderName && supportsHevc == o.supportsHevc &&
+           supportsH264 == o.supportsH264;
+  }
 };
 
 struct HostVideoEncoderCapabilities {
@@ -153,6 +158,10 @@ struct HostVideoEncoderCapabilities {
   bool detected = false;
   bool cpuAvailable = true;
   std::vector<HostHardwareEncoderItem> hardwareEncoders;
+  bool operator==(const HostVideoEncoderCapabilities& o) const {
+    return supported == o.supported && detected == o.detected &&
+           cpuAvailable == o.cpuAvailable && hardwareEncoders == o.hardwareEncoders;
+  }
 };
 
 struct ViewerConfig {
@@ -225,6 +234,9 @@ struct ViewerConfig {
   }
   bool isWindowsHost() const {
     return hostOs == "windows" || hostOs == "win" || hostOs.empty();
+  }
+  bool supportsHostVideoEncoderSelection() const {
+    return isWindowsHost() || isLinuxHost();
   }
   bool isStreamOnlyHost() const {
     return isMacHost() || isLinuxHost() || isAndroidHost();
@@ -748,6 +760,7 @@ inline std::string normalizeViewerVideoEncoder(const std::string& raw) {
   if (s == "intel" || s == "qsv" || s == "quicksync" || s == "gpu:intel") return "gpu:intel";
   if (s == "amd" || s == "amf" || s == "radeon" || s == "gpu:amd") return "gpu:amd";
   if (s == "qualcomm" || s == "adreno" || s == "qcom" || s == "gpu:qualcomm") return "gpu:qualcomm";
+  if (s == "vaapi" || s == "gpu:vaapi") return "gpu:vaapi";
   if (s.rfind("gpu:", 0) == 0) {
     std::string suffix = s.substr(4);
     if (!suffix.empty() && suffix.size() <= 32) {
@@ -1249,7 +1262,7 @@ class DesktopControlClient {
     line += ",\"streamFps\":" + std::to_string(cfg.streamFps);
     line += ",\"targetBitrateMbps\":" + std::to_string(cfg.targetBitrateMbps);
     line += ",\"preferHevc\":" + std::string(cfg.preferHevc ? "true" : "false");
-    if (cfg.isWindowsHost()) {
+    if (cfg.supportsHostVideoEncoderSelection()) {
       line += ",\"videoEncoder\":" + json_lite::escapeString(normalizeViewerVideoEncoder(cfg.videoEncoder));
       if (cfg.hostVideoEncoders.detected) {
         line += ",\"hostVideoEncoders\":" + serializeVideoEncoderCapabilitiesJson(cfg.hostVideoEncoders);

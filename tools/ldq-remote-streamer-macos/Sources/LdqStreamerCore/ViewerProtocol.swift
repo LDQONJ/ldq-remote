@@ -597,6 +597,10 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         !isHostDarwin && !isHostLinux && !isHostAndroid
     }
 
+    public var supportsHostVideoEncoderSelection: Bool {
+        isHostWindows || isHostLinux
+    }
+
     public var isStreamOnlyHost: Bool {
         isHostDarwin || isHostAndroid
     }

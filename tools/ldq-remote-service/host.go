@@ -523,7 +523,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 	svc.srvMu.Lock()
 	svc.rebuildServerTargetsLocked()
 	svc.srvMu.Unlock()
-	if svc.effectiveHostOS() == "windows" &&
+	if hostOS := svc.effectiveHostOS(); (hostOS == "windows" || hostOS == "linux") &&
 		!strings.EqualFold(strings.TrimSpace(cfg.StreamTargetAddr), "off") &&
 		!strings.EqualFold(strings.TrimSpace(cfg.StreamTargetAddr), "none") {
 		svc.refreshVideoEncodersAsync()
@@ -2181,17 +2181,34 @@ func (h *HostService) currentVideoEncoderCaps() VideoEncoderCapabilities {
 }
 
 func (h *HostService) refreshVideoEncodersAsync() {
-	if h == nil || h.effectiveHostOS() != "windows" {
+	if h == nil {
+		return
+	}
+	hostOS := h.effectiveHostOS()
+	if hostOS != "windows" && hostOS != "linux" {
 		return
 	}
 	go func() {
 		caps := QueryVideoEncoderCapabilities()
 		if !caps.Detected {
+			log.Printf("[host] ⚠️ 未探测到本机视频编码器列表 (os=%s)", hostOS)
 			return
 		}
 		h.videoEncMu.Lock()
 		h.videoEncCaps = caps
 		h.videoEncMu.Unlock()
+		names := make([]string, 0, len(caps.HardwareEncoders))
+		for _, hw := range caps.HardwareEncoders {
+			lbl := hw.AdapterName
+			if lbl == "" {
+				lbl = hw.EncoderName
+			}
+			if lbl == "" {
+				lbl = hw.ID
+			}
+			names = append(names, hw.ID+"="+lbl)
+		}
+		log.Printf("[host] 🎞️ 已探测本机视频编码器 (os=%s hw=%d cpu=%v): %s", hostOS, len(names), caps.CPUAvailable, strings.Join(names, ", "))
 		h.ctrlStatusGen.Add(1)
 		h.notifyRegisterStatusUpdate()
 	}()

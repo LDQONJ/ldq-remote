@@ -693,7 +693,7 @@ class DirectStreamEngine(
           )
           sendPacketSync(DirectStreamProtocol.MSG_SELECT_DISPLAY, selPayload)
         }
-        if (profile.isWindowsHost && !extendDisplayEnabled) {
+        if (profile.supportsHostVideoEncoderSelection && !extendDisplayEnabled) {
           val normEnc = com.ldq.rdp.model.normalizeVideoEncoderPreference(profile.videoEncoder)
           if (normEnc.isNotEmpty()) {
             sendPacketSync(
@@ -1017,7 +1017,7 @@ class DirectStreamEngine(
 
   fun setVideoEncoder(encoderPref: String) {
     val cur = activeProfile ?: return
-    if (!cur.isWindowsHost || extendDisplayEnabled) return
+    if (!cur.supportsHostVideoEncoderSelection || extendDisplayEnabled) return
     val normEnc = com.ldq.rdp.model.normalizeVideoEncoderPreference(encoderPref)
     activeProfile = cur.copy(videoEncoder = normEnc)
     if (socket?.isConnected != true) return

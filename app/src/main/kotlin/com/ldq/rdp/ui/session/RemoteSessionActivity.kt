@@ -1855,7 +1855,7 @@ class RemoteSessionActivity : FragmentActivity() {
         }
         val nextEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(updated.videoEncoder)
         val prevEncoder = com.ldq.rdp.model.normalizeVideoEncoderPreference(prevProfile.videoEncoder)
-        if (updated.isWindowsHost && !extendUiState.value.enabled && nextEncoder != prevEncoder) {
+        if (updated.supportsHostVideoEncoderSelection && !extendUiState.value.enabled && nextEncoder != prevEncoder) {
           engine.setDirectStreamVideoEncoder(nextEncoder)
         }
       } else {

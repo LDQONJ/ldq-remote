@@ -1202,14 +1202,18 @@ class RemoteViewerApp {
       runOnMainThread([this, gen, el]() {
         if (gen != streamGen_) return;
         encoders_ = el;
-        if (el.detected) {
-          cfg_.hostVideoEncoders.supported = true;
-          cfg_.hostVideoEncoders.detected = true;
-          cfg_.hostVideoEncoders.cpuAvailable = el.cpuAvailable;
-          cfg_.hostVideoEncoders.hardwareEncoders.clear();
+        if (el.detected && cfg_.supportsHostVideoEncoderSelection()) {
+          HostVideoEncoderCapabilities nextCaps{};
+          nextCaps.supported = true;
+          nextCaps.detected = true;
+          nextCaps.cpuAvailable = el.cpuAvailable;
           for (const auto& hw : el.hardwareEncoders) {
-            cfg_.hostVideoEncoders.hardwareEncoders.push_back(
+            nextCaps.hardwareEncoders.push_back(
                 {hw.id, hw.vendor, hw.adapterName, hw.encoderName, hw.supportsHevc, hw.supportsH264});
+          }
+          if (!(cfg_.hostVideoEncoders == nextCaps)) {
+            cfg_.hostVideoEncoders = std::move(nextCaps);
+            ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
           }
         }
         refreshHudSnapshot();

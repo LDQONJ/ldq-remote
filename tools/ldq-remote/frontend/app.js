@@ -5766,6 +5766,7 @@ function normalizeRemoteVideoEncoderValue(raw) {
   if (s === "intel" || s === "qsv" || s === "quicksync" || s === "gpu:intel") return "gpu:intel";
   if (s === "amd" || s === "amf" || s === "radeon" || s === "gpu:amd") return "gpu:amd";
   if (s === "qualcomm" || s === "adreno" || s === "qcom" || s === "gpu:qualcomm") return "gpu:qualcomm";
+  if (s === "vaapi" || s === "gpu:vaapi") return "gpu:vaapi";
   if (/^gpu:[a-z0-9_-]{1,32}$/.test(s)) return s;
   return "";
 }
@@ -5824,8 +5825,8 @@ function renderRemoteEncoderChips() {
   const container = document.getElementById("reStreamEncoderChips");
   const subEl = document.getElementById("reStreamEncoderSub");
   if (!field || !container) return;
-  const isWin = editorState.hostOS === "windows" || (!editorState.hostOS && editorState.sessionProtocol === "DIRECT_STREAM");
-  const show = editorState.sessionProtocol === "DIRECT_STREAM" && isWin;
+  const supportsEncoderSelect = editorState.hostOS === "windows" || editorState.hostOS === "linux" || (!editorState.hostOS && editorState.sessionProtocol === "DIRECT_STREAM");
+  const show = editorState.sessionProtocol === "DIRECT_STREAM" && supportsEncoderSelect;
   field.classList.toggle("hidden", !show);
   if (!show) return;
 
@@ -5841,7 +5842,7 @@ function renderRemoteEncoderChips() {
     btn.dataset.val = it.value;
     btn.textContent = it.label;
     btn.disabled = Boolean(it.disabled);
-    if (it.disabled) btn.title = "当前 Windows 被控端未检测到可用显卡硬件编码器";
+    if (it.disabled) btn.title = "当前被控端未检测到可用显卡硬件编码器";
     btn.onclick = () => {
       if (it.disabled) return;
       editorState.videoEncoder = it.value;

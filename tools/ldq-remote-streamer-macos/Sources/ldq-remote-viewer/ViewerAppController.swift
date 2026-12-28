@@ -463,7 +463,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     func hudDidApplyVideoEncoder(_ encoderPref: String) {
-        guard config.isHostWindows else { return }
+        guard config.supportsHostVideoEncoderSelection else { return }
         config.videoEncoder = normalizeViewerVideoEncoder(encoderPref)
         streamClient.setVideoEncoder(encoderPref: config.videoEncoder)
         controlClient?.sendSaveDisplay(config)
@@ -1154,7 +1154,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         streamClient.onEncoderListChanged = { [weak self] list in
             guard let self else { return }
             self.hudController.updateEncoderList(list)
-            guard self.config.isHostWindows else { return }
+            guard self.config.supportsHostVideoEncoderSelection else { return }
             if list.detected {
                 let nextCaps = HostVideoEncoderCapabilities(
                     supported: true,
@@ -1465,7 +1465,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                     self.hudController.setAdaptingResolution(true)
                 }
                 self.streamClient.applyConfig(self.config)
-                if self.config.isHostWindows && encoderPrefChanged {
+                if self.config.supportsHostVideoEncoderSelection && encoderPrefChanged {
                     self.streamClient.setVideoEncoder(encoderPref: self.config.videoEncoder)
                 }
                 if !self.config.isHostAndroid && (dispSelChanged || prevUseVdd != self.config.useVirtualDisplay) {

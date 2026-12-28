@@ -40,6 +40,8 @@ func NormalizeVideoEncoder(raw string) string {
 		return "gpu:amd"
 	case "qualcomm", "adreno", "qcom", "gpu:qualcomm":
 		return "gpu:qualcomm"
+	case "vaapi", "gpu:vaapi":
+		return "gpu:vaapi"
 	}
 	if strings.HasPrefix(s, "gpu:") {
 		suffix := strings.TrimSpace(strings.TrimPrefix(s, "gpu:"))
@@ -145,7 +147,7 @@ func decodeCtrlStatusEncoders(detected bool, entries []string, hostOS string) Vi
 	}
 	normOS := NormalizeHostOS(hostOS)
 	caps := VideoEncoderCapabilities{
-		Supported:        normOS == "" || normOS == "windows",
+		Supported:        normOS == "" || normOS == "windows" || normOS == "linux",
 		Detected:         true,
 		CPUAvailable:     true,
 		HardwareEncoders: make([]HardwareEncoderInfo, 0, len(entries)),

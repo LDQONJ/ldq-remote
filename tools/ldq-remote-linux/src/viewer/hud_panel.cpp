@@ -2451,8 +2451,8 @@ void HudPanel::rebuildDisplayPage(GtkBox* content) {
       }},
   }), FALSE, FALSE, 0);
 
-  // Windows host encoder device selection
-  if (snap_.cfg.isWindowsHost()) {
+  // Windows / Linux host encoder device selection
+  if (snap_.cfg.supportsHostVideoEncoderSelection()) {
     const auto& hwList = snap_.encoders.detected ? snap_.encoders.hardwareEncoders : std::vector<stream::HostEncoderInfo>{};
     std::vector<stream::HostEncoderInfo> effectiveHw = hwList;
     if (!snap_.encoders.detected && snap_.cfg.hostVideoEncoders.detected) {

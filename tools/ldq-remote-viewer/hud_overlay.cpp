@@ -2768,9 +2768,8 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           cfg_.preferHevc ? 1 : 0,
           HitItem::Action::SET_STREAM_CODEC);
 
-      const bool isWindowsHost = !cfg_.isMacHost() && !cfg_.isAndroidHost() &&
-                                 _stricmp(cfg_.hostOs.c_str(), "linux") != 0;
-      if (isWindowsHost) {
+      const bool supportsHostEncoderSelect = !cfg_.isMacHost() && !cfg_.isAndroidHost();
+      if (supportsHostEncoderSelect) {
         panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
         innerY += scalePx(10, dpi);
         panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + scalePx(18, dpi)},

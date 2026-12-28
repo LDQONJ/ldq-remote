@@ -107,7 +107,7 @@ final class DesktopControlClient {
             }
             obj["displayOverrides"] = ovDict
         }
-        if cfg.isHostWindows {
+        if cfg.supportsHostVideoEncoderSelection {
             obj["videoEncoder"] = normalizeViewerVideoEncoder(cfg.videoEncoder)
             if cfg.hostVideoEncoders.detected,
                let encData = try? JSONEncoder().encode(cfg.hostVideoEncoders),

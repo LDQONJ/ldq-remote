@@ -353,8 +353,8 @@ void DirectStreamClient::ioLoop(ViewerConfig cfg, uint32_t initialW, uint32_t in
     }
   }
 
-  // 4. Preferred video encoder (Windows host)
-  if (cfg.isWindowsHost() && !cfg.videoEncoder.empty()) {
+  // 4. Preferred video encoder (Windows / Linux host)
+  if (cfg.supportsHostVideoEncoderSelection() && !cfg.videoEncoder.empty()) {
     sendSetVideoEncoder(cfg.videoEncoder);
   }
 

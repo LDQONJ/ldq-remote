@@ -3982,6 +3982,10 @@ int main(int argc, char** argv) {
       auto autoMsg = encodeSetVideoEncoder("auto");
       std::string autoStr(autoMsg.begin(), autoMsg.end());
       assert(autoStr == R"({"encoder":""})");
+      auto vaapiMsg = encodeSetVideoEncoder("vaapi");
+      std::string vaapiStr(vaapiMsg.begin(), vaapiMsg.end());
+      assert(vaapiStr == R"({"encoder":"gpu:vaapi"})");
+      assert(normalizeViewerVideoEncoder("VAAPI") == "gpu:vaapi");
 
       ViewerConfig vcfg{};
       const std::string initEncJson =

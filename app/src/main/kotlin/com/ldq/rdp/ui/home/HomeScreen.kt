@@ -420,7 +420,7 @@ fun HomeScreen(
       probed.screenWidth > 0 &&
       probed.screenHeight > 0
     ) probed.screenHeight else target.hostScreenHeight
-    val probedEncoders = if (probed?.videoEncoders?.detected == true && !target.hostVideoEncoders.detected) {
+    val probedEncoders = if (probed?.videoEncoders?.detected == true) {
       probed.videoEncoders
     } else {
       target.hostVideoEncoders
@@ -5261,6 +5261,9 @@ private class ProfileEditorFormState(
   val supportsWindowsNativeTouch: Boolean
     get() = !isAndroidHost && !isMacOsHost && !isLinuxHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
 
+  val supportsHostVideoEncoderSelection: Boolean
+    get() = !isAndroidHost && !isMacOsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
+
   val hasLegacyFallbackRelay: Boolean = relayPool.isEmpty() && initial.resolvedRelayServers().isNotEmpty()
 
   fun effectiveTransport(): TransportMode = effectiveProfileTransportMode(sessionProtocol, transportMode)
@@ -5574,7 +5577,7 @@ private fun ProfileSectionEditorFields(
             )
           }
         }
-        if (form.supportsWindowsNativeTouch) {
+        if (form.supportsHostVideoEncoderSelection) {
           val (encOptions, effSelectedEnc) = remember(form.hostVideoEncoders, form.videoEncoder) {
             buildVideoEncoderOptions(form.hostVideoEncoders, form.videoEncoder)
           }

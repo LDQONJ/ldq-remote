@@ -3584,7 +3584,7 @@ final class ViewerHudController: NSObject {
                 stack.addArrangedSubview(codecBar)
                 codecBar.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
 
-                if config.isHostWindows {
+                if config.supportsHostVideoEncoderSelection {
                     let effectiveCaps: HostVideoEncoderCapabilities = {
                         if let list = encoderList, list.detected {
                             return HostVideoEncoderCapabilities(

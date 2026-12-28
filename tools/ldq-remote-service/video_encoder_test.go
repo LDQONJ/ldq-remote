@@ -29,6 +29,8 @@ func TestNormalizeVideoEncoder(t *testing.T) {
 		{"Radeon", "gpu:amd"},
 		{"qualcomm", "gpu:qualcomm"},
 		{"adreno", "gpu:qualcomm"},
+		{"vaapi", "gpu:vaapi"},
+		{"gpu:vaapi", "gpu:vaapi"},
 		{"gpu:ven_1234", "gpu:ven_1234"},
 		{"gpu:bad value", ""},
 		{"gpu:too_long_identifier_for_vendor_field_12345", ""},
@@ -55,5 +57,10 @@ func TestParseVideoEncoderProbeJSON(t *testing.T) {
 	}
 	if caps.HardwareEncoders[0].ID != "gpu:nvidia" || caps.HardwareEncoders[1].ID != "gpu:intel" {
 		t.Fatalf("unexpected hardware encoder IDs: %+v", caps.HardwareEncoders)
+	}
+
+	linuxCaps := decodeCtrlStatusEncoders(true, []string{"gpu:nvidia|NVIDIA GeForce GTX 1070", "gpu:intel|Intel Graphics"}, "linux")
+	if !linuxCaps.Supported || !linuxCaps.Detected || len(linuxCaps.HardwareEncoders) != 2 {
+		t.Fatalf("expected linux decoded encoder caps supported with 2 GPUs, got %+v", linuxCaps)
 	}
 }
