@@ -389,6 +389,156 @@ func findOwnedX11Display(targetUID uint32, allowAnyForGreeter bool) string {
 	return findOwnedX11DisplayInDir("/tmp/.X11-unix", targetUID, allowAnyForGreeter)
 }
 
+func normalizeX11DisplayName(disp string) string {
+	d := strings.TrimSpace(disp)
+	if !strings.HasPrefix(d, ":") {
+		return ""
+	}
+	if dot := strings.IndexByte(d, '.'); dot > 1 {
+		d = d[:dot]
+	}
+	numStr := d[1:]
+	if numStr == "" {
+		return ""
+	}
+	for i := 0; i < len(numStr); i++ {
+		if numStr[i] < '0' || numStr[i] > '9' {
+			return ""
+		}
+	}
+	return d
+}
+
+// extractXorgAuthFromCmdline extracts the `-auth <path>` argument from an Xorg/X
+// server command line matching wantDisplay (e.g. ":0", ":1").
+func extractXorgAuthFromCmdline(args []string, wantDisplay string) string {
+	if len(args) < 3 {
+		return ""
+	}
+	base := filepath.Base(strings.TrimSpace(args[0]))
+	switch base {
+	case "X", "Xorg", "Xorg.bin", "Xorg.wrap", "Xwayland":
+	default:
+		return ""
+	}
+	wantNorm := normalizeX11DisplayName(wantDisplay)
+	foundDisp := ""
+	authPath := ""
+	for i := 1; i < len(args); i++ {
+		a := strings.TrimSpace(args[i])
+		if a == "-auth" && i+1 < len(args) {
+			authPath = strings.TrimSpace(args[i+1])
+			i++
+			continue
+		}
+		if foundDisp == "" {
+			if norm := normalizeX11DisplayName(a); norm != "" {
+				foundDisp = norm
+			}
+		}
+	}
+	if authPath == "" {
+		return ""
+	}
+	if foundDisp == "" {
+		foundDisp = ":0"
+	}
+	if wantNorm != "" && foundDisp != wantNorm {
+		return ""
+	}
+	return authPath
+}
+
+func findXorgAuthInProcDir(procRoot, wantDisplay string) string {
+	entries, err := os.ReadDir(procRoot)
+	if err != nil {
+		return ""
+	}
+	for _, de := range entries {
+		if !de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		if len(name) == 0 || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		raw, rErr := os.ReadFile(filepath.Join(procRoot, name, "cmdline"))
+		if rErr != nil || len(raw) == 0 {
+			continue
+		}
+		parts := strings.Split(string(raw), "\x00")
+		if auth := extractXorgAuthFromCmdline(parts, wantDisplay); auth != "" {
+			if st, sErr := os.Stat(auth); sErr == nil && !st.IsDir() {
+				return auth
+			}
+		}
+	}
+	return ""
+}
+
+func isFileReadableByCred(path string, uid, gid uint32, groups []uint32) bool {
+	st, err := os.Stat(strings.TrimSpace(path))
+	if err != nil || st.IsDir() {
+		return false
+	}
+	if uid == 0 {
+		return true
+	}
+	statT, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return false
+	}
+	perm := st.Mode().Perm()
+	if statT.Uid == uid {
+		return (perm & 0o400) != 0
+	}
+	if statT.Gid == gid {
+		return (perm & 0o040) != 0
+	}
+	for _, g := range groups {
+		if statT.Gid == g {
+			return (perm & 0o040) != 0
+		}
+	}
+	return (perm & 0o004) != 0
+}
+
+// stageGreeterXauthorityIfNeeded copies a root-only Display Manager xauth file
+// (such as SDDM /var/run/sddm/{uuid} or LightDM /var/run/lightdm/root/:0) into
+// /run/ldq-remote/greeter-xauth-<uid> owned by the greeter UID so the unprivileged
+// streamer child can authenticate without running as root.
+func stageGreeterXauthorityIfNeeded(xauthPath string, uid, gid uint32, groups []uint32) string {
+	clean := strings.TrimSpace(xauthPath)
+	if clean == "" || isFileReadableByCred(clean, uid, gid, groups) || os.Geteuid() != 0 {
+		return clean
+	}
+	f, err := os.Open(clean)
+	if err != nil {
+		return clean
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, 64*1024))
+	if err != nil || len(data) == 0 {
+		return clean
+	}
+	if mkErr := os.MkdirAll(LinuxSystemRunDir, 0o755); mkErr != nil {
+		return clean
+	}
+	_ = os.Chmod(LinuxSystemRunDir, 0o755)
+	dst := filepath.Join(LinuxSystemRunDir, fmt.Sprintf("greeter-xauth-%d", uid))
+	tmp := dst + ".tmp"
+	if wErr := os.WriteFile(tmp, data, 0o600); wErr != nil {
+		return clean
+	}
+	_ = os.Chown(tmp, int(uid), int(gid))
+	_ = os.Chmod(tmp, 0o600)
+	if rErr := os.Rename(tmp, dst); rErr != nil {
+		_ = os.Remove(tmp)
+		return clean
+	}
+	return dst
+}
+
 func detectActiveLinuxGraphicalSession() (linuxGraphicalEnv, bool) {
 	if !isLinuxSystemMode() {
 		return linuxGraphicalEnv{}, false
@@ -430,16 +580,49 @@ func detectActiveLinuxGraphicalSession() (linuxGraphicalEnv, bool) {
 				filepath.Join(rtDir, "gdm", "Xauthority"),
 				filepath.Join(rtDir, "xauth"),
 			)
+			if matches, mErr := filepath.Glob(filepath.Join(rtDir, "xauth_*")); mErr == nil {
+				cands = append(cands, matches...)
+			}
 		}
 		if home != "" {
 			cands = append(cands, filepath.Join(home, ".Xauthority"))
 		}
-		if chosen.Class == "greeter" {
-			if matches, mErr := filepath.Glob("/run/gdm3/auth-for-gdm-*/database"); mErr == nil {
-				cands = append(cands, matches...)
+		xauth = findFirstExistingFile(cands...)
+		if xauth == "" && chosen.Class == "greeter" {
+			// Universal Xorg `-auth <path>` discovery covers GDM/GDM3, SDDM, LightDM, LXDM, etc.
+			if procAuth := findXorgAuthInProcDir("/proc", disp); procAuth != "" {
+				xauth = procAuth
 			}
 		}
-		xauth = findFirstExistingFile(cands...)
+		if xauth == "" && chosen.Class == "greeter" {
+			var dmCands []string
+			for _, pat := range []string{
+				"/run/gdm3/auth-for-gdm-*/database",
+				"/run/gdm/auth-for-gdm-*/database",
+				"/run/sddm/xauth_*",
+				"/var/run/sddm/*",
+				"/var/run/lightdm/root/" + disp,
+				"/run/lightdm/root/" + disp,
+				"/var/run/lightdm/root/:*",
+				"/run/lightdm/root/:*",
+			} {
+				if matches, mErr := filepath.Glob(pat); mErr == nil {
+					dmCands = append(dmCands, matches...)
+				}
+			}
+			xauth = findFirstExistingFile(dmCands...)
+		}
+		if xauth == "" && chosen.Class != "greeter" {
+			// For user sessions whose XAUTHORITY wasn't in /proc environ, only accept Xorg's
+			// `-auth` file if it is actually readable by the session's own UID/GID.
+			if procAuth := findXorgAuthInProcDir("/proc", disp); procAuth != "" &&
+				isFileReadableByCred(procAuth, chosen.UID, gid, groups) {
+				xauth = procAuth
+			}
+		}
+	}
+	if xauth != "" && chosen.Type == "x11" && chosen.Class == "greeter" {
+		xauth = stageGreeterXauthorityIfNeeded(xauth, chosen.UID, gid, groups)
 	}
 
 	waylandDisp := strings.TrimSpace(procEnv["WAYLAND_DISPLAY"])

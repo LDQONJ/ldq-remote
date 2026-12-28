@@ -460,6 +460,33 @@ NoDisplay=true
 StartupWMClass=ldq-term-viewer
 DESKTOP
   chmod 0644 "${pkg_root}/usr/share/applications/"*.desktop
+
+  mkdir -p "${pkg_root}/usr/share/polkit-1/actions"
+  cat > "${pkg_root}/usr/share/polkit-1/actions/com.ldq.remote.policy" <<POLKIT
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>LDQ Remote</vendor>
+  <vendor_url>https://github.com/LDQONJ/ldq-remote</vendor_url>
+  <icon_name>ldq-remote</icon_name>
+  <action id="com.ldq.remote.manage-service">
+    <description>Manage LDQ Remote system background service</description>
+    <description xml:lang="zh_CN">管理 LDQ 远程系统级后台服务</description>
+    <message>Authentication is required to configure the LDQ Remote system service (enables pre-login and lock-screen remote access).</message>
+    <message xml:lang="zh_CN">LDQ 远程需要管理员权限以配置系统级后台服务（支持开机未登录与锁屏界面远控）。</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">${INSTALL_PREFIX}/ldq-remote-service</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
+  </action>
+</policyconfig>
+POLKIT
+  chmod 0644 "${pkg_root}/usr/share/polkit-1/actions/com.ldq.remote.policy"
 }
 
 emit_pkg_cutover_script() {
@@ -526,8 +553,26 @@ refresh_desktop_caches() {
   update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 }
 
+ensure_system_state_dirs() {
+  local admin_grp=""
+  local g
+  for g in sudo wheel admin; do
+    if getent group "$g" >/dev/null 2>&1; then
+      admin_grp="$g"
+      break
+    fi
+  done
+  mkdir -p /var/lib/ldq-remote /var/log/ldq-remote >/dev/null 2>&1 || true
+  if [ -n "$admin_grp" ]; then
+    chown "root:${admin_grp}" /var/lib/ldq-remote /var/log/ldq-remote >/dev/null 2>&1 || true
+  fi
+  chmod 0751 /var/lib/ldq-remote >/dev/null 2>&1 || true
+  chmod 0750 /var/log/ldq-remote >/dev/null 2>&1 || true
+}
+
 do_post_install_cutover() {
   refresh_desktop_caches
+  ensure_system_state_dirs
 
   SVC_PIDS=()
   SVC_UIDS=()
@@ -1036,6 +1081,7 @@ ${INSTALL_PREFIX}
 /usr/share/icons/hicolor/64x64/apps/ldq-remote.png
 /usr/share/icons/hicolor/512x512/apps/ldq-remote-viewer.png
 /usr/share/icons/hicolor/256x256/apps/ldq-term-viewer.png
+/usr/share/polkit-1/actions/com.ldq.remote.policy
 
 %preun -p /bin/bash
 # Never stop live services on upgrade (\$1 >= 1); posttrans handles graceful cutover.

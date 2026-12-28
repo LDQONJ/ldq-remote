@@ -61,6 +61,9 @@ func isLinuxSystemSocketActive(trimmedPipe string) bool {
 	if _, err := os.Stat(filepath.Join(LinuxSystemRunDir, "status.sock")); err == nil {
 		return true
 	}
+	if IsLinuxSystemServiceInstalled() {
+		return true
+	}
 	return false
 }
 
@@ -184,6 +187,9 @@ func startUnixControlPipeServer(ctx context.Context, pipeName string, readOnlySt
 	} else if isLinuxSysSock && os.Geteuid() == 0 {
 		if readOnlyStatus {
 			_ = os.Chmod(sockPath, 0o666)
+		} else if gid, ok := linuxAdminGroupID(); ok {
+			_ = os.Chown(sockPath, 0, gid)
+			_ = os.Chmod(sockPath, 0o660)
 		} else {
 			_ = os.Chmod(sockPath, 0o600)
 		}

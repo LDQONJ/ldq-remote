@@ -52,6 +52,10 @@ func resolveDarwinPreferredLogPath() string {
 	return ""
 }
 
+func IsLinuxSystemServiceInstalled() bool {
+	return false
+}
+
 func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 	runArgs, err := BuildServiceRunArgs(opts)
 	if err != nil {

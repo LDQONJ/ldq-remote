@@ -386,3 +386,73 @@ func TestAutoInstallAndStartServiceFillsTokenAndFreeNodesWhenUninstalled(t *test
 		t.Fatalf("unexpected applied config=%+v ids=%+v", appliedCfg, appliedIDs)
 	}
 }
+
+func TestRunAutoBootstrapFreshHostLinuxFallbackToUserService(t *testing.T) {
+	tmpDir := t.TempDir()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"schemaVersion": 1,
+			"nodes": [{
+				"presetKey": "free-linux",
+				"name": "免费 P2P Linux",
+				"addr": "linuxfree.ldq.test:34880",
+				"p2pOnly": true,
+				"enabled": true
+			}]
+		}`))
+	}))
+	defer srv.Close()
+
+	app := NewApp()
+	app.stateDirOverride = tmpDir
+	app.freeP2PNodesURL = srv.URL
+	app.updateHTTPClient = srv.Client()
+
+	var sysAttempts atomic.Int32
+	var userFallbacks atomic.Int32
+	var capturedSysCfg tunnel.ServiceConfig
+	var capturedUserCfg tunnel.ServiceConfig
+
+	hooks := autoBootstrapHooks{
+		goos:                   "linux",
+		queryStatus:            func() (tunnel.ServiceStatusInfo, error) { return tunnel.ServiceStatusInfo{Installed: false}, nil },
+		resolveInstalledConfig: func(_ tunnel.ServiceStatusInfo) tunnel.ServiceConfig { return tunnel.ServiceConfig{StateDir: tmpDir} },
+		defaultStateDir:        func() string { return tmpDir },
+		findServiceExe:         func() string { return "/opt/ldq-remote/ldq-remote-service" },
+		isElevated:             func() bool { return false },
+		currentUserShortName:   func() string { return "ldq" },
+		syncFreeP2PNodes:       app.SyncFreeP2PNodes,
+		applyConfigWithPool: func(cfg tunnel.ServiceConfig, _ []string) (ApplyResult, error) {
+			sysAttempts.Add(1)
+			capturedSysCfg = cfg
+			return ApplyResult{}, os.ErrPermission
+		},
+		installLinuxUserService: func(cfg tunnel.ServiceConfig, _ string) error {
+			userFallbacks.Add(1)
+			capturedUserCfg = cfg
+			return nil
+		},
+	}
+
+	app.runAutoBootstrapFreshHostWithHooks(hooks)
+
+	if sysAttempts.Load() != 1 || userFallbacks.Load() != 1 {
+		t.Fatalf("expected 1 system attempt + 1 user-service fallback, got sys=%d user=%d",
+			sysAttempts.Load(), userFallbacks.Load())
+	}
+	if capturedSysCfg.DefaultLoginUser != "ldq" || capturedSysCfg.UserAgentOnly {
+		t.Fatalf("unexpected system bootstrap cfg: %+v", capturedSysCfg)
+	}
+	if !capturedUserCfg.UserAgentOnly || capturedUserCfg.DefaultLoginUser != "ldq" ||
+		capturedUserCfg.ServerAddr != "linuxfree.ldq.test:34880" {
+		t.Fatalf("unexpected user fallback cfg: %+v", capturedUserCfg)
+	}
+	st, _, err := loadRelayPoolStateFromPath(app.relayPoolFilePath())
+	if err != nil {
+		t.Fatalf("loadRelayPoolStateFromPath: %v", err)
+	}
+	if !st.AutoBootstrapDone || st.HostSyncPending {
+		t.Fatalf("expected AutoBootstrapDone=true and HostSyncPending=false after user fallback, got %+v", st)
+	}
+}

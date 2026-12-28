@@ -91,3 +91,25 @@ func TestResolveDarwinBundleHelperPath(t *testing.T) {
 		t.Fatalf("resolveDarwinMainBundleMacOSDir(svcHelperExe) = %q, want %q", got, macOSDir)
 	}
 }
+
+func TestClassifyLinuxPkexecError(t *testing.T) {
+	baseErr := os.ErrPermission
+	for _, tc := range []struct {
+		code int
+		out  string
+	}{
+		{126, "Error executing command as another user: Request dismissed"},
+		{127, "Error executing command as another user: Not authorized"},
+		{1, "Authentication cancelled by user"},
+	} {
+		got := classifyLinuxPkexecError(tc.code, tc.out, baseErr)
+		if got == nil || got.Error() != "已取消管理员密码授权" {
+			t.Fatalf("code=%d out=%q -> got %v, want 已取消管理员密码授权", tc.code, tc.out, got)
+		}
+	}
+
+	other := classifyLinuxPkexecError(1, "systemctl failed", baseErr)
+	if other == nil || other.Error() == "已取消管理员密码授权" {
+		t.Fatalf("expected real error to preserve message, got %v", other)
+	}
+}

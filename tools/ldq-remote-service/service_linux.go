@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,16 +19,28 @@ import (
 	"time"
 )
 
-const linuxSystemSystemdDir = "/etc/systemd/system"
+const (
+	linuxSystemSystemdDir = "/etc/systemd/system"
+	linuxSystemUnitPath   = linuxSystemSystemdDir + "/" + LinuxSystemdUnitName
+)
 
 func isLinuxSystemMode() bool {
 	return os.Geteuid() == 0
 }
 
-func linuxSystemdUnitPath() (string, error) {
-	if isLinuxSystemMode() {
-		return filepath.Join(linuxSystemSystemdDir, LinuxSystemdUnitName), nil
+func IsLinuxSystemServiceInstalled() bool {
+	return fileExistsRegularLinux(linuxSystemUnitPath)
+}
+
+func linuxUserSystemdUnitPathForHome(home string) string {
+	cleanHome := strings.TrimSpace(home)
+	if cleanHome == "" {
+		return ""
 	}
+	return filepath.Join(cleanHome, ".config", "systemd", "user", LinuxSystemdUnitName)
+}
+
+func linuxUserSystemdUnitPath() (string, error) {
 	cfgDir, err := os.UserConfigDir()
 	if err != nil || strings.TrimSpace(cfgDir) == "" {
 		home, hErr := os.UserHomeDir()
@@ -39,15 +52,26 @@ func linuxSystemdUnitPath() (string, error) {
 	return filepath.Join(cfgDir, "systemd", "user", LinuxSystemdUnitName), nil
 }
 
-func runSystemctl(args ...string) (string, error) {
+func linuxSystemdUnitPath() (string, error) {
+	if isLinuxSystemMode() {
+		return linuxSystemUnitPath, nil
+	}
+	return linuxUserSystemdUnitPath()
+}
+
+func runSystemctlScope(systemMode bool, args ...string) (string, error) {
 	cmdArgs := make([]string, 0, len(args)+1)
-	if !isLinuxSystemMode() {
+	if !systemMode {
 		cmdArgs = append(cmdArgs, "--user")
 	}
 	cmdArgs = append(cmdArgs, args...)
 	cmd := exec.Command("systemctl", cmdArgs...)
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
+}
+
+func runSystemctl(args ...string) (string, error) {
+	return runSystemctlScope(isLinuxSystemMode(), args...)
 }
 
 func systemdQuoteArg(s string) string {
@@ -118,8 +142,8 @@ func readExecStartFromUnitFile(unitPath string) string {
 }
 
 func linuxServiceLogPath() string {
-	if isLinuxSystemMode() {
-		return "/var/log/ldq-remote/service.log"
+	if isLinuxSystemMode() || IsLinuxSystemServiceInstalled() {
+		return LinuxSystemLogPath
 	}
 	if stateDir := strings.TrimSpace(DefaultStateDir()); stateDir != "" {
 		return filepath.Join(stateDir, "service.log")
@@ -132,7 +156,162 @@ func fileExistsRegularLinux(path string) bool {
 	return err == nil && !st.IsDir()
 }
 
+func ensureLinuxSystemDirPerms(dir string, mode os.FileMode) error {
+	if err := os.MkdirAll(dir, mode); err != nil {
+		return err
+	}
+	if os.Geteuid() == 0 {
+		if gid, ok := linuxAdminGroupID(); ok {
+			_ = os.Chown(dir, 0, gid)
+		}
+		_ = os.Chmod(dir, mode)
+	}
+	return nil
+}
+
+func resolveLinuxConfiguredLoginUser(explicit string) string {
+	if clean := strings.TrimSpace(explicit); clean != "" && clean != "root" {
+		return clean
+	}
+	if cfg, err := LoadServiceConfig(ServiceConfigPath(LinuxSystemStateDir)); err == nil {
+		if clean := strings.TrimSpace(cfg.DefaultLoginUser); clean != "" && clean != "root" {
+			return clean
+		}
+	}
+	if pkUID := strings.TrimSpace(os.Getenv("PKEXEC_UID")); pkUID != "" && pkUID != "0" {
+		if u, err := user.LookupId(pkUID); err == nil && u != nil && u.Username != "" && u.Username != "root" {
+			return u.Username
+		}
+	}
+	if su := strings.TrimSpace(os.Getenv("SUDO_USER")); su != "" && su != "root" {
+		return su
+	}
+	if sess, ok := detectActiveLinuxGraphicalSession(); ok && sess.sessClass != "greeter" {
+		if clean := strings.TrimSpace(sess.username); clean != "" && clean != "root" && clean != "gdm" && clean != "sddm" && clean != "lightdm" {
+			return clean
+		}
+	}
+	if u, err := user.Current(); err == nil && u != nil && u.Username != "" && u.Username != "root" {
+		return u.Username
+	}
+	return ""
+}
+
+func migrateLinuxUserStateToSystemDirOnce(srcDir, dstDir string) {
+	if strings.TrimSpace(dstDir) == "" || strings.TrimSpace(srcDir) == "" {
+		return
+	}
+	if filepath.Clean(srcDir) == filepath.Clean(dstDir) {
+		return
+	}
+	if fileExistsRegularLinux(filepath.Join(dstDir, "host_identity.json")) {
+		return
+	}
+	migrateLegacyStateDir(srcDir, dstDir)
+	if entries, err := os.ReadDir(dstDir); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			_ = RestrictFileToServiceAdmins(filepath.Join(dstDir, e.Name()))
+		}
+	}
+}
+
+func cleanupLegacyLinuxUserServiceForUser(loginUser, explicitUserDir string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	type candidate struct {
+		unitPath string
+		wants    string
+		u        *user.User
+	}
+	var cands []candidate
+	seen := make(map[string]bool)
+	addUnit := func(unitPath string, u *user.User) {
+		clean := filepath.Clean(strings.TrimSpace(unitPath))
+		if clean == "" || clean == "." || seen[clean] {
+			return
+		}
+		seen[clean] = true
+		cands = append(cands, candidate{
+			unitPath: clean,
+			wants:    filepath.Join(filepath.Dir(clean), "default.target.wants", LinuxSystemdUnitName),
+			u:        u,
+		})
+	}
+
+	var targetUser *user.User
+	if cleanUser := strings.TrimSpace(loginUser); cleanUser != "" && cleanUser != "root" {
+		if u, err := user.Lookup(cleanUser); err == nil && u != nil {
+			targetUser = u
+			if p := linuxUserSystemdUnitPathForHome(u.HomeDir); p != "" {
+				addUnit(p, u)
+			}
+		}
+	}
+	if strings.TrimSpace(explicitUserDir) != "" {
+		// ~/.config/ldq-remote -> ~/.config/systemd/user/ldq-remote.service
+		cfgParent := filepath.Dir(filepath.Clean(explicitUserDir))
+		addUnit(filepath.Join(cfgParent, "systemd", "user", LinuxSystemdUnitName), targetUser)
+	}
+
+	stoppedAny := false
+	runuserBin, _ := exec.LookPath("runuser")
+	for _, c := range cands {
+		if !fileExistsRegularLinux(c.unitPath) && !fileExistsRegularLinux(c.wants) {
+			continue
+		}
+		if c.u != nil && runuserBin != "" {
+			rtDir := "/run/user/" + c.u.Uid
+			busPath := filepath.Join(rtDir, "bus")
+			if _, stErr := os.Stat(busPath); stErr == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				cmd := exec.CommandContext(ctx, runuserBin, "-u", c.u.Username, "--",
+					"env", "XDG_RUNTIME_DIR="+rtDir, "DBUS_SESSION_BUS_ADDRESS=unix:path="+busPath,
+					"systemctl", "--user", "disable", "--now", LinuxSystemdUnitName)
+				_ = cmd.Run()
+				cancel()
+				stoppedAny = true
+			}
+		}
+		_ = os.Remove(c.wants)
+		_ = os.Remove(c.unitPath)
+		if c.u != nil && runuserBin != "" {
+			rtDir := "/run/user/" + c.u.Uid
+			busPath := filepath.Join(rtDir, "bus")
+			if _, stErr := os.Stat(busPath); stErr == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				cmd := exec.CommandContext(ctx, runuserBin, "-u", c.u.Username, "--",
+					"env", "XDG_RUNTIME_DIR="+rtDir, "DBUS_SESSION_BUS_ADDRESS=unix:path="+busPath,
+					"systemctl", "--user", "daemon-reload")
+				_ = cmd.Run()
+				cancel()
+			}
+		}
+	}
+	if stoppedAny {
+		time.Sleep(180 * time.Millisecond)
+	}
+}
+
+func applyLinuxSystemdAutostartState(systemMode bool, enabled bool) error {
+	verb := "disable"
+	if enabled {
+		verb = "enable"
+	}
+	if out, err := runSystemctlScope(systemMode, verb, LinuxSystemdUnitName); err != nil {
+		return fmt.Errorf("修改服务开机自启失败: %s (%w)", out, err)
+	}
+	return nil
+}
+
 func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
+	if !isLinuxSystemMode() && IsLinuxSystemServiceInstalled() && !opts.UserAgentOnly {
+		return ServiceStatusInfo{}, fmt.Errorf("修改或升级系统级 Linux 后台服务需要管理员权限: %w", os.ErrPermission)
+	}
+
 	exePath := strings.TrimSpace(opts.ServiceExePath)
 	if exePath == "" {
 		selfExe, err := os.Executable()
@@ -151,11 +330,57 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 		return ServiceStatusInfo{}, fmt.Errorf("拒绝将桌面控制台程序 (%s) 注册为后台服务", filepath.Base(exePath))
 	}
 
-	stateDir, err := ResolveServiceStateDir(opts.StateDir)
-	if err != nil {
-		return ServiceStatusInfo{}, fmt.Errorf("解析 state-dir 失败: %w", err)
+	var stateDir string
+	var loginUser string
+	var srcUserDir string
+	if isLinuxSystemMode() {
+		loginUser = resolveLinuxConfiguredLoginUser(opts.DefaultLoginUser)
+		srcUserDir = strings.TrimSpace(opts.SourceUserStateDir)
+		if srcUserDir == "" && strings.TrimSpace(opts.StateDir) != "" &&
+			filepath.Clean(opts.StateDir) != filepath.Clean(LinuxSystemStateDir) {
+			srcUserDir = strings.TrimSpace(opts.StateDir)
+		}
+		if srcUserDir == "" && loginUser != "" {
+			if u, uErr := user.Lookup(loginUser); uErr == nil && u != nil && strings.TrimSpace(u.HomeDir) != "" {
+				srcUserDir = filepath.Join(u.HomeDir, ".config", "ldq-remote")
+			}
+		}
+
+		// Preserve an explicit non-user system state dir (e.g. headless custom -state-dir)
+		// while redirecting user ~/.config/ldq-remote installs into canonical /var/lib/ldq-remote.
+		explicitDir := strings.TrimSpace(opts.StateDir)
+		if explicitDir != "" && srcUserDir != "" && filepath.Clean(explicitDir) == filepath.Clean(srcUserDir) {
+			stateDir = LinuxSystemStateDir
+		} else if explicitDir != "" {
+			var rErr error
+			stateDir, rErr = ResolveServiceStateDir(explicitDir)
+			if rErr != nil {
+				return ServiceStatusInfo{}, fmt.Errorf("解析 state-dir 失败: %w", rErr)
+			}
+		} else {
+			stateDir = LinuxSystemStateDir
+		}
+
+		if mkErr := ensureLinuxSystemDirPerms(stateDir, 0o751); mkErr != nil {
+			return ServiceStatusInfo{}, fmt.Errorf("创建系统状态目录失败: %w", mkErr)
+		}
+		_ = ensureLinuxSystemDirPerms(filepath.Dir(LinuxSystemLogPath), 0o750)
+		migrateLinuxUserStateToSystemDirOnce(srcUserDir, stateDir)
+
+		opts.StateDir = stateDir
+		if loginUser != "" {
+			opts.DefaultLoginUser = loginUser
+		}
+		opts.UserAgentOnly = false
+	} else {
+		var err error
+		stateDir, err = ResolveServiceStateDir(opts.StateDir)
+		if err != nil {
+			return ServiceStatusInfo{}, fmt.Errorf("解析 state-dir 失败: %w", err)
+		}
+		opts.StateDir = stateDir
 	}
-	opts.StateDir = stateDir
+
 	if strings.TrimSpace(opts.Room) == "" {
 		if room, _, rErr := LoadOrCreateHostRoom(stateDir); rErr == nil && room != "" {
 			opts.Room = room
@@ -168,6 +393,18 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 	cfgPath := ServiceConfigPath(norm.StateDir)
 	if err := SaveServiceConfigAtomic(cfgPath, norm); err != nil {
 		return ServiceStatusInfo{}, fmt.Errorf("保存服务配置失败: %w", err)
+	}
+	_ = RestrictFileToServiceAdmins(cfgPath)
+
+	if isLinuxSystemMode() {
+		if isLinuxSystemSocketActive(ControlPipeName) {
+			nCtx, nCancel := context.WithTimeout(context.Background(), 350*time.Millisecond)
+			if NotifyServiceHostUpdating(nCtx) == nil {
+				time.Sleep(180 * time.Millisecond)
+			}
+			nCancel()
+		}
+		cleanupLegacyLinuxUserServiceForUser(loginUser, srcUserDir)
 	}
 
 	unitPath, err := linuxSystemdUnitPath()
@@ -204,6 +441,9 @@ func InstallService(opts ServiceInstallOptions) (ServiceStatusInfo, error) {
 }
 
 func UninstallService() error {
+	if IsLinuxSystemServiceInstalled() && !isLinuxSystemMode() {
+		return fmt.Errorf("卸载系统级 Linux 后台服务需要管理员权限: %w", os.ErrPermission)
+	}
 	_, _ = runSystemctl("disable", "--now", LinuxSystemdUnitName)
 	unitPath, err := linuxSystemdUnitPath()
 	if err == nil {
@@ -216,6 +456,9 @@ func UninstallService() error {
 }
 
 func StartInstalledService() (ServiceStatusInfo, error) {
+	if IsLinuxSystemServiceInstalled() && !isLinuxSystemMode() {
+		return ServiceStatusInfo{}, fmt.Errorf("启动系统级 Linux 后台服务需要管理员权限: %w", os.ErrPermission)
+	}
 	if out, err := runSystemctl("start", LinuxSystemdUnitName); err != nil {
 		return ServiceStatusInfo{}, fmt.Errorf("启动服务失败: %s (%w)", out, err)
 	}
@@ -223,6 +466,9 @@ func StartInstalledService() (ServiceStatusInfo, error) {
 }
 
 func StopInstalledService() error {
+	if IsLinuxSystemServiceInstalled() && !isLinuxSystemMode() {
+		return fmt.Errorf("停止系统级 Linux 后台服务需要管理员权限: %w", os.ErrPermission)
+	}
 	if out, err := runSystemctl("stop", LinuxSystemdUnitName); err != nil {
 		return fmt.Errorf("停止服务失败: %s (%w)", out, err)
 	}
@@ -230,6 +476,9 @@ func StopInstalledService() error {
 }
 
 func RestartInstalledService() (ServiceStatusInfo, error) {
+	if IsLinuxSystemServiceInstalled() && !isLinuxSystemMode() {
+		return ServiceStatusInfo{}, fmt.Errorf("重启系统级 Linux 后台服务需要管理员权限: %w", os.ErrPermission)
+	}
 	if out, err := runSystemctl("restart", LinuxSystemdUnitName); err != nil {
 		return ServiceStatusInfo{}, fmt.Errorf("重启服务失败: %s (%w)", out, err)
 	}
@@ -237,14 +486,23 @@ func RestartInstalledService() (ServiceStatusInfo, error) {
 }
 
 func SetInstalledServiceAutostart(enabled bool) error {
-	verb := "disable"
-	if enabled {
-		verb = "enable"
+	sysInstalled := IsLinuxSystemServiceInstalled()
+	if sysInstalled && !isLinuxSystemMode() {
+		return fmt.Errorf("修改系统级 Linux 服务开机自启需要管理员权限: %w", os.ErrPermission)
 	}
-	if out, err := runSystemctl(verb, LinuxSystemdUnitName); err != nil {
-		return fmt.Errorf("修改服务开机自启失败: %s (%w)", out, err)
+	info, err := QueryServiceStatus()
+	if err == nil && info.Installed {
+		cfg := ResolveInstalledServiceConfig(info)
+		if strings.TrimSpace(cfg.ServerAddr) != "" {
+			cfg.DisableBootAutostart = !enabled
+			if norm, nErr := cfg.Normalized(); nErr == nil {
+				cfgPath := ServiceConfigPath(norm.StateDir)
+				_ = SaveServiceConfigAtomic(cfgPath, norm)
+				_ = RestrictFileToServiceAdmins(cfgPath)
+			}
+		}
 	}
-	return nil
+	return applyLinuxSystemdAutostartState(sysInstalled || isLinuxSystemMode(), enabled)
 }
 
 func QueryServiceStatus() (ServiceStatusInfo, error) {
@@ -253,19 +511,29 @@ func QueryServiceStatus() (ServiceStatusInfo, error) {
 		State:   "未安装",
 		LogPath: linuxServiceLogPath(),
 	}
-	unitPath, err := linuxSystemdUnitPath()
-	if err != nil {
+
+	var unitPath string
+	var querySystem bool
+	if IsLinuxSystemServiceInstalled() {
+		unitPath = linuxSystemUnitPath
+		querySystem = true
+	} else if !isLinuxSystemMode() {
+		p, err := linuxUserSystemdUnitPath()
+		if err != nil || !fileExistsRegularLinux(p) {
+			return info, nil
+		}
+		unitPath = p
+		querySystem = false
+	} else {
 		return info, nil
 	}
-	if !fileExistsRegularLinux(unitPath) {
-		return info, nil
-	}
+
 	info.Installed = true
 	info.BinaryPath = readExecStartFromUnitFile(unitPath)
 	info.StartType = "手动"
 	info.State = "已停止"
 
-	out, sErr := runSystemctl("show", LinuxSystemdUnitName, "--property=ActiveState,UnitFileState")
+	out, sErr := runSystemctlScope(querySystem, "show", LinuxSystemdUnitName, "--property=ActiveState,UnitFileState")
 	if sErr == nil && out != "" {
 		props := make(map[string]string, 4)
 		for _, line := range strings.Split(out, "\n") {
@@ -485,6 +753,12 @@ func (h *linuxSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse
 		if err := SaveServiceConfigAtomic(cfgPath, norm); err != nil {
 			h.configWriteMu.Unlock()
 			return PipeResponse{OK: false, Error: fmt.Sprintf("保存配置失败: %v", err)}
+		}
+		_ = RestrictFileToServiceAdmins(cfgPath)
+		if norm.DisableBootAutostart != curCfg.DisableBootAutostart {
+			if aErr := applyLinuxSystemdAutostartState(isLinuxSystemMode(), !norm.DisableBootAutostart); aErr != nil {
+				log.Printf("[service] ⚠️ 同步开机自启状态失败: %v", aErr)
+			}
 		}
 		h.mu.Lock()
 		h.cfg = norm
@@ -875,8 +1149,22 @@ func (h *linuxSvcHandler) HandleControlPipeRequest(req PipeRequest) PipeResponse
 
 func RunService(hostArgs []string) error {
 	logPath := linuxServiceLogPath()
-	if mkErr := os.MkdirAll(filepath.Dir(logPath), 0o700); mkErr == nil {
-		if lf, oErr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); oErr == nil {
+	logDirPerm := os.FileMode(0o700)
+	logFilePerm := os.FileMode(0o600)
+	if isLinuxSystemMode() {
+		logDirPerm = 0o750
+		if _, ok := linuxAdminGroupID(); ok {
+			logFilePerm = 0o640
+		}
+	}
+	if mkErr := ensureLinuxSystemDirPerms(filepath.Dir(logPath), logDirPerm); mkErr == nil {
+		if lf, oErr := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, logFilePerm); oErr == nil {
+			if isLinuxSystemMode() {
+				if gid, ok := linuxAdminGroupID(); ok {
+					_ = os.Chown(logPath, 0, gid)
+				}
+				_ = os.Chmod(logPath, logFilePerm)
+			}
 			defer lf.Close()
 			log.SetOutput(io.MultiWriter(os.Stderr, lf))
 		}
@@ -886,6 +1174,16 @@ func RunService(hostArgs []string) error {
 	stateDir, err := ResolveServiceStateDir(parsed.StateDir)
 	if err != nil {
 		return err
+	}
+	if isLinuxSystemMode() && isInsideLinuxSystemStateDir(stateDir) {
+		_ = ensureLinuxSystemDirPerms(stateDir, 0o751)
+		if entries, rErr := os.ReadDir(stateDir); rErr == nil {
+			for _, e := range entries {
+				if !e.IsDir() {
+					_ = RestrictFileToServiceAdmins(filepath.Join(stateDir, e.Name()))
+				}
+			}
+		}
 	}
 	parsed.StateDir = stateDir
 	cfgPath := ServiceConfigPath(stateDir)

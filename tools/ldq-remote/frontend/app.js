@@ -474,6 +474,24 @@ function renderStatusOverview(snap) {
     upgDaemonBtn.textContent = daemonNeedsRepair ? "修复系统服务 (需授权)" : "启用未登录可控 (系统服务)";
   }
 
+  const linuxSysInstalled = Boolean(snap.linuxSystemServiceInstalled);
+  document.getElementById("hostLinuxServiceDivider")?.classList.toggle("hidden", !isLinuxHost);
+  document.getElementById("hostLinuxServiceRow")?.classList.toggle("hidden", !isLinuxHost);
+  const linuxSvcDetailEl = document.getElementById("linuxServiceSettingsDetail");
+  const upgLinuxBtn = document.getElementById("upgradeLinuxDaemonBtn");
+  if (linuxSvcDetailEl && isLinuxHost) {
+    if (linuxSysInstalled) {
+      linuxSvcDetailEl.textContent = "服务模式：系统级服务（开机未登录与锁屏界面均可控）";
+    } else if (snap.serviceInstalled) {
+      linuxSvcDetailEl.textContent = "服务模式：用户级服务（需登录后在线，升级后支持开机未登录远控）";
+    } else {
+      linuxSvcDetailEl.textContent = "服务模式：尚未安装（首次开启将自动引导配置系统级服务）";
+    }
+  }
+  if (upgLinuxBtn) {
+    upgLinuxBtn.classList.toggle("hidden", !isLinuxHost || !snap.serviceInstalled || linuxSysInstalled);
+  }
+
   document.getElementById("vddSettingsDetail").textContent = snap.vddInstalled
     ? `已就绪：${snap.vddDetail}`
     : "未安装（串流自适应分辨率与隐私屏需此驱动）";
@@ -501,7 +519,9 @@ function renderStatusOverview(snap) {
           ? "已开启系统级 Daemon（开机未登录状态也可连接控制，无需打开控制台）"
           : "当前为登录态 LaunchAgent（点击上方“启用未登录可控”可升级为开机即在线）";
     } else if (isLinuxHost) {
-      svcAutoSub.textContent = "开启后随用户会话或系统启动自动运行 Linux 后台服务（systemd）";
+      svcAutoSub.textContent = linuxSysInstalled
+        ? "已开启系统级服务（开机未登录与锁屏状态均可连接控制，无需打开控制台）"
+        : "当前为用户级服务（点击上方“启用未登录可控”可升级为开机即在线）";
     } else {
       svcAutoSub.textContent = "开启后开机自动在后台启动 Windows 服务（未登录锁屏状态也可连接，无需打开控制台）";
     }
@@ -2330,6 +2350,22 @@ function wireEvents() {
       showToast(wasRepair ? "已修复并更新 macOS 系统级服务（开机未登录也可控）" : "已升级为 macOS 系统级服务（开机未登录也可控）");
     } catch (err) {
       showToast(`${wasRepair ? "修复" : "升级"}系统服务失败：${err?.message || err}`, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("upgradeLinuxDaemonBtn")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    try {
+      btn.disabled = true;
+      const snap = await appApi().ControlService("upgrade_system_daemon");
+      currentSnapshot = snap;
+      syncFormFromSnapshot(snap);
+      renderStatusOverview(snap);
+      showToast("已升级为 Linux 系统级服务（开机未登录与锁屏界面均可控）");
+    } catch (err) {
+      showToast(`升级系统服务失败：${err?.message || err}`, true);
     } finally {
       btn.disabled = false;
     }

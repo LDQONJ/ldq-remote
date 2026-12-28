@@ -63,6 +63,10 @@ func resolveDarwinPreferredLogPath() string {
 	return ""
 }
 
+func IsLinuxSystemServiceInstalled() bool {
+	return false
+}
+
 func legacyUserLaunchdPlistPathForHome(home string) string {
 	if strings.TrimSpace(home) == "" {
 		return ""

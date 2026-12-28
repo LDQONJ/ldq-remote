@@ -21,6 +21,7 @@ const (
 	LinuxSystemdUnitName = "ldq-remote.service"
 	LinuxSystemStateDir  = "/var/lib/ldq-remote"
 	LinuxSystemRunDir    = "/run/ldq-remote"
+	LinuxSystemLogPath   = "/var/log/ldq-remote/service.log"
 )
 
 type ServiceInstallOptions struct {
@@ -167,13 +168,13 @@ func ResolveServiceStateDir(explicitDir string) (string, error) {
 		}
 		return filepath.Abs(def)
 	}
-	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		// Prefer the canonical FHS system state dir for headless/root daemons unless
+	if runtime.GOOS == "linux" && (os.Geteuid() == 0 || IsLinuxSystemServiceInstalled()) {
+		// Prefer the canonical FHS system state dir for system/root daemons unless
 		// a legacy root config dir already holds service_config.json and the new dir does not.
 		if _, err := os.Stat(ServiceConfigPath(LinuxSystemStateDir)); err == nil {
 			return filepath.Abs(LinuxSystemStateDir)
 		}
-		if def != "" && filepath.Clean(def) != filepath.Clean(LinuxSystemStateDir) {
+		if os.Geteuid() == 0 && def != "" && filepath.Clean(def) != filepath.Clean(LinuxSystemStateDir) {
 			if _, err := os.Stat(ServiceConfigPath(def)); err == nil {
 				return filepath.Abs(def)
 			}
@@ -201,8 +202,8 @@ func DefaultServiceLogPath() string {
 			return logPath
 		}
 	}
-	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
-		return "/var/log/ldq-remote/service.log"
+	if runtime.GOOS == "linux" && (os.Geteuid() == 0 || IsLinuxSystemServiceInstalled()) {
+		return LinuxSystemLogPath
 	}
 	if progData := strings.TrimSpace(os.Getenv("ProgramData")); progData != "" {
 		return filepath.Join(progData, "ldq-remote", "service.log")

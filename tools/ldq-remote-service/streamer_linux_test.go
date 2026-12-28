@@ -115,3 +115,51 @@ func TestFindOwnedX11DisplayInDir(t *testing.T) {
 		t.Fatalf("greeter fallback = %q, want :0", got)
 	}
 }
+
+func TestExtractXorgAuthFromCmdline(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want string
+		disp string
+	}{
+		{
+			name: "gdm_xorg_display_0",
+			args: []string{"/usr/lib/xorg/Xorg", "vt1", "-displayfd", "3", "-auth", "/run/user/120/gdm/Xauthority", ":0"},
+			disp: ":0",
+			want: "/run/user/120/gdm/Xauthority",
+		},
+		{
+			name: "sddm_root_xauth_default_display_0",
+			args: []string{"/usr/bin/X", "-nolisten", "tcp", "-auth", "/var/run/sddm/{abc-123}", "vt1"},
+			disp: ":0",
+			want: "/var/run/sddm/{abc-123}",
+		},
+		{
+			name: "lightdm_root_xauth_display_0_with_screen",
+			args: []string{"/usr/lib/xorg/Xorg", ":0", "-seat", "seat0", "-auth", "/var/run/lightdm/root/:0", "-nolisten", "tcp"},
+			disp: ":0.0",
+			want: "/var/run/lightdm/root/:0",
+		},
+		{
+			name: "mismatched_display_ignored",
+			args: []string{"/usr/lib/xorg/Xorg", ":1", "-auth", "/run/user/1000/gdm/Xauthority"},
+			disp: ":0",
+			want: "",
+		},
+		{
+			name: "non_xorg_process_ignored",
+			args: []string{"/usr/bin/python3", ":0", "-auth", "/tmp/fake"},
+			disp: ":0",
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractXorgAuthFromCmdline(tc.args, tc.disp); got != tc.want {
+				t.Fatalf("extractXorgAuthFromCmdline(%v, %q) = %q, want %q", tc.args, tc.disp, got, tc.want)
+			}
+		})
+	}
+}

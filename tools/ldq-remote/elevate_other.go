@@ -190,6 +190,22 @@ func currentHostUserShortName() string {
 	return strings.TrimSpace(os.Getenv("USER"))
 }
 
+func classifyLinuxPkexecError(exitCode int, rawOutput string, err error) error {
+	trimmed := strings.TrimSpace(rawOutput)
+	lower := strings.ToLower(trimmed)
+	if exitCode == 126 || exitCode == 127 ||
+		strings.Contains(lower, "dismissed") ||
+		strings.Contains(lower, "not authorized") ||
+		strings.Contains(lower, "cancelled") ||
+		strings.Contains(lower, "canceled") {
+		return errors.New("已取消管理员密码授权")
+	}
+	if trimmed != "" {
+		return fmt.Errorf("%s: %w", trimmed, err)
+	}
+	return err
+}
+
 func RunElevatedCommand(exePath string, args []string) (int, error) {
 	if strings.TrimSpace(exePath) == "" {
 		return -1, fmt.Errorf("未找到 ldq-remote-service，请确保与控制台位于同目录")
@@ -217,6 +233,25 @@ func RunElevatedCommand(exePath string, args []string) (int, error) {
 				return exitCode, fmt.Errorf("%s: %w", trimmed, err)
 			}
 			return exitCode, err
+		}
+		return 0, nil
+	}
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
+		pkexecPath, lkErr := exec.LookPath("pkexec")
+		if lkErr != nil || strings.TrimSpace(pkexecPath) == "" {
+			return -1, errors.New("未找到图形提权工具 pkexec，请使用 sudo ldq-remote-service service install 配置系统级服务")
+		}
+		pkArgs := make([]string, 0, len(args)+1)
+		pkArgs = append(pkArgs, exePath)
+		pkArgs = append(pkArgs, args...)
+		cmd := exec.Command(pkexecPath, pkArgs...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			exitCode := -1
+			if cmd.ProcessState != nil {
+				exitCode = cmd.ProcessState.ExitCode()
+			}
+			return exitCode, classifyLinuxPkexecError(exitCode, string(out), err)
 		}
 		return 0, nil
 	}

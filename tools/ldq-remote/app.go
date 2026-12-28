@@ -57,11 +57,12 @@ type DashboardSnapshot struct {
 	VDDInstalled          bool                             `json:"vddInstalled"`
 	VDDDetail             string                           `json:"vddDetail"`
 	MacPermissions        *MacPermissionsStatus            `json:"macPermissions,omitempty"`
-	HostOS                string                           `json:"hostOs,omitempty"`
-	HostArch              string                           `json:"hostArch"`
-	AutostartEnabled      bool                             `json:"autostartEnabled"`
-	ServiceAutostart      bool                             `json:"serviceAutostart"`
-	IsAdmin               bool                             `json:"isAdmin"`
+	HostOS                      string                           `json:"hostOs,omitempty"`
+	HostArch                    string                           `json:"hostArch"`
+	AutostartEnabled            bool                             `json:"autostartEnabled"`
+	ServiceAutostart            bool                             `json:"serviceAutostart"`
+	LinuxSystemServiceInstalled bool                             `json:"linuxSystemServiceInstalled,omitempty"`
+	IsAdmin                     bool                             `json:"isAdmin"`
 	TunnelExePath         string                           `json:"tunnelExePath"`
 	TunnelExeFound        bool                             `json:"tunnelExeFound"`
 	RelayPool             []RelayPoolEntry                 `json:"relayPool"`
@@ -751,6 +752,8 @@ func (a *App) collectSnapshot(forceVDD bool) (DashboardSnapshot, error) {
 	if stdruntime.GOOS == "darwin" {
 		perms := QueryMacPermissions()
 		snap.MacPermissions = &perms
+	} else if stdruntime.GOOS == "linux" {
+		snap.LinuxSystemServiceInstalled = tunnel.IsLinuxSystemServiceInstalled()
 	}
 	a.syncTraySummary(snap)
 	return snap, nil
@@ -1677,10 +1680,15 @@ func (a *App) runServiceInstallWithApplyPayloadMode(cfg tunnel.ServiceConfig, pr
 		return missingServiceBinaryError(stdruntime.GOOS, stdruntime.GOARCH)
 	}
 	a.tunnelExeCache.Store(svcExe)
-	if stdruntime.GOOS == "darwin" {
+	if stdruntime.GOOS == "darwin" || stdruntime.GOOS == "linux" {
 		if strings.TrimSpace(cfg.DefaultLoginUser) == "" {
 			cfg.DefaultLoginUser = currentHostUserShortName()
 		}
+		if strings.TrimSpace(cfg.StateDir) == "" {
+			cfg.StateDir = tunnel.DefaultStateDir()
+		}
+	}
+	if stdruntime.GOOS == "darwin" {
 		if strings.TrimSpace(cfg.DarwinAppExeDir) == "" {
 			if selfExe, err := os.Executable(); err == nil {
 				if resolved, rErr := filepath.EvalSymlinks(selfExe); rErr == nil && strings.TrimSpace(resolved) != "" {
@@ -1688,9 +1696,6 @@ func (a *App) runServiceInstallWithApplyPayloadMode(cfg tunnel.ServiceConfig, pr
 				}
 				cfg.DarwinAppExeDir = filepath.Dir(selfExe)
 			}
-		}
-		if strings.TrimSpace(cfg.StateDir) == "" {
-			cfg.StateDir = tunnel.DefaultStateDir()
 		}
 	}
 	if IsProcessElevated() {
@@ -1707,6 +1712,25 @@ func (a *App) runServiceInstallWithApplyPayloadMode(cfg tunnel.ServiceConfig, pr
 		opts.ServiceExePath = svcExe
 		_, err := tunnel.InstallService(opts)
 		return err
+	}
+	// On Linux, if the user already runs a user-level systemd service and isn't explicitly
+	// requesting system-service upgrade (forceReinstall), update it in-process without prompting pkexec.
+	if stdruntime.GOOS == "linux" && !forceReinstall && !tunnel.IsLinuxSystemServiceInstalled() {
+		if info, qErr := tunnel.QueryServiceStatus(); qErr == nil && info.Installed {
+			if preserveTok || preserveSrvTok || len(preserveRelays) > 0 {
+				existing := tunnel.ResolveInstalledServiceConfig(info)
+				tunnel.PreserveRedactedConfigSecrets(&cfg, existing, preserveTok, preserveSrvTok, preserveRelays)
+			}
+			normCfg, normErr := cfg.Normalized()
+			if normErr != nil {
+				return normErr
+			}
+			opts := normCfg.ToInstallOptions(true)
+			opts.ServiceExePath = svcExe
+			opts.UserAgentOnly = true
+			_, err := tunnel.InstallService(opts)
+			return err
+		}
 	}
 	payload := struct {
 		Config                   tunnel.ServiceConfig `json:"config"`
@@ -1782,7 +1806,7 @@ func (a *App) ControlService(action string) (DashboardSnapshot, error) {
 		return a.collectSnapshot(false)
 
 	case "upgrade_system_daemon":
-		return a.upgradeOrRepairDarwinSystemDaemon()
+		return a.upgradeOrRepairSystemDaemon()
 
 	case "start":
 		if !a.usesCustomTestPipe() {
@@ -1828,9 +1852,9 @@ func (a *App) ControlService(action string) (DashboardSnapshot, error) {
 	}
 }
 
-func (a *App) upgradeOrRepairDarwinSystemDaemon() (DashboardSnapshot, error) {
-	if stdruntime.GOOS != "darwin" {
-		return DashboardSnapshot{}, errors.New("仅 macOS 支持系统级后台服务升级")
+func (a *App) upgradeOrRepairSystemDaemon() (DashboardSnapshot, error) {
+	if stdruntime.GOOS != "darwin" && stdruntime.GOOS != "linux" {
+		return DashboardSnapshot{}, errors.New("仅 macOS 和 Linux 支持系统级后台服务升级")
 	}
 	snap, err := a.collectSnapshot(false)
 	if err != nil {
@@ -1851,7 +1875,7 @@ func (a *App) upgradeOrRepairDarwinSystemDaemon() (DashboardSnapshot, error) {
 func (a *App) runTunnelServiceVerb(verb string) error {
 	if verb == "start" || verb == "restart" {
 		if stdruntime.GOOS == "darwin" && QueryMacPermissions().SystemDaemonNeedsRepair {
-			_, err := a.upgradeOrRepairDarwinSystemDaemon()
+			_, err := a.upgradeOrRepairSystemDaemon()
 			return err
 		}
 		if info, qErr := tunnel.QueryServiceStatus(); qErr == nil && info.Installed && serviceBinaryNeedsRepair(info.BinaryPath) {
@@ -1860,7 +1884,7 @@ func (a *App) runTunnelServiceVerb(verb string) error {
 			}
 		}
 	}
-	if IsProcessElevated() {
+	if IsProcessElevated() || (stdruntime.GOOS == "linux" && !tunnel.IsLinuxSystemServiceInstalled()) {
 		switch verb {
 		case "start":
 			_, err := tunnel.StartInstalledService()
@@ -2398,7 +2422,7 @@ func (a *App) SetServiceAutostart(enabled bool) (DashboardSnapshot, error) {
 		}
 		return a.collectSnapshot(false)
 	}
-	if stdruntime.GOOS == "darwin" {
+	if stdruntime.GOOS == "darwin" || stdruntime.GOOS == "linux" {
 		if err := tunnel.SetInstalledServiceAutostart(enabled); err == nil {
 			return a.collectSnapshot(false)
 		} else if !tunnel.IsAccessDeniedError(err) {

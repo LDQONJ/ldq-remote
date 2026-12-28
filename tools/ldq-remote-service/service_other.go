@@ -60,3 +60,7 @@ func resolveDarwinPreferredStateDir() string {
 func resolveDarwinPreferredLogPath() string {
 	return ""
 }
+
+func IsLinuxSystemServiceInstalled() bool {
+	return false
+}

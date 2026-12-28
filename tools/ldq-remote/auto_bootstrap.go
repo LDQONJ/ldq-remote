@@ -22,10 +22,11 @@ type autoBootstrapHooks struct {
 	isElevated             func() bool
 	currentUserShortName   func() string
 	currentExecutableDir   func() string
-	syncFreeP2PNodes       func() (FreeP2PSyncResult, error)
-	installDarwinUserAgent func(tunnel.ServiceConfig, string) error
-	applyConfigWithPool    func(tunnel.ServiceConfig, []string) (ApplyResult, error)
-	emitDashboardRefresh   func()
+	syncFreeP2PNodes        func() (FreeP2PSyncResult, error)
+	installDarwinUserAgent  func(tunnel.ServiceConfig, string) error
+	installLinuxUserService func(tunnel.ServiceConfig, string) error
+	applyConfigWithPool     func(tunnel.ServiceConfig, []string) (ApplyResult, error)
+	emitDashboardRefresh    func()
 }
 
 func defaultAutoBootstrapHooks(a *App) autoBootstrapHooks {
@@ -71,6 +72,17 @@ func defaultAutoBootstrapHooks(a *App) autoBootstrapHooks {
 		},
 		syncFreeP2PNodes: a.SyncFreeP2PNodes,
 		installDarwinUserAgent: func(cfg tunnel.ServiceConfig, svcExe string) error {
+			normCfg, err := cfg.Normalized()
+			if err != nil {
+				return err
+			}
+			opts := normCfg.ToInstallOptions(true)
+			opts.ServiceExePath = svcExe
+			opts.UserAgentOnly = true
+			_, err = tunnel.InstallService(opts)
+			return err
+		},
+		installLinuxUserService: func(cfg tunnel.ServiceConfig, svcExe string) error {
 			normCfg, err := cfg.Normalized()
 			if err != nil {
 				return err
@@ -208,10 +220,12 @@ func (a *App) runAutoBootstrapFreshHostWithHooks(hooks autoBootstrapHooks) {
 	if hooks.defaultStateDir != nil && strings.TrimSpace(cfg.StateDir) == "" {
 		cfg.StateDir = strings.TrimSpace(hooks.defaultStateDir())
 	}
-	if hooks.goos == "darwin" {
+	if hooks.goos == "darwin" || hooks.goos == "linux" {
 		if strings.TrimSpace(cfg.DefaultLoginUser) == "" && hooks.currentUserShortName != nil {
 			cfg.DefaultLoginUser = strings.TrimSpace(hooks.currentUserShortName())
 		}
+	}
+	if hooks.goos == "darwin" {
 		if strings.TrimSpace(cfg.DarwinAppExeDir) == "" && hooks.currentExecutableDir != nil {
 			cfg.DarwinAppExeDir = strings.TrimSpace(hooks.currentExecutableDir())
 		}
@@ -259,6 +273,24 @@ func (a *App) runAutoBootstrapFreshHostWithHooks(hooks autoBootstrapHooks) {
 			_, applyErr = hooks.applyConfigWithPool(cfg, validIDs)
 			if applyErr == nil {
 				appliedService = true
+			}
+		}
+		// On Linux, if the user dismissed the pkexec dialog (or pkexec is absent), fall back
+		// seamlessly to a user-level systemd service so remote control works immediately after login,
+		// while Settings offers one-click upgrade to the system-level service for pre-login control.
+		if applyErr != nil && hooks.goos == "linux" && !elevated && hooks.installLinuxUserService != nil {
+			userCfg := cfg
+			userCfg.UserAgentOnly = true
+			if hooks.defaultStateDir != nil {
+				if userDir := strings.TrimSpace(hooks.defaultStateDir()); userDir != "" {
+					userCfg.StateDir = userDir
+				}
+			}
+			if fbErr := hooks.installLinuxUserService(userCfg, svcExe); fbErr == nil {
+				applyErr = nil
+				appliedService = true
+				pending := false
+				a.markRelayPoolAutoBootstrapDone(&pending)
 			}
 		}
 	} else {
