@@ -369,18 +369,21 @@ export default class LdqPrivacyOverlayExtension extends Extension {
         this._deferredRebuildId = 0;
 
         this._monitorsChangedId = Main.layoutManager.connect('monitors-changed', () => {
-            if (this._active) {
-                this._rebuildOverlays();
-                if (!this._deferredRebuildId) {
-                    this._deferredRebuildId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 60, () => {
-                        this._deferredRebuildId = 0;
-                        if (this._active) {
-                            this._rebuildOverlays();
-                        }
-                        return GLib.SOURCE_REMOVE;
-                    });
-                }
+            if (!this._active) return;
+            // Never destroy/recreate Clutter/St actors synchronously inside monitors-changed
+            // while Mutter 46 is updating monitor allocations and work areas. Coalesce bursts
+            // into a single deferred rebuild after layout settles.
+            if (this._deferredRebuildId) {
+                GLib.source_remove(this._deferredRebuildId);
+                this._deferredRebuildId = 0;
             }
+            this._deferredRebuildId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
+                this._deferredRebuildId = 0;
+                if (this._active) {
+                    this._rebuildOverlays();
+                }
+                return GLib.SOURCE_REMOVE;
+            });
         });
         this._restackedId = global.display.connect('restacked', () => {
             if (this._active) {
@@ -568,18 +571,25 @@ export default class LdqPrivacyOverlayExtension extends Extension {
                     width: mon.width,
                     height: mon.height,
                 });
-                area.connect('repaint', (a) => {
+                meta.area = area;
+                meta.repaintHandlerId = area.connect('repaint', (a) => {
+                    if (meta.destroyed || !this._active) return;
                     const cr = a.get_context();
-                    const [aw, ah] = a.get_surface_size();
-                    drawBuiltinLogo(cr, aw, ah);
-                    cr.$dispose();
-                    if (meta.paintW !== aw || meta.paintH !== ah || !meta.contentReady) {
-                        meta.paintW = aw;
-                        meta.paintH = ah;
-                        meta.contentReady = (aw > 0 && ah > 0);
-                        meta.createdAtSeq = this._frameSeq;
-                        meta.painted = false;
-                        console.log(`[ldq-privacy-overlay] repaint conn=${conn} idx=${meta.idx} mon=${meta.x},${meta.y},${meta.w}x${meta.h} surface=${aw}x${ah}`);
+                    if (!cr) return;
+                    try {
+                        const [aw, ah] = a.get_surface_size();
+                        if (aw <= 0 || ah <= 0) return;
+                        drawBuiltinLogo(cr, aw, ah);
+                        if (meta.paintW !== aw || meta.paintH !== ah || !meta.contentReady) {
+                            meta.paintW = aw;
+                            meta.paintH = ah;
+                            meta.contentReady = true;
+                            meta.createdAtSeq = this._frameSeq;
+                            meta.painted = false;
+                            console.log(`[ldq-privacy-overlay] repaint conn=${conn} idx=${meta.idx} mon=${meta.x},${meta.y},${meta.w}x${meta.h} surface=${aw}x${ah}`);
+                        }
+                    } finally {
+                        cr.$dispose();
                     }
                 });
                 root.add_child(area);
@@ -594,9 +604,32 @@ export default class LdqPrivacyOverlayExtension extends Extension {
         return root;
     }
 
+    _destroyEntry(entry) {
+        if (!entry || entry.destroyed) return;
+        entry.destroyed = true;
+        entry.contentReady = false;
+        if (entry.area && entry.repaintHandlerId) {
+            try {
+                entry.area.disconnect(entry.repaintHandlerId);
+            } catch {
+                // Ignore if already disposed.
+            }
+            entry.repaintHandlerId = 0;
+        }
+        entry.area = null;
+        if (entry.root) {
+            const root = entry.root;
+            entry.root = null;
+            if (root.get_parent()) {
+                root.get_parent().remove_child(root);
+            }
+            root.destroy();
+        }
+    }
+
     _raiseOverlays() {
         for (const entry of this._overlays.values()) {
-            if (entry.root && entry.root.get_parent() === Main.uiGroup) {
+            if (!entry.destroyed && entry.root && entry.root.get_parent() === Main.uiGroup) {
                 Main.uiGroup.set_child_above_sibling(entry.root, null);
             }
         }
@@ -604,12 +637,7 @@ export default class LdqPrivacyOverlayExtension extends Extension {
 
     _destroyAllOverlays() {
         for (const entry of this._overlays.values()) {
-            if (entry.root) {
-                if (entry.root.get_parent()) {
-                    entry.root.get_parent().remove_child(entry.root);
-                }
-                entry.root.destroy();
-            }
+            this._destroyEntry(entry);
         }
         this._overlays.clear();
     }
@@ -634,15 +662,12 @@ export default class LdqPrivacyOverlayExtension extends Extension {
         // Remove overlays for monitors that are no longer active.
         for (const [conn, entry] of Array.from(this._overlays.entries())) {
             if (!target.has(conn)) {
-                if (entry.root.get_parent()) {
-                    entry.root.get_parent().remove_child(entry.root);
-                }
-                entry.root.destroy();
+                this._destroyEntry(entry);
                 this._overlays.delete(conn);
             }
         }
 
-        // Create or update overlays synchronously inside Mutter's compositor scene graph.
+        // Create or update overlays in Mutter's compositor scene graph.
         for (const [conn, info] of target.entries()) {
             const {idx, mon} = info;
             const existing = this._overlays.get(conn);
@@ -650,16 +675,13 @@ export default class LdqPrivacyOverlayExtension extends Extension {
             const monScale = global.display.get_monitor_scale?.(idx) ?? 1;
             const sig = `${this._mode}:${this._confStamp}:${idx}:${mon.x},${mon.y},${mon.width}x${mon.height}:${orient}:${monScale}`;
             if (existing && !forceRedraw && existing.sig === sig) {
-                if (existing.root.get_parent() === Main.uiGroup) {
+                if (!existing.destroyed && existing.root && existing.root.get_parent() === Main.uiGroup) {
                     Main.uiGroup.set_child_above_sibling(existing.root, null);
                 }
                 continue;
             }
             if (existing) {
-                if (existing.root.get_parent()) {
-                    existing.root.get_parent().remove_child(existing.root);
-                }
-                existing.root.destroy();
+                this._destroyEntry(existing);
             }
             const meta = {
                 idx,
@@ -672,6 +694,9 @@ export default class LdqPrivacyOverlayExtension extends Extension {
                 contentReady: false,
                 createdAtSeq: this._frameSeq,
                 painted: false,
+                destroyed: false,
+                area: null,
+                repaintHandlerId: 0,
                 sig,
                 root: null,
             };
