@@ -1460,6 +1460,7 @@ class TermViewerApp {
     }
 
     window_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_widget_set_name(window_, "ldq-main-window");
     if (GdkScreen* scr = gdk_screen_get_default()) {
       if (GdkVisual* rgba = gdk_screen_get_rgba_visual(scr)) {
         gtk_widget_set_visual(window_, rgba);
@@ -2011,9 +2012,14 @@ class TermViewerApp {
 
   void applyCss() {
     if (!css_provider_ || !scheme_) return;
+    if (GtkSettings* st = gtk_settings_get_default()) {
+      g_object_set(st, "gtk-application-prefer-dark-theme", is_light_ ? FALSE : TRUE, nullptr);
+    }
     std::string active_bg = hexColor(scheme_->bg);
     std::string strip_bg = hexColor(scheme_->stripBg);
     std::string hover_bg = hexColor(scheme_->tabHoverBg);
+    std::string menu_bg = is_light_ ? "#FFFFFF" : hexColor(hud_.surfaceElevated);
+    std::string menu_hover_bg = is_light_ ? "#EBEEF3" : hud_.chipHover;
     std::string border = hexColor(hud_.hairlineBorder);
     std::string border_strong = hexColor(hud_.borderStrong);
     std::string text_fg = hexColor(hud_.textPrimary);
@@ -2025,7 +2031,17 @@ class TermViewerApp {
     std::string danger_fg = hexColor(hud_.statusDanger);
 
     std::ostringstream css;
-    css << "window { color: " << text_fg << "; }\n"
+    css << "window#ldq-main-window { color: " << text_fg << "; }\n"
+        << "window.popup { background-color: " << menu_bg << "; background-image: none; color: " << text_fg << "; }\n"
+        << "menu { background-color: " << menu_bg << "; background-image: none; color: " << text_fg << "; border: 1px solid " << border_strong << "; padding: 4px; }\n"
+        << "menu separator { background-color: " << border << "; min-height: 1px; margin: 4px 6px; }\n"
+        << "menuitem { background-color: transparent; background-image: none; color: " << text_fg << "; border-radius: 5px; padding: 5px 10px; min-height: 22px; }\n"
+        << "menuitem label { color: " << text_fg << "; font-size: 12px; }\n"
+        << "menuitem:hover { background-color: " << menu_hover_bg << "; color: " << text_fg << "; }\n"
+        << "menuitem:hover label { color: " << text_fg << "; }\n"
+        << "menuitem:disabled, menuitem:disabled label { color: " << muted_fg << "; }\n"
+        << "window.tooltip { background-color: " << menu_bg << "; background-image: none; color: " << text_fg << "; border: 1px solid " << border_strong << "; border-radius: 6px; }\n"
+        << "window.tooltip label { color: " << text_fg << "; }\n"
         << "window.background.csd:not(.maximized) { background: transparent; border-radius: 10px; }\n"
         << "window.background.csd.maximized { background: " << active_bg << "; border-radius: 0; }\n"
         << "decoration { border-radius: 10px; }\n"
