@@ -36,7 +36,20 @@ class X11Backend final : public IDisplayBackend {
   bool try_set_display_scale(int scale_percent) override;
   void restore_original_scale() override;
   bool has_saved_scale() const override { return has_saved_scale_; }
-  bool can_resize_display() const override { return resize_supported_; }
+  bool can_resize_display() const override;
+  bool configure_stream(
+      const std::string& display_id,
+      bool use_vdd,
+      bool has_display_override,
+      uint32_t override_w,
+      uint32_t override_h,
+      uint32_t req_w,
+      uint32_t req_h,
+      int target_scale_percent,
+      uint32_t fps,
+      uint32_t& out_target_w,
+      uint32_t& out_target_h,
+      bool& out_virtual_active) override;
   const DisplayDescriptor& active_display() const override { return active_disp_; }
   CursorMetrics query_cursor_metrics() const override;
 
@@ -62,6 +75,7 @@ class X11Backend final : public IDisplayBackend {
   int x11_fd() const;
   bool has_shm() const { return shm_attached_; }
   bool has_damage() const override { return damage_ != 0; }
+  bool poll_topology_changed(const std::string& preferred_display_id) override;
   void set_privacy_screen(bool enabled) override;
   void tick_privacy() override;
 
@@ -98,10 +112,14 @@ class X11Backend final : public IDisplayBackend {
   bool use_xfixes_ = false;
   bool use_xtest_ = false;
   bool use_xdamage_ = false;
+  bool use_xrandr_ = false;
   int damage_event_base_ = 0;
   int xfixes_event_base_ = 0;
+  int xrandr_event_base_ = 0;
   Damage damage_ = 0;
   bool damage_dirty_ = true;
+  bool topology_dirty_ = false;
+  int64_t last_topology_poll_ms_ = 0;
 
   bool has_saved_mode_ = false;
   RRCrtc saved_crtc_ = 0;
@@ -127,10 +145,13 @@ class X11Backend final : public IDisplayBackend {
 
   void apply_privacy_state(bool force);
   void restore_dpms_if_needed();
+  bool is_single_virtual_output() const;
 
   bool privacy_screen_enabled_ = false;
   bool privacy_last_screensaver_ = false;
   bool privacy_screensaver_warned_ = false;
+  bool privacy_greeter_warned_ = false;
+  bool scale_physical_warned_ = false;
   bool dpms_forced_off_ = false;
   bool dpms_was_enabled_ = false;
   ldq::linux_privacy::PrivacyFileStamp privacy_conf_stamp_{};

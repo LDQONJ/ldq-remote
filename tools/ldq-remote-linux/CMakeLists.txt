@@ -26,12 +26,12 @@ pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
 pkg_check_modules(PANGOCAIRO REQUIRED pangocairo)
 pkg_check_modules(FONTCONFIG REQUIRED fontconfig)
 pkg_check_modules(GDK_PIXBUF REQUIRED gdk-pixbuf-2.0)
+pkg_check_modules(GIO REQUIRED gio-2.0 gio-unix-2.0)
 
 option(LDQ_ENABLE_WAYLAND_MUTTER "Build native Wayland (Mutter ScreenCast/RemoteDesktop + PipeWire) streamer backend" ON)
 option(LDQ_ENABLE_WAYLAND_PORTAL "Build generic Wayland (XDG Desktop Portal RemoteDesktop/ScreenCast + PipeWire) streamer backend" ON)
 if(LDQ_ENABLE_WAYLAND_MUTTER OR LDQ_ENABLE_WAYLAND_PORTAL)
     pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3)
-    pkg_check_modules(GIO REQUIRED gio-2.0 gio-unix-2.0)
 endif()
 if(LDQ_ENABLE_WAYLAND_PORTAL)
     pkg_check_modules(STREAMER_WL_CLIENT REQUIRED wayland-client)
@@ -40,6 +40,7 @@ endif()
 set(LDQ_STREAMER_SOURCES
     src/streamer/streamer_main.cpp
     src/streamer/x11_backend.cpp
+    src/streamer/caret_probe.cpp
     src/streamer/video_encoder.cpp
     src/streamer/clipboard_sync.cpp
     src/streamer/audio_capture.cpp
@@ -60,6 +61,7 @@ if(LDQ_ENABLE_WAYLAND_PORTAL)
 endif()
 
 add_executable(ldq-remote-streamer ${LDQ_STREAMER_SOURCES})
+target_compile_definitions(ldq-remote-streamer PRIVATE LDQ_HAVE_GIO=1)
 
 if(LDQ_ENABLE_WAYLAND_MUTTER)
     target_compile_definitions(ldq-remote-streamer PRIVATE LDQ_ENABLE_WAYLAND_MUTTER=1)
@@ -84,6 +86,7 @@ target_include_directories(ldq-remote-streamer PRIVATE
     ${AVUTIL_INCLUDE_DIRS}
     ${SWSCALE_INCLUDE_DIRS}
     ${PULSE_SIMPLE_INCLUDE_DIRS}
+    ${GIO_INCLUDE_DIRS}
 )
 
 target_compile_options(ldq-remote-streamer PRIVATE
@@ -98,6 +101,7 @@ target_compile_options(ldq-remote-streamer PRIVATE
     ${AVUTIL_CFLAGS_OTHER}
     ${SWSCALE_CFLAGS_OTHER}
     ${PULSE_SIMPLE_CFLAGS_OTHER}
+    ${GIO_CFLAGS_OTHER}
 )
 
 target_link_libraries(ldq-remote-streamer PRIVATE
@@ -112,6 +116,7 @@ target_link_libraries(ldq-remote-streamer PRIVATE
     ${AVUTIL_LIBRARIES}
     ${SWSCALE_LIBRARIES}
     ${PULSE_SIMPLE_LIBRARIES}
+    ${GIO_LIBRARIES}
 )
 
 target_link_directories(ldq-remote-streamer PRIVATE
@@ -125,13 +130,14 @@ target_link_directories(ldq-remote-streamer PRIVATE
     ${AVUTIL_LIBRARY_DIRS}
     ${SWSCALE_LIBRARY_DIRS}
     ${PULSE_SIMPLE_LIBRARY_DIRS}
+    ${GIO_LIBRARY_DIRS}
 )
 
 if(LDQ_ENABLE_WAYLAND_MUTTER OR LDQ_ENABLE_WAYLAND_PORTAL)
-    target_include_directories(ldq-remote-streamer PRIVATE ${PIPEWIRE_INCLUDE_DIRS} ${GIO_INCLUDE_DIRS})
-    target_compile_options(ldq-remote-streamer PRIVATE ${PIPEWIRE_CFLAGS_OTHER} ${GIO_CFLAGS_OTHER})
-    target_link_libraries(ldq-remote-streamer PRIVATE ${PIPEWIRE_LIBRARIES} ${GIO_LIBRARIES})
-    target_link_directories(ldq-remote-streamer PRIVATE ${PIPEWIRE_LIBRARY_DIRS} ${GIO_LIBRARY_DIRS})
+    target_include_directories(ldq-remote-streamer PRIVATE ${PIPEWIRE_INCLUDE_DIRS})
+    target_compile_options(ldq-remote-streamer PRIVATE ${PIPEWIRE_CFLAGS_OTHER})
+    target_link_libraries(ldq-remote-streamer PRIVATE ${PIPEWIRE_LIBRARIES})
+    target_link_directories(ldq-remote-streamer PRIVATE ${PIPEWIRE_LIBRARY_DIRS})
 endif()
 if(LDQ_ENABLE_WAYLAND_PORTAL)
     target_include_directories(ldq-remote-streamer PRIVATE ${STREAMER_WL_CLIENT_INCLUDE_DIRS})

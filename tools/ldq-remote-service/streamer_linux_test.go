@@ -2,7 +2,11 @@
 
 package tunnel
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestParseAndPickLinuxGraphicalSession(t *testing.T) {
 	greeter := parseLoginctlShowSession(`
@@ -87,5 +91,27 @@ func TestParseProcEnvironBytes(t *testing.T) {
 	}
 	if env["DBUS_SESSION_BUS_ADDRESS"] != "unix:path=/tmp/dbus-1,guid=abc" {
 		t.Fatalf("DBUS=%q", env["DBUS_SESSION_BUS_ADDRESS"])
+	}
+}
+
+func TestFindOwnedX11DisplayInDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "X0"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "X2"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	myUID := uint32(os.Getuid())
+	otherUID := myUID + 1001
+
+	if got := findOwnedX11DisplayInDir(dir, myUID, false); got != ":0" {
+		t.Fatalf("owned display = %q, want :0", got)
+	}
+	if got := findOwnedX11DisplayInDir(dir, otherUID, false); got != "" {
+		t.Fatalf("non-greeter foreign X0 must not be picked, got %q", got)
+	}
+	if got := findOwnedX11DisplayInDir(dir, otherUID, true); got != ":0" {
+		t.Fatalf("greeter fallback = %q, want :0", got)
 	}
 }

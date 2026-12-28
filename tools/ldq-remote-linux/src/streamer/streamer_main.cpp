@@ -1,4 +1,5 @@
 #include "audio_capture.hpp"
+#include "caret_probe.hpp"
 #include "clipboard_sync.hpp"
 #include "display_backend.hpp"
 #include "protocol.hpp"
@@ -17,6 +18,8 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -353,20 +356,138 @@ struct SessionShared {
   std::string last_encoder_list_json;
   CursorCacheFifo cursor_cache;
   uint8_t next_cursor_seq = 0;
+
+  std::mutex caret_mu;
+  std::condition_variable caret_cv;
+  bool caret_wake = false;
+  bool ime_toggle_pending = false;
+  uint8_t ime_toggle_target = IME_MODE_UNKNOWN;
+  DesktopRect caret_rect{};
+
+  void wake_caret() {
+    {
+      std::lock_guard<std::mutex> lk(caret_mu);
+      caret_wake = true;
+    }
+    caret_cv.notify_one();
+  }
 };
 
 void compute_stream_dimensions(
     uint32_t cap_w, uint32_t cap_h, uint32_t req_w, uint32_t req_h, uint32_t& out_w, uint32_t& out_h) {
-  uint32_t w = (req_w > 0 && req_h > 0) ? req_w : cap_w;
-  uint32_t h = (req_w > 0 && req_h > 0) ? req_h : cap_h;
-  if (w > cap_w || h > cap_h) {
-    double scale = std::min(static_cast<double>(cap_w) / static_cast<double>(w),
-                            static_cast<double>(cap_h) / static_cast<double>(h));
-    w = static_cast<uint32_t>(w * scale);
-    h = static_cast<uint32_t>(h * scale);
+  if (cap_w == 0 || cap_h == 0) {
+    out_w = 1280;
+    out_h = 720;
+    return;
   }
+  double scale = 1.0;
+  if (req_w > 0 && req_h > 0) {
+    scale = std::min(1.0,
+                     std::min(static_cast<double>(req_w) / static_cast<double>(cap_w),
+                              static_cast<double>(req_h) / static_cast<double>(cap_h)));
+  }
+  const uint32_t w = static_cast<uint32_t>(std::lround(static_cast<double>(cap_w) * scale));
+  const uint32_t h = static_cast<uint32_t>(std::lround(static_cast<double>(cap_h) * scale));
   out_w = std::max<uint32_t>(320, w & ~1U);
   out_h = std::max<uint32_t>(240, h & ~1U);
+}
+
+bool send_caret_pos(SessionShared& s, const CaretFocusSample& c) {
+  uint8_t payload[7]{};
+  payload[0] = c.valid ? CARET_FLAG_VALID : 0;
+  write_u16be(payload + 1, c.x);
+  write_u16be(payload + 3, c.y);
+  write_u16be(payload + 5, c.height);
+  std::lock_guard<std::mutex> lk(s.send_mu);
+  if (s.stop.load() || g_shutdown.load() || s.sock < 0) {
+    return false;
+  }
+  return send_packet(s.sock, MSG_CARET_POS, payload, sizeof(payload));
+}
+
+bool send_ime_state(SessionShared& s, const HostImeStateSample& ime) {
+  uint8_t payload[2]{};
+  payload[0] = ime.mode;
+  payload[1] = static_cast<uint8_t>(
+      (ime.caps_lock ? IME_FLAG_CAPS_LOCK : 0) |
+      (ime.conversion_open ? IME_FLAG_CONVERSION_OPEN : 0));
+  std::lock_guard<std::mutex> lk(s.send_mu);
+  if (s.stop.load() || g_shutdown.load() || s.sock < 0) {
+    return false;
+  }
+  return send_packet(s.sock, MSG_IME_STATE, payload, sizeof(payload));
+}
+
+void caret_probe_loop(SessionShared& s) {
+  LinuxCaretProbeSession probe_session;
+  CaretValidityDebouncer debouncer(450);
+  HostImeStateSample last_ime{};
+  bool has_sent_ime = false;
+
+  while (!s.stop.load() && !g_shutdown.load()) {
+    bool woken = false;
+    bool do_ime_toggle = false;
+    uint8_t ime_toggle_target = IME_MODE_UNKNOWN;
+    {
+      std::unique_lock<std::mutex> lk(s.caret_mu);
+      s.caret_cv.wait_for(lk, std::chrono::milliseconds(160), [&]() {
+        return s.caret_wake || s.ime_toggle_pending || s.stop.load() || g_shutdown.load();
+      });
+      woken = s.caret_wake;
+      s.caret_wake = false;
+      if (s.ime_toggle_pending) {
+        do_ime_toggle = true;
+        ime_toggle_target = s.ime_toggle_target;
+        s.ime_toggle_pending = false;
+      }
+    }
+    if (s.stop.load() || g_shutdown.load()) break;
+    if (do_ime_toggle) {
+      (void)probe_session.toggle_ime_mode(ime_toggle_target);
+      woken = false;
+    } else if (woken) {
+      // Brief settle lets target app finish scrolling/re-positioning caret after Key/Enter/Click.
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      if (s.stop.load() || g_shutdown.load()) break;
+    }
+
+    DesktopRect rect{};
+    {
+      std::lock_guard<std::mutex> lk(s.caret_mu);
+      rect = s.caret_rect;
+    }
+    const uint32_t sw = s.stream_w.load();
+    const uint32_t sh = s.stream_h.load();
+    if (rect.width > 0 && rect.height > 0 && sw > 0 && sh > 0) {
+      CaretFocusSample cur = probe_session.probe(rect, sw, sh);
+      const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      CaretFocusSample emit{};
+      if (debouncer.filter(cur, now_ms, emit)) {
+        if (send_caret_pos(s, emit)) {
+          std::printf("[caret] valid=%d src=%s x=%u y=%u h=%u rw=%u stream=%ux%u\n",
+                      emit.valid ? 1 : 0,
+                      emit.source ? emit.source : "none",
+                      emit.x,
+                      emit.y,
+                      emit.height,
+                      emit.raw_width,
+                      sw,
+                      sh);
+          std::fflush(stdout);
+        }
+      }
+    }
+
+    HostImeStateSample cur_ime = probe_session.probe_ime_state();
+    if (!has_sent_ime || cur_ime != last_ime) {
+      if (send_ime_state(s, cur_ime)) {
+        last_ime = cur_ime;
+        has_sent_ime = true;
+      }
+    }
+  }
 }
 
 bool send_video_info(
@@ -783,6 +904,7 @@ void recv_loop(SessionShared& s, IDisplayBackend& backend, ClipboardSync& clipbo
               (kf & KEY_FLAG_EXTENDED) != 0,
               (kf & KEY_FLAG_HAS_NUMLOCK) != 0,
               (kf & KEY_FLAG_NUMLOCK_ON) != 0);
+          s.wake_caret();
         }
         break;
 
@@ -798,6 +920,7 @@ void recv_loop(SessionShared& s, IDisplayBackend& backend, ClipboardSync& clipbo
           backend.inject_mouse_button(body[0], body[1] != 0,
                                       read_u16be(body.data() + 2), read_u16be(body.data() + 4),
                                       s.stream_w.load(), s.stream_h.load());
+          s.wake_caret();
         }
         break;
 
@@ -845,6 +968,18 @@ void recv_loop(SessionShared& s, IDisplayBackend& backend, ClipboardSync& clipbo
               clipboard.paste_unicode_text(txt, [&backend]() { backend.inject_paste_shortcut(); });
             }
           }
+          s.wake_caret();
+        }
+        break;
+
+      case MSG_IME_TOGGLE:
+        if (!body.empty()) {
+          {
+            std::lock_guard<std::mutex> lk(s.caret_mu);
+            s.ime_toggle_target = body[0];
+            s.ime_toggle_pending = true;
+          }
+          s.caret_cv.notify_one();
         }
         break;
 
@@ -1015,6 +1150,24 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
     }
     shared.stream_w.store(sw);
     shared.stream_h.store(sh);
+    {
+      DesktopRect c_rect{};
+      c_rect.left = disp.x;
+      c_rect.top = disp.y;
+      if (std::strcmp(backend->backend_name(), "x11") != 0 && disp.scale_percent > 100) {
+        c_rect.width = std::max(
+            1, static_cast<int>(std::lround(static_cast<double>(disp.width) * 100.0 / disp.scale_percent)));
+        c_rect.height = std::max(
+            1, static_cast<int>(std::lround(static_cast<double>(disp.height) * 100.0 / disp.scale_percent)));
+      } else {
+        c_rect.width = static_cast<int>(disp.width);
+        c_rect.height = static_cast<int>(disp.height);
+      }
+      std::lock_guard<std::mutex> clk(shared.caret_mu);
+      shared.caret_rect = c_rect;
+      shared.caret_wake = true;
+    }
+    shared.caret_cv.notify_one();
     shared.force_idr.store(true);
     const CursorMetrics cm = backend->query_cursor_metrics();
     if (!send_video_info(shared, disp, enc, cm, virtual_active)) return false;
@@ -1071,6 +1224,7 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
   sync_audio();
 
   std::thread rx_thread([&]() { recv_loop(shared, *backend, clipboard); });
+  std::thread caret_thread([&]() { caret_probe_loop(shared); });
 
   const auto session_start = std::chrono::steady_clock::now();
   auto next_encode_at = session_start;
@@ -1098,6 +1252,19 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
       }
       shared.stop.store(true);
       break;
+    }
+    {
+      std::string preferred_id;
+      {
+        std::lock_guard<std::mutex> lk(shared.cfg_mu);
+        if (shared.cfg.has_display_select) {
+          preferred_id = shared.cfg.selected_display_id;
+        }
+      }
+      if (backend->poll_topology_changed(preferred_id)) {
+        shared.config_dirty.store(true);
+        shared.force_idr.store(true);
+      }
     }
     if (shared.config_dirty.exchange(false)) {
       if (!init_pipeline(true)) {
@@ -1241,8 +1408,10 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
   }
 
   shared.stop.store(true);
+  shared.caret_cv.notify_all();
   ::shutdown(client_fd, SHUT_RDWR);
   if (rx_thread.joinable()) rx_thread.join();
+  if (caret_thread.joinable()) caret_thread.join();
   audio.stop();
   clipboard.stop();
   backend->stop_native_clipboard();
@@ -1284,6 +1453,7 @@ void print_usage() {
       "  --backend <mode>        Display backend: auto | wayland | mutter | portal | x11 (default: auto)\n"
       "  --watch-stdin           Exit automatically when stdin closes\n"
       "  --require-auth-stdin    Read \"AUTH <token>\" from stdin before accepting sessions\n"
+      "  --caret-self-test       Run caret/IME probe self-tests and exit\n"
       "  --help, -h              Show this help\n");
 }
 
@@ -1305,6 +1475,8 @@ int main(int argc, char** argv) {
       watch_stdin = true;
     } else if (arg == "--require-auth-stdin") {
       require_auth = true;
+    } else if (arg == "--caret-self-test") {
+      return run_caret_probe_self_test();
     } else if (arg == "--help" || arg == "-h") {
       print_usage();
       return 0;

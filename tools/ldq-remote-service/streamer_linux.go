@@ -345,6 +345,50 @@ func findFirstExistingFile(paths ...string) string {
 	return ""
 }
 
+func findOwnedX11DisplayInDir(dir string, targetUID uint32, allowAnyForGreeter bool) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	bestOwnedNum := -1
+	hasZero := false
+	for _, de := range entries {
+		name := de.Name()
+		if !strings.HasPrefix(name, "X") || len(name) < 2 {
+			continue
+		}
+		num, nErr := strconv.Atoi(name[1:])
+		if nErr != nil || num < 0 {
+			continue
+		}
+		if num == 0 {
+			hasZero = true
+		}
+		st, sErr := os.Stat(filepath.Join(dir, name))
+		if sErr != nil {
+			continue
+		}
+		statT, ok := st.Sys().(*syscall.Stat_t)
+		if !ok || statT.Uid != targetUID {
+			continue
+		}
+		if bestOwnedNum < 0 || num < bestOwnedNum {
+			bestOwnedNum = num
+		}
+	}
+	if bestOwnedNum >= 0 {
+		return fmt.Sprintf(":%d", bestOwnedNum)
+	}
+	if allowAnyForGreeter && hasZero {
+		return ":0"
+	}
+	return ""
+}
+
+func findOwnedX11Display(targetUID uint32, allowAnyForGreeter bool) string {
+	return findOwnedX11DisplayInDir("/tmp/.X11-unix", targetUID, allowAnyForGreeter)
+}
+
 func detectActiveLinuxGraphicalSession() (linuxGraphicalEnv, bool) {
 	if !isLinuxSystemMode() {
 		return linuxGraphicalEnv{}, false
@@ -370,9 +414,12 @@ func detectActiveLinuxGraphicalSession() (linuxGraphicalEnv, bool) {
 		disp = chosen.Display
 	}
 	if disp == "" && chosen.Type == "x11" {
-		if _, err := os.Stat("/tmp/.X11-unix/X0"); err == nil {
-			disp = ":0"
-		}
+		// Only pick an X11 socket owned by chosen.UID (do NOT fall back to GDM's :0
+		// while a user session's own Xorg :1 is still starting up).
+		disp = findOwnedX11Display(chosen.UID, chosen.Class == "greeter")
+	}
+	if chosen.Type == "x11" && disp == "" {
+		return linuxGraphicalEnv{}, false
 	}
 
 	xauth := strings.TrimSpace(procEnv["XAUTHORITY"])
@@ -387,8 +434,10 @@ func detectActiveLinuxGraphicalSession() (linuxGraphicalEnv, bool) {
 		if home != "" {
 			cands = append(cands, filepath.Join(home, ".Xauthority"))
 		}
-		if matches, mErr := filepath.Glob("/run/gdm3/auth-for-gdm-*/database"); mErr == nil {
-			cands = append(cands, matches...)
+		if chosen.Class == "greeter" {
+			if matches, mErr := filepath.Glob("/run/gdm3/auth-for-gdm-*/database"); mErr == nil {
+				cands = append(cands, matches...)
+			}
 		}
 		xauth = findFirstExistingFile(cands...)
 	}
@@ -398,6 +447,9 @@ func detectActiveLinuxGraphicalSession() (linuxGraphicalEnv, bool) {
 		if st, err := os.Stat(filepath.Join(rtDir, "wayland-0")); err == nil && !st.IsDir() {
 			waylandDisp = "wayland-0"
 		}
+	}
+	if chosen.Type == "wayland" && waylandDisp == "" {
+		return linuxGraphicalEnv{}, false
 	}
 
 	dbusAddr := strings.TrimSpace(procEnv["DBUS_SESSION_BUS_ADDRESS"])

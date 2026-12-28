@@ -136,6 +136,10 @@ class IDisplayBackend {
   virtual bool poll_cursor(uint32_t stream_w, uint32_t stream_h, CursorUpdate& out) = 0;
   virtual void reset_cursor_tracking() = 0;
   virtual bool has_damage() const = 0;
+  virtual bool poll_topology_changed(const std::string& preferred_display_id) {
+    (void)preferred_display_id;
+    return false;
+  }
   virtual bool is_alive() const { return true; }
   virtual bool is_session_locked() const { return false; }
   virtual bool is_session_lost() const { return false; }

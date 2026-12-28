@@ -329,6 +329,14 @@ bool X11Backend::open(const std::string& display_name) {
   use_xfixes_ = XFixesQueryExtension(cap_dpy_, &xfixes_event_base_, &dummy_err) != 0;
   use_xtest_ = XTestQueryExtension(inp_dpy_, &dummy_ev, &dummy_err, &dummy_ev, &dummy_ev) != 0;
   use_xdamage_ = XDamageQueryExtension(cap_dpy_, &damage_event_base_, &dummy_err) != 0;
+  use_xrandr_ = XRRQueryExtension(cap_dpy_, &xrandr_event_base_, &dummy_err) != 0;
+
+  if (use_xrandr_) {
+    XRRSelectInput(cap_dpy_, root_,
+                   RRScreenChangeNotifyMask | RROutputChangeNotifyMask | RRCrtcChangeNotifyMask);
+  }
+  topology_dirty_ = false;
+  last_topology_poll_ms_ = 0;
 
   if (use_xtest_) {
     XTestGrabControl(inp_dpy_, True);
@@ -389,6 +397,7 @@ void X11Backend::set_privacy_screen(bool enabled) {
   privacy_screen_enabled_ = enabled;
   if (!enabled) {
     privacy_screensaver_warned_ = false;
+    privacy_greeter_warned_ = false;
     restore_dpms_if_needed();
     return;
   }
@@ -402,6 +411,17 @@ void X11Backend::tick_privacy() {
 
 void X11Backend::apply_privacy_state(bool force) {
   if (!inp_dpy_) return;
+  const char* sess_class = std::getenv("XDG_SESSION_CLASS");
+  if (sess_class && std::strcmp(sess_class, "greeter") == 0) {
+    restore_dpms_if_needed();
+    if (!privacy_greeter_warned_) {
+      privacy_greeter_warned_ = true;
+      std::printf("[x11] privacy screen skipped on greeter session\n");
+      std::fflush(stdout);
+    }
+    return;
+  }
+  privacy_greeter_warned_ = false;
   const std::string conf_path = ldq::linux_privacy::default_privacy_conf_path();
   const std::string json_path = ldq::linux_privacy::sibling_settings_json_path(conf_path);
   const auto st = ldq::linux_privacy::stat_privacy_file(conf_path);
@@ -487,11 +507,109 @@ CursorMetrics X11Backend::query_cursor_metrics() const {
   return out;
 }
 
+bool X11Backend::is_single_virtual_output() const {
+  auto displays = enumerate_displays();
+  if (displays.size() != 1) return false;
+  const auto& d = displays.front();
+  if (d.id == "x11-root") return true;
+  std::string lower = d.name;
+  for (char& ch : lower) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return lower.rfind("dummy", 0) == 0 ||
+         lower.rfind("virtual", 0) == 0 ||
+         lower.rfind("vnc", 0) == 0 ||
+         lower.rfind("rdp", 0) == 0 ||
+         lower == "default";
+}
+
+bool X11Backend::can_resize_display() const {
+  return resize_supported_ && is_single_virtual_output();
+}
+
+bool X11Backend::configure_stream(
+    const std::string& display_id,
+    bool use_vdd,
+    bool has_display_override,
+    uint32_t override_w,
+    uint32_t override_h,
+    uint32_t req_w,
+    uint32_t req_h,
+    int target_scale_percent,
+    uint32_t fps,
+    uint32_t& out_target_w,
+    uint32_t& out_target_h,
+    bool& out_virtual_active) {
+  (void)fps;
+  if (!select_display(display_id)) {
+    return false;
+  }
+  const std::string active_id = active_display().id;
+  const bool virtual_out = is_single_virtual_output();
+  out_target_w = 0;
+  out_target_h = 0;
+  out_virtual_active = false;
+
+  if (virtual_out && use_vdd) {
+    out_target_w = req_w;
+    out_target_h = req_h;
+    if (out_target_w > 0 && out_target_h > 0) {
+      (void)try_set_display_mode(active_id, out_target_w, out_target_h);
+    }
+    out_virtual_active = resize_supported_;
+  } else if (has_display_override && override_w > 0 && override_h > 0 &&
+             (virtual_out || display_id == active_id)) {
+    bool allow_mode_switch = virtual_out;
+    if (!allow_mode_switch) {
+      for (const auto& m : active_display().modes) {
+        if (m.width == override_w && m.height == override_h) {
+          allow_mode_switch = true;
+          break;
+        }
+      }
+    }
+    out_target_w = override_w;
+    out_target_h = override_h;
+    if (allow_mode_switch) {
+      (void)try_set_display_mode(active_id, out_target_w, out_target_h);
+    }
+  } else {
+    if (has_saved_mode()) {
+      restore_original_mode();
+      (void)select_display(active_id);
+    }
+    out_target_w = req_w;
+    out_target_h = req_h;
+  }
+
+  if (virtual_out) {
+    if (target_scale_percent > 0) {
+      (void)try_set_display_scale(target_scale_percent);
+    } else if (has_saved_scale()) {
+      restore_original_scale();
+    }
+  } else {
+    if (has_saved_scale()) {
+      restore_original_scale();
+    }
+    if (target_scale_percent > 0 && !scale_physical_warned_) {
+      scale_physical_warned_ = true;
+      std::printf("[x11] skipping global DPI/gsettings scaling (%d%%) on physical display %s\n",
+                  target_scale_percent, active_id.c_str());
+      std::fflush(stdout);
+    }
+  }
+  return true;
+}
+
 bool X11Backend::try_set_display_scale(int scale_percent) {
   if (!cap_dpy_) return false;
   if (scale_percent <= 0) {
     restore_original_scale();
     return true;
+  }
+  if (!is_single_virtual_output()) {
+    return false;
   }
   const int pct = std::clamp(scale_percent, 100, 300);
   if (has_saved_scale_ && applied_scale_percent_ == pct) {
@@ -889,37 +1007,51 @@ bool X11Backend::try_set_display_mode(const std::string& display_id, uint32_t wi
         }
       }
 
-      // Save original mode/screen BEFORE XRRCreateMode/XRRAddOutputMode so any compositor
-      // reaction to RRNotify_OutputChange (e.g. mutter resetting to modes[0]) cannot pollute
-      // the saved native resolution.
+      // Capture original mode/screen into local candidates first, and ONLY commit
+      // has_saved_mode_ = true AFTER apply_screen_and_crtc() actually succeeds.
+      // Never pollute has_saved_mode_ on a rejected/failed mode switch (otherwise
+      // restore_original_mode() on disconnect would overwrite GNOME's real topology).
+      const bool allow_synthetic_mode = is_single_virtual_output();
+      if (best_mode == 0 && !allow_synthetic_mode) {
+        XRRFreeOutputInfo(oinfo);
+        break;
+      }
+
+      bool have_cand_saved = false;
+      RRCrtc cand_crtc = 0;
+      RRMode cand_mode = 0;
+      Rotation cand_rot = RR_Rotate_0;
+      int cand_x = 0, cand_y = 0;
+      int cand_sw = 0, cand_sh = 0, cand_mmw = 0, cand_mmh = 0;
+      std::vector<RROutput> cand_outputs;
       if (!has_saved_mode_) {
         XRRCrtcInfo* orig_cinfo = XRRGetCrtcInfo(cap_dpy_, res, target_crtc);
         if (orig_cinfo) {
-          saved_crtc_ = target_crtc;
-          saved_mode_ = orig_cinfo->mode;
-          saved_rotation_ = orig_cinfo->rotation;
-          saved_x_ = orig_cinfo->x;
-          saved_y_ = orig_cinfo->y;
-          saved_screen_w_ = DisplayWidth(cap_dpy_, screen_);
-          saved_screen_h_ = DisplayHeight(cap_dpy_, screen_);
+          cand_crtc = target_crtc;
+          cand_mode = orig_cinfo->mode;
+          cand_rot = orig_cinfo->rotation;
+          cand_x = orig_cinfo->x;
+          cand_y = orig_cinfo->y;
+          cand_sw = DisplayWidth(cap_dpy_, screen_);
+          cand_sh = DisplayHeight(cap_dpy_, screen_);
           {
             Window gw_root = 0;
             int gx = 0, gy = 0;
             unsigned int gw = 0, gh = 0, gbw = 0, gd = 0;
             if (XGetGeometry(cap_dpy_, root_, &gw_root, &gx, &gy, &gw, &gh, &gbw, &gd) && gw > 0 && gh > 0) {
-              saved_screen_w_ = static_cast<int>(gw);
-              saved_screen_h_ = static_cast<int>(gh);
+              cand_sw = static_cast<int>(gw);
+              cand_sh = static_cast<int>(gh);
             }
           }
-          saved_mm_w_ = DisplayWidthMM(cap_dpy_, screen_);
-          saved_mm_h_ = DisplayHeightMM(cap_dpy_, screen_);
-          saved_outputs_.assign(orig_cinfo->outputs, orig_cinfo->outputs + orig_cinfo->noutput);
-          has_saved_mode_ = true;
+          cand_mmw = DisplayWidthMM(cap_dpy_, screen_);
+          cand_mmh = DisplayHeightMM(cap_dpy_, screen_);
+          cand_outputs.assign(orig_cinfo->outputs, orig_cinfo->outputs + orig_cinfo->noutput);
+          have_cand_saved = !cand_outputs.empty() && cand_mode != 0;
           XRRFreeCrtcInfo(orig_cinfo);
         }
       }
 
-      if (best_mode == 0) {
+      if (best_mode == 0 && allow_synthetic_mode) {
         char mode_name[64]{};
         std::snprintf(mode_name, sizeof(mode_name), "ldq_%ux%u", req_w, req_h);
         if (const XRRModeInfo* existing = find_mode_by_name(res, mode_name)) {
@@ -966,8 +1098,11 @@ bool X11Backend::try_set_display_mode(const std::string& display_id, uint32_t wi
       if (best_mode != 0 && res && oinfo && oinfo->crtc) {
         XRRCrtcInfo* cinfo = XRRGetCrtcInfo(cap_dpy_, res, target_crtc);
         if (cinfo) {
-          int fb_w = cinfo->x + static_cast<int>(req_w);
-          int fb_h = cinfo->y + static_cast<int>(req_h);
+          const bool rotated = (cinfo->rotation & (RR_Rotate_90 | RR_Rotate_270)) != 0;
+          const int eff_w = static_cast<int>(rotated ? req_h : req_w);
+          const int eff_h = static_cast<int>(rotated ? req_w : req_h);
+          int fb_w = cinfo->x + eff_w;
+          int fb_h = cinfo->y + eff_h;
           for (int ci = 0; ci < res->ncrtc; ++ci) {
             if (res->crtcs[ci] == target_crtc) continue;
             XRRCrtcInfo* other = XRRGetCrtcInfo(cap_dpy_, res, res->crtcs[ci]);
@@ -982,8 +1117,22 @@ bool X11Backend::try_set_display_mode(const std::string& display_id, uint32_t wi
           std::vector<RROutput> outs(cinfo->outputs, cinfo->outputs + cinfo->noutput);
           if (apply_screen_and_crtc(
                   res, target_crtc, best_mode, cinfo->rotation, cinfo->x, cinfo->y,
-                  req_w, req_h, outs, fb_w, fb_h, mm_for_pixels_96dpi(fb_w), mm_for_pixels_96dpi(fb_h), true)) {
+                  req_w, req_h, outs, fb_w, fb_h, mm_for_pixels_96dpi(fb_w), mm_for_pixels_96dpi(fb_h),
+                  allow_synthetic_mode)) {
             switched = true;
+            if (!has_saved_mode_ && have_cand_saved) {
+              saved_crtc_ = cand_crtc;
+              saved_mode_ = cand_mode;
+              saved_rotation_ = cand_rot;
+              saved_x_ = cand_x;
+              saved_y_ = cand_y;
+              saved_screen_w_ = cand_sw;
+              saved_screen_h_ = cand_sh;
+              saved_mm_w_ = cand_mmw;
+              saved_mm_h_ = cand_mmh;
+              saved_outputs_ = std::move(cand_outputs);
+              has_saved_mode_ = true;
+            }
             std::printf("[x11] switched display %s mode -> %ux%u@%dHz\n", id.c_str(), req_w, req_h, best_hz);
             std::fflush(stdout);
           }
@@ -1014,9 +1163,45 @@ void X11Backend::restore_original_mode() {
       mw = mi->width;
       mh = mi->height;
     }
-    (void)apply_screen_and_crtc(
-        res, saved_crtc_, saved_mode_, saved_rotation_, saved_x_, saved_y_,
-        mw, mh, saved_outputs_, saved_screen_w_, saved_screen_h_, saved_mm_w_, saved_mm_h_, true);
+    int restore_x = saved_x_;
+    int restore_y = saved_y_;
+    Rotation restore_rot = saved_rotation_;
+    bool already_at_saved_mode = false;
+    if (XRRCrtcInfo* cur_ci = XRRGetCrtcInfo(cap_dpy_, res, saved_crtc_)) {
+      if (cur_ci->mode == saved_mode_) {
+        already_at_saved_mode = true;
+      } else if (cur_ci->mode != None) {
+        // Preserve any compositor-updated position/rotation rather than clobbering multi-monitor layout.
+        restore_x = cur_ci->x;
+        restore_y = cur_ci->y;
+        restore_rot = cur_ci->rotation;
+      }
+      XRRFreeCrtcInfo(cur_ci);
+    }
+    if (!already_at_saved_mode) {
+      const bool rotated = (restore_rot & (RR_Rotate_90 | RR_Rotate_270)) != 0;
+      int fb_w = restore_x + static_cast<int>(rotated ? mh : mw);
+      int fb_h = restore_y + static_cast<int>(rotated ? mw : mh);
+      for (int ci = 0; ci < res->ncrtc; ++ci) {
+        if (res->crtcs[ci] == saved_crtc_) continue;
+        XRRCrtcInfo* other = XRRGetCrtcInfo(cap_dpy_, res, res->crtcs[ci]);
+        if (other) {
+          if (other->mode != None && other->width > 0 && other->height > 0) {
+            fb_w = std::max(fb_w, other->x + static_cast<int>(other->width));
+            fb_h = std::max(fb_h, other->y + static_cast<int>(other->height));
+          }
+          XRRFreeCrtcInfo(other);
+        }
+      }
+      const bool allow_disable = is_single_virtual_output();
+      std::printf("[x11] restoring original CRTC mode %ux%u+%d+%d (fb=%dx%d)\n",
+                  mw, mh, restore_x, restore_y, fb_w, fb_h);
+      std::fflush(stdout);
+      (void)apply_screen_and_crtc(
+          res, saved_crtc_, saved_mode_, restore_rot, restore_x, restore_y,
+          mw, mh, saved_outputs_, fb_w, fb_h,
+          mm_for_pixels_96dpi(fb_w), mm_for_pixels_96dpi(fb_h), allow_disable);
+    }
     XRRFreeScreenResources(res);
   }
   has_saved_mode_ = false;
@@ -1186,15 +1371,68 @@ bool X11Backend::init_capture_resources() {
 }
 
 void X11Backend::drain_damage_events() {
-  if (!cap_dpy_ || !damage_) return;
+  if (!cap_dpy_) return;
   while (XPending(cap_dpy_) > 0) {
     XEvent ev{};
     XNextEvent(cap_dpy_, &ev);
-    if (ev.type == damage_event_base_ + XDamageNotify) {
+    if (damage_ && ev.type == damage_event_base_ + XDamageNotify) {
       damage_dirty_ = true;
       XDamageSubtract(cap_dpy_, damage_, None, None);
+    } else if (use_xrandr_ && (ev.type == xrandr_event_base_ + RRScreenChangeNotify ||
+                               ev.type == xrandr_event_base_ + RRNotify)) {
+      XRRUpdateConfiguration(&ev);
+      topology_dirty_ = true;
     }
   }
+}
+
+bool X11Backend::poll_topology_changed(const std::string& preferred_display_id) {
+  if (!cap_dpy_) return false;
+  drain_damage_events();
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+  const bool periodic_due = (last_topology_poll_ms_ == 0) || ((now_ms - last_topology_poll_ms_) >= 1500);
+  if (!topology_dirty_ && !periodic_due) return false;
+  topology_dirty_ = false;
+  last_topology_poll_ms_ = now_ms;
+
+  auto displays = enumerate_displays();
+  if (displays.empty()) return false;
+
+  const DisplayDescriptor* chosen = nullptr;
+  if (!preferred_display_id.empty()) {
+    for (const auto& d : displays) {
+      if (d.id == preferred_display_id) {
+        chosen = &d;
+        break;
+      }
+    }
+  }
+  if (!chosen) {
+    for (const auto& d : displays) {
+      if (d.is_primary) {
+        chosen = &d;
+        break;
+      }
+    }
+  }
+  if (!chosen) {
+    chosen = &displays.front();
+  }
+
+  const bool changed = chosen->id != active_disp_.id ||
+                       chosen->x != active_disp_.x ||
+                       chosen->y != active_disp_.y ||
+                       chosen->width != active_disp_.width ||
+                       chosen->height != active_disp_.height;
+  if (changed) {
+    std::printf("[x11] display topology changed: %s %ux%u+%d+%d -> %s %ux%u+%d+%d\n",
+                active_disp_.id.c_str(), active_disp_.width, active_disp_.height, active_disp_.x, active_disp_.y,
+                chosen->id.c_str(), chosen->width, chosen->height, chosen->x, chosen->y);
+    std::fflush(stdout);
+  }
+  return changed;
 }
 
 bool X11Backend::capture_frame(CapturedFrame& out) {
@@ -1217,6 +1455,11 @@ bool X11Backend::capture_frame(CapturedFrame& out) {
       src_stride = shm_img_->bytes_per_line;
       src_w = static_cast<uint32_t>(shm_img_->width);
       src_h = static_cast<uint32_t>(shm_img_->height);
+    } else if (g_last_x11_err.load() == BadMatch) {
+      // Transient BadMatch when root framebuffer resizes/rearranges mid-capture;
+      // trigger topology re-sync instead of permanently disabling MIT-SHM.
+      topology_dirty_ = true;
+      return false;
     } else {
       shm_disabled_ = true;
       XShmDetach(cap_dpy_, &shm_info_);

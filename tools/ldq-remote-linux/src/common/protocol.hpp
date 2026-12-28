@@ -55,6 +55,13 @@ enum MsgType : uint8_t {
 constexpr size_t kMaxPacketBytes = 16U * 1024U * 1024U;
 constexpr size_t kMaxClipboardUtf8Bytes = 512U * 1024U;
 constexpr size_t kMaxTextInputUtf8Bytes = 64U * 1024U;
+constexpr uint8_t CARET_FLAG_VALID = 0x01;
+
+constexpr uint8_t IME_MODE_UNKNOWN = 0;
+constexpr uint8_t IME_MODE_ENGLISH = 1;
+constexpr uint8_t IME_MODE_CHINESE = 2;
+constexpr uint8_t IME_FLAG_CAPS_LOCK = 0x01;
+constexpr uint8_t IME_FLAG_CONVERSION_OPEN = 0x02;
 
 constexpr uint8_t VIDEO_FLAG_IDR = 0x01;
 constexpr uint8_t VIDEO_FLAG_HEVC = 0x02;
