@@ -1498,6 +1498,13 @@
           <span class="slider-pill"></span>
         </label>
 
+        <div id="dmWinFspBanner" class="inline-banner dm-winfsp-bar hidden">
+          <span id="dmWinFspText" class="dm-winfsp-text"></span>
+          <div class="btn-row" style="flex-shrink:0;">
+            <button id="dmWinFspRecheckBtn" type="button" class="btn btn-xs btn-ghost hidden">重新检测</button>
+            <button id="dmWinFspGuideBtn" type="button" class="btn btn-xs btn-outline hidden">安装教程</button>
+          </div>
+        </div>
         <div id="dmStatusBanner" class="inline-banner hidden"></div>
         <div id="dmDirectTcpBanner" class="inline-banner warn hidden">直连 TCP 模式未使用加密隧道，暂不支持远程磁盘挂载。</div>
 
@@ -1559,6 +1566,43 @@
             <button id="dmEdCancelBtn" type="button" class="btn btn-outline">取消</button>
             <button id="dmEdSaveBtn" type="button" class="btn btn-primary">保存配置</button>
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- WinFsp Install Guide Modal (Windows) -->
+  <div id="winfspGuideModal" class="modal-backdrop hidden">
+    <div class="card modal-card" style="max-width:480px;">
+      <div class="modal-header">
+        <div>
+          <div class="card-title">WinFsp 安装教程</div>
+          <p class="subtitle">安装后可为后续高性能挂载后端解除 WebDAV 50 MB 限制</p>
+        </div>
+        <button id="winfspGuideCloseBtn" type="button" class="btn btn-xs btn-ghost">关闭</button>
+      </div>
+      <div class="modal-scroll" style="gap:12px;">
+        <div class="inline-banner warn">
+          当前未检测到 WinFsp，已降级为系统内置零驱动 WebDAV 挂载方式（受 50 MB 单文件缓存上限影响，磁盘容量显示为本机系统盘大小）。
+        </div>
+        <div>
+          <div class="section-label" style="margin-bottom:6px;">方式一：使用 winget 一键安装（推荐）</div>
+          <div class="winfsp-cmd-box">
+            <code class="mono">winget install WinFsp.WinFsp</code>
+            <button id="winfspCopyCmdBtn" type="button" class="btn btn-xs btn-outline">复制命令</button>
+          </div>
+          <div class="switch-sub" style="margin-top:4px;">在管理员 PowerShell 或终端中运行上述命令，按提示完成安装。</div>
+        </div>
+        <div>
+          <div class="section-label" style="margin-bottom:6px;">方式二：手动下载官方安装包</div>
+          <div class="switch-sub" style="margin-bottom:8px;">前往 WinFsp 官方发布页下载最新的 <span class="mono">.msi</span> 安装包，双击并按默认选项完成安装即可。</div>
+          <button id="winfspOpenSiteBtn" type="button" class="btn btn-xs btn-outline">打开 WinFsp 官方下载页</button>
+        </div>
+      </div>
+      <div class="settings-footer" style="padding-top:12px; justify-content:flex-end;">
+        <div class="btn-row">
+          <button id="winfspGuideRecheckBtn" type="button" class="btn btn-outline">重新检测</button>
+          <button id="winfspGuideDoneBtn" type="button" class="btn btn-primary">完成</button>
         </div>
       </div>
     </div>

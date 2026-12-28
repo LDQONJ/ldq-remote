@@ -217,8 +217,9 @@ func unmountWindowsDrive(drive string) error {
 	return nil
 }
 
-// RunForegroundRemoteMount mounts the remote peer filesystem on Windows as a drive letter
-// via a zero-driver loopback-only WebDAV server (golang.org/x/net/webdav).
+// RunForegroundRemoteMount mounts the remote peer filesystem on Windows as a drive letter.
+// It prefers WinFsp (native FUSE via pure-Go cgofuse) when installed, and gracefully falls
+// back to a zero-driver loopback-only WebDAV server when WinFsp is unavailable.
 func RunForegroundRemoteMount(ctx context.Context, opts ForegroundMountOptions) error {
 	drive, err := normalizeWindowsDriveLetter(opts.MountPoint)
 	if err != nil {
@@ -233,6 +234,18 @@ func RunForegroundRemoteMount(ctx context.Context, opts ForegroundMountOptions) 
 	defer provider.Close()
 	defer diskCache.Close()
 
+	if DetectWinFsp().Installed {
+		wErr := mountWinFspCore(ctx, core, roots, drive, opts)
+		if !errors.Is(wErr, errWinFspUnavailable) {
+			return wErr
+		}
+		log.Printf("[mount] 提示: WinFsp DLL 加载失败（%v），已自动降级为零驱动 WebDAV 挂载。", wErr)
+	}
+
+	return mountWebDAVCore(ctx, core, roots, drive, opts)
+}
+
+func mountWebDAVCore(ctx context.Context, core *ldqMountCore, roots FileRootsResponse, drive string, opts ForegroundMountOptions) error {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return fmt.Errorf("启动本地回环 WebDAV 服务失败: %w", err)
@@ -278,7 +291,7 @@ func RunForegroundRemoteMount(ctx context.Context, opts ForegroundMountOptions) 
 	notifyExplorerDriveUpdated(drive)
 
 	if limit, ok := checkWindowsWebDAVFileSizeLimit(); ok && limit > 0 && limit < 4*1024*1024*1024 {
-		log.Printf("[mount] 提示: 当前 Windows WebClient 单文件缓存上限为 %.0f MB；大文件建议调大注册表 FileSizeLimitInBytes 或等待后续 WinFsp 后端。", float64(limit)/1_000_000)
+		log.Printf("[mount] 提示: 当前 Windows WebClient 单文件缓存上限为 %.0f MB；安装 WinFsp 后将自动切换为原生挂载并解除此限制。", float64(limit)/1_000_000)
 	}
 
 	if opts.OnReady != nil {
@@ -291,6 +304,7 @@ func RunForegroundRemoteMount(ctx context.Context, opts ForegroundMountOptions) 
 			MountPoint: drive,
 			RemoteOS:   roots.OS,
 			RemoteRoot: core.mapper.DisplayRoot(),
+			Backend:    "webdav",
 			ReadOnly:   opts.ReadOnly,
 			Drives:     drives,
 		})

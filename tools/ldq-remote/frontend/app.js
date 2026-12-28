@@ -50,6 +50,8 @@ let dmEditingRuleId = "";
 let dmEditingNewRule = false;
 let dmTogglePending = false;
 let dmSavingRules = false;
+let cachedWinFspStatus = null;
+let winFspChecking = false;
 const announcedPfLoopKeys = new Set();
 let pendingTakeoverConfirmFn = null;
 let pendingStopServiceConfirmFn = null;
@@ -4878,12 +4880,97 @@ function closeDiskMountRuleEditor() {
   }
 }
 
+function renderWinFspBanner() {
+  const banner = document.getElementById("dmWinFspBanner");
+  const textEl = document.getElementById("dmWinFspText");
+  const recheckBtn = document.getElementById("dmWinFspRecheckBtn");
+  const guideBtn = document.getElementById("dmWinFspGuideBtn");
+  if (!banner || !textEl) return;
+
+  if (getLocalOSClient() !== "windows") {
+    banner.className = "inline-banner dm-winfsp-bar hidden";
+    return;
+  }
+
+  if (winFspChecking && !cachedWinFspStatus) {
+    banner.className = "inline-banner dm-winfsp-bar";
+    textEl.textContent = "正在检测 WinFsp 安装状态...";
+    if (recheckBtn) recheckBtn.classList.add("hidden");
+    if (guideBtn) guideBtn.classList.add("hidden");
+    return;
+  }
+
+  if (cachedWinFspStatus?.installed) {
+    const ver = cachedWinFspStatus.version ? ` (${cachedWinFspStatus.version})` : "";
+    banner.className = "inline-banner success dm-winfsp-bar";
+    textEl.textContent = `WinFsp 已安装${ver} · 优先使用 WinFsp 原生挂载`;
+    if (recheckBtn) {
+      recheckBtn.disabled = winFspChecking;
+      recheckBtn.classList.remove("hidden");
+    }
+    if (guideBtn) guideBtn.classList.add("hidden");
+    return;
+  }
+
+  banner.className = "inline-banner warn dm-winfsp-bar";
+  textEl.textContent = "WinFsp 未安装，降级为 WebDAV 挂载方式";
+  if (recheckBtn) {
+    recheckBtn.disabled = winFspChecking;
+    recheckBtn.classList.add("hidden");
+  }
+  if (guideBtn) {
+    guideBtn.disabled = winFspChecking;
+    guideBtn.classList.remove("hidden");
+  }
+}
+
+async function refreshWinFspStatus(showResultToast = false) {
+  if (getLocalOSClient() !== "windows") return;
+  if (winFspChecking) return;
+  winFspChecking = true;
+  renderWinFspBanner();
+  try {
+    if (typeof appApi()?.GetWinFspStatus === "function") {
+      cachedWinFspStatus = await appApi().GetWinFspStatus();
+    } else {
+      cachedWinFspStatus = { supported: true, installed: false };
+    }
+    if (showResultToast) {
+      if (cachedWinFspStatus?.installed) {
+        const ver = cachedWinFspStatus.version ? ` (${cachedWinFspStatus.version})` : "";
+        showToast(`已检测到 WinFsp${ver}`);
+        closeWinFspGuideModal();
+      } else {
+        showToast("仍未检测到 WinFsp，请完成安装后重试", true);
+      }
+    }
+  } catch (err) {
+    if (showResultToast) {
+      showToast(`检测 WinFsp 失败：${err?.message || err}`, true);
+    }
+  } finally {
+    winFspChecking = false;
+    renderWinFspBanner();
+  }
+}
+
+function openWinFspGuideModal() {
+  document.getElementById("winfspGuideModal")?.classList.remove("hidden");
+}
+
+function closeWinFspGuideModal() {
+  document.getElementById("winfspGuideModal")?.classList.add("hidden");
+}
+
 function openDiskMountModal(profile) {
   if (!profile?.id) return;
   dmModalProfileId = profile.id;
   closeDiskMountRuleEditor();
   renderDiskMountModal(false);
   document.getElementById("diskMountModal")?.classList.remove("hidden");
+  if (getLocalOSClient() === "windows") {
+    void refreshWinFspStatus(false);
+  }
 }
 
 function closeDiskMountModal() {
@@ -4918,8 +5005,14 @@ function renderDiskMountModal(preserveEditor = false) {
   if (subEl) {
     if (mountedEntries.length > 0) {
       const mps = mountedEntries.map((m) => m.mountPoint || (localOs === "windows" ? "自动盘符" : "默认目录")).join("、");
-      const route = mountedEntries[0].modeLabel || "";
-      subEl.textContent = `已挂载 ${mps}${route ? ` (${route})` : ""}`;
+      const rawBackend = String(mountedEntries[0].backend || "").toLowerCase();
+      const backendLabel =
+        rawBackend === "winfsp" ? "WinFsp" :
+        rawBackend === "webdav" ? "WebDAV" :
+        rawBackend === "nfsv3" ? "NFSv3" :
+        rawBackend === "fuse" ? "FUSE" : "";
+      const metaParts = [backendLabel, mountedEntries[0].modeLabel || ""].filter(Boolean).join(" · ");
+      subEl.textContent = `已挂载 ${mps}${metaParts ? ` (${metaParts})` : ""}`;
     } else if (connectingEntries.length > 0) {
       subEl.textContent = "正在连接并挂载远端文件系统...";
     } else {
@@ -4930,7 +5023,9 @@ function renderDiskMountModal(preserveEditor = false) {
   const backendHint = document.getElementById("dmBackendHint");
   if (backendHint) {
     if (localOs === "windows") {
-      backendHint.textContent = "零驱动本地回环 WebDAV · 与 ldq mount 实时同步";
+      backendHint.textContent = cachedWinFspStatus?.installed
+        ? "WinFsp 原生挂载 · 与 ldq mount 实时同步"
+        : "零驱动本地回环 WebDAV · 与 ldq mount 实时同步";
     } else if (localOs === "darwin") {
       backendHint.textContent = "零驱动本地回环 NFSv3 · 与 ldq mount 实时同步";
     } else {
@@ -4978,6 +5073,7 @@ function renderDiskMountModal(preserveEditor = false) {
   }
 
   document.getElementById("dmDirectTcpBanner")?.classList.toggle("hidden", !isDirectTcp);
+  renderWinFspBanner();
   const addBtn = document.getElementById("dmAddRuleBtn");
   if (addBtn) addBtn.disabled = isDirectTcp || dmSavingRules || dmTogglePending;
   if (!preserveEditor) {
@@ -6741,6 +6837,27 @@ function wireRemoteClientEvents() {
 
   document.getElementById("dmModalCloseBtn")?.addEventListener("click", closeDiskMountModal);
   bindModalBackdropDismiss("diskMountModal", closeDiskMountModal);
+  document.getElementById("dmWinFspGuideBtn")?.addEventListener("click", openWinFspGuideModal);
+  document.getElementById("dmWinFspRecheckBtn")?.addEventListener("click", () => {
+    void refreshWinFspStatus(true);
+  });
+  document.getElementById("winfspGuideCloseBtn")?.addEventListener("click", closeWinFspGuideModal);
+  document.getElementById("winfspGuideDoneBtn")?.addEventListener("click", closeWinFspGuideModal);
+  bindModalBackdropDismiss("winfspGuideModal", closeWinFspGuideModal);
+  document.getElementById("winfspGuideRecheckBtn")?.addEventListener("click", () => {
+    void refreshWinFspStatus(true);
+  });
+  document.getElementById("winfspCopyCmdBtn")?.addEventListener("click", () => {
+    void copyPlainText("winget install WinFsp.WinFsp", "已复制 winget 安装命令");
+  });
+  document.getElementById("winfspOpenSiteBtn")?.addEventListener("click", () => {
+    const url = "https://winfsp.dev/rel/";
+    if (window.runtime?.BrowserOpenURL) {
+      window.runtime.BrowserOpenURL(url);
+    } else {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  });
   document.getElementById("dmMasterToggle")?.addEventListener("change", async (ev) => {
     if (!dmModalProfileId || dmTogglePending) return;
     const enable = Boolean(ev.target.checked);

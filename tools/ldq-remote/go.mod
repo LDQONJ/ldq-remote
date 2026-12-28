@@ -41,6 +41,7 @@ require (
 	github.com/wailsapp/go-webview2 v1.0.22 // indirect
 	github.com/willscott/go-nfs v0.1.1 // indirect
 	github.com/willscott/go-nfs-client v0.0.0-20261119163802-435f28074572 // indirect
+	github.com/winfsp/cgofuse v1.6.0 // indirect
 	golang.org/x/crypto v0.57.0 // indirect
 	golang.org/x/net v0.60.0 // indirect
 	golang.org/x/text v0.42.0 // indirect

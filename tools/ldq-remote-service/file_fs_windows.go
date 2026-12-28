@@ -184,6 +184,22 @@ func resolveWindowsShortcutDir(home string, folder string) string {
 	return ""
 }
 
+func isVirtualOrNetworkWindowsDrive(driveType uint32, fsName string) bool {
+	if driveType == windows.DRIVE_REMOTE || driveType == windows.DRIVE_CDROM {
+		return true
+	}
+	fs := strings.ToLower(strings.TrimSpace(fsName))
+	if fs == "" {
+		return false
+	}
+	for _, marker := range []string{"fuse", "rclone", "winfsp", "dokan", "webdav", "sshfs", "ldqremote", "cifs", "nfs"} {
+		if strings.Contains(fs, marker) {
+			return true
+		}
+	}
+	return fs == "dav"
+}
+
 func enumerateWindowsDrives() []FileEntry {
 	mask, err := windows.GetLogicalDrives()
 	if err != nil || mask == 0 {
@@ -207,9 +223,10 @@ func enumerateWindowsDrives() []FileEntry {
 
 		volBuf := make([]uint16, 260)
 		fsBuf := make([]uint16, 64)
-		var volLabel string
+		var volLabel, fsName string
 		if windows.GetVolumeInformation(rootPtr, &volBuf[0], uint32(len(volBuf)), nil, nil, nil, &fsBuf[0], uint32(len(fsBuf))) == nil {
 			volLabel = strings.TrimSpace(windows.UTF16ToString(volBuf))
+			fsName = strings.TrimSpace(windows.UTF16ToString(fsBuf))
 		}
 
 		var freeAvail, totalBytes, totalFree uint64
@@ -230,6 +247,7 @@ func enumerateWindowsDrives() []FileEntry {
 			Path:       rootPath,
 			IsDir:      true,
 			IsDrive:    true,
+			IsVirtual:  isVirtualOrNetworkWindowsDrive(driveType, fsName),
 			TotalBytes: totalBytes,
 			FreeBytes:  freeAvail,
 		})
@@ -324,6 +342,7 @@ func localFileSystemRoots() FileRootsResponse {
 			Kind:       "drive",
 			TotalBytes: d.TotalBytes,
 			FreeBytes:  d.FreeBytes,
+			IsVirtual:  d.IsVirtual,
 		})
 	}
 

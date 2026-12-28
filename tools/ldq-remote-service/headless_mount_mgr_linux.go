@@ -69,6 +69,9 @@ func RunForegroundRemoteMount(ctx context.Context, opts ForegroundMountOptions) 
 	}
 
 	mfs := newLDQMountFS(peer.Name, provider, roots, rule.RemotePath, rule.ReadOnly, opts.CacheTTL, diskCache)
+	if opts.OnSpaceFn != nil {
+		opts.OnSpaceFn(mfs.spaceSnapshot)
+	}
 	if rule.RemotePath != "" {
 		targetRemote, isVRoot, ok := mfs.mapper.MountRelToRemote("")
 		if !ok {
@@ -109,6 +112,7 @@ func RunForegroundRemoteMount(ctx context.Context, opts ForegroundMountOptions) 
 			MountPoint: rule.MountPoint,
 			RemoteOS:   roots.OS,
 			RemoteRoot: mfs.mapper.DisplayRoot(),
+			Backend:    "fuse",
 			ReadOnly:   rule.ReadOnly,
 			Drives:     drives,
 		})
@@ -150,6 +154,7 @@ type headlessMountRunner struct {
 	peer       HeadlessPeerProfile
 	rule       MountRule
 	provider   *reconnectingMountConnProvider
+	mfs        *ldqMountFS
 	srv        *fuse.Server
 	diskCache  *mountDiskCache
 	mounted    bool
@@ -162,6 +167,7 @@ func (r *headlessMountRunner) statusSnapshot() HeadlessMountStatus {
 	p := r.peer
 	rule := r.rule
 	prov := r.provider
+	mfs := r.mfs
 	mounted := r.mounted
 	remoteOS := r.remoteOS
 	lastErr := r.lastErr
@@ -195,6 +201,12 @@ func (r *headlessMountRunner) statusSnapshot() HeadlessMountStatus {
 		}
 		if st.Mounted && st.Connected {
 			st.Error = ""
+		}
+	}
+	if mounted && mfs != nil {
+		if total, free, ok := mfs.spaceSnapshot(); ok {
+			st.TotalBytes = total
+			st.FreeBytes = free
 		}
 	}
 	return st
@@ -485,6 +497,7 @@ func (m *HeadlessMountManager) runMountLifecycle(ctx context.Context, r *headles
 
 	r.mu.Lock()
 	r.srv = srv
+	r.mfs = mfs
 	r.mounted = true
 	r.remoteOS = roots.OS
 	r.lastErr = ""

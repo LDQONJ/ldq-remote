@@ -48,6 +48,9 @@ type HeadlessMountStatus struct {
 	Connected            bool    `json:"connected"`
 	Connecting           bool    `json:"connecting"`
 	RemoteOS             string  `json:"remoteOs,omitempty"`
+	Backend              string  `json:"backend,omitempty"`
+	TotalBytes           uint64  `json:"totalBytes,omitempty"`
+	FreeBytes            uint64  `json:"freeBytes,omitempty"`
 	ModeLabel            string  `json:"modeLabel,omitempty"`
 	ActiveRoute          string  `json:"activeRoute,omitempty"`
 	RttMs                float64 `json:"rttMs,omitempty"`
@@ -67,6 +70,9 @@ type HeadlessMountOpRequest struct {
 // MountStatusFunc reports live tunnel status for an active mount session.
 type MountStatusFunc func() (connected, connecting bool, modeLabel, activeRoute string, rttMs float64, errStr string)
 
+// MountSpaceFunc reports cached remote disk capacity (total and free bytes) for an active mount.
+type MountSpaceFunc func() (total, free uint64, ok bool)
+
 // ForegroundMountOptions configures a standalone remote mount session (WebDAV / NFSv3 / FUSE).
 type ForegroundMountOptions struct {
 	Peer              HeadlessPeerProfile
@@ -84,6 +90,7 @@ type ForegroundMountOptions struct {
 	ReleaseSession    func(peer HeadlessPeerProfile, sess *ClientSession)
 	InvalidateSession func(peer HeadlessPeerProfile, sess *ClientSession)
 	OnStatusFn        func(fn MountStatusFunc)
+	OnSpaceFn         func(fn MountSpaceFunc)
 	OnReady           func(info ForegroundMountReadyInfo)
 	OnUnmounting      func()
 	OnUnmounted       func(lazy bool)
@@ -94,8 +101,30 @@ type ForegroundMountReadyInfo struct {
 	MountPoint string
 	RemoteOS   string
 	RemoteRoot string
+	Backend    string
 	ReadOnly   bool
 	Drives     []string
+}
+
+func computeMountSpaceUsage(roots FileRootsResponse, mapper *remotePathMapper) (total, free uint64, ok bool) {
+	seen := make(map[string]bool)
+	for _, r := range roots.Roots {
+		if r.TotalBytes == 0 || seen[r.Path] {
+			continue
+		}
+		if mapper != nil && mapper.isVirtualDriveRoot && r.IsVirtual {
+			continue
+		}
+		if mapper != nil && !mapper.isVirtualDriveRoot && mapper.remoteOS == "windows" {
+			if len(mapper.baseRemotePath) >= 2 && len(r.Path) >= 2 && !strings.EqualFold(mapper.baseRemotePath[:2], r.Path[:2]) {
+				continue
+			}
+		}
+		seen[r.Path] = true
+		total += r.TotalBytes
+		free += r.FreeBytes
+	}
+	return total, free, total > 0
 }
 
 func NewMountRuleID() string {

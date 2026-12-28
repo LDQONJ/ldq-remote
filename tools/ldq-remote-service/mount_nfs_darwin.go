@@ -115,6 +115,7 @@ func RunForegroundRemoteMount(ctx context.Context, opts ForegroundMountOptions) 
 			MountPoint: mp,
 			RemoteOS:   roots.OS,
 			RemoteRoot: core.mapper.DisplayRoot(),
+			Backend:    "nfsv3",
 			ReadOnly:   opts.ReadOnly,
 			Drives:     drives,
 		})

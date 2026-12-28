@@ -384,6 +384,7 @@ type coreDirtyInfo struct {
 	mu        sync.Mutex
 	size      int64
 	modTimeMs int64
+	wf        *ldqMountWriteFile
 }
 
 // mountFileOps abstracts the remote file RPC layer so cross-platform backends (WebDAV / NFSv3)
@@ -953,6 +954,7 @@ func (c *ldqMountCore) Delete(ctx context.Context, rawRel string, mustBeEmptyDir
 	if err := c.ops.Delete(ctx, []string{remotePath}); err != nil {
 		return mapCoreErrToOS(err)
 	}
+	c.discardDirtyPath(remotePath)
 	c.InvalidatePath(remotePath)
 	if parent, _, ok := c.mapper.RemoteParentAndName(remotePath); ok {
 		c.InvalidateDir(parent)
@@ -980,6 +982,7 @@ func (c *ldqMountCore) Move(ctx context.Context, rawOldRel, rawNewRel string) er
 	if oldRemote == newRemote {
 		return nil
 	}
+	_ = c.FlushDirtyPath(ctx, oldRemote)
 	oldParent, _, _ := c.mapper.RemoteParentAndName(oldRemote)
 	newParent, newName, _ := c.mapper.RemoteParentAndName(newRemote)
 
@@ -1041,27 +1044,21 @@ func (c *ldqMountCore) Truncate(ctx context.Context, rawRel string, size int64) 
 	return nil
 }
 
+func (c *ldqMountCore) SpaceSnapshot() (total, free uint64, ok bool) {
+	c.rootsMu.Lock()
+	roots := c.cachedRoots
+	c.rootsMu.Unlock()
+	return computeMountSpaceUsage(roots, c.mapper)
+}
+
 func (c *ldqMountCore) Statfs(ctx context.Context) (total, free uint64) {
 	const defaultTotal = uint64(1024) * 1024 * 1024 * 1024
 	roots, err := c.GetRoots(ctx)
 	if err != nil {
 		return defaultTotal, defaultTotal / 2
 	}
-	seen := make(map[string]bool)
-	for _, r := range roots.Roots {
-		if r.TotalBytes == 0 || seen[r.Path] {
-			continue
-		}
-		if !c.mapper.isVirtualDriveRoot && c.mapper.remoteOS == "windows" {
-			if len(c.mapper.baseRemotePath) >= 2 && len(r.Path) >= 2 && !strings.EqualFold(c.mapper.baseRemotePath[:2], r.Path[:2]) {
-				continue
-			}
-		}
-		seen[r.Path] = true
-		total += r.TotalBytes
-		free += r.FreeBytes
-	}
-	if total == 0 {
+	total, free, ok := computeMountSpaceUsage(roots, c.mapper)
+	if !ok {
 		return defaultTotal, defaultTotal / 2
 	}
 	return total, free
@@ -1301,6 +1298,7 @@ func (c *ldqMountCore) OpenWriteFile(
 		modMs:      initMod,
 		dirty:      isCreate || truncate,
 	}
+	ov.wf = wf
 	c.dirtyMu.Lock()
 	c.openDirty[remotePath] = ov
 	c.dirtyMu.Unlock()
@@ -1360,6 +1358,63 @@ func (w *ldqMountWriteFile) Write(p []byte) (int, error) {
 		w.updateOverlayLocked()
 	}
 	return n, err
+}
+
+func (w *ldqMountWriteFile) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, os.ErrInvalid
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.tmpFile == nil {
+		return 0, os.ErrClosed
+	}
+	writeOff := off
+	if w.appendMode {
+		writeOff = w.size
+	}
+	n, err := w.tmpFile.WriteAt(p, writeOff)
+	endOff := writeOff + int64(n)
+	w.off = endOff
+	if endOff > w.size {
+		w.size = endOff
+	}
+	if n > 0 {
+		w.modMs = time.Now().UnixMilli()
+		w.dirty = true
+		w.updateOverlayLocked()
+	}
+	return n, err
+}
+
+func (w *ldqMountWriteFile) Flush(ctx context.Context) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.flushLocked(ctx)
+}
+
+// FlushDirtyPath ensures any pending buffered write for remotePath (e.g. when WinFsp invokes
+// Release asynchronously after CloseHandle) is flushed before a subsequent read or rename.
+func (c *ldqMountCore) FlushDirtyPath(ctx context.Context, remotePath string) error {
+	c.dirtyMu.RLock()
+	ov := c.openDirty[remotePath]
+	c.dirtyMu.RUnlock()
+	if ov == nil || ov.wf == nil {
+		return nil
+	}
+	return ov.wf.Flush(ctx)
+}
+
+func (c *ldqMountCore) discardDirtyPath(remotePath string) {
+	c.dirtyMu.RLock()
+	ov := c.openDirty[remotePath]
+	c.dirtyMu.RUnlock()
+	if ov == nil || ov.wf == nil {
+		return
+	}
+	ov.wf.mu.Lock()
+	ov.wf.dirty = false
+	ov.wf.mu.Unlock()
 }
 
 func (w *ldqMountWriteFile) Seek(offset int64, whence int) (int64, error) {
@@ -1515,6 +1570,9 @@ func initRemoteMountCore(ctx context.Context, opts ForegroundMountOptions) (*ldq
 	}
 
 	core := newLDQMountCore(peer.Name, &quicMountFileOps{provider: provider}, roots, opts.RemotePath, opts.ReadOnly, opts.CacheTTL, diskCache)
+	if opts.OnSpaceFn != nil {
+		opts.OnSpaceFn(core.SpaceSnapshot)
+	}
 	if strings.TrimSpace(opts.RemotePath) != "" {
 		targetRemote, isVRoot, ok := core.mapper.MountRelToRemote("")
 		if !ok {

@@ -222,10 +222,12 @@ type desktopMountRunner struct {
 	profile          RemoteHostProfile
 	rule             tunnel.MountRule
 	statusFn         tunnel.MountStatusFunc
+	spaceFn          tunnel.MountSpaceFunc
 	mounted          bool
 	connecting       bool
 	actualMountPoint string
 	remoteOS         string
+	backend          string
 	lastErr          string
 }
 
@@ -241,10 +243,12 @@ func (r *desktopMountRunner) statusSnapshot() tunnel.HeadlessMountStatus {
 	p := r.profile
 	rule := r.rule
 	fn := r.statusFn
+	spaceFn := r.spaceFn
 	mounted := r.mounted
 	connecting := r.connecting
 	actualMP := r.actualMountPoint
 	remoteOS := r.remoteOS
+	backend := r.backend
 	lastErr := r.lastErr
 	r.mu.Unlock()
 
@@ -272,6 +276,7 @@ func (r *desktopMountRunner) statusSnapshot() tunnel.HeadlessMountStatus {
 		Mounted:              mounted,
 		Connecting:           connecting,
 		RemoteOS:             remoteOS,
+		Backend:              backend,
 		Error:                lastErr,
 	}
 	if fn != nil {
@@ -286,6 +291,12 @@ func (r *desktopMountRunner) statusSnapshot() tunnel.HeadlessMountStatus {
 		}
 		if st.Mounted && st.Connected {
 			st.Error = ""
+		}
+	}
+	if mounted && spaceFn != nil {
+		if total, free, ok := spaceFn(); ok {
+			st.TotalBytes = total
+			st.FreeBytes = free
 		}
 	}
 	return st
@@ -580,6 +591,11 @@ func (a *App) launchDesktopMountRunner(profile RemoteHostProfile, rule tunnel.Mo
 					runner.statusFn = fn
 					runner.mu.Unlock()
 				},
+				OnSpaceFn: func(fn tunnel.MountSpaceFunc) {
+					runner.mu.Lock()
+					runner.spaceFn = fn
+					runner.mu.Unlock()
+				},
 				OnReady: func(info tunnel.ForegroundMountReadyInfo) {
 					retryAttempt = 0
 					runner.mu.Lock()
@@ -588,6 +604,9 @@ func (a *App) launchDesktopMountRunner(profile RemoteHostProfile, rule tunnel.Mo
 					runner.actualMountPoint = info.MountPoint
 					if info.RemoteOS != "" {
 						runner.remoteOS = info.RemoteOS
+					}
+					if info.Backend != "" {
+						runner.backend = info.Backend
 					}
 					runner.lastErr = ""
 					runner.mu.Unlock()
@@ -946,6 +965,11 @@ func (a *App) StopDesktopMountsForProfile(profileID string) (RemoteClientSnapsho
 		a.stopDesktopMountRunner(id)
 	}
 	return a.GetRemoteClientSnapshot()
+}
+
+// GetWinFspStatus probes whether WinFsp is installed on Windows for the disk mount modal.
+func (a *App) GetWinFspStatus() tunnel.WinFspStatus {
+	return tunnel.DetectWinFsp()
 }
 
 // StopAllDesktopMounts unmounts all active desktop mounts across all devices and clears auto-restore state.

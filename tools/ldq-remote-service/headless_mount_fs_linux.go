@@ -839,6 +839,13 @@ func (n *ldqMountNode) Setattr(ctx context.Context, fh fs.FileHandle, in *fuse.S
 	return n.Getattr(ctx, fh, out)
 }
 
+func (f *ldqMountFS) spaceSnapshot() (total, free uint64, ok bool) {
+	f.rootsMu.Lock()
+	roots := f.cachedRoots
+	f.rootsMu.Unlock()
+	return computeMountSpaceUsage(roots, f.mapper)
+}
+
 func (n *ldqMountNode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 	const blockSize = 4096
 	out.Bsize = blockSize
@@ -854,24 +861,9 @@ func (n *ldqMountNode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.
 		return 0
 	}
 
-	var total, free uint64
-	seenPath := make(map[string]bool)
-	for _, r := range roots.Roots {
-		if r.TotalBytes == 0 || seenPath[r.Path] {
-			continue
-		}
-		if !n.fs.mapper.isVirtualDriveRoot && n.fs.mapper.remoteOS == "windows" {
-			// Only count the mounted drive when a specific drive/folder is mounted.
-			if len(n.fs.mapper.baseRemotePath) >= 2 && len(r.Path) >= 2 && !strings.EqualFold(n.fs.mapper.baseRemotePath[:2], r.Path[:2]) {
-				continue
-			}
-		}
-		seenPath[r.Path] = true
-		total += r.TotalBytes
-		free += r.FreeBytes
-	}
-	if total == 0 {
-		// Linux/macOS/Android FileRoot currently omits disk bytes; report a generous virtual 1 TiB pool.
+	total, free, ok := computeMountSpaceUsage(roots, n.fs.mapper)
+	if !ok {
+		// Fallback to a generous virtual 1 TiB pool when the remote host omits disk bytes.
 		total = 1024 * 1024 * 1024 * 1024
 		free = total / 2
 	}

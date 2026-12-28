@@ -66,6 +66,7 @@ type FileRoot struct {
 	Kind       string `json:"kind"` // "shortcut" | "drive"
 	TotalBytes uint64 `json:"totalBytes,omitempty"`
 	FreeBytes  uint64 `json:"freeBytes,omitempty"`
+	IsVirtual  bool   `json:"isVirtual,omitempty"` // network/FUSE/rclone/WebDAV drive excluded from host total
 }
 
 type FileEntry struct {
@@ -73,6 +74,7 @@ type FileEntry struct {
 	Path       string `json:"path"`
 	IsDir      bool   `json:"isDir"`
 	IsDrive    bool   `json:"isDrive,omitempty"`
+	IsVirtual  bool   `json:"isVirtual,omitempty"`
 	Size       int64  `json:"size"`
 	ModTimeMs  int64  `json:"modTimeMs,omitempty"`
 	Hidden     bool   `json:"hidden,omitempty"`

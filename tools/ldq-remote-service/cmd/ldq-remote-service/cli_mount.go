@@ -21,10 +21,10 @@ func printMountUsage() {
 	var title, backendNote, targetHint string
 	switch runtime.GOOS {
 	case "windows":
-		title = "LDQ 远程文件系统挂载管理（Windows 零驱动本地回环 WebDAV）"
+		title = "LDQ 远程文件系统挂载管理（Windows 优先 WinFsp 原生挂载 / 自动降级 WebDAV）"
 		targetHint = "[盘符]"
-		backendNote = `  • 无需安装 WinFsp 或管理员权限（仅绑定 127.0.0.1 随机端口与随机路径前缀）。
-  • 默认受 Windows WebClient 单文件缓存 50 MiB 上限影响；如需重度随机写/大文件，后续可选装 WinFsp 后端。`
+		backendNote = `  • 已安装 WinFsp 时自动优先使用 WinFsp 原生挂载（无 50 MB 缓存上限、显示远端真实磁盘容量）。
+  • 未安装 WinFsp 时自动降级为零驱动本地回环 WebDAV（无需管理员权限，受 WebClient 50 MB 缓存上限影响）。`
 	case "darwin":
 		title = "LDQ 远程文件系统挂载管理（macOS 零驱动本地回环 NFSv3，免内核扩展）"
 		targetHint = "[本地目录]"
@@ -419,6 +419,41 @@ func runMountListCmd(ctx context.Context, args []string) {
 	}
 }
 
+func formatMountSpaceShort(n uint64) string {
+	const (
+		kb = 1024.0
+		mb = kb * 1024.0
+		gb = mb * 1024.0
+		tb = gb * 1024.0
+	)
+	f := float64(n)
+	switch {
+	case f >= tb:
+		return fmt.Sprintf("%.2fT", f/tb)
+	case f >= 100*gb:
+		return fmt.Sprintf("%.0fG", f/gb)
+	case f >= gb:
+		return fmt.Sprintf("%.1fG", f/gb)
+	case f >= mb:
+		return fmt.Sprintf("%.0fM", f/mb)
+	case f >= kb:
+		return fmt.Sprintf("%.0fK", f/kb)
+	default:
+		return fmt.Sprintf("%dB", n)
+	}
+}
+
+func formatMountSpacePair(total, free uint64) string {
+	if total == 0 {
+		return "-"
+	}
+	var used uint64
+	if free < total {
+		used = total - free
+	}
+	return formatMountSpaceShort(used) + "/" + formatMountSpaceShort(total)
+}
+
 func printHeadlessMountTable(mounts []tunnel.HeadlessMountStatus) {
 	if len(mounts) == 0 {
 		fmt.Println("暂无远程挂载规则。可执行 `ldq mount <设备> [盘符/目录]` 挂载远端文件系统。")
@@ -475,6 +510,10 @@ func printHeadlessMountTable(mounts []tunnel.HeadlessMountStatus) {
 				route = rLbl
 			}
 		}
+		space := "-"
+		if m.Mounted && m.TotalBytes > 0 {
+			space = formatMountSpacePair(m.TotalBytes, m.FreeBytes)
+		}
 		rows = append(rows, []string{
 			fmt.Sprintf("%d", i+1),
 			m.ID,
@@ -484,11 +523,12 @@ func printHeadlessMountTable(mounts []tunnel.HeadlessMountStatus) {
 			perm,
 			auto,
 			state,
+			space,
 			route,
 		})
 	}
 	fmt.Print(formatAlignedTable(
-		[]string{"序号", "规则ID", "设备", "远端路径", "本地挂载点", "权限", "自启", "状态", "线路"},
+		[]string{"序号", "规则ID", "设备", "远端路径", "本地挂载点", "权限", "自启", "状态", "空间", "线路"},
 		rows,
 	))
 }
@@ -559,7 +599,18 @@ func runMountForegroundCmd(ctx context.Context, args []string) {
 			if info.ReadOnly {
 				perm = "只读"
 			}
-			fmt.Fprintf(os.Stderr, "✅ 已挂载「%s」(%s, %s) -> %s\n", info.PeerName, info.RemoteRoot, perm, actualMountPoint)
+			backendTag := ""
+			switch strings.ToLower(strings.TrimSpace(info.Backend)) {
+			case "winfsp":
+				backendTag = " [WinFsp]"
+			case "webdav":
+				backendTag = " [WebDAV]"
+			case "nfsv3":
+				backendTag = " [NFSv3]"
+			case "fuse":
+				backendTag = " [FUSE]"
+			}
+			fmt.Fprintf(os.Stderr, "✅ 已挂载「%s」(%s, %s)%s -> %s\n", info.PeerName, info.RemoteRoot, perm, backendTag, actualMountPoint)
 			if len(info.Drives) > 0 {
 				fmt.Fprintf(os.Stderr, "   可用磁盘目录: %s\n", strings.Join(info.Drives, ", "))
 			}

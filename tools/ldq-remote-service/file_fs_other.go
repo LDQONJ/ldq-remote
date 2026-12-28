@@ -9,7 +9,28 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 )
+
+func unixDiskUsage(p string) (total, free uint64) {
+	if strings.TrimSpace(p) == "" {
+		return 0, 0
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(p, &st); err != nil {
+		return 0, 0
+	}
+	if st.Bsize <= 0 {
+		return 0, 0
+	}
+	bsize := uint64(st.Bsize)
+	total = uint64(st.Blocks) * bsize
+	free = uint64(st.Bavail) * bsize
+	if free > total {
+		free = total
+	}
+	return total, free
+}
 
 func resolvePrimaryStorageRoot() string {
 	if runtime.GOOS == "android" {
@@ -45,10 +66,13 @@ func enumerateAndroidExternalVolumes(primary string) []FileRoot {
 		if p == primary {
 			continue
 		}
+		total, free := unixDiskUsage(p)
 		out = append(out, FileRoot{
-			Name: "外置存储 (" + name + ")",
-			Path: p,
-			Kind: "drive",
+			Name:       "外置存储 (" + name + ")",
+			Path:       p,
+			Kind:       "drive",
+			TotalBytes: total,
+			FreeBytes:  free,
 		})
 	}
 	return out
@@ -86,7 +110,14 @@ func localFileSystemRoots() FileRootsResponse {
 		} else {
 			defaultDrop = primary
 		}
-		roots = append(roots, FileRoot{Name: "内部存储", Path: primary, Kind: "shortcut"})
+		priTotal, priFree := unixDiskUsage(primary)
+		roots = append(roots, FileRoot{
+			Name:       "内部存储",
+			Path:       primary,
+			Kind:       "shortcut",
+			TotalBytes: priTotal,
+			FreeBytes:  priFree,
+		})
 		addAndroidSub := func(label, sub string) {
 			p := filepath.Join(primary, sub)
 			if st, err := os.Stat(p); err == nil && st.IsDir() {
@@ -98,7 +129,17 @@ func localFileSystemRoots() FileRootsResponse {
 		addAndroidSub("文档", "Documents")
 		addAndroidSub("图片", "Pictures")
 		roots = append(roots, enumerateAndroidExternalVolumes(primary)...)
-		roots = append(roots, FileRoot{Name: "根目录 /", Path: "/", Kind: "drive"})
+		var rootTotal, rootFree uint64
+		if priTotal == 0 {
+			rootTotal, rootFree = unixDiskUsage("/")
+		}
+		roots = append(roots, FileRoot{
+			Name:       "根目录 /",
+			Path:       "/",
+			Kind:       "drive",
+			TotalBytes: rootTotal,
+			FreeBytes:  rootFree,
+		})
 	} else {
 		desktop := filepath.Join(primary, "Desktop")
 		downloads := filepath.Join(primary, "Downloads")
@@ -120,7 +161,21 @@ func localFileSystemRoots() FileRootsResponse {
 			defaultDrop = primary
 		}
 		roots = append(roots, FileRoot{Name: "用户目录", Path: primary, Kind: "shortcut"})
-		roots = append(roots, FileRoot{Name: "根目录 /", Path: "/", Kind: "drive"})
+		statPath := "/"
+		if runtime.GOOS == "darwin" && primary != "" {
+			statPath = primary
+		}
+		rootTotal, rootFree := unixDiskUsage(statPath)
+		if rootTotal == 0 && statPath != "/" {
+			rootTotal, rootFree = unixDiskUsage("/")
+		}
+		roots = append(roots, FileRoot{
+			Name:       "根目录 /",
+			Path:       "/",
+			Kind:       "drive",
+			TotalBytes: rootTotal,
+			FreeBytes:  rootFree,
+		})
 	}
 
 	return FileRootsResponse{
