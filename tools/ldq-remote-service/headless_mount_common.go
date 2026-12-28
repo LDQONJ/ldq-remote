@@ -3,6 +3,7 @@ package tunnel
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -74,6 +75,8 @@ type ForegroundMountOptions struct {
 	CacheTTL        time.Duration
 	DiskCacheMaxMiB int
 	OnReady         func(info ForegroundMountReadyInfo)
+	OnUnmounting    func()
+	OnUnmounted     func(lazy bool)
 }
 
 type ForegroundMountReadyInfo struct {
@@ -671,6 +674,142 @@ func (c *mountDiskCache) Close() {
 	if dir != "" {
 		_ = os.RemoveAll(dir)
 	}
+}
+
+const DesktopMountsFileName = "desktop_mounts.json"
+
+var desktopMountsFileMu sync.Mutex
+
+func DesktopMountsFilePath(stateDir string) string {
+	dir := strings.TrimSpace(stateDir)
+	if dir == "" {
+		dir = DefaultStateDir()
+	}
+	return filepath.Join(dir, DesktopMountsFileName)
+}
+
+func loadDesktopMountsUnlocked(stateDir string) (map[string][]MountRule, error) {
+	path := DesktopMountsFilePath(stateDir)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string][]MountRule{}, nil
+		}
+		return nil, err
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return map[string][]MountRule{}, nil
+	}
+	var out map[string][]MountRule
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("解析 desktop_mounts.json 失败: %w", err)
+	}
+	if out == nil {
+		out = map[string][]MountRule{}
+	}
+	return out, nil
+}
+
+func saveDesktopMountsUnlocked(stateDir string, byPeer map[string][]MountRule) error {
+	path := DesktopMountsFilePath(stateDir)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	cleaned := make(map[string][]MountRule, len(byPeer))
+	for peerID, rules := range byPeer {
+		id := strings.TrimSpace(peerID)
+		if id == "" || len(rules) == 0 {
+			continue
+		}
+		cleaned[id] = append([]MountRule(nil), rules...)
+	}
+	blob, err := json.MarshalIndent(cleaned, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, blob, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// LoadDesktopMounts returns persisted Linux mount rules for desktop profiles, keyed by profile ID.
+func LoadDesktopMounts(stateDir string) (map[string][]MountRule, error) {
+	desktopMountsFileMu.Lock()
+	defer desktopMountsFileMu.Unlock()
+	return loadDesktopMountsUnlocked(stateDir)
+}
+
+// LoadMountPeersForMode loads peers together with their saved mount rules for either
+// headless mode (headless_peers.json) or desktop mode (client_profiles.json + desktop_mounts.json).
+func LoadMountPeersForMode(stateDir string, headless bool) ([]HeadlessPeerProfile, error) {
+	if headless {
+		return LoadHeadlessPeers(stateDir)
+	}
+	peers, err := LoadDesktopClientPeers(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	byPeer, err := LoadDesktopMounts(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	for i := range peers {
+		if rules, ok := byPeer[peers[i].ID]; ok {
+			peers[i].Mounts = append([]MountRule(nil), rules...)
+		}
+	}
+	return peers, nil
+}
+
+// MutateMountPeersForMode mutates persisted mount rules for headless mode (headless_peers.json)
+// or desktop mode (desktop_mounts.json, never modifying client_profiles.json).
+func MutateMountPeersForMode(
+	stateDir string,
+	headless bool,
+	fn func([]HeadlessPeerProfile) ([]HeadlessPeerProfile, bool, error),
+) ([]HeadlessPeerProfile, error) {
+	if headless {
+		return MutateHeadlessPeers(stateDir, fn)
+	}
+	desktopMountsFileMu.Lock()
+	defer desktopMountsFileMu.Unlock()
+
+	peers, err := LoadDesktopClientPeers(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	byPeer, err := loadDesktopMountsUnlocked(stateDir)
+	if err != nil {
+		return nil, err
+	}
+	for i := range peers {
+		if rules, ok := byPeer[peers[i].ID]; ok {
+			peers[i].Mounts = append([]MountRule(nil), rules...)
+		}
+	}
+	nextPeers, changed, fErr := fn(peers)
+	if fErr != nil {
+		return nil, fErr
+	}
+	if !changed {
+		return nextPeers, nil
+	}
+	nextByPeer := make(map[string][]MountRule, len(nextPeers))
+	for _, p := range nextPeers {
+		if len(p.Mounts) > 0 {
+			nextByPeer[p.ID] = append([]MountRule(nil), p.Mounts...)
+		}
+	}
+	if err := saveDesktopMountsUnlocked(stateDir, nextByPeer); err != nil {
+		return nil, err
+	}
+	return nextPeers, nil
 }
 
 func resolveSavedMountRule(peers []HeadlessPeerProfile, peerSel, sel string) (peerIdx int, ruleIdx int, err error) {

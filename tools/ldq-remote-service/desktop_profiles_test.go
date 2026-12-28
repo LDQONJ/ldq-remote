@@ -181,3 +181,87 @@ func TestDesktopClientProfilesRoundTripPreservesUnknownFields(t *testing.T) {
 		t.Fatalf("unexpected peers after remove: %+v err=%v", peersAfter, err)
 	}
 }
+
+func TestDesktopMountsIsolatedFromClientProfiles(t *testing.T) {
+	stateDir := t.TempDir()
+	encTok, err := ProtectProfileSecretForStateDir(stateDir, "room-tok")
+	if err != nil {
+		t.Fatalf("ProtectProfileSecret: %v", err)
+	}
+	seed := []map[string]any{
+		{
+			"id":            "prof-linux",
+			"name":          "Mac-Mini",
+			"hostOs":        "darwin",
+			"transportMode": "P2P_FIRST",
+			"tunnelRoom":    "mac-room",
+			"tunnelToken":   encTok,
+			"tunnelServer":  "relay.example.com:34880",
+			"tunnelPort":    34880,
+		},
+	}
+	blob, err := json.MarshalIndent(seed, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal seed: %v", err)
+	}
+	profPath := filepath.Join(stateDir, DesktopClientProfilesFileName)
+	if err := os.WriteFile(profPath, blob, 0o600); err != nil {
+		t.Fatalf("write client_profiles.json: %v", err)
+	}
+	origBytes, err := os.ReadFile(profPath)
+	if err != nil {
+		t.Fatalf("read orig client_profiles.json: %v", err)
+	}
+
+	// Add a mount rule in desktop mode (headless=false).
+	if _, err := MutateMountPeersForMode(stateDir, false, func(peers []HeadlessPeerProfile) ([]HeadlessPeerProfile, bool, error) {
+		p, idx, rErr := ResolveHeadlessPeer(peers, "1")
+		if rErr != nil {
+			return peers, false, rErr
+		}
+		p.Mounts = append(p.Mounts, NormalizeMountRule(MountRule{
+			ID:         "mnt-test-1",
+			MountPoint: filepath.Join(stateDir, "mnt-mac"),
+			ReadOnly:   true,
+			Enabled:    true,
+		}, p.Name))
+		peers[idx] = p
+		return peers, true, nil
+	}); err != nil {
+		t.Fatalf("MutateMountPeersForMode add: %v", err)
+	}
+
+	// Verify client_profiles.json stayed byte-for-byte untouched.
+	afterBytes, err := os.ReadFile(profPath)
+	if err != nil {
+		t.Fatalf("read after client_profiles.json: %v", err)
+	}
+	if string(afterBytes) != string(origBytes) {
+		t.Fatalf("client_profiles.json was modified unexpectedly:\nbefore=%s\nafter=%s", origBytes, afterBytes)
+	}
+
+	// Verify LoadMountPeersForMode merges desktop_mounts.json back cleanly.
+	loaded, err := LoadMountPeersForMode(stateDir, false)
+	if err != nil {
+		t.Fatalf("LoadMountPeersForMode: %v", err)
+	}
+	if len(loaded) != 1 || len(loaded[0].Mounts) != 1 || loaded[0].Mounts[0].ID != "mnt-test-1" || !loaded[0].Mounts[0].ReadOnly {
+		t.Fatalf("unexpected loaded desktop mounts: %+v", loaded)
+	}
+
+	// Verify removing clears desktop_mounts.json entry.
+	if _, err := MutateMountPeersForMode(stateDir, false, func(peers []HeadlessPeerProfile) ([]HeadlessPeerProfile, bool, error) {
+		pi, ri, rErr := resolveSavedMountRule(peers, "", "mnt-test-1")
+		if rErr != nil {
+			return peers, false, rErr
+		}
+		peers[pi].Mounts = append(peers[pi].Mounts[:ri], peers[pi].Mounts[ri+1:]...)
+		return peers, true, nil
+	}); err != nil {
+		t.Fatalf("MutateMountPeersForMode remove: %v", err)
+	}
+	mountsMap, err := LoadDesktopMounts(stateDir)
+	if err != nil || len(mountsMap) != 0 {
+		t.Fatalf("expected empty desktop_mounts.json after remove, got %+v err=%v", mountsMap, err)
+	}
+}

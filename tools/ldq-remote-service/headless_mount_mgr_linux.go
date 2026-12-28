@@ -379,10 +379,16 @@ func RunForegroundRemoteMount(ctx context.Context, opts ForegroundMountOptions) 
 	case <-waitCh:
 		return nil
 	case <-ctx.Done():
-		unmountFUSEPath(srv, rule.MountPoint)
+		if opts.OnUnmounting != nil {
+			opts.OnUnmounting()
+		}
+		lazy := unmountFUSEPathVerbose(srv, rule.MountPoint)
 		select {
 		case <-waitCh:
 		case <-time.After(3 * time.Second):
+		}
+		if opts.OnUnmounted != nil {
+			opts.OnUnmounted(lazy)
 		}
 		return nil
 	}
@@ -508,12 +514,19 @@ func (m *HeadlessMountManager) disableOverlayDiscovery() bool {
 	return false
 }
 
+func (m *HeadlessMountManager) isHeadlessMode() bool {
+	if m == nil || m.cfgProvider == nil {
+		return true
+	}
+	return m.cfgProvider().Headless
+}
+
 // StartAutoMounts launches all saved mounts with Enabled && AutoStart asynchronously on boot.
 func (m *HeadlessMountManager) StartAutoMounts() {
 	if m == nil {
 		return
 	}
-	peers, err := LoadHeadlessPeers(m.effectiveStateDir())
+	peers, err := LoadMountPeersForMode(m.effectiveStateDir(), m.isHeadlessMode())
 	if err != nil {
 		log.Printf("[headless-mount] ⚠️ 加载远端设备挂载配置失败: %v", err)
 		return
@@ -811,7 +824,7 @@ func (m *HeadlessMountManager) Statuses() []HeadlessMountStatus {
 	if m == nil {
 		return nil
 	}
-	peers, _ := LoadHeadlessPeers(m.effectiveStateDir())
+	peers, _ := LoadMountPeersForMode(m.effectiveStateDir(), m.isHeadlessMode())
 
 	m.mu.Lock()
 	activeByID := make(map[string]*headlessMountRunner, len(m.runners))
@@ -875,7 +888,7 @@ func (m *HeadlessMountManager) HandleMountOp(req HeadlessMountOpRequest) ([]Head
 		var targetPeer HeadlessPeerProfile
 		var addedRule MountRule
 		var needRestart bool
-		_, err := MutateHeadlessPeers(stateDir, func(peers []HeadlessPeerProfile) ([]HeadlessPeerProfile, bool, error) {
+		_, err := MutateMountPeersForMode(stateDir, m.isHeadlessMode(), func(peers []HeadlessPeerProfile) ([]HeadlessPeerProfile, bool, error) {
 			p, idx, rErr := ResolveHeadlessPeer(peers, req.PeerSelector)
 			if rErr != nil {
 				return peers, false, rErr
@@ -947,7 +960,7 @@ func (m *HeadlessMountManager) HandleMountOp(req HeadlessMountOpRequest) ([]Head
 
 	case "remove":
 		var removedID string
-		_, err := MutateHeadlessPeers(stateDir, func(peers []HeadlessPeerProfile) ([]HeadlessPeerProfile, bool, error) {
+		_, err := MutateMountPeersForMode(stateDir, m.isHeadlessMode(), func(peers []HeadlessPeerProfile) ([]HeadlessPeerProfile, bool, error) {
 			pi, ri, rErr := resolveSavedMountRule(peers, req.PeerSelector, req.Selector)
 			if rErr != nil {
 				return peers, false, rErr
@@ -967,7 +980,7 @@ func (m *HeadlessMountManager) HandleMountOp(req HeadlessMountOpRequest) ([]Head
 		enable := op == "enable"
 		var targetPeer HeadlessPeerProfile
 		var targetRule MountRule
-		_, err := MutateHeadlessPeers(stateDir, func(peers []HeadlessPeerProfile) ([]HeadlessPeerProfile, bool, error) {
+		_, err := MutateMountPeersForMode(stateDir, m.isHeadlessMode(), func(peers []HeadlessPeerProfile) ([]HeadlessPeerProfile, bool, error) {
 			pi, ri, rErr := resolveSavedMountRule(peers, req.PeerSelector, req.Selector)
 			if rErr != nil {
 				return peers, false, rErr
@@ -992,7 +1005,7 @@ func (m *HeadlessMountManager) HandleMountOp(req HeadlessMountOpRequest) ([]Head
 		return m.Statuses(), nil
 
 	case "start":
-		peers, err := LoadHeadlessPeers(stateDir)
+		peers, err := LoadMountPeersForMode(stateDir, m.isHeadlessMode())
 		if err != nil {
 			return nil, err
 		}
@@ -1006,7 +1019,7 @@ func (m *HeadlessMountManager) HandleMountOp(req HeadlessMountOpRequest) ([]Head
 		return m.Statuses(), nil
 
 	case "stop":
-		peers, err := LoadHeadlessPeers(stateDir)
+		peers, err := LoadMountPeersForMode(stateDir, m.isHeadlessMode())
 		if err != nil {
 			return nil, err
 		}

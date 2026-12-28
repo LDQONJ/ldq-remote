@@ -963,8 +963,8 @@ func RunService(hostArgs []string) error {
 
 	if norm.Headless {
 		go handler.fwdMgr.StartAutoForwardPeers()
-		go handler.mntMgr.StartAutoMounts()
 	}
+	go handler.mntMgr.StartAutoMounts()
 
 	for {
 		if ctx.Err() != nil {

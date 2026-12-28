@@ -243,11 +243,116 @@ func loadFullPeerForDial(ctx context.Context, selector string) (tunnel.HeadlessP
 	return loadFullHeadlessPeerForDial(ctx, selector)
 }
 
-func ensureHeadlessForwardWriteAllowed(action string) {
+func resolveDesktopGUIBridge(ctx context.Context) (string, bool) {
+	addr := tunnel.DesktopCLIBridgeAddr()
+	if addr == "" {
+		return "", false
+	}
+	pCtx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+	_, ok := tunnel.PingDesktopCLIBridgeAt(pCtx, addr)
+	cancel()
+	return addr, ok
+}
+
+func buildOfflineDesktopForwardStatuses(stateDir string) []tunnel.HeadlessForwardPeerStatus {
+	peers, err := tunnel.LoadDesktopClientPeers(stateDir)
+	if err != nil {
+		return nil
+	}
+	items := make([]tunnel.HeadlessForwardPeerStatus, 0, len(peers))
+	for _, p := range peers {
+		if len(p.PortForwards) == 0 {
+			continue
+		}
+		items = append(items, tunnel.HeadlessForwardPeerStatus{
+			PeerID:               p.ID,
+			PeerName:             p.Name,
+			PeerShortFingerprint: tunnel.ShortFingerprint(p.PeerCertFingerprint),
+			Rules:                append([]tunnel.PortForwardRule(nil), p.PortForwards...),
+		})
+	}
+	return items
+}
+
+func mutateDesktopForwardRulesOffline(stateDir string, req tunnel.HeadlessForwardOpRequest) ([]tunnel.HeadlessForwardPeerStatus, error) {
+	op := strings.ToLower(strings.TrimSpace(req.Op))
+	if op != "add" && op != "remove" && op != "enable" && op != "disable" {
+		return nil, errors.New("LDQ远程 桌面端未运行：请先启动 LDQ远程，或使用 `ldq forward run <设备>` 前台运行")
+	}
+	_, _, err := tunnel.MutateDesktopClientProfile(stateDir, req.PeerSelector, func(obj map[string]json.RawMessage, peer tunnel.HeadlessPeerProfile) (bool, bool, error) {
+		nextRules := append([]tunnel.PortForwardRule(nil), peer.PortForwards...)
+		switch op {
+		case "add":
+			if req.Rule == nil {
+				return true, false, errors.New("缺少端口映射规则")
+			}
+			nextRules = append(nextRules, *req.Rule)
+		case "remove":
+			_, rIdx, rErr := tunnel.ResolvePortForwardRule(nextRules, req.RuleSelector)
+			if rErr != nil {
+				return true, false, rErr
+			}
+			nextRules = append(nextRules[:rIdx], nextRules[rIdx+1:]...)
+		case "enable", "disable":
+			_, rIdx, rErr := tunnel.ResolvePortForwardRule(nextRules, req.RuleSelector)
+			if rErr != nil {
+				return true, false, rErr
+			}
+			nextRules[rIdx].Enabled = op == "enable"
+		}
+		nextRules = tunnel.NormalizePortForwardRules(nextRules)
+		if err := tunnel.ValidatePortForwardRules(nextRules); err != nil {
+			return true, false, err
+		}
+		if nextRules == nil {
+			nextRules = []tunnel.PortForwardRule{}
+		}
+		rawRules, mErr := json.Marshal(nextRules)
+		if mErr != nil {
+			return true, false, mErr
+		}
+		rawTs, mErr := json.Marshal(time.Now().UnixMilli())
+		if mErr != nil {
+			return true, false, mErr
+		}
+		obj["portForwards"] = rawRules
+		obj["updatedAtMs"] = rawTs
+		return true, true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return buildOfflineDesktopForwardStatuses(stateDir), nil
+}
+
+func execForwardOp(ctx context.Context, req tunnel.HeadlessForwardOpRequest) ([]tunnel.HeadlessForwardPeerStatus, bool, error) {
 	cc := resolveControllerContext()
 	if cc.Source == tunnel.ControllerSourceDesktop {
-		log.Fatalf("当前为桌面端模式：请使用 `ldq forward run <设备> -L ...` 前台运行，或在 LDQ远程 桌面界面配置持久化端口映射（暂不支持直接 %s，以免与桌面端配置冲突）", action)
+		if bridgeAddr, ok := resolveDesktopGUIBridge(ctx); ok {
+			cCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+			resp, err := tunnel.CallDesktopCLIBridgeAt(cCtx, bridgeAddr, tunnel.DesktopCLIBridgeRequest{
+				Action:    "forward_op",
+				ForwardOp: &req,
+			})
+			cancel()
+			if err != nil {
+				return resp.ForwardStatuses, true, err
+			}
+			return resp.ForwardStatuses, true, nil
+		}
+		statuses, err := mutateDesktopForwardRulesOffline(cc.StateDir, req)
+		return statuses, false, err
 	}
+	cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	resp, err := callControlPipeChecked(cCtx, tunnel.PipeRequest{
+		Action:            tunnel.PipeActionHeadlessForwardOp,
+		HeadlessForwardOp: &req,
+	})
+	cancel()
+	if err != nil {
+		return nil, false, err
+	}
+	return resp.HeadlessForwards, true, nil
 }
 
 func loadFullHeadlessPeerForDial(ctx context.Context, selector string) (tunnel.HeadlessPeerProfile, string, bool, error) {
@@ -474,21 +579,24 @@ func runForwardCmd(ctx context.Context, args []string) {
 		}
 		cc := resolveControllerContext()
 		var items []tunnel.HeadlessForwardPeerStatus
+		liveFromGUI := false
 		if cc.Source == tunnel.ControllerSourceDesktop {
-			peers, dErr := tunnel.LoadDesktopClientPeers(cc.StateDir)
-			if dErr != nil {
-				log.Fatalf("读取桌面端端口映射规则失败: %v", dErr)
-			}
-			for _, p := range peers {
-				if len(p.PortForwards) == 0 {
-					continue
-				}
-				items = append(items, tunnel.HeadlessForwardPeerStatus{
-					PeerID:               p.ID,
-					PeerName:             p.Name,
-					PeerShortFingerprint: tunnel.ShortFingerprint(p.PeerCertFingerprint),
-					Rules:                append([]tunnel.PortForwardRule(nil), p.PortForwards...),
+			if bridgeAddr, ok := resolveDesktopGUIBridge(ctx); ok {
+				qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				resp, bErr := tunnel.CallDesktopCLIBridgeAt(qCtx, bridgeAddr, tunnel.DesktopCLIBridgeRequest{
+					Action: "forward_status",
 				})
+				cancel()
+				if bErr == nil {
+					items = resp.ForwardStatuses
+					liveFromGUI = true
+				}
+			}
+			if !liveFromGUI {
+				if _, dErr := tunnel.LoadDesktopClientPeers(cc.StateDir); dErr != nil {
+					log.Fatalf("读取桌面端端口映射规则失败: %v", dErr)
+				}
+				items = buildOfflineDesktopForwardStatuses(cc.StateDir)
 			}
 		} else {
 			qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -505,12 +613,11 @@ func runForwardCmd(ctx context.Context, args []string) {
 			return
 		}
 		printForwardStatusTable(items, filterPeer)
-		if cc.Source == tunnel.ControllerSourceDesktop && len(items) > 0 {
-			fmt.Println("提示: 当前为桌面端模式，以上为已保存规则；实时状态请在 LDQ远程 界面查看，或用 `ldq forward run <设备>` 前台启动。")
+		if cc.Source == tunnel.ControllerSourceDesktop && !liveFromGUI && len(items) > 0 {
+			fmt.Println("提示: LDQ远程 桌面端未运行，以上为已保存规则；启动桌面端后可实时联动，或用 `ldq forward run <设备>` 前台运行。")
 		}
 
 	case "add":
-		ensureHeadlessForwardWriteAllowed("add")
 		reordered := reorderFlagsBeforePositionals(rest, map[string]bool{
 			"L":    true,
 			"R":    true,
@@ -552,97 +659,80 @@ func runForwardCmd(ctx context.Context, args []string) {
 		}
 
 		var lastStatuses []tunnel.HeadlessForwardPeerStatus
+		liveApplied := false
 		for i, r := range newRules {
 			rCopy := r
-			cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-			resp, err := callControlPipeChecked(cCtx, tunnel.PipeRequest{
-				Action: tunnel.PipeActionHeadlessForwardOp,
-				HeadlessForwardOp: &tunnel.HeadlessForwardOpRequest{
-					Op:           "add",
-					PeerSelector: peerSel,
-					Rule:         &rCopy,
-					StartNow:     *startNow && i == len(newRules)-1,
-				},
+			wantStart := *startNow && i == len(newRules)-1
+			statuses, live, err := execForwardOp(ctx, tunnel.HeadlessForwardOpRequest{
+				Op:           "add",
+				PeerSelector: peerSel,
+				Rule:         &rCopy,
+				StartNow:     wantStart,
 			})
-			cancel()
 			if err != nil {
 				log.Fatalf("添加端口映射规则失败: %v", err)
 			}
-			lastStatuses = resp.HeadlessForwards
+			lastStatuses = statuses
+			liveApplied = live
 		}
 		fmt.Printf("✅ 已为「%s」添加 %d 条端口映射规则。\n", peerSel, len(newRules))
 		if *startNow {
-			fmt.Println("🚀 已触发后台持久化端口映射（随服务开机自启）。")
+			if liveApplied {
+				fmt.Println("🚀 已启动持久化端口映射。")
+			} else {
+				fmt.Println("⚠️ LDQ远程 桌面端未运行，规则已保存；请启动桌面端后执行 `ldq forward start`，或使用 `ldq forward run` 前台运行。")
+			}
 		}
 		printForwardStatusTable(lastStatuses, peerSel)
 
 	case "remove", "rm", "del":
-		ensureHeadlessForwardWriteAllowed("remove")
 		if len(rest) < 2 {
 			fmt.Fprintln(os.Stderr, "用法: forward remove <peer> <rule-id|index>")
 			os.Exit(2)
 		}
-		cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		resp, err := callControlPipeChecked(cCtx, tunnel.PipeRequest{
-			Action: tunnel.PipeActionHeadlessForwardOp,
-			HeadlessForwardOp: &tunnel.HeadlessForwardOpRequest{
-				Op:           "remove",
-				PeerSelector: rest[0],
-				RuleSelector: rest[1],
-			},
+		statuses, _, err := execForwardOp(ctx, tunnel.HeadlessForwardOpRequest{
+			Op:           "remove",
+			PeerSelector: rest[0],
+			RuleSelector: rest[1],
 		})
 		if err != nil {
 			log.Fatalf("删除端口映射规则失败: %v", err)
 		}
 		fmt.Printf("✅ 已删除「%s」的端口映射规则 %s\n", rest[0], rest[1])
-		printForwardStatusTable(resp.HeadlessForwards, rest[0])
+		printForwardStatusTable(statuses, rest[0])
 
 	case "enable", "disable":
-		ensureHeadlessForwardWriteAllowed(sub)
 		if len(rest) < 2 {
 			fmt.Fprintf(os.Stderr, "用法: forward %s <peer> <rule-id|index>\n", sub)
 			os.Exit(2)
 		}
-		cCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		resp, err := callControlPipeChecked(cCtx, tunnel.PipeRequest{
-			Action: tunnel.PipeActionHeadlessForwardOp,
-			HeadlessForwardOp: &tunnel.HeadlessForwardOpRequest{
-				Op:           sub,
-				PeerSelector: rest[0],
-				RuleSelector: rest[1],
-			},
+		statuses, _, err := execForwardOp(ctx, tunnel.HeadlessForwardOpRequest{
+			Op:           sub,
+			PeerSelector: rest[0],
+			RuleSelector: rest[1],
 		})
 		if err != nil {
 			log.Fatalf("更新规则状态失败: %v", err)
 		}
 		fmt.Printf("✅ 已更新「%s」的规则 %s 为 %s\n", rest[0], rest[1], map[string]string{"enable": "启用", "disable": "停用"}[sub])
-		printForwardStatusTable(resp.HeadlessForwards, rest[0])
+		printForwardStatusTable(statuses, rest[0])
 
 	case "start":
-		ensureHeadlessForwardWriteAllowed("start")
 		if len(rest) < 1 {
 			fmt.Fprintln(os.Stderr, "用法: forward start <peer>")
 			os.Exit(2)
 		}
-		cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		resp, err := callControlPipeChecked(cCtx, tunnel.PipeRequest{
-			Action: tunnel.PipeActionHeadlessForwardOp,
-			HeadlessForwardOp: &tunnel.HeadlessForwardOpRequest{
-				Op:           "start",
-				PeerSelector: rest[0],
-			},
+		statuses, _, err := execForwardOp(ctx, tunnel.HeadlessForwardOpRequest{
+			Op:           "start",
+			PeerSelector: rest[0],
 		})
 		if err != nil {
-			log.Fatalf("启动后台端口映射失败: %v", err)
+			log.Fatalf("启动持久化端口映射失败: %v", err)
 		}
-		fmt.Printf("✅ 已启动「%s」的后台持久化端口映射（随服务开机自启）。\n", rest[0])
-		printForwardStatusTable(resp.HeadlessForwards, rest[0])
+		fmt.Printf("✅ 已启动「%s」的持久化端口映射。\n", rest[0])
+		printForwardStatusTable(statuses, rest[0])
 
 	case "stop":
-		ensureHeadlessForwardWriteAllowed("stop")
 		reordered := reorderFlagsBeforePositionals(rest, nil)
 		fs := flag.NewFlagSet("forward stop", flag.ExitOnError)
 		stopAll := fs.Bool("all", false, "停止所有设备的后台端口映射")
@@ -651,24 +741,19 @@ func runForwardCmd(ctx context.Context, args []string) {
 			fmt.Fprintln(os.Stderr, "用法: forward stop <peer | -all>")
 			os.Exit(2)
 		}
-		opReq := &tunnel.HeadlessForwardOpRequest{Op: "stop"}
+		opReq := tunnel.HeadlessForwardOpRequest{Op: "stop"}
 		if *stopAll {
 			opReq.Op = "stop_all"
 		} else {
 			opReq.PeerSelector = fs.Arg(0)
 		}
-		cCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		if _, err := callControlPipeChecked(cCtx, tunnel.PipeRequest{
-			Action:            tunnel.PipeActionHeadlessForwardOp,
-			HeadlessForwardOp: opReq,
-		}); err != nil {
-			log.Fatalf("停止后台端口映射失败: %v", err)
+		if _, _, err := execForwardOp(ctx, opReq); err != nil {
+			log.Fatalf("停止持久化端口映射失败: %v", err)
 		}
 		if *stopAll {
-			fmt.Println("✅ 已停止所有设备的后台端口映射")
+			fmt.Println("✅ 已停止所有设备的持久化端口映射")
 		} else {
-			fmt.Printf("✅ 已停止「%s」的后台端口映射\n", fs.Arg(0))
+			fmt.Printf("✅ 已停止「%s」的持久化端口映射\n", fs.Arg(0))
 		}
 
 	case "run":

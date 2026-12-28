@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"sort"
 	"strings"
 	"time"
 
 	tunnel "com.ldq/ldq-tunnel"
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
 func newDesktopCLIForwardGroupID() string {
@@ -295,7 +297,300 @@ func (a *App) handleDesktopCLIBridgeConn(req tunnel.DesktopCLIBridgeRequest, con
 		}
 		tunnel.BridgeForwardRunStream(conn, sess, hub, groupID)
 
+	case "forward_status":
+		statuses := a.buildDesktopForwardStatuses()
+		_ = tunnel.WriteDesktopCLIJSON(conn, 0x01, tunnel.DesktopCLIBridgeResponse{
+			OK:              true,
+			ForwardStatuses: statuses,
+		})
+
+	case "forward_op":
+		if req.ForwardOp == nil {
+			replyErr("缺少端口映射操作参数")
+			return
+		}
+		snap, statuses, opErr := a.handleDesktopForwardOp(*req.ForwardOp)
+		if opErr != nil {
+			_ = tunnel.WriteDesktopCLIJSON(conn, 0x01, tunnel.DesktopCLIBridgeResponse{
+				OK:              false,
+				Error:           opErr.Error(),
+				ForwardStatuses: statuses,
+			})
+			return
+		}
+		if a.ctx != nil {
+			wailsruntime.EventsEmit(a.ctx, "ldq:remote-hosts-updated", snap)
+		}
+		_ = tunnel.WriteDesktopCLIJSON(conn, 0x01, tunnel.DesktopCLIBridgeResponse{
+			OK:              true,
+			ForwardStatuses: statuses,
+		})
+
 	default:
 		replyErr("未知桌面端桥接动作: " + req.Action)
+	}
+}
+
+func (a *App) resolveDesktopForwardProfile(selector string) (RemoteHostProfile, error) {
+	sel := strings.TrimSpace(selector)
+	if sel == "" {
+		return RemoteHostProfile{}, fmt.Errorf("请指定设备序号、名称或指纹前缀")
+	}
+	if prof, err := a.findRemoteProfileByID(sel); err == nil {
+		return prof, nil
+	}
+	profiles, err := loadRemoteProfilesFromPath(a.clientProfilesFilePath())
+	if err != nil {
+		return RemoteHostProfile{}, err
+	}
+	peers := make([]tunnel.HeadlessPeerProfile, 0, len(profiles))
+	for _, p := range profiles {
+		peers = append(peers, tunnel.HeadlessPeerProfile{
+			ID:                    p.ID,
+			Name:                  p.Name,
+			TunnelRoom:            p.TunnelRoom,
+			PeerCertFingerprint:   p.PeerCertFingerprint,
+			PeerClientFingerprint: p.PeerClientFingerprint,
+		})
+	}
+	target, _, rErr := tunnel.ResolveHeadlessPeer(peers, sel)
+	if rErr != nil {
+		return RemoteHostProfile{}, rErr
+	}
+	for _, p := range profiles {
+		if p.ID == target.ID {
+			return normalizeRemoteProfile(p), nil
+		}
+	}
+	return RemoteHostProfile{}, fmt.Errorf("未找到设备: %s", sel)
+}
+
+func (a *App) buildDesktopForwardStatuses() []tunnel.HeadlessForwardPeerStatus {
+	if a == nil {
+		return nil
+	}
+	profiles, _ := loadRemoteProfilesFromPath(a.clientProfilesFilePath())
+	a.clientMu.Lock()
+	views := a.buildStandalonePortForwardViewsLocked()
+	rttByID := make(map[string]float64, len(a.standalonePortForwards))
+	for id, s := range a.standalonePortForwards {
+		if s != nil && !s.closed && s.sess != nil {
+			rttByID[id] = extractSessionLiveRttMs(s.sess.Status())
+		}
+	}
+	activeHubByID := make(map[string]struct {
+		connected   bool
+		modeLabel   string
+		activeRoute string
+		rttMs       float64
+		statuses    []tunnel.PortForwardRuleStatus
+		revUnsup    bool
+	}, len(a.activeClients))
+	for id, ac := range a.activeClients {
+		if ac == nil || ac.closed || ac.fwdHub == nil {
+			continue
+		}
+		var connected bool
+		var modeLabel, activeRoute string
+		var rttMs float64
+		if ac.sess != nil {
+			st := ac.sess.Status()
+			connected = st.Connected
+			modeLabel = st.ModeLabel
+			activeRoute = st.ActiveRoute
+			rttMs = extractSessionLiveRttMs(st)
+		}
+		activeHubByID[id] = struct {
+			connected   bool
+			modeLabel   string
+			activeRoute string
+			rttMs       float64
+			statuses    []tunnel.PortForwardRuleStatus
+			revUnsup    bool
+		}{
+			connected:   connected,
+			modeLabel:   modeLabel,
+			activeRoute: activeRoute,
+			rttMs:       rttMs,
+			statuses:    ac.fwdHub.Statuses(),
+			revUnsup:    ac.fwdHub.ReverseForwardUnsupported(),
+		}
+	}
+	a.clientMu.Unlock()
+
+	viewByID := make(map[string]StandalonePortForwardView, len(views))
+	for _, v := range views {
+		viewByID[v.ProfileID] = v
+	}
+
+	byID := make(map[string]tunnel.HeadlessForwardPeerStatus, len(profiles))
+	order := make([]string, 0, len(profiles))
+	for _, p := range profiles {
+		v, hasView := viewByID[p.ID]
+		act, hasAct := activeHubByID[p.ID]
+		if len(p.PortForwards) == 0 && !hasView {
+			continue
+		}
+		item := tunnel.HeadlessForwardPeerStatus{
+			PeerID:               p.ID,
+			PeerName:             p.Name,
+			PeerShortFingerprint: tunnel.ShortFingerprint(p.PeerCertFingerprint),
+			Rules:                append([]tunnel.PortForwardRule(nil), p.PortForwards...),
+		}
+		if hasView {
+			item.AutoStart = v.Enabled
+			item.Running = v.Enabled
+			item.Connecting = v.Connecting
+			item.Connected = v.Connected
+			item.ModeLabel = v.ModeLabel
+			item.ActiveRoute = v.ActiveRoute
+			item.RttMs = rttByID[p.ID]
+			item.Error = v.Error
+			item.Rules = append([]tunnel.PortForwardRule(nil), v.PortForwards...)
+			item.Statuses = append([]tunnel.PortForwardRuleStatus(nil), v.PortForwardStatuses...)
+			item.ReverseForwardUnsupported = v.ReverseForwardUnsupported
+		} else if hasAct && len(p.PortForwards) > 0 {
+			item.Running = true
+			item.Connected = act.connected
+			item.ModeLabel = act.modeLabel
+			item.ActiveRoute = act.activeRoute
+			item.RttMs = act.rttMs
+			item.Statuses = append([]tunnel.PortForwardRuleStatus(nil), act.statuses...)
+			item.ReverseForwardUnsupported = act.revUnsup
+		}
+		byID[p.ID] = item
+		order = append(order, p.ID)
+	}
+	// Include any standalone forward whose profile was removed from disk concurrently.
+	for _, v := range views {
+		if _, exists := byID[v.ProfileID]; exists {
+			continue
+		}
+		byID[v.ProfileID] = tunnel.HeadlessForwardPeerStatus{
+			PeerID:                    v.ProfileID,
+			PeerName:                  v.ProfileName,
+			AutoStart:                 v.Enabled,
+			Running:                   v.Enabled,
+			Connecting:                v.Connecting,
+			Connected:                 v.Connected,
+			ModeLabel:                 v.ModeLabel,
+			ActiveRoute:               v.ActiveRoute,
+			RttMs:                     rttByID[v.ProfileID],
+			Error:                     v.Error,
+			Rules:                     append([]tunnel.PortForwardRule(nil), v.PortForwards...),
+			Statuses:                  append([]tunnel.PortForwardRuleStatus(nil), v.PortForwardStatuses...),
+			ReverseForwardUnsupported: v.ReverseForwardUnsupported,
+		}
+		order = append(order, v.ProfileID)
+	}
+
+	out := make([]tunnel.HeadlessForwardPeerStatus, 0, len(order))
+	for _, id := range order {
+		out = append(out, byID[id])
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Running != out[j].Running {
+			return out[i].Running
+		}
+		return strings.ToLower(out[i].PeerName) < strings.ToLower(out[j].PeerName)
+	})
+	return out
+}
+
+func (a *App) handleDesktopForwardOp(req tunnel.HeadlessForwardOpRequest) (RemoteClientSnapshot, []tunnel.HeadlessForwardPeerStatus, error) {
+	op := strings.ToLower(strings.TrimSpace(req.Op))
+	switch op {
+	case "stop_all":
+		snap, err := a.StopAllStandalonePortForwards()
+		return snap, a.buildDesktopForwardStatuses(), err
+
+	case "start":
+		prof, err := a.resolveDesktopForwardProfile(req.PeerSelector)
+		if err != nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), err
+		}
+		snap, err := a.StartStandalonePortForward(prof.ID)
+		return snap, a.buildDesktopForwardStatuses(), err
+
+	case "stop":
+		prof, err := a.resolveDesktopForwardProfile(req.PeerSelector)
+		if err != nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), err
+		}
+		snap, err := a.StopStandalonePortForward(prof.ID)
+		return snap, a.buildDesktopForwardStatuses(), err
+
+	case "add":
+		if req.Rule == nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), fmt.Errorf("缺少端口映射规则")
+		}
+		prof, err := a.resolveDesktopForwardProfile(req.PeerSelector)
+		if err != nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), err
+		}
+		nextRules := append([]tunnel.PortForwardRule(nil), prof.PortForwards...)
+		nextRules = append(nextRules, *req.Rule)
+		snap, err := a.SaveProfilePortForwards(prof.ID, nextRules)
+		if err != nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), err
+		}
+		if req.StartNow {
+			if sSnap, sErr := a.StartStandalonePortForward(prof.ID); sErr != nil {
+				return snap, a.buildDesktopForwardStatuses(), sErr
+			} else {
+				snap = sSnap
+			}
+		}
+		return snap, a.buildDesktopForwardStatuses(), nil
+
+	case "remove":
+		prof, err := a.resolveDesktopForwardProfile(req.PeerSelector)
+		if err != nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), err
+		}
+		_, rIdx, rErr := tunnel.ResolvePortForwardRule(prof.PortForwards, req.RuleSelector)
+		if rErr != nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), rErr
+		}
+		nextRules := append([]tunnel.PortForwardRule(nil), prof.PortForwards[:rIdx]...)
+		nextRules = append(nextRules, prof.PortForwards[rIdx+1:]...)
+		snap, err := a.SaveProfilePortForwards(prof.ID, nextRules)
+		if err != nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), err
+		}
+		hasEnabled := false
+		for _, r := range nextRules {
+			if r.Enabled {
+				hasEnabled = true
+				break
+			}
+		}
+		if !hasEnabled {
+			if sSnap, sErr := a.StopStandalonePortForward(prof.ID); sErr == nil {
+				snap = sSnap
+			}
+		}
+		return snap, a.buildDesktopForwardStatuses(), nil
+
+	case "enable", "disable":
+		enable := op == "enable"
+		prof, err := a.resolveDesktopForwardProfile(req.PeerSelector)
+		if err != nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), err
+		}
+		_, rIdx, rErr := tunnel.ResolvePortForwardRule(prof.PortForwards, req.RuleSelector)
+		if rErr != nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), rErr
+		}
+		nextRules := append([]tunnel.PortForwardRule(nil), prof.PortForwards...)
+		nextRules[rIdx].Enabled = enable
+		snap, err := a.SaveProfilePortForwards(prof.ID, nextRules)
+		if err != nil {
+			return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), err
+		}
+		return snap, a.buildDesktopForwardStatuses(), nil
+
+	default:
+		return RemoteClientSnapshot{}, a.buildDesktopForwardStatuses(), fmt.Errorf("未知端口映射操作: %s", req.Op)
 	}
 }

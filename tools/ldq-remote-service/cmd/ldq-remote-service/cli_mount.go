@@ -110,8 +110,8 @@ func runMountListCmd(args []string) {
 		mounts = resp.HeadlessMounts
 	} else {
 		// Fallback to local file when service isn't running.
-		stateDir, _, _ := resolveControllerStateDir()
-		peers, lErr := tunnel.LoadHeadlessPeers(stateDir)
+		cc := resolveControllerContext()
+		peers, lErr := tunnel.LoadMountPeersForMode(cc.StateDir, cc.Source == tunnel.ControllerSourceHeadless)
 		if lErr != nil {
 			log.Fatalf("读取远程挂载列表失败: %v", lErr)
 		}
@@ -247,7 +247,7 @@ func runMountForegroundCmd(ctx context.Context, args []string) {
 		mountPoint = fs.Arg(1)
 	}
 
-	peer, stateDir, disableOverlay, err := loadFullHeadlessPeerForDial(ctx, peerSel)
+	peer, stateDir, disableOverlay, err := loadFullPeerForDial(ctx, peerSel)
 	if err != nil {
 		log.Fatalf("加载目标设备失败: %v", err)
 	}
@@ -257,6 +257,7 @@ func runMountForegroundCmd(ctx context.Context, args []string) {
 	ro := *readOnly || *readOnlyLong
 
 	fmt.Fprintf(os.Stderr, "⏳ 正在连接「%s」并挂载到 %s ...\n", peer.Name, mountPoint)
+	unmountReported := false
 	err = tunnel.RunForegroundRemoteMount(ctx, tunnel.ForegroundMountOptions{
 		Peer:            peer,
 		StateDir:        stateDir,
@@ -279,11 +280,25 @@ func runMountForegroundCmd(ctx context.Context, args []string) {
 			}
 			fmt.Fprintln(os.Stderr, "   前台运行中，按 Ctrl+C 自动安全卸载并退出。")
 		},
+		OnUnmounting: func() {
+			// Put a newline after echoed ^C so subsequent log lines start cleanly at column 0.
+			fmt.Fprintln(os.Stderr)
+		},
+		OnUnmounted: func(lazy bool) {
+			unmountReported = true
+			if lazy {
+				fmt.Fprintf(os.Stderr, "✅ 已延迟卸载 %s（仍有程序打开该目录，关闭相关窗口后将自动回收）。\n", mountPoint)
+			} else {
+				fmt.Fprintf(os.Stderr, "✅ 已安全卸载 %s。\n", mountPoint)
+			}
+		},
 	})
 	if err != nil {
 		log.Fatalf("远程挂载失败: %v", err)
 	}
-	fmt.Fprintf(os.Stderr, "\n✅ 已安全卸载 %s。\n", mountPoint)
+	if !unmountReported {
+		fmt.Fprintf(os.Stderr, "\n✅ 已安全卸载 %s。\n", mountPoint)
+	}
 }
 
 func runMountAddCmd(args []string, allowReuseExisting bool) {
@@ -338,7 +353,7 @@ func runMountAddCmd(args []string, allowReuseExisting bool) {
 		},
 	})
 	if err != nil {
-		log.Fatalf("添加/启动远程挂载失败: %v（如需脱离后台服务直接前台挂载，可执行 `ldq mount run %s`）", err, quoteShellArg(peerSel))
+		log.Fatalf("添加/启动远程挂载失败: %v（如需免 sudo 直接前台挂载，可执行 `ldq mount run %s`）", err, quoteShellArg(peerSel))
 	}
 	if startNow {
 		fmt.Println("✅ 远程文件系统已挂载（后台运行，可执行 `ldq umount <设备>` 卸载）")

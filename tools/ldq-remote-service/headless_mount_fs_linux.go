@@ -1369,17 +1369,29 @@ func mountFUSEServer(mountPoint string, root *ldqMountNode, peerName string, rea
 	return srv, nil
 }
 
+func formatMountSingleLineError(err error) string {
+	if err == nil {
+		return ""
+	}
+	return strings.Join(strings.Fields(err.Error()), " ")
+}
+
 // unmountFUSEPath cleanly unmounts a FUSE server and falls back to lazy unmount if busy.
 func unmountFUSEPath(srv *fuse.Server, mountPoint string) {
+	_ = unmountFUSEPathVerbose(srv, mountPoint)
+}
+
+func unmountFUSEPathVerbose(srv *fuse.Server, mountPoint string) (lazy bool) {
 	if srv != nil {
 		if err := srv.Unmount(); err == nil {
-			return
+			return false
 		} else {
-			log.Printf("[headless-mount] ⚠️ 常规卸载 %s 返回: %v，尝试延迟卸载", mountPoint, err)
+			log.Printf("[mount] ⚠️ 常规卸载 %s 返回: %s，尝试延迟卸载", mountPoint, formatMountSingleLineError(err))
+			lazy = true
 		}
 	}
 	if mountPoint == "" {
-		return
+		return lazy
 	}
 	for _, cmdArgs := range [][]string{
 		{"fusermount3", "-uz", mountPoint},
@@ -1388,7 +1400,8 @@ func unmountFUSEPath(srv *fuse.Server, mountPoint string) {
 	} {
 		if bin, err := exec.LookPath(cmdArgs[0]); err == nil {
 			_ = exec.Command(bin, cmdArgs[1:]...).Run()
-			return
+			return true
 		}
 	}
+	return lazy
 }
