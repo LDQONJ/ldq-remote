@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -10,6 +11,20 @@ import (
 
 	tunnel "com.ldq/ldq-tunnel"
 )
+
+func testDesktopCLIBridgeAddr(t *testing.T, prefix string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf(`\\.\pipe\%s-%d`, prefix, time.Now().UnixNano())
+	}
+	// macOS t.TempDir() paths can exceed the 104-byte sockaddr_un.sun_path limit.
+	sockDir, err := os.MkdirTemp("/tmp", "ldq-cli-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	return filepath.Join(sockDir, "cli.sock")
+}
 
 func TestDesktopCLIBridgeForwardStatusAndOp(t *testing.T) {
 	tmpDir := t.TempDir()
@@ -33,12 +48,7 @@ func TestDesktopCLIBridgeForwardStatusAndOp(t *testing.T) {
 		t.Fatalf("SaveRemoteProfile: %v", err)
 	}
 
-	var addr string
-	if runtime.GOOS == "windows" {
-		addr = fmt.Sprintf(`\\.\pipe\ldq-cli-bridge-test-%d`, time.Now().UnixNano())
-	} else {
-		addr = filepath.Join(tmpDir, "cli-bridge.sock")
-	}
+	addr := testDesktopCLIBridgeAddr(t, "ldq-cli-bridge-test")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -146,12 +156,7 @@ func TestDesktopCLIBridgeMountStatusAndOp(t *testing.T) {
 		t.Fatalf("SaveRemoteProfile: %v", err)
 	}
 
-	var addr string
-	if runtime.GOOS == "windows" {
-		addr = fmt.Sprintf(`\\.\pipe\ldq-cli-mount-test-%d`, time.Now().UnixNano())
-	} else {
-		addr = filepath.Join(tmpDir, "cli-mount.sock")
-	}
+	addr := testDesktopCLIBridgeAddr(t, "ldq-cli-mount-test")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

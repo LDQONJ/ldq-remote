@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -15,7 +16,13 @@ func testCLIBridgeAddr(t *testing.T) string {
 	if runtime.GOOS == "windows" {
 		return `\\.\pipe\ldq-cli-test-` + newLoopTraceID("p")
 	}
-	return filepath.Join(t.TempDir(), "cli.sock")
+	// macOS t.TempDir() paths can exceed the 104-byte sockaddr_un.sun_path limit.
+	sockDir, err := os.MkdirTemp("/tmp", "ldq-cli-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	return filepath.Join(sockDir, "cli.sock")
 }
 
 func TestDesktopCLIBridgeRoundTripAndStream(t *testing.T) {
