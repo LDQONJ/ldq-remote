@@ -11,7 +11,6 @@ import (
 	tunnel "com.ldq/ldq-tunnel"
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/mattn/go-runewidth"
 )
 
 type tuiTrackedModes struct {
@@ -396,7 +395,7 @@ func writeTextToRow(row []uv.Cell, x, maxX int, s string, style uv.Style) int {
 		maxX = len(row)
 	}
 	for _, r := range s {
-		rw := runewidth.RuneWidth(r)
+		rw := cliRuneWidth(r)
 		if rw <= 0 {
 			continue
 		}
@@ -416,7 +415,7 @@ func truncateDisplayWidth(s string, maxW int) string {
 	if maxW <= 0 {
 		return ""
 	}
-	if runewidth.StringWidth(s) <= maxW {
+	if cliStringWidth(s) <= maxW {
 		return s
 	}
 	if maxW <= 1 {
@@ -425,7 +424,7 @@ func truncateDisplayWidth(s string, maxW int) string {
 	var b strings.Builder
 	w := 0
 	for _, r := range s {
-		rw := runewidth.RuneWidth(r)
+		rw := cliRuneWidth(r)
 		if rw <= 0 {
 			continue
 		}
@@ -631,7 +630,7 @@ func (ui *termTUI) buildFrame() *tuiRenderedFrame {
 		}
 		if paneH >= 3 {
 			msg := "暂无打开的终端标签页 · 按 Ctrl+] n 新建，或 Ctrl+] d 退出"
-			startX := (w - runewidth.StringWidth(msg)) / 2
+			startX := (w - cliStringWidth(msg)) / 2
 			if startX < 0 {
 				startX = 0
 			}
@@ -734,7 +733,7 @@ func (ui *termTUI) buildTabBarRow(w int) ([]uv.Cell, []tuiHitRegion) {
 
 	rightWidth := 0
 	for _, rs := range rightSegs {
-		rightWidth += runewidth.StringWidth(rs.text)
+		rightWidth += cliStringWidth(rs.text)
 	}
 	if rightWidth > w-12 {
 		rightSegs = nil
@@ -766,7 +765,7 @@ func (ui *termTUI) buildTabBarRow(w int) ([]uv.Cell, []tuiHitRegion) {
 		x = writeTextToRow(row, x, rightStartX, " ", hostStyle)
 		x = writeTextToRow(row, x, rightStartX, "●", uv.Style{Fg: dotColor, Bg: colHostBg})
 		x = writeTextToRow(row, x, rightStartX, " "+hostLabel, hostStyle)
-		if ui.routeBrief != "" && rightStartX-x > runewidth.StringWidth(ui.routeBrief)+26 {
+		if ui.routeBrief != "" && rightStartX-x > cliStringWidth(ui.routeBrief)+26 {
 			x = writeTextToRow(row, x, rightStartX, " "+ui.routeBrief, hostSubStyle)
 		}
 		x = writeTextToRow(row, x, rightStartX, " ", hostStyle)
@@ -775,7 +774,7 @@ func (ui *termTUI) buildTabBarRow(w int) ([]uv.Cell, []tuiHitRegion) {
 
 	// Middle tabs area: reserve 4 cols for " + " button.
 	plusText := " + "
-	plusW := runewidth.StringWidth(plusText)
+	plusW := cliStringWidth(plusText)
 	tabBudgetEnd := rightStartX - plusW - 1
 	if tabBudgetEnd < x {
 		tabBudgetEnd = x
@@ -799,7 +798,7 @@ func (ui *termTUI) buildTabBarRow(w int) ([]uv.Cell, []tuiHitRegion) {
 	if ui.activeIdx >= 0 && ui.activeIdx < len(ui.tabs) {
 		estWidth := func(idx int) int {
 			lbl := truncateDisplayWidth(ui.tabs[idx].title, maxTitleW)
-			return runewidth.StringWidth(fmt.Sprintf(" %d:%s × ", idx+1, lbl)) + 1
+			return cliStringWidth(fmt.Sprintf(" %d:%s × ", idx+1, lbl)) + 1
 		}
 		total := 0
 		for i := range ui.tabs {
@@ -851,7 +850,7 @@ func (ui *termTUI) buildTabBarRow(w int) ([]uv.Cell, []tuiHitRegion) {
 			dotStr = "•"
 			dotCol = colOnlineDot
 		}
-		needW := runewidth.StringWidth(prefix+dotStr+title) + 3 // " × "
+		needW := cliStringWidth(prefix+dotStr+title) + 3 // " × "
 		if x+needW > tabBudgetEnd && i > startIdx {
 			if x+1 <= tabBudgetEnd {
 				x = writeTextToRow(row, x, tabBudgetEnd, "›", barStyle)
@@ -1029,7 +1028,7 @@ func (ui *termTUI) drawRenameModal(frame *tuiRenderedFrame) {
 	// Scroll horizontally inside input box if text is wider than inputW-1.
 	viewStart := 0
 	for {
-		wBeforeCur := runewidth.StringWidth(string(runes[viewStart:curPos]))
+		wBeforeCur := cliStringWidth(string(runes[viewStart:curPos]))
 		if wBeforeCur < inputW-1 || viewStart >= curPos {
 			break
 		}
@@ -1037,7 +1036,7 @@ func (ui *termTUI) drawRenameModal(frame *tuiRenderedFrame) {
 	}
 	visText := string(runes[viewStart:])
 	writeTextToRow(frame.rows[inputRow], inputX, inputX+inputW, visText, inStyle)
-	curScreenX := inputX + runewidth.StringWidth(string(runes[viewStart:curPos]))
+	curScreenX := inputX + cliStringWidth(string(runes[viewStart:curPos]))
 	if curScreenX >= inputX+inputW {
 		curScreenX = inputX + inputW - 1
 	}
@@ -1097,7 +1096,7 @@ func (ui *termTUI) drawHelpModal(frame *tuiRenderedFrame) {
 	}
 	if y+boxH-1 < len(frame.rows) {
 		foot := " 按任意键或点击关闭 "
-		fx := x + (boxW-runewidth.StringWidth(foot))/2
+		fx := x + (boxW-cliStringWidth(foot))/2
 		if fx > x+1 {
 			writeTextToRow(frame.rows[y+boxH-1], fx, x+boxW-1, foot, uv.Style{Fg: colModalMuted, Bg: colModalBg})
 		}

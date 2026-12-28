@@ -126,8 +126,21 @@ func redactServiceConfigForDisplay(cfg tunnel.ServiceConfig) tunnel.ServiceConfi
 	return out
 }
 
+// cliWidthCond treats East Asian Ambiguous symbols (●, ×, ·, box-drawing, arrows, etc.)
+// as width 1 to match charm.land/cvt and default VTE/GNOME Terminal/Windows Terminal/iTerm2
+// rendering even under LANG=zh_CN.UTF-8 locales.
+var cliWidthCond = &runewidth.Condition{EastAsianWidth: false}
+
+func cliRuneWidth(r rune) int {
+	return cliWidthCond.RuneWidth(r)
+}
+
+func cliStringWidth(s string) int {
+	return cliWidthCond.StringWidth(s)
+}
+
 func padDisplayRight(s string, width int) string {
-	w := runewidth.StringWidth(s)
+	w := cliStringWidth(s)
 	if w >= width {
 		return s
 	}
@@ -138,11 +151,11 @@ func formatAlignedTable(headers []string, rows [][]string) string {
 	cols := len(headers)
 	widths := make([]int, cols)
 	for i, h := range headers {
-		widths[i] = runewidth.StringWidth(h)
+		widths[i] = cliStringWidth(h)
 	}
 	for _, row := range rows {
 		for i := 0; i < cols && i < len(row); i++ {
-			if w := runewidth.StringWidth(row[i]); w > widths[i] {
+			if w := cliStringWidth(row[i]); w > widths[i] {
 				widths[i] = w
 			}
 		}

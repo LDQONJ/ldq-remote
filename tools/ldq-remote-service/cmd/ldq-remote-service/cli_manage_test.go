@@ -159,3 +159,12 @@ func TestBuildDisplayRelayRowsHidesFreeP2PAddresses(t *testing.T) {
 	}
 }
 
+func TestCLIStringWidthNarrowAmbiguous(t *testing.T) {
+	if got := cliStringWidth("●×·•─│╭…←→"); got != 10 {
+		t.Fatalf("expected ambiguous symbols width=10, got %d", got)
+	}
+	if got := cliStringWidth("中文A"); got != 5 {
+		t.Fatalf("expected CJK+ASCII width=5, got %d", got)
+	}
+}
+

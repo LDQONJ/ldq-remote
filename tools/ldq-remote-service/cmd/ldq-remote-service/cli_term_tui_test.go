@@ -8,6 +8,7 @@ import (
 
 	"charm.land/cvt"
 	tunnel "com.ldq/ldq-tunnel"
+	"github.com/mattn/go-runewidth"
 )
 
 func TestTUIInputParserSGRMouseAndBracketedPaste(t *testing.T) {
@@ -248,5 +249,69 @@ func TestTUIRenderFrameTabBarHitsModalsAndDiff(t *testing.T) {
 	}
 	if c := outer.CellAt(18, 2); c != nil && c.Content != "" && c.Content != " " {
 		t.Fatalf("diff paint failed to clear stale right tail on shortened row: %#v", c)
+	}
+}
+
+func TestTUITabBarFlushRightUnderEastAsianLocale(t *testing.T) {
+	prevEA := runewidth.DefaultCondition.EastAsianWidth
+	runewidth.DefaultCondition.EastAsianWidth = true
+	defer func() {
+		runewidth.DefaultCondition.EastAsianWidth = prevEA
+	}()
+
+	tab := newTUITab(tunnel.TerminalSessionInfo{SessionID: "t1", Title: "btop4win++", State: "running"}, nil, 99, 9)
+	defer tab.closeLocal()
+	ui := &termTUI{
+		peerName:        "HUAWEI",
+		tunnelConnected: true,
+		routeBrief:      "中继 19ms",
+		width:           100,
+		height:          10,
+		tabs:            []*tuiTab{tab},
+		activeIdx:       0,
+	}
+
+	frame := ui.buildFrame()
+	// Ambiguous symbols ● and × must occupy exactly 1 logical cell to match narrow terminal rendering.
+	foundDot, foundClose := false, false
+	for _, c := range frame.rows[0] {
+		if c.Content == "●" {
+			foundDot = true
+			if c.Width != 1 {
+				t.Fatalf("expected ● width=1, got %d", c.Width)
+			}
+		}
+		if c.Content == "×" {
+			foundClose = true
+			if c.Width != 1 {
+				t.Fatalf("expected × width=1, got %d", c.Width)
+			}
+		}
+	}
+	if !foundDot || !foundClose {
+		t.Fatalf("expected ● and × in tab bar row (dot=%v close=%v)", foundDot, foundClose)
+	}
+
+	out := renderTUIFrameDiff(nil, frame)
+	outer := cvt.NewEmulator(100, 10)
+	defer outer.Close()
+	_, _ = outer.Write(out)
+
+	// Rightmost column must still be the styled "分离" button trailing space (not blank background gap).
+	if c := outer.CellAt(99, 0); c == nil || c.Content != " " || c.Style.Bg == nil {
+		t.Fatalf("tab bar right edge cell at col 99 lost button background: %#v", c)
+	}
+	// Verify every click hitbox aligns with the rendered glyph position in the narrow-width emulator.
+	for _, hr := range frame.hitRegions {
+		switch hr.kind {
+		case "close":
+			if c := outer.CellAt(hr.startX, 0); c == nil || c.Content != "×" {
+				t.Fatalf("close hitbox startX=%d misaligned, rendered=%#v", hr.startX, c)
+			}
+		case "detach":
+			if c := outer.CellAt(hr.startX+1, 0); c == nil || c.Content != "分" {
+				t.Fatalf("detach hitbox startX=%d misaligned, rendered=%#v", hr.startX, c)
+			}
+		}
 	}
 }
