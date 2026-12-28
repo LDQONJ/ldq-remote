@@ -38,6 +38,7 @@ func main() {
 		{RelPath: winupdate.StreamerExeName, SrcPath: filepath.Join(*stageDir, winupdate.StreamerExeName)},
 		{RelPath: winupdate.VddKeeperExeName, SrcPath: filepath.Join(*stageDir, winupdate.VddKeeperExeName)},
 		{RelPath: winupdate.ViewerExeName, SrcPath: filepath.Join(*stageDir, winupdate.ViewerExeName)},
+		{RelPath: "ldq.cmd", SrcPath: filepath.Join(*stageDir, "ldq.cmd")},
 	}
 
 	if strings.EqualFold(*arch, "amd64") {

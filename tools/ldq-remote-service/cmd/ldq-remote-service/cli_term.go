@@ -310,7 +310,8 @@ func runTermCmd(ctx context.Context, args []string) {
 	var (
 		backend            tuiTermBackend
 		targetName         string
-		remoteSess         *tunnel.ClientSession
+		remoteModeLabel    string
+		remoteRttMs        float64
 		remoteHostHeadless bool
 	)
 	if target.IsLocal {
@@ -318,27 +319,54 @@ func runTermCmd(ctx context.Context, args []string) {
 		backend = lb
 		targetName = lb.DisplayName()
 	} else {
-		peer, stateDir, disableOverlay, err := loadFullHeadlessPeerForDial(ctx, target.PeerSel)
+		peer, stateDir, disableOverlay, err := loadFullPeerForDial(ctx, target.PeerSel)
 		if err != nil {
 			log.Fatalf("加载目标设备失败: %v", err)
 		}
 		remoteHostHeadless = peer.HostHeadless
-
-		cfg := tunnel.BuildClientConfigForHeadlessPeer(peer, stateDir, *modeOverride, nil, disableOverlay)
-		cfg.MaxTotalTimeout = 25 * time.Second
-
-		if !*asJSON {
-			fmt.Fprintf(os.Stderr, "⏳ 正在连接「%s」...\n", peer.Name)
-		}
-		sess, err := tunnel.StartClient(ctx, cfg)
-		if err != nil {
-			log.Fatalf("连接「%s」失败: %v", peer.Name, err)
-		}
-		rb := &remoteTermBackend{peerName: peer.Name, cfg: cfg, sess: sess}
-		defer rb.Close()
-		remoteSess = sess
-		backend = rb
 		targetName = peer.Name
+
+		// Reuse the running desktop GUI or headless daemon's shared long-lived tunnel pool
+		// (unless the user explicitly requested a transport mode override via -mode).
+		cc := resolveControllerContext()
+		var bridgeBackend *desktopBridgeTermBackend
+		if strings.TrimSpace(*modeOverride) == "" {
+			if bridgeAddr, pingResp, ok := resolveActiveCLIBridge(ctx, cc); ok {
+				bridgeBackend = &desktopBridgeTermBackend{
+					addr:      bridgeAddr,
+					peerName:  peer.Name,
+					profileID: peer.ID,
+				}
+				if sum, has := pingResp.Tunnels[peer.ID]; has {
+					cp := sum
+					bridgeBackend.setTunnelSummary(&cp)
+					remoteModeLabel = sum.ModeLabel
+					remoteRttMs = sum.RttMs
+				} else {
+					remoteModeLabel = "已连接"
+				}
+				backend = bridgeBackend
+			}
+		}
+
+		if bridgeBackend == nil {
+			cfg := tunnel.BuildClientConfigForHeadlessPeer(peer, stateDir, *modeOverride, nil, disableOverlay)
+			cfg.MaxTotalTimeout = 25 * time.Second
+
+			if !*asJSON {
+				fmt.Fprintf(os.Stderr, "⏳ 正在连接「%s」...\n", peer.Name)
+			}
+			sess, err := tunnel.StartClient(ctx, cfg)
+			if err != nil {
+				log.Fatalf("连接「%s」失败: %v", peer.Name, err)
+			}
+			rb := &remoteTermBackend{peerName: peer.Name, cfg: cfg, sess: sess}
+			defer rb.Close()
+			st := sess.Status()
+			remoteModeLabel = st.ModeLabel
+			remoteRttMs = st.RttMs
+			backend = rb
+		}
 	}
 
 	termKind := "远程终端"
@@ -362,8 +390,13 @@ func runTermCmd(ctx context.Context, args []string) {
 		if target.IsLocal {
 			fmt.Printf("本机设备: %s (%s, 本机直连)\n", targetName, formatHostOSLabel(resp.HostOS, false))
 		} else {
-			st := remoteSess.Status()
-			fmt.Printf("目标设备: %s (%s, %s)\n", targetName, formatHostOSLabel(resp.HostOS, remoteHostHeadless), st.ModeLabel)
+			if bb, ok := backend.(*desktopBridgeTermBackend); ok {
+				if sum := bb.currentSummary(); sum != nil && sum.ModeLabel != "" {
+					remoteModeLabel = sum.ModeLabel
+					remoteRttMs = sum.RttMs
+				}
+			}
+			fmt.Printf("目标设备: %s (%s, %s)\n", targetName, formatHostOSLabel(resp.HostOS, remoteHostHeadless), remoteModeLabel)
 		}
 		if len(resp.AvailableShells) > 0 {
 			shells := make([]string, 0, len(resp.AvailableShells))
@@ -434,9 +467,9 @@ func runTermCmd(ctx context.Context, args []string) {
 		}
 		if selfSID := tunnel.DetectCurrentLocalTerminalSessionID(cachedSessions); selfSID != "" {
 			fmt.Fprintf(os.Stderr, "⚠️ 当前已处于本机 LDQ 持久化终端内部（会话 %s），禁止嵌套打开本机终端（会导致画面无限刷屏循环）。\n", selfSID)
-			fmt.Fprintln(os.Stderr, "   • 请先按 Ctrl+B 再按 d（或 Ctrl+] 再按 d）分离退回到外层终端，再执行 `ldq-agent term`")
-			fmt.Fprintln(os.Stderr, "   • 如需连接其他远端设备，可直接执行: ldq-agent term <设备名>")
-			fmt.Fprintln(os.Stderr, "   • 如需查看或管理本机终端列表，可执行: ldq-agent term list")
+			fmt.Fprintln(os.Stderr, "   • 请先按 Ctrl+B 再按 d（或 Ctrl+] 再按 d）分离退回到外层终端，再执行 `ldq term`")
+			fmt.Fprintln(os.Stderr, "   • 如需连接其他远端设备，可直接执行: ldq term <设备名>")
+			fmt.Fprintln(os.Stderr, "   • 如需查看或管理本机终端列表，可执行: ldq term list")
 			os.Exit(1)
 		}
 	}
@@ -527,10 +560,15 @@ func runTermCmd(ctx context.Context, args []string) {
 	if target.IsLocal {
 		fmt.Fprintf(os.Stderr, "✅ 已进入本机终端「%s」· 会话 %s (%s)\n", targetName, cliInfo.SessionID, cliInfo.ShellLabel)
 	} else {
-		st := remoteSess.Status()
-		fmt.Fprintf(os.Stderr, "✅ 已连接「%s」(%s", targetName, st.ModeLabel)
-		if st.RttMs > 0 {
-			fmt.Fprintf(os.Stderr, ", %.0fms", st.RttMs)
+		if bb, ok := backend.(*desktopBridgeTermBackend); ok {
+			if sum := bb.currentSummary(); sum != nil && sum.ModeLabel != "" {
+				remoteModeLabel = sum.ModeLabel
+				remoteRttMs = sum.RttMs
+			}
+		}
+		fmt.Fprintf(os.Stderr, "✅ 已连接「%s」(%s", targetName, remoteModeLabel)
+		if remoteRttMs > 0 {
+			fmt.Fprintf(os.Stderr, ", %.0fms", remoteRttMs)
 		}
 		fmt.Fprintf(os.Stderr, ") · 会话 %s (%s)\n", cliInfo.SessionID, cliInfo.ShellLabel)
 	}
@@ -539,9 +577,14 @@ func runTermCmd(ctx context.Context, args []string) {
 	}
 
 	var prevTermState *term.State
+	var restoreVT func()
 	var modeTracker termhostproto.VTModeTracker
 	var ttyCleaned bool
 	restoreTTY := func() {
+		if restoreVT != nil {
+			restoreVT()
+			restoreVT = nil
+		}
 		if prevTermState != nil {
 			_ = term.Restore(stdinFd, prevTermState)
 			prevTermState = nil
@@ -565,6 +608,7 @@ func runTermCmd(ctx context.Context, args []string) {
 		if st, rawErr := term.MakeRaw(stdinFd); rawErr == nil {
 			prevTermState = st
 		}
+		restoreVT = enableTerminalVT(stdinFd, stdoutFd)
 		defer restoreTTY()
 	}
 
@@ -624,10 +668,10 @@ func runTermCmd(ctx context.Context, args []string) {
 			_ = cli.Detach()
 			restoreTTY()
 			if target.IsLocal {
-				fmt.Fprintf(os.Stderr, "\n✅ 已分离本机终端（会话 %s 仍在后台运行，可用 `ldq-agent term attach %s` 重连）\n",
+				fmt.Fprintf(os.Stderr, "\n✅ 已分离本机终端（会话 %s 仍在后台运行，可用 `ldq term attach %s` 重连）\n",
 					cliInfo.SessionID, cliInfo.SessionID)
 			} else {
-				fmt.Fprintf(os.Stderr, "\n✅ 已分离远程终端（会话 %s 仍在对端后台运行，可用 `ldq-agent term attach %s %s` 重连）\n",
+				fmt.Fprintf(os.Stderr, "\n✅ 已分离远程终端（会话 %s 仍在对端后台运行，可用 `ldq term attach %s %s` 重连）\n",
 					cliInfo.SessionID, quoteShellArg(targetName), cliInfo.SessionID)
 			}
 			return

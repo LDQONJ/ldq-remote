@@ -38,8 +38,10 @@ var (
 	procCoInitialize  = modOle32.NewProc("CoInitializeEx")
 	procCoUninit      = modOle32.NewProc("CoUninitialize")
 	procCoCreateInst  = modOle32.NewProc("CoCreateInstance")
-	modShell32        = windows.NewLazySystemDLL("shell32.dll")
-	procSHGetFolderP  = modShell32.NewProc("SHGetFolderPathW")
+	modShell32              = windows.NewLazySystemDLL("shell32.dll")
+	procSHGetFolderP        = modShell32.NewProc("SHGetFolderPathW")
+	modUser32Env            = windows.NewLazySystemDLL("user32.dll")
+	procSendMessageTimeoutW = modUser32Env.NewProc("SendMessageTimeoutW")
 	clsidShellLink    = windows.GUID{Data1: 0x00021401, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 	iidIShellLinkW    = windows.GUID{Data1: 0x000214F9, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
 	iidIPersistFile   = windows.GUID{Data1: 0x0000010B, Data2: 0x0000, Data3: 0x0000, Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
@@ -260,6 +262,83 @@ func SetAutostartEnabled(appDir string, enabled bool) error {
 	}
 	exe := filepath.Join(appDir, DesktopExeName)
 	return k.SetStringValue(AutostartValueName, syscall.EscapeArg(exe)+" -minimized")
+}
+
+// GetInstallDirInSystemPath reports whether appDir is currently present in HKLM system PATH.
+func GetInstallDirInSystemPath(appDir string) bool {
+	if strings.TrimSpace(appDir) == "" {
+		return false
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, SystemEnvRegPath, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue(SystemPathValueName)
+	if err != nil {
+		return false
+	}
+	_, wouldAdd := AddDirToPathValue(val, appDir)
+	return !wouldAdd
+}
+
+// SetInstallDirInSystemPath idempotently adds or removes appDir in HKLM system PATH
+// (preserving REG_EXPAND_SZ and unexpanded variables like %SystemRoot%) and notifies
+// Windows shells via WM_SETTINGCHANGE.
+func SetInstallDirInSystemPath(appDir string, enabled bool) error {
+	cleanDir := strings.TrimRight(strings.TrimSpace(appDir), `\/`)
+	if cleanDir == "" {
+		return nil
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, SystemEnvRegPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+
+	cur, _, err := k.GetStringValue(SystemPathValueName)
+	if err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
+	var (
+		next    string
+		changed bool
+	)
+	if enabled {
+		next, changed = AddDirToPathValue(cur, cleanDir)
+	} else {
+		next, changed = RemoveDirFromPathValue(cur, cleanDir)
+	}
+	if !changed {
+		return nil
+	}
+	if err := k.SetExpandStringValue(SystemPathValueName, next); err != nil {
+		return err
+	}
+	broadcastEnvironmentChanged()
+	return nil
+}
+
+func broadcastEnvironmentChanged() {
+	const (
+		hwndBroadcast   = 0xFFFF
+		wmSettingChange = 0x001A
+		smtoAbortIfHung = 0x0002
+	)
+	envPtr, err := windows.UTF16PtrFromString("Environment")
+	if err != nil {
+		return
+	}
+	var result uintptr
+	_, _, _ = procSendMessageTimeoutW.Call(
+		hwndBroadcast,
+		wmSettingChange,
+		0,
+		uintptr(unsafe.Pointer(envPtr)),
+		smtoAbortIfHung,
+		3000,
+		uintptr(unsafe.Pointer(&result)),
+	)
 }
 
 func queryRegString(root registry.Key, subkey, name string) string {
@@ -904,6 +983,7 @@ func RunUninstall(opts UninstallOptions, emit func(ProgressUpdate)) error {
 
 	report("正在卸载", "移除快捷方式与启动项", 55, true)
 	_ = SetAutostartEnabled(appDir, false)
+	_ = SetInstallDirInSystemPath(appDir, false)
 	RemoveWindowsShortcuts()
 	DeleteUninstallRegistry()
 

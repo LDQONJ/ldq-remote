@@ -11,6 +11,10 @@ import (
 	"github.com/charmbracelet/x/term"
 )
 
+func enableTerminalVT(_, _ uintptr) func() {
+	return func() {}
+}
+
 func watchTerminalResize(ctx context.Context, stdoutFd, stdinFd uintptr, onResize func(cols, rows uint16)) func() {
 	ch := make(chan os.Signal, 4)
 	signal.Notify(ch, syscall.SIGWINCH)

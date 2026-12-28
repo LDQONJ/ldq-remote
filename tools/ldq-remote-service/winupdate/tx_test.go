@@ -23,9 +23,41 @@ func TestParseCLIOptions(t *testing.T) {
 	}
 
 	// Custom dir and task flags.
-	custom := ParseCLIOptions([]string{`/dir=D:\Apps\LDQ Remote`, `/desktop-icon`, `/no-autostart`}, "setup.exe")
-	if custom.InstallDir != `D:\Apps\LDQ Remote` || !custom.DesktopIconSet || !custom.DesktopIcon || !custom.AutostartSet || custom.Autostart {
+	custom := ParseCLIOptions([]string{`/dir=D:\Apps\LDQ Remote`, `/desktop-icon`, `/no-autostart`, `/no-add-to-path`}, "setup.exe")
+	if custom.InstallDir != `D:\Apps\LDQ Remote` || !custom.DesktopIconSet || !custom.DesktopIcon || !custom.AutostartSet || custom.Autostart || !custom.AddToPathSet || custom.AddToPath {
 		t.Fatalf("unexpected custom parse: %+v", custom)
+	}
+	addPathOpt := ParseCLIOptions([]string{`--add-to-path`}, "setup.exe")
+	if !addPathOpt.AddToPathSet || !addPathOpt.AddToPath {
+		t.Fatalf("unexpected add-to-path parse: %+v", addPathOpt)
+	}
+}
+
+func TestSystemPathValueHelpers(t *testing.T) {
+	base := `%SystemRoot%\system32;%SystemRoot%;C:\Program Files\Git\cmd`
+	added, changed := AddDirToPathValue(base, `C:\Program Files\LDQ Remote\`)
+	if !changed {
+		t.Fatalf("expected changed=true when adding new dir")
+	}
+	if added != base+`;C:\Program Files\LDQ Remote` {
+		t.Fatalf("unexpected added PATH: %q", added)
+	}
+
+	// Duplicate detection ignores case and trailing slashes.
+	dup, changed := AddDirToPathValue(added, `c:/program files/ldq remote/`)
+	if changed || dup != added {
+		t.Fatalf("expected idempotent duplicate skip, changed=%v val=%q", changed, dup)
+	}
+
+	// Removal drops matching entries while keeping %SystemRoot% tokens verbatim.
+	withDup := added + `;C:\PROGRAM FILES\LDQ REMOTE\`
+	removed, changed := RemoveDirFromPathValue(withDup, `C:\Program Files\LDQ Remote`)
+	if !changed || removed != base {
+		t.Fatalf("unexpected removed PATH: changed=%v got=%q want=%q", changed, removed, base)
+	}
+	unchanged, changed := RemoveDirFromPathValue(base, `C:\Program Files\LDQ Remote`)
+	if changed || unchanged != base {
+		t.Fatalf("expected no-op remove, changed=%v got=%q", changed, unchanged)
 	}
 }
 

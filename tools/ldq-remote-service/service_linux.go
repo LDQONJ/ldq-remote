@@ -294,6 +294,7 @@ type linuxSvcHandler struct {
 	hostRunning   bool
 	activeHost    *HostService
 	reloadCh      chan struct{}
+	pool          *HeadlessTunnelPool
 	fwdMgr        *HeadlessForwardManager
 	mntMgr        *HeadlessMountManager
 }
@@ -915,15 +916,22 @@ func RunService(hostArgs []string) error {
 		configPath: cfgPath,
 		reloadCh:   make(chan struct{}, 4),
 	}
+	handler.pool = NewHeadlessTunnelPool(norm.StateDir, handler.getActiveHost, func() ServiceConfig {
+		c, _ := handler.currentConfig()
+		return c
+	})
+	defer handler.pool.Close()
 	handler.fwdMgr = NewHeadlessForwardManager(norm.StateDir, handler.getActiveHost, func() ServiceConfig {
 		c, _ := handler.currentConfig()
 		return c
 	})
+	handler.fwdMgr.SetTunnelPool(handler.pool)
 	defer handler.fwdMgr.Close()
 	handler.mntMgr = NewHeadlessMountManager(norm.StateDir, func() ServiceConfig {
 		c, _ := handler.currentConfig()
 		return c
 	})
+	handler.mntMgr.SetTunnelPool(handler.pool)
 	defer handler.mntMgr.Close()
 
 	stopCtl, ctlErr := StartControlPipeServer(ctx, ControlPipeName, handler)
@@ -936,6 +944,15 @@ func RunService(hostArgs []string) error {
 		defer stopStatus()
 	} else {
 		log.Printf("[service] ⚠️ 状态只读通道启动失败: %v", stErr)
+	}
+	if norm.Headless {
+		if stopBridge, brErr := StartDesktopCLIBridgeServerAt(ctx, HeadlessCLIBridgeAddr(), func(req DesktopCLIBridgeRequest, conn io.ReadWriteCloser) {
+			handler.pool.HandleCLIBridgeConn(handler.fwdMgr, req, conn)
+		}); brErr == nil {
+			defer stopBridge()
+		} else {
+			log.Printf("[service] ⚠️ CLI 共享隧道通道启动失败: %v", brErr)
+		}
 	}
 	go RunServiceFreeP2PAutoSyncLoop(ctx, ServiceFreeP2PSyncOptions{
 		GetConfig:   handler.currentConfig,

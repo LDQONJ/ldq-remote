@@ -9,7 +9,6 @@ import (
 	"log"
 	"os"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
 
@@ -468,7 +467,7 @@ func runPairCmd(ctx context.Context, args []string) {
 							peerName = devName
 						}
 						quotedPeer := quoteShellArg(peerName)
-						fmt.Printf("   已同步添加远端设备「%s」，可执行 `ldq-agent term %s`、`ldq-agent mount %s` 或 `ldq-agent forward` 连接对方。\n", peerName, quotedPeer, quotedPeer)
+						fmt.Printf("   已同步添加远端设备「%s」，可执行 `ldq term %s`、`ldq mount %s` 或 `ldq forward` 连接对方。\n", peerName, quotedPeer, quotedPeer)
 					}
 				}
 				return
@@ -552,6 +551,9 @@ func runPairJoinCmd(ctx context.Context, args []string) {
 	})
 	pCancel()
 	if err != nil {
+		if tunnel.IsAccessDeniedError(err) || strings.Contains(err.Error(), "管理员权限") {
+			log.Fatalf("反向配对失败: %v（桌面端可直接打开 LDQ远程 界面配对，或在管理员/sudo 终端中执行）", err)
+		}
 		log.Fatalf("反向配对失败: %v", err)
 	}
 	if resp.PairResult != nil {
@@ -559,70 +561,12 @@ func runPairJoinCmd(ctx context.Context, args []string) {
 			resp.PairResult.HostName, tunnel.ShortFingerprint(resp.PairResult.HostFingerprint))
 		if st.Config.Headless {
 			quotedPeer := quoteShellArg(resp.PairResult.HostName)
-			fmt.Printf("   已保存为远端设备，可执行 `ldq-agent term %s`、`ldq-agent mount %s` 或 `ldq-agent forward add %s -L ...` 连接对方。\n",
+			fmt.Printf("   已保存为远端设备，可执行 `ldq term %s`、`ldq mount %s` 或 `ldq forward add %s -L ...` 连接对方。\n",
 				quotedPeer, quotedPeer, quotedPeer)
 		}
 	} else {
 		fmt.Println("✅ 反向配对完成！")
 	}
-}
-
-func resolveAuthorizedClientTarget(clients []tunnel.AuthorizedClientInfo, selector string) (tunnel.AuthorizedClientInfo, error) {
-	sel := strings.TrimSpace(selector)
-	if sel == "" {
-		return tunnel.AuthorizedClientInfo{}, errors.New("请指定设备序号、名称或指纹前缀")
-	}
-	if idx, err := strconv.Atoi(sel); err == nil && idx >= 1 && idx <= len(clients) {
-		return clients[idx-1], nil
-	}
-	normHex := tunnel.NormalizeFingerprint(sel)
-	if len(normHex) == 64 {
-		for _, c := range clients {
-			if tunnel.NormalizeFingerprint(c.Fingerprint) == normHex {
-				return c, nil
-			}
-		}
-	}
-	var exactName []tunnel.AuthorizedClientInfo
-	for _, c := range clients {
-		if strings.EqualFold(strings.TrimSpace(c.Name), sel) {
-			exactName = append(exactName, c)
-		}
-	}
-	if len(exactName) == 1 {
-		return exactName[0], nil
-	}
-	if len(exactName) > 1 {
-		var hints []string
-		for _, m := range exactName {
-			hints = append(hints, fmt.Sprintf("%s (%s)", m.Name, tunnel.ShortFingerprint(m.Fingerprint)))
-		}
-		return tunnel.AuthorizedClientInfo{}, fmt.Errorf("匹配到多个同名设备，请使用序号或更长的指纹前缀: %s", strings.Join(hints, ", "))
-	}
-
-	lowerSel := strings.ToLower(sel)
-	var matches []tunnel.AuthorizedClientInfo
-	for _, c := range clients {
-		fp := tunnel.NormalizeFingerprint(c.Fingerprint)
-		if len(normHex) >= 6 && strings.HasPrefix(fp, normHex) {
-			matches = append(matches, c)
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.Name)), lowerSel) {
-			matches = append(matches, c)
-		}
-	}
-	if len(matches) == 1 {
-		return matches[0], nil
-	}
-	if len(matches) == 0 {
-		return tunnel.AuthorizedClientInfo{}, fmt.Errorf("未找到匹配的已授权设备: %q", sel)
-	}
-	var hints []string
-	for _, m := range matches {
-		hints = append(hints, fmt.Sprintf("%s (%s)", m.Name, tunnel.ShortFingerprint(m.Fingerprint)))
-	}
-	return tunnel.AuthorizedClientInfo{}, fmt.Errorf("匹配到多个设备，请使用序号或更长的指纹前缀: %s", strings.Join(hints, ", "))
 }
 
 func parseOnOffBool(raw string) (bool, error) {
@@ -633,190 +577,6 @@ func parseOnOffBool(raw string) (bool, error) {
 		return false, nil
 	default:
 		return false, fmt.Errorf("无效开关值 %q（请使用 on 或 off）", raw)
-	}
-}
-
-func printClientsUsage() {
-	fmt.Println(`LDQ 已授权主控设备管理
-
-用法:
-  clients [list] [-json]                          列出所有已授权设备与权限
-  clients terminal <序号|name|fp> <on|off>        开关未远控时远程终端权限
-  clients file <序号|name|fp> <on|off>            开关未远控时文件/端口权限
-  clients control <序号|name|fp> <on|off>         开关允许该设备控制本机
-  clients rename <序号|name|fp> <new-name>        重命名已授权设备
-  clients unpair <序号|name|fp>                   解除设备绑定`)
-}
-
-func runClientsCmd(args []string) {
-	sub := "list"
-	rest := args
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		sub = strings.ToLower(strings.TrimSpace(args[0]))
-		rest = args[1:]
-	}
-
-	switch sub {
-	case "help", "-h", "--help":
-		printClientsUsage()
-		return
-	case "list", "ls":
-		fs := flag.NewFlagSet("clients list", flag.ExitOnError)
-		asJSON := fs.Bool("json", false, "以 JSON 输出")
-		_ = fs.Parse(rest)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		st, _, err := callServiceStatusAnyPipe(ctx, 0)
-		cancel()
-		if err != nil {
-			log.Fatalf("查询已授权设备失败: %v", err)
-		}
-		if *asJSON {
-			blob, _ := json.MarshalIndent(st.AuthorizedClients, "", "  ")
-			fmt.Println(string(blob))
-			return
-		}
-		if len(st.AuthorizedClients) == 0 {
-			fmt.Println("当前暂无已授权主控设备。可运行 `pair` 命令开始配对。")
-			return
-		}
-		rows := make([][]string, 0, len(st.AuthorizedClients))
-		for i, c := range st.AuthorizedClients {
-			name := strings.TrimSpace(c.Name)
-			if name == "" {
-				name = "(未命名)"
-			}
-			devType := c.DeviceType
-			if devType == "" {
-				devType = "-"
-			}
-			ctrlStr := "允许"
-			if c.ControlDenied {
-				ctrlStr = "禁止"
-			}
-			fileStr := "允许"
-			if c.ControlDenied || c.IdleAccessDenied {
-				fileStr = "禁止"
-			}
-			termStr := "禁止"
-			if !c.ControlDenied && c.IdleTerminalAllowed {
-				termStr = "允许"
-			}
-			rows = append(rows, []string{
-				fmt.Sprintf("%d", i+1),
-				name,
-				tunnel.ShortFingerprint(c.Fingerprint),
-				devType,
-				ctrlStr,
-				fileStr,
-				termStr,
-			})
-		}
-		fmt.Print(formatAlignedTable([]string{"序号", "设备名称", "指纹", "类型", "控制", "文件/端口", "终端"}, rows))
-
-	case "terminal", "allow-terminal", "file", "allow-file", "control", "allow-control":
-		if len(rest) < 2 {
-			printClientsUsage()
-			os.Exit(2)
-		}
-		allowed, err := parseOnOffBool(rest[1])
-		if err != nil {
-			log.Fatal(err)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		st, _, err := callServiceStatusAnyPipe(ctx, 0)
-		cancel()
-		if err != nil {
-			log.Fatalf("无法获取已授权设备列表: %v", err)
-		}
-		target, err := resolveAuthorizedClientTarget(st.AuthorizedClients, rest[0])
-		if err != nil {
-			log.Fatal(err)
-		}
-		req := tunnel.PipeRequest{Fingerprint: target.Fingerprint}
-		label := ""
-		switch sub {
-		case "terminal", "allow-terminal":
-			req.Action = tunnel.PipeActionSetClientIdleTerminal
-			req.AllowIdleTerminal = allowed
-			label = "闲时远程终端"
-		case "file", "allow-file":
-			req.Action = tunnel.PipeActionSetClientIdleAccess
-			req.AllowIdleAccess = allowed
-			label = "闲时文件/端口"
-		case "control", "allow-control":
-			req.Action = tunnel.PipeActionSetClientControl
-			req.AllowControl = allowed
-			label = "控制本机"
-		}
-		cctx, ccancel := context.WithTimeout(context.Background(), 6*time.Second)
-		_, err = callControlPipeChecked(cctx, req)
-		ccancel()
-		if err != nil {
-			log.Fatalf("更新权限失败: %v", err)
-		}
-		stateText := "已禁止"
-		if allowed {
-			stateText = "已允许"
-		}
-		fmt.Printf("✅ 设备 %s (%s) 的「%s」权限%s\n", target.Name, tunnel.ShortFingerprint(target.Fingerprint), label, stateText)
-
-	case "rename":
-		if len(rest) < 2 {
-			printClientsUsage()
-			os.Exit(2)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		st, _, err := callServiceStatusAnyPipe(ctx, 0)
-		cancel()
-		if err != nil {
-			log.Fatalf("无法获取已授权设备列表: %v", err)
-		}
-		target, err := resolveAuthorizedClientTarget(st.AuthorizedClients, rest[0])
-		if err != nil {
-			log.Fatal(err)
-		}
-		newName := strings.TrimSpace(strings.Join(rest[1:], " "))
-		cctx, ccancel := context.WithTimeout(context.Background(), 6*time.Second)
-		_, err = callControlPipeChecked(cctx, tunnel.PipeRequest{
-			Action:      tunnel.PipeActionRenameClient,
-			Fingerprint: target.Fingerprint,
-			ClientName:  newName,
-		})
-		ccancel()
-		if err != nil {
-			log.Fatalf("重命名设备失败: %v", err)
-		}
-		fmt.Printf("✅ 已将设备 %s 重命名为 %s\n", tunnel.ShortFingerprint(target.Fingerprint), newName)
-
-	case "unpair", "remove", "rm":
-		if len(rest) < 1 {
-			printClientsUsage()
-			os.Exit(2)
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		st, _, err := callServiceStatusAnyPipe(ctx, 0)
-		cancel()
-		if err != nil {
-			log.Fatalf("无法获取已授权设备列表: %v", err)
-		}
-		target, err := resolveAuthorizedClientTarget(st.AuthorizedClients, rest[0])
-		if err != nil {
-			log.Fatal(err)
-		}
-		cctx, ccancel := context.WithTimeout(context.Background(), 6*time.Second)
-		_, err = callControlPipeChecked(cctx, tunnel.PipeRequest{
-			Action:      tunnel.PipeActionUnpinClient,
-			Fingerprint: target.Fingerprint,
-		})
-		ccancel()
-		if err != nil {
-			log.Fatalf("解除绑定失败: %v", err)
-		}
-		fmt.Printf("✅ 已解除授权设备: %s (%s)\n", target.Name, tunnel.ShortFingerprint(target.Fingerprint))
-
-	default:
-		printClientsUsage()
-		os.Exit(2)
 	}
 }
 

@@ -403,6 +403,10 @@ write_pkg_desktop_and_icons() {
   local prefix_rel="${INSTALL_PREFIX#/}"
   local dst_app="${pkg_root}/${prefix_rel}"
 
+  mkdir -p "${pkg_root}/usr/bin"
+  ln -sfn "ldq-remote-service" "${dst_app}/ldq"
+  ln -sfn "${INSTALL_PREFIX}/ldq-remote-service" "${pkg_root}/usr/bin/ldq"
+
   mkdir -p "${pkg_root}/usr/share/applications"
   mkdir -p "${pkg_root}/usr/share/icons/hicolor/scalable/apps"
   mkdir -p "${pkg_root}/usr/share/icons/hicolor/512x512/apps"

@@ -668,6 +668,11 @@ func (a *App) startStandalonePortForwardInternal(id string, isAutoRestore bool) 
 	}
 
 	started, tCtx, _, dialErr := a.acquireSharedTunnelForHolder(profile, holderPortForward, fwdHub, nil)
+	if dialErr == nil && started != nil {
+		if existing := started.ForwardHub(); existing != nil && existing != fwdHub {
+			fwdHub.MergeEphemeralFrom(existing)
+		}
+	}
 	if dialErr != nil {
 		if !isAutoRestore {
 			abortStart()

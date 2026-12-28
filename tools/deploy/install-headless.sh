@@ -24,8 +24,9 @@ BIN_PATH="${INSTALL_DIR}/ldq-remote-service"
 TERM_HOST_PATH="${INSTALL_DIR}/ldq-term-host"
 ENTRY_PATH="${INSTALL_DIR}/ldq-remote-headless-entry"
 CLI_INSTALL_DIR="${LDQ_HEADLESS_CLI_DIR:-/usr/local/bin}"
-CLI_PATH="${CLI_INSTALL_DIR}/ldq-agent"
-CLI_FALLBACK_LINK="${LDQ_HEADLESS_CLI_FALLBACK_LINK:-/usr/bin/ldq-agent}"
+CLI_PATH="${CLI_INSTALL_DIR}/ldq"
+CLI_LEGACY_LINK="${LDQ_HEADLESS_CLI_LEGACY_LINK:-${CLI_INSTALL_DIR}/ldq-agent}"
+CLI_FALLBACK_LINK="${LDQ_HEADLESS_CLI_FALLBACK_LINK:-/usr/bin/ldq}"
 SHARE_DIR="${LDQ_HEADLESS_SHARE_DIR:-/usr/local/share/ldq-remote-headless}"
 MANAGE_SCRIPT_PATH="${SHARE_DIR}/install-headless.sh"
 STATE_DIR="${LDQ_HEADLESS_STATE_DIR:-/var/lib/ldq-remote}"
@@ -69,15 +70,15 @@ NO_UPNP_SET="0"
 NO_OVERLAY_SET="0"
 
 log_info() {
-  printf '[ldq-agent] %s\n' "$*" >&2
+  printf '[ldq] %s\n' "$*" >&2
 }
 
 log_warn() {
-  printf '[ldq-agent] [WARN] %s\n' "$*" >&2
+  printf '[ldq] [WARN] %s\n' "$*" >&2
 }
 
 die() {
-  printf '[ldq-agent] [ERROR] %s\n' "$*" >&2
+  printf '[ldq] [ERROR] %s\n' "$*" >&2
   exit 1
 }
 
@@ -121,12 +122,12 @@ LDQ Remote 无桌面 Linux 仅被控端自动部署脚本 (支持 systemd / Open
   -y, --yes                   非交互模式（自动确认，适合自动化部署）
   -h, --help                  显示帮助信息
 
-安装完成后可使用全局命令 `ldq-agent` 管理服务:
-  sudo ldq-agent pair         生成终端二维码与配对码，供手机扫码或电脑添加
-  sudo ldq-agent status       查看在线状态、房间、指纹与活跃终端
-  sudo ldq-agent clients      查看与管理已授权主控设备权限
-  sudo ldq-agent logs         实时查看后台服务日志
-  sudo ldq-agent upgrade      在线平滑升级（保持正在运行的远程终端不断连）
+安装完成后可使用全局命令 `ldq` 管理服务（同时保留 `ldq-agent` 兼容软链）:
+  sudo ldq pair               生成终端二维码与配对码，供手机扫码或电脑添加
+  sudo ldq status             查看在线状态、房间、指纹与活跃终端
+  sudo ldq devices            统一管理已配对设备与双向权限
+  sudo ldq logs               实时查看后台服务日志
+  sudo ldq upgrade            在线平滑升级（保持正在运行的远程终端不断连）
 EOF
 }
 
@@ -558,21 +559,20 @@ install_cli_and_manage_script() {
 
 show_help() {
   cat <<'HELP_EOF'
-LDQ Remote 无桌面端管理工具 (ldq-agent)
+LDQ Remote 无桌面端管理工具 (ldq)
 
 用法:
-  ldq-agent <命令> [参数...]
+  ldq <命令> [参数...]
 
 常用命令:
   pair [--no-qr] [--invert-qr]   生成终端二维码与配对码，等待对方配对
   pair-join <pin>                主动输入配对码发起双向配对
   status [--json]                查看服务运行状态
-  peers [subcmd ...]             管理可连接的远端设备与在线状态
+  devices [subcmd ...]           统一管理已配对设备、在线状态与双向权限
   term [peer] [options]          打开本机或远端设备的多标签持久化终端
   forward [subcmd ...]           管理前台或后台持久化 TCP 端口映射
   mount [peer] [dir] [opts]      通过 FUSE 挂载远端设备文件系统为本地目录
   umount <target|all>            卸载远程文件系统挂载点
-  clients [subcmd ...]           管理已授权本机访问的设备权限
   relay [list|set|sync-free]     查看或配置中继节点
   config [show|set ...]          查看或修改服务配置
   start | stop | restart         启动 / 停止 / 重启后台服务
@@ -583,17 +583,16 @@ LDQ Remote 无桌面端管理工具 (ldq-agent)
   help | -h | --help             显示帮助信息
 
 子命令:
-  peers:   list | show | rename | transport | remove（执行 ldq-agent peers help 查看详情）
-  term:    [local|<peer>] | list | attach | kill（执行 ldq-agent term help 查看详情）
-  forward: list | run | add | remove | enable | disable | start | stop（执行 ldq-agent forward help）
-  mount:   list | run | add | remove | enable | disable | start | stop（执行 ldq-agent mount help）
-  clients: list | terminal | file | control | rename | unpair（执行 ldq-agent clients help 查看详情）
+  devices: list | show | rename | transport | control | file | terminal | remove（执行 ldq devices help）
+  term:    [local|<peer>] | list | attach | kill（执行 ldq term help 查看详情）
+  forward: list | run | add | remove | enable | disable | start | stop（执行 ldq forward help）
+  mount:   list | run | add | remove | enable | disable | start | stop（执行 ldq mount help）
 HELP_EOF
 }
 
 require_root_cli() {
   if [ "$(id -u)" -ne 0 ]; then
-    printf '[ldq-agent] [ERROR] 请使用 root 权限执行，例如: sudo ldq-agent %s\n' "$*" >&2
+    printf '[ldq] [ERROR] 请使用 root 权限执行，例如: sudo ldq %s\n' "$*" >&2
     exit 1
   fi
 }
@@ -608,7 +607,7 @@ service_ctl() {
   elif [ -x "${LDQ_HEADLESS_INIT_D_DIR:-/etc/init.d}/${SERVICE_NAME}" ]; then
     exec "${LDQ_HEADLESS_INIT_D_DIR:-/etc/init.d}/${SERVICE_NAME}" "$verb"
   else
-    printf '[ldq-agent] [ERROR] 未检测到受支持的 init 服务管理器（容器环境请直接运行前台命令）\n' >&2
+    printf '[ldq] [ERROR] 未检测到受支持的 init 服务管理器（容器环境请直接运行前台命令）\n' >&2
     exit 1
   fi
 }
@@ -621,7 +620,7 @@ show_logs() {
     exec journalctl -u "${SERVICE_NAME}.service" --no-pager "$@"
   fi
   if [ ! -r "$LOG_FILE" ]; then
-    printf '[ldq-agent] [ERROR] 无法读取日志文件: %s（可尝试 sudo ldq-agent logs）\n' "$LOG_FILE" >&2
+    printf '[ldq] [ERROR] 无法读取日志文件: %s（可尝试 sudo ldq logs）\n' "$LOG_FILE" >&2
     exit 1
   fi
   if [ "$#" -eq 0 ]; then
@@ -632,7 +631,7 @@ show_logs() {
 
 run_manage_script() {
   if [ ! -x "$MANAGE_SCRIPT" ]; then
-    printf '[ldq-agent] [ERROR] 本地管理脚本不存在: %s\n' "$MANAGE_SCRIPT" >&2
+    printf '[ldq] [ERROR] 本地管理脚本不存在: %s\n' "$MANAGE_SCRIPT" >&2
     exit 1
   fi
   LDQ_HEADLESS_SOURCE_ONLY=0 \
@@ -670,19 +669,12 @@ case "$cmd" in
     require_root_cli "pair-join $*"
     exec "$BIN_PATH" pair-join "$@"
     ;;
-  clients)
-    case "${1:-list}" in
-      list|ls|-h|--help|help) ;;
-      *) require_root_cli "clients $*" ;;
-    esac
-    exec "$BIN_PATH" clients "$@"
-    ;;
-  peers)
+  devices|device|dev)
     case "${1:-list}" in
       list|ls|show|info|-h|--help|help) ;;
-      *) require_root_cli "peers $*" ;;
+      *) require_root_cli "devices $*" ;;
     esac
-    exec "$BIN_PATH" peers "$@"
+    exec "$BIN_PATH" devices "$@"
     ;;
   term|terminal)
     case "${1:-help}" in
@@ -741,7 +733,7 @@ case "$cmd" in
     run_manage_script --uninstall "$@"
     ;;
   *)
-    printf '[ldq-agent] [ERROR] 未知命令: %s（运行 ldq-agent --help 查看帮助）\n' "$cmd" >&2
+    printf '[ldq] [ERROR] 未知命令: %s（运行 ldq --help 查看帮助）\n' "$cmd" >&2
     exit 1
     ;;
 esac
@@ -749,6 +741,18 @@ CLI_EOF
 
   chmod 755 "${CLI_PATH}.new"
   mv -f "${CLI_PATH}.new" "$CLI_PATH"
+
+  # Maintain legacy `ldq-agent` compatibility symlink pointing to `ldq`.
+  if [ -n "$CLI_LEGACY_LINK" ] && [ "$CLI_LEGACY_LINK" != "$CLI_PATH" ]; then
+    legacy_dir="$(dirname "$CLI_LEGACY_LINK")"
+    if [ -d "$legacy_dir" ] && [ -w "$legacy_dir" ]; then
+      if [ "$legacy_dir" = "$CLI_INSTALL_DIR" ]; then
+        ln -sfn "$(basename "$CLI_PATH")" "$CLI_LEGACY_LINK" 2>/dev/null || true
+      else
+        ln -sfn "$CLI_PATH" "$CLI_LEGACY_LINK" 2>/dev/null || true
+      fi
+    fi
+  fi
 
   case ":${PATH:-}:" in
     *":${CLI_INSTALL_DIR}:"*) ;;
@@ -1019,7 +1023,7 @@ run_install() {
   printf '  支持功能 : 远程终端（被控+控制） / 双向文件传输 / TCP 端口映射\n'
   printf '  开机自启 : %s\n' "$init_sys"
   printf '  状态目录 : %s\n' "$STATE_DIR"
-  printf '  管理命令 : ldq-agent pair | peers | term | forward | status | upgrade\n'
+  printf '  管理命令 : ldq pair | devices | term | forward | status | upgrade\n'
   printf '============================================================\n'
 
   if [ "$NO_PAIR" = "0" ] && [ "$NON_INTERACTIVE" = "0" ] && [ -t 0 ] && [ "$init_sys" != "none" ]; then
@@ -1027,7 +1031,7 @@ run_install() {
     read -r ans || ans=""
     case "$ans" in
       n|N|no|NO)
-        printf '稍后可随时执行: sudo ldq-agent pair\n'
+        printf '稍后可随时执行: sudo ldq pair\n'
         ;;
       *)
         sleep 1
@@ -1035,7 +1039,7 @@ run_install() {
         ;;
     esac
   else
-    printf '下一步: 执行 `sudo ldq-agent pair` 生成配对二维码与配对码。\n'
+    printf '下一步: 执行 `sudo ldq pair` 生成配对二维码与配对码。\n'
   fi
 }
 
@@ -1082,6 +1086,9 @@ run_uninstall() {
 
   rm -rf "$INSTALL_DIR" "$SHARE_DIR"
   rm -f "$CLI_PATH"
+  if [ -n "$CLI_LEGACY_LINK" ] && [ -L "$CLI_LEGACY_LINK" ]; then
+    rm -f "$CLI_LEGACY_LINK"
+  fi
   if [ -n "$CLI_FALLBACK_LINK" ] && [ -L "$CLI_FALLBACK_LINK" ]; then
     rm -f "$CLI_FALLBACK_LINK"
   fi

@@ -29,6 +29,8 @@ const (
 	LegacyServiceName         = "LdqTunnelService"
 	AutostartRegPath          = `SOFTWARE\Microsoft\Windows\CurrentVersion\Run`
 	AutostartValueName        = "LdqRemoteDesktop"
+	SystemEnvRegPath          = `SYSTEM\CurrentControlSet\Control\Session Manager\Environment`
+	SystemPathValueName       = "Path"
 	AppDisplayName            = "LDQ远程"
 	AppPublisher              = "LDQ"
 	VddExitRebootRequired     = 3010
@@ -53,6 +55,8 @@ type CLIOptions struct {
 	DesktopIconSet   bool
 	Autostart        bool
 	AutostartSet     bool
+	AddToPath        bool
+	AddToPathSet     bool
 	Minimized        bool
 	InstallDir       string
 }
@@ -107,6 +111,12 @@ func ParseCLIOptions(args []string, exeName string) CLIOptions {
 		case lower == "/no-autostart" || lower == "/autostart=0" || lower == "/autostart=false":
 			opts.Autostart = false
 			opts.AutostartSet = true
+		case lower == "/add-to-path" || lower == "/addtopath=1" || lower == "/addtopath=true":
+			opts.AddToPath = true
+			opts.AddToPathSet = true
+		case lower == "/no-add-to-path" || lower == "/addtopath=0" || lower == "/addtopath=false":
+			opts.AddToPath = false
+			opts.AddToPathSet = true
 		case lower == "/minimized" || lower == "-minimized" || lower == "/ldq-minimized":
 			opts.Minimized = true
 		case strings.HasPrefix(lower, "/dir="):
@@ -118,6 +128,65 @@ func ParseCLIOptions(args []string, exeName string) CLIOptions {
 		}
 	}
 	return opts
+}
+
+func normalizeWinPathEntry(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, `"`)
+	s = strings.ReplaceAll(s, "/", `\`)
+	s = strings.TrimRight(s, `\`)
+	return strings.ToLower(s)
+}
+
+// AddDirToPathValue appends dir to a semicolon-separated PATH string if not already present,
+// preserving existing entries (including unexpanded %VAR% tokens) verbatim.
+func AddDirToPathValue(current, dir string) (string, bool) {
+	cleanDir := strings.TrimRight(strings.TrimSpace(dir), `\/`)
+	targetNorm := normalizeWinPathEntry(cleanDir)
+	if targetNorm == "" {
+		return current, false
+	}
+	parts := strings.Split(current, ";")
+	kept := make([]string, 0, len(parts)+1)
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		if normalizeWinPathEntry(trimmed) == targetNorm {
+			return current, false
+		}
+		kept = append(kept, trimmed)
+	}
+	kept = append(kept, cleanDir)
+	return strings.Join(kept, ";"), true
+}
+
+// RemoveDirFromPathValue removes all entries matching dir (case-insensitive, ignoring trailing
+// slashes) from a semicolon-separated PATH string while keeping other entries verbatim.
+func RemoveDirFromPathValue(current, dir string) (string, bool) {
+	targetNorm := normalizeWinPathEntry(dir)
+	if targetNorm == "" || strings.TrimSpace(current) == "" {
+		return current, false
+	}
+	parts := strings.Split(current, ";")
+	kept := make([]string, 0, len(parts))
+	changed := false
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		if normalizeWinPathEntry(trimmed) == targetNorm {
+			changed = true
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	if !changed {
+		return current, false
+	}
+	return strings.Join(kept, ";"), true
 }
 
 // CleanRelInstallPath validates and normalizes a relative archive/install path.

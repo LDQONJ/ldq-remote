@@ -44,10 +44,8 @@ func main() {
 		runPairCmd(ctx, os.Args[2:])
 	case "pair-join":
 		runPairJoinCmd(ctx, os.Args[2:])
-	case "clients":
-		runClientsCmd(os.Args[2:])
-	case "peers":
-		runPeersCmd(ctx, os.Args[2:])
+	case "devices", "device", "dev":
+		runDevicesCmd(ctx, os.Args[2:])
 	case "term", "terminal":
 		runTermCmd(ctx, os.Args[2:])
 	case "forward", "fwd":
@@ -802,7 +800,7 @@ func formatServiceUsageForOS(goos string) string {
   管理命令:
     ldq-remote-service status                  查看实时状态、房间、指纹与活跃终端
     ldq-remote-service pair                    生成终端二维码与配对码等待绑定
-    ldq-remote-service clients                 查看与管理已授权主控设备权限
+    ldq-remote-service devices                 统一管理已配对设备与双向权限
     ldq-remote-service relay                   查看或热切换信令/中继节点
     ldq-remote-service service status|logs|start|stop|restart|uninstall`
 	default:
@@ -1002,70 +1000,65 @@ func runClient(ctx context.Context, args []string) {
 func formatMainUsageForOS(goos string) string {
 	switch strings.ToLower(strings.TrimSpace(goos)) {
 	case "darwin":
-		return `LDQ REMOTE 中继 QUIC 隧道与远程服务
+		return `LDQ REMOTE 命令行工具与后台服务 (ldq)
 
 用法:
-  1. 公网服务器启动信令与透明中继 (放行 UDP 34880):
-     ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥>
-     # 仅协助 P2P 打洞与信令/配对/副屏（高并发扩容参数示例）:
-     ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥> -p2p-only -max-rooms 8192 -max-replay-cache 524288
+  1. 控制端常用命令（无需 sudo，直接复用桌面端已配对设备）:
+     ldq devices                                  统一管理已配对设备、在线状态与双向权限
+     ldq term [local|<设备>]                      打开本机或远端设备的多标签持久化终端
+     ldq forward run <设备> -L 8080:80            前台运行正/反向 TCP 端口映射
+     ldq status                                   查看本机后台被控服务状态
+     ldq pair                                     生成终端二维码与配对码
+     ldq relay                                    查看或管理信令/中继节点
 
-  2. macOS 被控端启动 (默认自动绕过 TUN + UPnP + 双向 mTLS):
-     ldq-remote-service host -server 203.0.113.10:34880 -room mac-host -token <房间密钥>
-     # 严格白名单模式 (仅放行指定主控端证书指纹):
-     ldq-remote-service host -server 203.0.113.10:34880 -room mac-host -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
+  2. macOS 后台服务管理 (LaunchDaemon / LaunchAgent):
+     sudo ldq service install -server 203.0.113.10:34880 -room mac-host -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
+     ldq service status | logs | restart | stop | uninstall
 
-  3. macOS 后台服务模式 (推荐: 开机未登录可控 + 锁屏界面串流，安装系统级服务需 sudo):
-     sudo ldq-remote-service service install -server 203.0.113.10:34880 -room mac-host -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
-     ldq-remote-service service status | logs | restart | stop | uninstall
-
-  4. 桌面客户端命令行调试:
-     ldq-remote-service client -server 203.0.113.10:34880 -room mac-host -token <房间密钥> -mode p2p`
+  3. 服务端与调试命令:
+     ldq server -listen 0.0.0.0:34880 -token <服务端密钥>
+     ldq host -server 203.0.113.10:34880 -room mac-host -token <房间密钥>
+     ldq client -server 203.0.113.10:34880 -room mac-host -token <房间密钥> -mode p2p`
 	case "windows":
-		return `LDQ REMOTE 中继 QUIC 隧道与远程服务
+		return `LDQ REMOTE 命令行工具与后台服务 (ldq)
 
 用法:
-  1. 公网服务器启动信令与透明中继 (放行 UDP 34880):
-     ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥>
-     # 仅协助 P2P 打洞与信令/配对/副屏（高并发扩容参数示例）:
-     ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥> -p2p-only -max-rooms 8192 -max-replay-cache 524288
+  1. 控制端常用命令（无需管理员，直接复用桌面端已配对设备）:
+     ldq devices                                  统一管理已配对设备、在线状态与双向权限
+     ldq term [local|<设备>]                      打开本机或远端设备的多标签持久化终端
+     ldq forward run <设备> -L 8080:80            前台运行正/反向 TCP 端口映射
+     ldq status                                   查看本机后台被控服务状态
+     ldq pair                                     生成终端二维码与配对码（需管理员）
+     ldq relay                                    查看或管理信令/中继节点
 
-  2. Windows 被控端启动 (默认自动绕过 TUN + UPnP + 双向 mTLS):
-     ldq-remote-service.exe host -server 203.0.113.10:34880 -room win-pc -token <房间密钥>
-     # 严格白名单模式 (仅放行指定主控端证书指纹):
-     ldq-remote-service.exe host -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
+  2. Windows 后台 SYSTEM 服务管理 (需管理员 PowerShell):
+     ldq service install -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
+     ldq service status | logs | restart | stop | uninstall
 
-  3. Windows 后台 SYSTEM 服务模式 (推荐: 开机自启 + 锁屏界面串流与 UAC 控制，需管理员 PowerShell):
-     ldq-remote-service.exe service install -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -allow-client <主控端SHA256指纹> -strict-mtls
-     ldq-remote-service.exe service status | logs | restart | stop | uninstall
-
-  4. 桌面客户端命令行调试:
-     ldq-remote-service.exe client -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -mode p2p`
+  3. 服务端与调试命令:
+     ldq server -listen 0.0.0.0:34880 -token <服务端密钥>
+     ldq host -server 203.0.113.10:34880 -room win-pc -token <房间密钥>
+     ldq client -server 203.0.113.10:34880 -room win-pc -token <房间密钥> -mode p2p`
 	default:
-		return `LDQ REMOTE 中继 QUIC 隧道与远程服务
+		return `LDQ REMOTE 命令行工具与后台服务 (ldq)
 
 用法:
-  1. 公网服务器启动信令与透明中继 (放行 UDP 34880):
-     ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥>
-     # 仅协助 P2P 打洞与信令/配对/副屏（高并发扩容参数示例）:
-     ldq-tunnel server -listen 0.0.0.0:34880 -token <服务端密钥> -p2p-only -max-rooms 8192 -max-replay-cache 524288
+  1. 控制端与运维常用命令（桌面端自动复用已配对设备，无桌面模式支持后台托管）:
+     ldq devices                                  统一管理已配对设备、在线状态与双向权限
+     ldq term [local|<设备>]                      打开本机或远端设备的多标签持久化终端
+     ldq forward [list|run|add|start|stop]        管理前台或后台持久化 TCP 端口映射
+     ldq mount [设备] [挂载目录]                  通过纯 Go FUSE 挂载远端设备文件系统
+     ldq status                                   查看实时运行状态与主机指纹
+     ldq pair                                     生成配对码与终端二维码
+     ldq relay                                    查看或管理信令/中继节点
 
-  2. 被控端启动 (默认自动绕过 TUN + UPnP + 双向 mTLS；无桌面服务器可加 -headless):
-     ldq-remote-service host -headless -server 203.0.113.10:34880 -room my-server -token <房间密钥>
+  2. 无桌面被控端部署与后台服务:
+     ldq service bootstrap-default -headless      初始化配置并注册开机自启服务
+     ldq host -headless -server 203.0.113.10:34880 -room my-server -token <房间密钥>
 
-  3. 后台服务与无桌面运维命令:
-     ldq-remote-service service bootstrap-default -headless   初始化配置并注册开机自启服务
-     ldq-remote-service status                                查看实时运行状态与主机指纹
-     ldq-remote-service pair                                  生成配对码与终端二维码
-     ldq-remote-service clients                               管理已授权设备及终端/文件/端口权限
-     ldq-remote-service peers                                 管理可连接的远端设备
-     ldq-remote-service term [peer]                           打开本机或远端设备的多标签持久化终端
-     ldq-remote-service forward                               管理前台或后台持久化 TCP 端口映射
-     ldq-remote-service mount [peer] [mountpoint]             通过纯 Go FUSE 挂载远端设备文件系统
-     ldq-remote-service relay                                 管理信令/中继节点
-
-  4. 桌面客户端命令行调试:
-     ldq-remote-service client -server 203.0.113.10:34880 -room my-host -token <房间密钥> -mode p2p`
+  3. 服务端与调试命令:
+     ldq server -listen 0.0.0.0:34880 -token <服务端密钥>
+     ldq client -server 203.0.113.10:34880 -room my-host -token <房间密钥> -mode p2p`
 	}
 }
 

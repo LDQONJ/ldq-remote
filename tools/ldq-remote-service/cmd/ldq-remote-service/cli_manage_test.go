@@ -29,45 +29,6 @@ func TestRenderTerminalQR(t *testing.T) {
 	}
 }
 
-func TestResolveAuthorizedClientTarget(t *testing.T) {
-	fp1 := "1111111111111111111111111111111111111111111111111111111111111111"
-	fp2 := "1111112222222222222222222222222222222222222222222222222222222222"
-	fp3 := "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
-	clients := []tunnel.AuthorizedClientInfo{
-		{Fingerprint: fp1, Name: "MacBook"},
-		{Fingerprint: fp2, Name: "ThinkPad"},
-		{Fingerprint: fp3, Name: "Phone"},
-	}
-
-	if got, err := resolveAuthorizedClientTarget(clients, fp3); err != nil || got.Fingerprint != fp3 {
-		t.Fatalf("full fp match failed: got=%+v err=%v", got, err)
-	}
-	if got, err := resolveAuthorizedClientTarget(clients, "ABCDEF01"); err != nil || got.Fingerprint != fp3 {
-		t.Fatalf("prefix fp match failed: got=%+v err=%v", got, err)
-	}
-	if got, err := resolveAuthorizedClientTarget(clients, "thinkpad"); err != nil || got.Fingerprint != fp2 {
-		t.Fatalf("case-insensitive name match failed: got=%+v err=%v", got, err)
-	}
-	if got, err := resolveAuthorizedClientTarget(clients, "1"); err != nil || got.Fingerprint != fp1 {
-		t.Fatalf("1-based index match failed: got=%+v err=%v", got, err)
-	}
-	if got, err := resolveAuthorizedClientTarget(clients, "3"); err != nil || got.Fingerprint != fp3 {
-		t.Fatalf("1-based index 3 match failed: got=%+v err=%v", got, err)
-	}
-	if got, err := resolveAuthorizedClientTarget(clients, "Mac"); err != nil || got.Fingerprint != fp1 {
-		t.Fatalf("unique name prefix match failed: got=%+v err=%v", got, err)
-	}
-	if _, err := resolveAuthorizedClientTarget(clients, "9"); err == nil {
-		t.Fatalf("expected out-of-range index to fail")
-	}
-	if _, err := resolveAuthorizedClientTarget(clients, "111111"); err == nil || !strings.Contains(err.Error(), "多个设备") {
-		t.Fatalf("expected ambiguity error for shared 6-char prefix, got %v", err)
-	}
-	if _, err := resolveAuthorizedClientTarget(clients, "missing"); err == nil {
-		t.Fatalf("expected not-found error")
-	}
-}
-
 func TestParseOnOffBool(t *testing.T) {
 	for _, s := range []string{"on", "ON", "true", "1", "yes", "allow", "enable"} {
 		v, err := parseOnOffBool(s)

@@ -13,6 +13,7 @@ func NewHeadlessMountManager(_ string, _ func() ServiceConfig) *HeadlessMountMan
 	return &HeadlessMountManager{}
 }
 
+func (m *HeadlessMountManager) SetTunnelPool(_ *HeadlessTunnelPool) {}
 func (m *HeadlessMountManager) StartAutoMounts()                    {}
 func (m *HeadlessMountManager) StopPeer(_ string)                   {}
 func (m *HeadlessMountManager) SyncPeer(_ HeadlessPeerProfile)      {}

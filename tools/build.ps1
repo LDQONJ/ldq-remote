@@ -471,6 +471,10 @@ function Package-WindowsPortable {
             }
             Copy-Item -Force $src (Join-Path $bundleDir $binName)
         }
+        $cliShim = Join-Path $stageDir "ldq.cmd"
+        if (Test-Path $cliShim -PathType Leaf) {
+            Copy-Item -Force $cliShim (Join-Path $bundleDir "ldq.cmd")
+        }
         foreach ($docName in @("LICENSE", "THIRD_PARTY_NOTICES.md")) {
             $docSrc = Join-Path $RepoRoot $docName
             if (-not (Test-Path $docSrc -PathType Leaf)) {
@@ -554,6 +558,7 @@ try {
         }
         Build-GoApp "tools\ldq-remote-service" ".\cmd\ldq-remote-service" "windows" "amd64" "build\stage\windows-amd64\ldq-remote-service.exe"
         Build-GoApp "tools\ldq-remote-service" ".\cmd\ldq-term-host" "windows" "amd64" "build\stage\windows-amd64\ldq-term-host.exe"
+        Set-Content -Path (Join-Path $RepoRoot "build\stage\windows-amd64\ldq.cmd") -Value "@echo off`r`n`"%~dp0ldq-remote-service.exe`" %*`r`n" -Encoding Ascii -NoNewline
         Build-GoApp "tools\ldq-remote" "." "windows" "amd64" "build\stage\windows-amd64\ldq-remote.exe" "desktop,production" "-w -s -H windowsgui"
         $vddSrcDir = Ensure-ParsecVddAssets
         Sync-VddAssets $vddSrcDir "build\stage\windows-amd64\vdd"
@@ -574,6 +579,7 @@ try {
         }
         Build-GoApp "tools\ldq-remote-service" ".\cmd\ldq-remote-service" "windows" "arm64" "build\stage\windows-arm64\ldq-remote-service.exe"
         Build-GoApp "tools\ldq-remote-service" ".\cmd\ldq-term-host" "windows" "arm64" "build\stage\windows-arm64\ldq-term-host.exe"
+        Set-Content -Path (Join-Path $RepoRoot "build\stage\windows-arm64\ldq.cmd") -Value "@echo off`r`n`"%~dp0ldq-remote-service.exe`" %*`r`n" -Encoding Ascii -NoNewline
         Build-GoApp "tools\ldq-remote" "." "windows" "arm64" "build\stage\windows-arm64\ldq-remote.exe" "desktop,production" "-w -s -H windowsgui"
         if (-not $SkipInstaller) {
             Package-WindowsInstaller "arm64"

@@ -11,6 +11,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -383,7 +384,9 @@ type PortForwardHub struct {
 	mu                 sync.Mutex
 	hubID              string
 	closed             bool
-	rules              []PortForwardRule
+	rules              []PortForwardRule // effective merged rules (baseRules + ephemeralGroups)
+	baseRules          []PortForwardRule
+	ephemeralGroups    map[string][]PortForwardRule
 	forwardListeners   map[string]*forwardRuleRuntime
 	reverseRuntimes    map[string]*forwardRuleRuntime
 	hostRevStatus      map[string]PortForwardRuleStatus
@@ -404,6 +407,7 @@ type PortForwardHub struct {
 func NewPortForwardHub(rules []PortForwardRule) *PortForwardHub {
 	h := &PortForwardHub{
 		hubID:            newLoopTraceID("hub"),
+		ephemeralGroups:  make(map[string][]PortForwardRule),
 		forwardListeners: make(map[string]*forwardRuleRuntime),
 		reverseRuntimes:  make(map[string]*forwardRuleRuntime),
 		hostRevStatus:    make(map[string]PortForwardRuleStatus),
@@ -860,15 +864,189 @@ func (h *PortForwardHub) notifyChange() {
 	}
 }
 
+func (h *PortForwardHub) mergeEffectiveRulesLocked(base []PortForwardRule, eph map[string][]PortForwardRule) []PortForwardRule {
+	out := make([]PortForwardRule, 0, len(base))
+	for _, r := range base {
+		out = append(out, r)
+	}
+	if len(eph) > 0 {
+		keys := make([]string, 0, len(eph))
+		for k := range eph {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out = append(out, eph[k]...)
+		}
+	}
+	return NormalizePortForwardRules(out)
+}
+
+func cloneEphemeralMap(src map[string][]PortForwardRule) map[string][]PortForwardRule {
+	if len(src) == 0 {
+		return make(map[string][]PortForwardRule)
+	}
+	out := make(map[string][]PortForwardRule, len(src))
+	for k, v := range src {
+		cp := make([]PortForwardRule, len(v))
+		copy(cp, v)
+		out[k] = cp
+	}
+	return out
+}
+
 func (h *PortForwardHub) SetRules(rawRules []PortForwardRule) error {
 	if h == nil {
 		return nil
 	}
-	norm := NormalizePortForwardRules(rawRules)
-	if err := ValidatePortForwardRules(norm); err != nil {
+	normBase := NormalizePortForwardRules(rawRules)
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return errors.New("forward hub closed")
+	}
+	merged := h.mergeEffectiveRulesLocked(normBase, h.ephemeralGroups)
+	if err := ValidatePortForwardRules(merged); err != nil {
+		h.mu.Unlock()
 		return err
 	}
+	h.baseRules = normBase
+	h.mu.Unlock()
+	return h.applyEffectiveRules(merged)
+}
 
+// SetEphemeralRules attaches or replaces a transient rule group (e.g. from `ldq forward run`)
+// on this shared hub without disturbing persistent base rules or sibling groups.
+func (h *PortForwardHub) SetEphemeralRules(groupID string, rawRules []PortForwardRule) error {
+	if h == nil {
+		return errors.New("forward hub is nil")
+	}
+	gid := strings.TrimSpace(groupID)
+	if gid == "" {
+		return errors.New("empty ephemeral group id")
+	}
+	normGroup := NormalizePortForwardRules(rawRules)
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return errors.New("forward hub closed")
+	}
+	nextEph := cloneEphemeralMap(h.ephemeralGroups)
+	if len(normGroup) == 0 {
+		delete(nextEph, gid)
+	} else {
+		nextEph[gid] = normGroup
+	}
+	merged := h.mergeEffectiveRulesLocked(h.baseRules, nextEph)
+	if err := ValidatePortForwardRules(merged); err != nil {
+		h.mu.Unlock()
+		return err
+	}
+	h.ephemeralGroups = nextEph
+	h.mu.Unlock()
+	return h.applyEffectiveRules(merged)
+}
+
+// RemoveEphemeralRules removes a transient rule group and closes only its listeners.
+func (h *PortForwardHub) RemoveEphemeralRules(groupID string) {
+	if h == nil {
+		return
+	}
+	gid := strings.TrimSpace(groupID)
+	if gid == "" {
+		return
+	}
+	h.mu.Lock()
+	if h.closed || len(h.ephemeralGroups[gid]) == 0 {
+		delete(h.ephemeralGroups, gid)
+		h.mu.Unlock()
+		return
+	}
+	delete(h.ephemeralGroups, gid)
+	merged := h.mergeEffectiveRulesLocked(h.baseRules, h.ephemeralGroups)
+	h.mu.Unlock()
+	_ = h.applyEffectiveRules(merged)
+}
+
+// MergeEphemeralFrom transfers active ephemeral CLI rule groups from other into h,
+// releasing other's listeners first so the ports can be rebound cleanly on h.
+func (h *PortForwardHub) MergeEphemeralFrom(other *PortForwardHub) {
+	if h == nil || other == nil || h == other {
+		return
+	}
+	other.mu.Lock()
+	copied := cloneEphemeralMap(other.ephemeralGroups)
+	if len(copied) == 0 {
+		other.mu.Unlock()
+		return
+	}
+	other.ephemeralGroups = make(map[string][]PortForwardRule)
+	otherMerged := other.mergeEffectiveRulesLocked(other.baseRules, other.ephemeralGroups)
+	other.mu.Unlock()
+	_ = other.applyEffectiveRules(otherMerged)
+
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	nextEph := cloneEphemeralMap(h.ephemeralGroups)
+	for k, v := range copied {
+		nextEph[k] = v
+	}
+	merged := h.mergeEffectiveRulesLocked(h.baseRules, nextEph)
+	if ValidatePortForwardRules(merged) != nil {
+		h.mu.Unlock()
+		return
+	}
+	h.ephemeralGroups = nextEph
+	h.mu.Unlock()
+	_ = h.applyEffectiveRules(merged)
+}
+
+func (h *PortForwardHub) HasBaseRules() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.baseRules) > 0
+}
+
+func (h *PortForwardHub) HasEphemeralRules() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.ephemeralGroups) > 0
+}
+
+func (h *PortForwardHub) StatusesForGroup(groupID string) []PortForwardRuleStatus {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	groupRules := append([]PortForwardRule(nil), h.ephemeralGroups[strings.TrimSpace(groupID)]...)
+	h.mu.Unlock()
+	if len(groupRules) == 0 {
+		return nil
+	}
+	ids := make(map[string]struct{}, len(groupRules))
+	for _, r := range groupRules {
+		ids[r.ID] = struct{}{}
+	}
+	all := h.Statuses()
+	out := make([]PortForwardRuleStatus, 0, len(groupRules))
+	for _, st := range all {
+		if _, ok := ids[st.RuleID]; ok {
+			out = append(out, st)
+		}
+	}
+	return out
+}
+
+func (h *PortForwardHub) applyEffectiveRules(norm []PortForwardRule) error {
 	var toClose []net.Listener
 	h.mu.Lock()
 	if h.closed {

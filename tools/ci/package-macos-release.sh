@@ -145,6 +145,7 @@ fi
 chmod +x "${MACOS_DIR}/ldq-remote" "${SVC_APP_MACOS_DIR}/ldq-remote-service" "${HELPERS_DIR}/ldq-remote-streamer"
 # Keep relative symlink in Contents/MacOS for backward compatibility with older self-updaters & CLI callers.
 ln -sfn "../Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" "${MACOS_DIR}/ldq-remote-service"
+ln -sfn "../Helpers/LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service" "${MACOS_DIR}/ldq"
 
 cp "${REPO_ROOT}/tools/ldq-remote/assets/appicon.icns" "${SVC_APP_RES_DIR}/appicon.icns"
 cat > "${SVC_APP_RES_DIR}/zh_CN.lproj/InfoPlist.strings" << 'EOF'
@@ -507,6 +508,21 @@ elif [ -n "$NEW_SVC_BIN" ]; then
 fi
 
 if [ -n "$CONSOLE_UID" ]; then
+  LDQ_CLI_LINK="/usr/local/bin/ldq"
+  LDQ_CLI_TARGET="$TARGET_APP/Contents/MacOS/ldq"
+  if [ -x "$LDQ_CLI_TARGET" ]; then
+    /bin/mkdir -p /usr/local/bin 2>/dev/null || true
+    if [ ! -e "$LDQ_CLI_LINK" ] && [ ! -L "$LDQ_CLI_LINK" ]; then
+      /bin/ln -s "$LDQ_CLI_TARGET" "$LDQ_CLI_LINK" 2>/dev/null || true
+    elif [ -L "$LDQ_CLI_LINK" ]; then
+      CUR_LINK_TGT="$(/usr/bin/readlink "$LDQ_CLI_LINK" 2>/dev/null || true)"
+      case "$CUR_LINK_TGT" in
+        *"LDQ远程.app/Contents/MacOS/ldq"|*"LDQ远程.app/Contents/MacOS/ldq-remote-service"|*"LDQ远程后台服务.app/Contents/MacOS/ldq-remote-service")
+          /bin/ln -sfn "$LDQ_CLI_TARGET" "$LDQ_CLI_LINK" 2>/dev/null || true
+          ;;
+      esac
+    fi
+  fi
   DOCK_TMP="/tmp/ldq-dock-$$.plist"
   if /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/defaults export com.apple.dock "$DOCK_TMP" >/dev/null 2>&1; then
     LDQ_RECENT_MATCHES=()

@@ -24,6 +24,8 @@ type reconnectingMountConnProvider struct {
 	disableOverlay bool
 	bindIP         string
 	dialClientFn   func(context.Context, ClientConfig) (*ClientSession, error)
+	pool           *HeadlessTunnelPool
+	holderKey      string
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -85,15 +87,23 @@ func (p *reconnectingMountConnProvider) superviseLoop() {
 		p.connecting = true
 		p.mu.Unlock()
 
-		cfg := BuildClientConfigForHeadlessPeer(peer, p.stateDir, p.modeOverride, nil, p.disableOverlay)
-		if p.bindIP != "" {
-			cfg.BindIP = p.bindIP
-		}
-		cfg.MaxTotalTimeout = 25 * time.Second
+		var (
+			sess *ClientSession
+			err  error
+		)
+		if p.pool != nil {
+			sess, _, _, err = p.pool.Acquire(p.ctx, peer, p.holderKey, p.modeOverride)
+		} else {
+			cfg := BuildClientConfigForHeadlessPeer(peer, p.stateDir, p.modeOverride, nil, p.disableOverlay)
+			if p.bindIP != "" {
+				cfg.BindIP = p.bindIP
+			}
+			cfg.MaxTotalTimeout = 25 * time.Second
 
-		dialCtx, dialCancel := context.WithTimeout(p.ctx, 28*time.Second)
-		sess, err := p.dialClientFn(dialCtx, cfg)
-		dialCancel()
+			dialCtx, dialCancel := context.WithTimeout(p.ctx, 28*time.Second)
+			sess, err = p.dialClientFn(dialCtx, cfg)
+			dialCancel()
+		}
 
 		if err != nil {
 			p.mu.Lock()
@@ -129,7 +139,11 @@ func (p *reconnectingMountConnProvider) superviseLoop() {
 		if conn != nil {
 			select {
 			case <-p.ctx.Done():
-				_ = sess.Close()
+				if p.pool != nil {
+					p.pool.Release(peer, sess, p.holderKey)
+				} else {
+					_ = sess.Close()
+				}
 				p.clearSession(sess)
 				return
 			case <-conn.Context().Done():
@@ -137,14 +151,23 @@ func (p *reconnectingMountConnProvider) superviseLoop() {
 		} else {
 			select {
 			case <-p.ctx.Done():
-				_ = sess.Close()
+				if p.pool != nil {
+					p.pool.Release(peer, sess, p.holderKey)
+				} else {
+					_ = sess.Close()
+				}
 				p.clearSession(sess)
 				return
 			case <-time.After(2 * time.Second):
 			}
 		}
 
-		_ = sess.Close()
+		if p.pool != nil {
+			p.pool.InvalidateSession(peer, sess)
+			p.pool.Release(peer, sess, p.holderKey)
+		} else {
+			_ = sess.Close()
+		}
 		p.clearSession(sess)
 		if p.ctx.Err() != nil {
 			return
@@ -432,10 +455,22 @@ type HeadlessMountManager struct {
 	stateDir     string
 	cfgProvider  func() ServiceConfig
 	dialClientFn func(context.Context, ClientConfig) (*ClientSession, error)
+	pool         *HeadlessTunnelPool
 
 	mu      sync.Mutex
 	closed  bool
 	runners map[string]*headlessMountRunner // keyed by MountRule.ID
+}
+
+// SetTunnelPool configures a shared HeadlessTunnelPool so background FUSE mounts reuse
+// the same single ClientSession per peer alongside forwarding and CLI commands.
+func (m *HeadlessMountManager) SetTunnelPool(pool *HeadlessTunnelPool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.pool = pool
+	m.mu.Unlock()
 }
 
 func NewHeadlessMountManager(stateDir string, cfgProvider func() ServiceConfig) *HeadlessMountManager {
@@ -556,7 +591,7 @@ func (m *HeadlessMountManager) startRunner(peer HeadlessPeerProfile, rule MountR
 			}
 			return nil
 		case <-time.After(22 * time.Second):
-			return fmt.Errorf("等待挂载「%s」(%s) 超时，后台仍在继续重试，请用 `ldq-agent mount list` 查看状态", normPeer.Name, normRule.MountPoint)
+			return fmt.Errorf("等待挂载「%s」(%s) 超时，后台仍在继续重试，请用 `ldq mount list` 查看状态", normPeer.Name, normRule.MountPoint)
 		}
 	}
 	return nil
@@ -595,6 +630,9 @@ func (m *HeadlessMountManager) runMountLifecycle(ctx context.Context, r *headles
 	r.diskCache = diskCache
 	r.mu.Unlock()
 
+	m.mu.Lock()
+	pool := m.pool
+	m.mu.Unlock()
 	provider := newReconnectingMountConnProvider(
 		ctx,
 		peer,
@@ -604,6 +642,8 @@ func (m *HeadlessMountManager) runMountLifecycle(ctx context.Context, r *headles
 		m.effectiveBindIP(),
 		m.dialClientFn,
 	)
+	provider.pool = pool
+	provider.holderKey = "mnt:" + rule.ID
 	r.mu.Lock()
 	r.provider = provider
 	r.mu.Unlock()
@@ -882,7 +922,7 @@ func (m *HeadlessMountManager) HandleMountOp(req HeadlessMountOpRequest) ([]Head
 						addedRule = otherR
 						return peers, changed, nil
 					}
-					return peers, false, fmt.Errorf("挂载目录 %s 已配置给设备「%s」(%s)，请先执行 `ldq-agent mount start %s` 或 `ldq-agent mount remove %s`", nr.MountPoint, otherP.Name, otherR.ID, otherR.ID, otherR.ID)
+					return peers, false, fmt.Errorf("挂载目录 %s 已配置给设备「%s」(%s)，请先执行 `ldq mount start %s` 或 `ldq mount remove %s`", nr.MountPoint, otherP.Name, otherR.ID, otherR.ID, otherR.ID)
 				}
 			}
 			p.Mounts = append(p.Mounts, nr)

@@ -19,6 +19,7 @@ type SetupInstallConfig struct {
 	InstallDir        string
 	CreateDesktopIcon bool
 	EnableAutostart   bool
+	AddToPath         bool
 	Silent            bool
 	LaunchAfter       bool
 	LaunchMinimized   bool
@@ -393,6 +394,10 @@ func RunSetupInstall(cfg SetupInstallConfig, cancelCh <-chan struct{}, emit func
 		}
 	} else {
 		_ = winupdate.SetAutostartEnabled(appDir, enableAutostart)
+	}
+	if err := winupdate.SetInstallDirInSystemPath(appDir, cfg.AddToPath); err != nil {
+		logger.Logf("更新系统 PATH 失败 (enabled=%v): %v", cfg.AddToPath, err)
+		warnings = append(warnings, "更新系统环境变量 PATH 失败: "+err.Error())
 	}
 
 	warnMsg := strings.Join(warnings, "\n")

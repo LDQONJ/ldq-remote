@@ -625,6 +625,14 @@ func (h *HostService) acquireServiceConnActive(conn *quic.Conn) func() {
 }
 
 func (h *HostService) hasHealthyDirectConnForPeer(peerFP string) bool {
+	return h.hasHealthyDirectConnForPeerTargets(peerFP)
+}
+
+// hasHealthyDirectConnForPeerTargets reports whether peerFP already owns a healthy direct
+// connection matching one of candidateAddrs. When candidateAddrs is non-empty, a new process
+// (such as a standalone CLI using a different ephemeral UDP port with the same client cert)
+// must not have its punch reply suppressed.
+func (h *HostService) hasHealthyDirectConnForPeerTargets(peerFP string, candidateAddrs ...string) bool {
 	if h == nil {
 		return false
 	}
@@ -632,13 +640,38 @@ func (h *HostService) hasHealthyDirectConnForPeer(peerFP string) bool {
 	if norm == "" {
 		return false
 	}
+	var candSet map[string]struct{}
+	if len(candidateAddrs) > 0 {
+		candSet = make(map[string]struct{}, len(candidateAddrs))
+		for _, raw := range candidateAddrs {
+			clean := strings.TrimSpace(raw)
+			if clean == "" {
+				continue
+			}
+			if ua, err := net.ResolveUDPAddr("udp", clean); err == nil && ua != nil {
+				ua = normalizeUDPAddr(ua)
+				if ua != nil && ua.Port > 0 {
+					candSet[normalizeAddrOrRaw(ua.String())] = struct{}{}
+					continue
+				}
+			}
+			candSet[normalizeAddrOrRaw(clean)] = struct{}{}
+		}
+	}
 	h.activeConnsMu.Lock()
 	defer h.activeConnsMu.Unlock()
 	for conn, fp := range h.activeConns {
 		if conn == nil || fp != norm || conn.Context().Err() != nil {
 			continue
 		}
-		if !h.isServerAddr(conn.RemoteAddr()) {
+		if h.isServerAddr(conn.RemoteAddr()) {
+			continue
+		}
+		if len(candSet) == 0 {
+			return true
+		}
+		remoteKey := normalizeAddrOrRaw(conn.RemoteAddr().String())
+		if _, ok := candSet[remoteKey]; ok {
 			return true
 		}
 	}
@@ -3862,7 +3895,17 @@ func (h *HostService) Run(ctx context.Context) error {
 					log.Printf("[host] 收到控制端信令加入: peer=%s fp=%s mode=%s cands=%d pair=%v",
 						pkt.PeerPublic, ShortFingerprint(pkt.PeerFP), pkt.Mode, len(pkt.Candidates), pkt.Type == MsgPairPeerInfo)
 				}
-				skipPunchForHealthyDirect := pkt.Type != MsgPairPeerInfo && h.hasHealthyDirectConnForPeer(normPeer)
+				var rawPeerPubs []string
+				for _, c := range pkt.Candidates {
+					if !isRelayRoute(c.Kind) && c.Addr != "" {
+						rawPeerPubs = append(rawPeerPubs, c.Addr)
+					}
+				}
+				rawPeerPubs = append(rawPeerPubs, pkt.LocalAddrs...)
+				if pkt.PeerPublic != "" {
+					rawPeerPubs = append(rawPeerPubs, pkt.PeerPublic)
+				}
+				skipPunchForHealthyDirect := pkt.Type != MsgPairPeerInfo && h.hasHealthyDirectConnForPeerTargets(normPeer, rawPeerPubs...)
 				if !h.ignorePunch && pkt.Mode != ModeRelay && !skipPunchForHealthyDirect {
 					if peerAllowed {
 						go h.sendHostNATCoordReply(pkt.PeerFP, "", h.cfg.Token)
@@ -3882,16 +3925,6 @@ func (h *HostService) Run(ctx context.Context) error {
 					}
 				}
 				if !h.ignorePunch && pkt.Mode != ModeRelay {
-					var rawPeerPubs []string
-					for _, c := range pkt.Candidates {
-						if !isRelayRoute(c.Kind) && c.Addr != "" {
-							rawPeerPubs = append(rawPeerPubs, c.Addr)
-						}
-					}
-					rawPeerPubs = append(rawPeerPubs, pkt.LocalAddrs...)
-					if pkt.PeerPublic != "" {
-						rawPeerPubs = append(rawPeerPubs, pkt.PeerPublic)
-					}
 					h.recordClientPublicAddrs(pkt.PeerFP, rawPeerPubs...)
 					if skipPunchForHealthyDirect {
 						return

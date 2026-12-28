@@ -108,11 +108,19 @@ func main() {
 				break
 			}
 		}
+		addToPath := true
+		if winupdate.HasExistingInstallInDir(installDir) {
+			addToPath = winupdate.GetInstallDirInSystemPath(installDir)
+		}
+		if opts.AddToPathSet {
+			addToPath = opts.AddToPath
+		}
 		cfg := SetupInstallConfig{
 			Package:           pkg,
 			InstallDir:        installDir,
 			CreateDesktopIcon: opts.DesktopIcon,
 			EnableAutostart:   opts.Autostart,
+			AddToPath:         addToPath,
 			Silent:            true,
 			LaunchAfter:       true,
 			LaunchMinimized:   launchMin,

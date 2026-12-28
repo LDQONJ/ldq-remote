@@ -87,6 +87,7 @@ const (
 	idChkLaunch    = 105
 	idChkPurgeData = 106
 	idChkPurgeVDD  = 107
+	idChkAddToPath = 108
 	idBtnPrimary   = 201
 	idBtnCancel    = 202
 	idBtnOpenLog   = 203
@@ -414,6 +415,7 @@ type installerUI struct {
 	btnBrowse    windows.Handle
 	chkDesktop   windows.Handle
 	chkAutostart windows.Handle
+	chkAddToPath windows.Handle
 	chkLaunch    windows.Handle
 	chkPurgeData windows.Handle
 	chkPurgeVDD  windows.Handle
@@ -424,6 +426,7 @@ type installerUI struct {
 	hoverID       uint32
 	optDesktop    bool
 	optAutostart  bool
+	optAddToPath  bool
 	optLaunch     bool
 	optPurgeData  bool
 	optPurgeVDD   bool
@@ -632,6 +635,10 @@ func runInstallerGUI(pkg *installer.OpenedPackage, isUninstall bool, opts winupd
 	if opts.DesktopIconSet {
 		optDesktop = opts.DesktopIcon
 	}
+	optAddToPath := true
+	if opts.AddToPathSet {
+		optAddToPath = opts.AddToPath
+	}
 
 	initDPI := initialSystemDPI()
 	initW, initH := defaultClientSize(isUninstall)
@@ -657,6 +664,7 @@ func runInstallerGUI(pkg *installer.OpenedPackage, isUninstall bool, opts winupd
 		isUpgrade:    isUpgrade,
 		optDesktop:   optDesktop,
 		optAutostart: optAutostart,
+		optAddToPath: optAddToPath,
 		optLaunch:    true,
 		exitCode:     0,
 	}
@@ -890,8 +898,9 @@ func (u *installerUI) initControls() {
 		u.btnBrowse = u.createCtrl("BUTTON", "浏览", bsOwnerDraw|wsTabStop, idBtnBrowse)
 		u.chkDesktop = u.createCtrl("BUTTON", "创建桌面快捷方式", bsOwnerDraw|wsTabStop, idChkDesktop)
 		u.chkAutostart = u.createCtrl("BUTTON", "开机自动启动", bsOwnerDraw|wsTabStop, idChkAutostart)
+		u.chkAddToPath = u.createCtrl("BUTTON", "添加到系统环境变量 PATH（支持直接运行 ldq）", bsOwnerDraw|wsTabStop, idChkAddToPath)
 		u.chkLaunch = u.createCtrl("BUTTON", "打开 "+winupdate.AppDisplayName, bsOwnerDraw|wsTabStop, idChkLaunch)
-		for _, h := range []windows.Handle{u.btnBrowse, u.chkDesktop, u.chkAutostart, u.chkLaunch} {
+		for _, h := range []windows.Handle{u.btnBrowse, u.chkDesktop, u.chkAutostart, u.chkAddToPath, u.chkLaunch} {
 			u.subclassHover(h)
 		}
 	} else {
@@ -918,6 +927,7 @@ func (u *installerUI) layoutControls() {
 		moveCtrlRect(u.btnBrowse, l.BtnBrowse)
 		moveCtrlRect(u.chkDesktop, l.ChkDesktop)
 		moveCtrlRect(u.chkAutostart, l.ChkAutostart)
+		moveCtrlRect(u.chkAddToPath, l.ChkAddToPath)
 		moveCtrlRect(u.chkLaunch, l.ChkLaunch)
 	} else {
 		moveCtrlRect(u.chkPurgeData, l.ChkPurgeData)
@@ -943,6 +953,7 @@ func (u *installerUI) syncPhaseVisibility() {
 		showCtrl(u.btnBrowse, isCfg)
 		showCtrl(u.chkDesktop, isCfg)
 		showCtrl(u.chkAutostart, isCfg)
+		showCtrl(u.chkAddToPath, isCfg)
 		showCtrl(u.chkLaunch, isDone)
 	} else {
 		showCtrl(u.chkPurgeData, isCfg)
@@ -1039,6 +1050,7 @@ func (u *installerUI) startOperation() {
 		InstallDir:        dir,
 		CreateDesktopIcon: u.optDesktop,
 		EnableAutostart:   u.optAutostart,
+		AddToPath:         u.optAddToPath,
 		Silent:            false,
 		LaunchAfter:       u.optLaunch,
 		LaunchMinimized:   false,
@@ -1282,7 +1294,7 @@ func (u *installerUI) drawOwnerItem(dis *drawItemStruct) {
 	hovered := u.hoverID == id && !disabled
 	pressed := (dis.ItemState & odsSelected) != 0
 
-	if id == idChkDesktop || id == idChkAutostart || id == idChkLaunch || id == idChkPurgeData || id == idChkPurgeVDD {
+	if id == idChkDesktop || id == idChkAutostart || id == idChkAddToPath || id == idChkLaunch || id == idChkPurgeData || id == idChkPurgeVDD {
 		canvas.clear(u.pal.surface)
 		checked := false
 		switch id {
@@ -1290,6 +1302,8 @@ func (u *installerUI) drawOwnerItem(dis *drawItemStruct) {
 			checked = u.optDesktop
 		case idChkAutostart:
 			checked = u.optAutostart
+		case idChkAddToPath:
+			checked = u.optAddToPath
 		case idChkLaunch:
 			checked = u.optLaunch
 		case idChkPurgeData:
@@ -1496,6 +1510,9 @@ func mainWndProc(hwnd windows.Handle, msg uint32, wp, lp uintptr) uintptr {
 			case idChkAutostart:
 				u.optAutostart = !u.optAutostart
 				procInvalidateRect.Call(uintptr(u.chkAutostart), 0, 0)
+			case idChkAddToPath:
+				u.optAddToPath = !u.optAddToPath
+				procInvalidateRect.Call(uintptr(u.chkAddToPath), 0, 0)
 			case idChkLaunch:
 				u.optLaunch = !u.optLaunch
 				procInvalidateRect.Call(uintptr(u.chkLaunch), 0, 0)

@@ -192,8 +192,9 @@ type App struct {
 	autoBootstrapOnce    sync.Once
 	controlNotifyTracker remoteControlNotifyTracker
 
-	termBridgeMu sync.Mutex
-	termBridge   *desktopTerminalBridge
+	termBridgeMu  sync.Mutex
+	termBridge    *desktopTerminalBridge
+	cliBridgeStop func()
 }
 
 type serviceMetaEntry struct {
@@ -294,6 +295,7 @@ func (a *App) startup(ctx context.Context) {
 	go a.triggerStartupUpdateCheck()
 	go a.freeP2PAutoSyncLoop(ctx)
 	a.StartIdleTunnelPrewarm(ctx)
+	a.startDesktopCLIBridge(ctx)
 }
 
 func (a *App) trayMonitorLoop(ctx context.Context) {
@@ -396,6 +398,7 @@ func (a *App) shutdown(_ context.Context) {
 		a.extendCascade.Close()
 		a.extendCascade = nil
 	}
+	a.closeDesktopCLIBridge()
 	a.closeTerminalBridge()
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()
@@ -575,6 +578,7 @@ func (a *App) QuitApp() {
 		a.extendCascade.Close()
 		a.extendCascade = nil
 	}
+	a.closeDesktopCLIBridge()
 	a.closeTerminalBridge()
 	_, _ = a.DisconnectRemoteClient()
 	_, _ = a.DisconnectRemoteFileTransfer()

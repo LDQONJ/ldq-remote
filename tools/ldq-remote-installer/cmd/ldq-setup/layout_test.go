@@ -23,8 +23,11 @@ func TestComputeLayoutHasNoOverlapAcrossDPIs(t *testing.T) {
 					if l.InputBox.intersects(l.BtnBrowse) {
 						t.Fatalf("dpi=%d: InputBox overlaps BtnBrowse", dpi)
 					}
-					if l.ChkDesktop.bottom() > l.Card.bottom() || l.ChkAutostart.bottom() > l.Card.bottom() {
-						t.Fatalf("dpi=%d: config checkboxes overflow card", dpi)
+					if l.ChkDesktop.bottom() > l.Card.bottom() || l.ChkAutostart.bottom() > l.Card.bottom() || l.ChkAddToPath.bottom() > l.Card.bottom() {
+						t.Fatalf("dpi=%d: config checkboxes overflow card (card=%+v addToPath=%+v)", dpi, l.Card, l.ChkAddToPath)
+					}
+					if l.ChkDesktop.intersects(l.ChkAutostart) || l.ChkAutostart.intersects(l.ChkAddToPath) {
+						t.Fatalf("dpi=%d: config checkboxes overlap", dpi)
 					}
 				} else {
 					if l.ChkPurgeData.bottom() > l.Card.bottom() || l.ChkPurgeVDD.bottom() > l.Card.bottom() {

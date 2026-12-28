@@ -148,7 +148,7 @@ func (b *remoteTermBackend) Reconnect(ctx context.Context) error {
 func (b *remoteTermBackend) IsLocal() bool       { return false }
 func (b *remoteTermBackend) DisplayName() string { return b.peerName }
 func (b *remoteTermBackend) ReattachCmdHint() string {
-	return "ldq-agent term " + quoteShellArg(b.peerName)
+	return "ldq term " + quoteShellArg(b.peerName)
 }
 
 type localTermBackend struct {
@@ -188,7 +188,7 @@ func (b *localTermBackend) IsHostUpdating() bool          { return false }
 func (b *localTermBackend) Reconnect(context.Context) error { return nil }
 func (b *localTermBackend) IsLocal() bool                 { return true }
 func (b *localTermBackend) DisplayName() string         { return b.hostName }
-func (b *localTermBackend) ReattachCmdHint() string     { return "ldq-agent term" }
+func (b *localTermBackend) ReattachCmdHint() string     { return "ldq term" }
 
 type termTUIOptions struct {
 	PeerName       string
@@ -453,12 +453,13 @@ func runTermTUI(parentCtx context.Context, opts termTUIOptions) error {
 		ui.activeIdx = bestIdx
 	}
 
-	// Step 2: Enter raw mode + alt-screen + SGR mouse + bracketed paste.
+	// Step 2: Enter raw mode + enable VT (Windows conhost) + alt-screen + SGR mouse + bracketed paste.
 	prevState, err := term.MakeRaw(stdinFd)
 	if err != nil {
 		ui.closeAllTabs()
 		return fmt.Errorf("切换终端原始模式失败: %w", err)
 	}
+	restoreVT := enableTerminalVT(stdinFd, stdoutFd)
 	cleaned := false
 	cleanupTTY := func() {
 		if cleaned {
@@ -468,6 +469,7 @@ func runTermTUI(parentCtx context.Context, opts termTUIOptions) error {
 		_, _ = os.Stdout.WriteString(
 			"\x1b[?2026l\x1b[0m\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?1004l\x1b[?1l\x1b[?1049l\x1b[0 q\x1b[?25h",
 		)
+		restoreVT()
 		_ = term.Restore(stdinFd, prevState)
 	}
 	defer func() {
@@ -856,10 +858,10 @@ func (ui *termTUI) detachAndQuit(customMsg string) {
 		ui.exitMsg = customMsg
 	} else if runningCnt > 0 {
 		if ui.isLocal {
-			ui.exitMsg = fmt.Sprintf("✅ 已分离本机终端「%s」（%d 个标签页仍在后台运行，随时执行 `ldq-agent term` 恢复）",
+			ui.exitMsg = fmt.Sprintf("✅ 已分离本机终端「%s」（%d 个标签页仍在后台运行，随时执行 `ldq term` 恢复）",
 				ui.peerName, runningCnt)
 		} else {
-			cmdHint := "ldq-agent term " + quoteShellArg(ui.peerName)
+			cmdHint := "ldq term " + quoteShellArg(ui.peerName)
 			if ui.backend != nil {
 				cmdHint = ui.backend.ReattachCmdHint()
 			}

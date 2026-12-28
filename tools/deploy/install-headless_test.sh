@@ -113,8 +113,9 @@ BIN_PATH="$INSTALL_DIR/ldq-remote-service"
 TERM_HOST_PATH="$INSTALL_DIR/ldq-term-host"
 ENTRY_PATH="$INSTALL_DIR/ldq-remote-headless-entry"
 CLI_INSTALL_DIR="$TMP_DIR/usr-local-bin"
-CLI_PATH="$CLI_INSTALL_DIR/ldq-agent"
-CLI_FALLBACK_LINK="$TMP_DIR/usr-bin/ldq-agent"
+CLI_PATH="$CLI_INSTALL_DIR/ldq"
+CLI_LEGACY_LINK="$CLI_INSTALL_DIR/ldq-agent"
+CLI_FALLBACK_LINK="$TMP_DIR/usr-bin/ldq"
 SHARE_DIR="$TMP_DIR/usr-local-share"
 MANAGE_SCRIPT_PATH="$SHARE_DIR/install-headless.sh"
 STATE_DIR="$TMP_DIR/var-lib-ldq"
@@ -173,7 +174,8 @@ run_install >/dev/null
 [ -x "$BIN_PATH" ] || { echo "FAIL: ldq-remote-service not installed" >&2; exit 1; }
 [ -x "$TERM_HOST_PATH" ] || { echo "FAIL: ldq-term-host not installed" >&2; exit 1; }
 [ -x "$ENTRY_PATH" ] || { echo "FAIL: entry wrapper not installed" >&2; exit 1; }
-[ -x "$CLI_PATH" ] || { echo "FAIL: ldq-agent CLI not installed" >&2; exit 1; }
+[ -x "$CLI_PATH" ] || { echo "FAIL: ldq CLI not installed" >&2; exit 1; }
+[ -L "$CLI_LEGACY_LINK" ] || { echo "FAIL: legacy ldq-agent compatibility symlink not created" >&2; exit 1; }
 [ -L "$CLI_FALLBACK_LINK" ] || { echo "FAIL: fallback symlink not created" >&2; exit 1; }
 sh -n "$ENTRY_PATH"
 sh -n "$CLI_PATH"
@@ -186,9 +188,9 @@ grep -q -- "-login-user=ubuntu" "$INIT_LOG" || { echo "FAIL: init-config missing
 grep -q "MEM_LIMIT='96MiB'" "$ENV_FILE" || { echo "FAIL: install.env missing MEM_LIMIT" >&2; exit 1; }
 grep -q "LOGIN_USER='ubuntu'" "$ENV_FILE" || { echo "FAIL: install.env missing LOGIN_USER" >&2; exit 1; }
 
-# Verify ldq-agent status works
+# Verify ldq status works
 status_out="$("$CLI_PATH" status)"
-[ "$status_out" = "MOCK_STATUS_OK" ] || { echo "FAIL: ldq-agent status unexpected output: $status_out" >&2; exit 1; }
+[ "$status_out" = "MOCK_STATUS_OK" ] || { echo "FAIL: ldq status unexpected output: $status_out" >&2; exit 1; }
 
 # 2b. OpenRC init generation (Alpine / Gentoo)
 install_service_unit openrc

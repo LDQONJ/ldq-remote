@@ -18,7 +18,7 @@ import (
 const headlessPeersFileName = "headless_peers.json"
 
 // HeadlessPeerProfile stores a paired remote host target on a headless Linux controller
-// so `ldq-agent term` and `ldq-agent forward` can connect to other devices over LDQ tunnels.
+// so `ldq term` and `ldq forward` can connect to other devices over LDQ tunnels.
 type HeadlessPeerProfile struct {
 	ID                    string             `json:"id"`
 	Name                  string             `json:"name"`

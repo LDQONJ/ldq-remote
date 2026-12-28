@@ -73,7 +73,7 @@ func runMountCmd(ctx context.Context, args []string) {
 	case "remove", "rm", "del", "delete":
 		runMountSimpleOpCmd("remove", args[1:])
 	default:
-		// Shorthand: `ldq-agent mount <peer> [mountpoint] [flags...]`
+		// Shorthand: `ldq mount <peer> [mountpoint] [flags...]`
 		// If -fg / -foreground is present, run in foreground; otherwise add/start via daemon.
 		for _, a := range args {
 			low := strings.ToLower(strings.TrimSpace(a))
@@ -88,7 +88,7 @@ func runMountCmd(ctx context.Context, args []string) {
 
 func runUmountCmd(args []string) {
 	if len(args) == 0 || (len(args) == 1 && (args[0] == "-h" || args[0] == "--help" || strings.EqualFold(args[0], "help"))) {
-		fmt.Println("用法: ldq-agent umount <id|mountpoint|peer|序号|all>")
+		fmt.Println("用法: ldq umount <id|mountpoint|peer|序号|all>")
 		return
 	}
 	runMountSimpleOpCmd("stop", args)
@@ -152,7 +152,7 @@ func runMountListCmd(args []string) {
 
 func printHeadlessMountTable(mounts []tunnel.HeadlessMountStatus) {
 	if len(mounts) == 0 {
-		fmt.Println("暂无远程挂载规则。可执行 `ldq-agent mount <设备> [本地目录]` 挂载远端文件系统。")
+		fmt.Println("暂无远程挂载规则。可执行 `ldq mount <设备> [本地目录]` 挂载远端文件系统。")
 		return
 	}
 	rows := make([][]string, 0, len(mounts))
@@ -238,7 +238,7 @@ func runMountForegroundCmd(ctx context.Context, args []string) {
 	_ = fs.Parse(reordered)
 
 	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "用法: ldq-agent mount run <peer> [mountpoint] [-remote <path>] [-ro] [-allow-other]")
+		fmt.Fprintln(os.Stderr, "用法: ldq mount run <peer> [mountpoint] [-remote <path>] [-ro] [-allow-other]")
 		os.Exit(2)
 	}
 	peerSel := fs.Arg(0)
@@ -303,7 +303,7 @@ func runMountAddCmd(args []string, allowReuseExisting bool) {
 	_ = fs.Parse(reordered)
 
 	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "用法: ldq-agent mount add <peer> [mountpoint] [-remote <path>] [-ro] [-allow-other] [-autostart]")
+		fmt.Fprintln(os.Stderr, "用法: ldq mount add <peer> [mountpoint] [-remote <path>] [-ro] [-allow-other] [-autostart]")
 		os.Exit(2)
 	}
 	peerSel := fs.Arg(0)
@@ -338,10 +338,10 @@ func runMountAddCmd(args []string, allowReuseExisting bool) {
 		},
 	})
 	if err != nil {
-		log.Fatalf("添加/启动远程挂载失败: %v（如需脱离后台服务直接前台挂载，可执行 `ldq-agent mount run %s`）", err, quoteShellArg(peerSel))
+		log.Fatalf("添加/启动远程挂载失败: %v（如需脱离后台服务直接前台挂载，可执行 `ldq mount run %s`）", err, quoteShellArg(peerSel))
 	}
 	if startNow {
-		fmt.Println("✅ 远程文件系统已挂载（后台运行，可执行 `ldq-agent umount <设备>` 卸载）")
+		fmt.Println("✅ 远程文件系统已挂载（后台运行，可执行 `ldq umount <设备>` 卸载）")
 	} else {
 		fmt.Println("✅ 已保存远程挂载规则")
 	}
@@ -354,7 +354,7 @@ func runMountSimpleOpCmd(op string, args []string) {
 	_ = fs.Parse(reorderFlagsBeforePositionals(args, nil))
 
 	if fs.NArg() < 1 {
-		fmt.Fprintf(os.Stderr, "用法: ldq-agent mount %s <id|mountpoint|peer|序号>\n", op)
+		fmt.Fprintf(os.Stderr, "用法: ldq mount %s <id|mountpoint|peer|序号>\n", op)
 		os.Exit(2)
 	}
 	sel := strings.TrimSpace(fs.Arg(0))

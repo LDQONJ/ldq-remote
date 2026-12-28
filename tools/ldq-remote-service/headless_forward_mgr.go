@@ -82,10 +82,22 @@ type HeadlessForwardManager struct {
 	hostProvider func() *HostService
 	cfgProvider  func() ServiceConfig
 	dialClientFn func(context.Context, ClientConfig) (*ClientSession, error)
+	pool         *HeadlessTunnelPool
 
 	mu      sync.Mutex
 	closed  bool
 	runners map[string]*headlessForwardRunner
+}
+
+// SetTunnelPool configures a shared HeadlessTunnelPool so persistent forwarding reuses
+// the same single ClientSession per peer alongside FUSE mounts and CLI commands.
+func (m *HeadlessForwardManager) SetTunnelPool(pool *HeadlessTunnelPool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.pool = pool
+	m.mu.Unlock()
 }
 
 func NewHeadlessForwardManager(
@@ -190,17 +202,30 @@ func (m *HeadlessForwardManager) ensureRunner(peer HeadlessPeerProfile) (Headles
 
 func (m *HeadlessForwardManager) superviseRunner(ctx context.Context, r *headlessForwardRunner) {
 	defer close(r.done)
+	m.mu.Lock()
+	pool := m.pool
+	m.mu.Unlock()
+	holderKey := "fwd:" + r.peerID
+
 	defer func() {
 		r.mu.Lock()
 		sess := r.sess
+		peer := r.peer
 		r.sess = nil
 		r.connecting = false
 		r.mu.Unlock()
-		if sess != nil {
-			_ = sess.Close()
-		}
-		if r.hub != nil {
-			r.hub.Close()
+		if pool != nil {
+			if r.hub != nil {
+				_ = r.hub.SetRules(nil)
+			}
+			pool.Release(peer, sess, holderKey)
+		} else {
+			if sess != nil {
+				_ = sess.Close()
+			}
+			if r.hub != nil {
+				r.hub.Close()
+			}
 		}
 	}()
 
@@ -214,28 +239,48 @@ func (m *HeadlessForwardManager) superviseRunner(ctx context.Context, r *headles
 		r.connecting = true
 		r.mu.Unlock()
 
-		if m.hostProvider != nil && r.hub != nil {
-			if host := m.hostProvider(); host != nil {
-				r.hub.SetLocalHostFP(host.Fingerprint())
-				r.hub.SetLocalLoopCoordinator(host.LoopCoordinator())
+		var (
+			sess *ClientSession
+			err  error
+		)
+		if pool != nil {
+			var sharedHub *PortForwardHub
+			sess, sharedHub, _, err = pool.Acquire(ctx, peer, holderKey, "")
+			if err == nil && sharedHub != nil {
+				r.mu.Lock()
+				oldHub := r.hub
+				r.hub = sharedHub
+				r.mu.Unlock()
+				if oldHub != nil && oldHub != sharedHub {
+					sharedHub.MergeEphemeralFrom(oldHub)
+					oldHub.Close()
+				}
+				_ = sharedHub.SetRules(peer.PortForwards)
 			}
-		}
-
-		dialFn := m.dialClientFn
-		if dialFn == nil {
-			dialFn = StartClient
-		}
-		cfg := BuildClientConfigForHeadlessPeer(peer, m.effectiveStateDir(), "", r.hub, m.disableOverlayDiscovery())
-		if m.cfgProvider != nil {
-			if bindIP := strings.TrimSpace(m.cfgProvider().BindIP); bindIP != "" {
-				cfg.BindIP = bindIP
+		} else {
+			if m.hostProvider != nil && r.hub != nil {
+				if host := m.hostProvider(); host != nil {
+					r.hub.SetLocalHostFP(host.Fingerprint())
+					r.hub.SetLocalLoopCoordinator(host.LoopCoordinator())
+				}
 			}
-		}
-		cfg.MaxTotalTimeout = 20 * time.Second
 
-		dialCtx, dialCancel := context.WithTimeout(ctx, 22*time.Second)
-		sess, err := dialFn(dialCtx, cfg)
-		dialCancel()
+			dialFn := m.dialClientFn
+			if dialFn == nil {
+				dialFn = StartClient
+			}
+			cfg := BuildClientConfigForHeadlessPeer(peer, m.effectiveStateDir(), "", r.hub, m.disableOverlayDiscovery())
+			if m.cfgProvider != nil {
+				if bindIP := strings.TrimSpace(m.cfgProvider().BindIP); bindIP != "" {
+					cfg.BindIP = bindIP
+				}
+			}
+			cfg.MaxTotalTimeout = 20 * time.Second
+
+			dialCtx, dialCancel := context.WithTimeout(ctx, 22*time.Second)
+			sess, err = dialFn(dialCtx, cfg)
+			dialCancel()
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -260,7 +305,7 @@ func (m *HeadlessForwardManager) superviseRunner(ctx context.Context, r *headles
 		}
 
 		backoff = 2 * time.Second
-		if r.hub != nil {
+		if pool == nil && r.hub != nil {
 			r.hub.AttachSession(sess)
 		}
 		r.mu.Lock()
@@ -292,7 +337,11 @@ func (m *HeadlessForwardManager) superviseRunner(ctx context.Context, r *headles
 					r.lastErr = errMsg
 					r.sess = nil
 					r.mu.Unlock()
-					_ = sess.Close()
+					if pool != nil {
+						pool.InvalidateSession(peer, sess)
+					} else {
+						_ = sess.Close()
+					}
 					disconnected = true
 				}
 			}
