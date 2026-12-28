@@ -1069,6 +1069,7 @@ class TermViewerApp {
   bool canvas_focused_ = true;
   bool cursor_blink_on_ = true;
   bool mouse_dragging_sel_ = false;
+  bool right_button_forwarded_ = false;
   bool updating_scroll_adj_ = false;
   std::string preedit_text_;
 
@@ -3977,6 +3978,18 @@ class TermViewerApp {
         updateWindowTitle();
       }
     });
+    tab->buffer->setClipboardCallback([](int mask, const std::string& utf8) {
+      if (utf8.empty()) return;
+      if ((mask & VTERM_SELECTION_PRIMARY) != 0) {
+        GtkClipboard* pri = gtk_clipboard_get(GDK_SELECTION_PRIMARY);
+        gtk_clipboard_set_text(pri, utf8.c_str(), static_cast<gint>(utf8.size()));
+      }
+      if (mask == 0 || (mask & (VTERM_SELECTION_CLIPBOARD | VTERM_SELECTION_SELECT)) != 0) {
+        GtkClipboard* cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+        gtk_clipboard_set_text(cb, utf8.c_str(), static_cast<gint>(utf8.size()));
+        gtk_clipboard_store(cb);
+      }
+    });
     TabState* raw = tab.get();
     tabs_.push_back(std::move(tab));
     if (active_local_id_ == 0) active_local_id_ = raw->local_id;
@@ -5443,7 +5456,35 @@ class TermViewerApp {
     if ((!ctrl && !alt) || is_ime_toggle) {
       if (self->im_ctx_ && gtk_im_context_filter_keypress(self->im_ctx_, ev)) return TRUE;
     }
-    if (t->buffer->hasSelection() && !shift && !ctrl && !alt) t->buffer->clearSelection();
+    auto isPureModifierKey = [](guint keyval) {
+      switch (keyval) {
+        case GDK_KEY_Shift_L:
+        case GDK_KEY_Shift_R:
+        case GDK_KEY_Control_L:
+        case GDK_KEY_Control_R:
+        case GDK_KEY_Alt_L:
+        case GDK_KEY_Alt_R:
+        case GDK_KEY_Meta_L:
+        case GDK_KEY_Meta_R:
+        case GDK_KEY_Super_L:
+        case GDK_KEY_Super_R:
+        case GDK_KEY_Hyper_L:
+        case GDK_KEY_Hyper_R:
+        case GDK_KEY_ISO_Level3_Shift:
+        case GDK_KEY_ISO_Level5_Shift:
+        case GDK_KEY_Caps_Lock:
+        case GDK_KEY_Num_Lock:
+        case GDK_KEY_Scroll_Lock:
+          return true;
+        default:
+          return false;
+      }
+    };
+    // In GTK/X11, ev->state holds modifiers *before* the current key event, so pressing Ctrl/Shift/Alt
+    // alone arrives with ctrl=shift=alt=false and would wipe selection before Ctrl+Shift+C fires.
+    if (t->buffer->hasSelection() && !shift && !ctrl && !alt && !isPureModifierKey(kv)) {
+      t->buffer->clearSelection();
+    }
 
     int vmod = gdkStateToVtermMod(ev->state);
     int vkey = gdkKeyToVtermKey(kv);
@@ -5477,13 +5518,39 @@ class TermViewerApp {
     auto* self = static_cast<TermViewerApp*>(data);
     if (self->hud_open_) self->setHudOpen(false);
     gtk_widget_grab_focus(w);
-    if (ev->button == 3 && ev->type == GDK_BUTTON_PRESS) { self->showContextMenu(ev); return TRUE; }
     if (ev->button == 2 && ev->type == GDK_BUTTON_PRESS) { self->pasteClipboard(GDK_SELECTION_PRIMARY); return TRUE; }
     auto* t = self->activeTab();
     if (!t || !t->buffer) return TRUE;
     int r = 0, c = 0;
     self->pointToCell(ev->x, ev->y, r, c);
     bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
+    if (ev->button == 3 && ev->type == GDK_BUTTON_PRESS) {
+      self->right_button_forwarded_ = false;
+      if (ctrl) {
+        self->showContextMenu(ev);
+        return TRUE;
+      }
+      // Match Windows Terminal / Windows ldq-term-viewer: right-click copies active terminal selection
+      // (even in mouse-tracking TUIs after Shift+drag), otherwise pastes from CLIPBOARD.
+      if (t->buffer->hasSelection()) {
+        self->copySelection();
+        t->buffer->clearSelection();
+        gtk_widget_queue_draw(self->canvas_);
+        return TRUE;
+      }
+      if (t->buffer->mouseMode() != VTERM_PROP_MOUSE_NONE && !shift) {
+        self->right_button_forwarded_ = true;
+        t->buffer->sendMouseMove(r, c, gdkStateToVtermMod(ev->state));
+        t->buffer->sendMouseButton(3, true, gdkStateToVtermMod(ev->state));
+        return TRUE;
+      }
+      if (t->status == TabStatus::Connected) {
+        t->buffer->scrollToBottom();
+        self->pasteClipboard(GDK_SELECTION_CLIPBOARD);
+      }
+      return TRUE;
+    }
     if (t->buffer->mouseMode() != VTERM_PROP_MOUSE_NONE && !shift) {
       t->buffer->sendMouseMove(r, c, gdkStateToVtermMod(ev->state));
       t->buffer->sendMouseButton(static_cast<int>(ev->button), true, gdkStateToVtermMod(ev->state));
@@ -5506,6 +5573,14 @@ class TermViewerApp {
     int r = 0, c = 0;
     self->pointToCell(ev->x, ev->y, r, c);
     bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    if (ev->button == 3) {
+      if (self->right_button_forwarded_) {
+        self->right_button_forwarded_ = false;
+        t->buffer->sendMouseMove(r, c, gdkStateToVtermMod(ev->state));
+        t->buffer->sendMouseButton(3, false, gdkStateToVtermMod(ev->state));
+      }
+      return TRUE;
+    }
     if (t->buffer->mouseMode() != VTERM_PROP_MOUSE_NONE && !shift && !self->mouse_dragging_sel_) {
       t->buffer->sendMouseMove(r, c, gdkStateToVtermMod(ev->state));
       t->buffer->sendMouseButton(static_cast<int>(ev->button), false, gdkStateToVtermMod(ev->state));

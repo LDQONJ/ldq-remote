@@ -37,6 +37,7 @@ final class TermBuffer {
 
     var onOutput: ((Data) -> Void)?
     var onTitle: ((String) -> Void)?
+    var onClipboard: ((Int32, String) -> Void)?
 
     init(cols: Int, rows: Int, scheme: TermColorScheme) {
         self.rowScratch = Array(repeating: LdqTermCell(), count: max(120, cols))
@@ -63,12 +64,24 @@ final class TermBuffer {
                 },
                 box
             )
+            ldq_term_buffer_set_clipboard_callback(
+                handle,
+                { mask, textPtr, len, ctx in
+                    guard let ctx, let textPtr, len > 0 else { return }
+                    let me = Unmanaged<TermBuffer>.fromOpaque(ctx).takeUnretainedValue()
+                    let data = Data(bytes: textPtr, count: len)
+                    let text = String(decoding: data, as: UTF8.self)
+                    me.onClipboard?(mask, text)
+                },
+                box
+            )
         }
     }
 
     deinit {
         if let handle {
             ldq_term_buffer_set_callbacks(handle, nil, nil, nil)
+            ldq_term_buffer_set_clipboard_callback(handle, nil, nil)
             ldq_term_buffer_destroy(handle)
         }
         handle = nil

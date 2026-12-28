@@ -67,7 +67,9 @@ struct LdqTermBuffer {
     std::unique_ptr<TerminalBuffer> impl;
     LdqTermOutputCallback onOutput = nullptr;
     LdqTermTitleCallback onTitle = nullptr;
+    LdqTermClipboardCallback onClipboard = nullptr;
     void* userData = nullptr;
+    void* clipboardUserData = nullptr;
 };
 
 extern "C" {
@@ -123,6 +125,11 @@ LdqTermBuffer* ldq_term_buffer_create(int32_t cols, int32_t rows, const char* sc
             wrap->onTitle(title.c_str(), wrap->userData);
         }
     });
+    wrap->impl->setClipboardCallback([wrap](int mask, const std::string& utf8) {
+        if (wrap->onClipboard && !utf8.empty()) {
+            wrap->onClipboard(static_cast<int32_t>(mask), utf8.data(), utf8.size(), wrap->clipboardUserData);
+        }
+    });
     return wrap;
 }
 
@@ -138,6 +145,14 @@ void ldq_term_buffer_set_callbacks(LdqTermBuffer* buf,
     buf->onOutput = on_output;
     buf->onTitle = on_title;
     buf->userData = user_data;
+}
+
+void ldq_term_buffer_set_clipboard_callback(LdqTermBuffer* buf,
+                                            LdqTermClipboardCallback on_clipboard,
+                                            void* user_data) {
+    if (!buf) return;
+    buf->onClipboard = on_clipboard;
+    buf->clipboardUserData = user_data;
 }
 
 void ldq_term_buffer_apply_scheme(LdqTermBuffer* buf, const LdqTermColorScheme* scheme) {

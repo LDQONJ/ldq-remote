@@ -169,6 +169,8 @@ public final class TerminalView extends View {
     private float mLastMouseDownY = 0f;
     private int mLastMouseDownRow = -1;
     private boolean mLastMouseClickDragged = false;
+    private int mMouseDownBtnCode = -1;
+    private boolean mRightMouseForwarded = false;
     private final int[] mMouseAnchorRange = new int[4];
     private final int[] mMouseTempRange = new int[4];
     private final long mMouseDoubleClickTimeoutMs;
@@ -1006,17 +1008,27 @@ public final class TerminalView extends View {
             else if ((event.getButtonState() & MotionEvent.BUTTON_TERTIARY) != 0) btnCode = 1;
             else if ((event.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) btnCode = 2;
 
+            final boolean shiftBypass = (event.getMetaState() & KeyEvent.META_SHIFT_ON) != 0;
             switch (action) {
                 case MotionEvent.ACTION_DOWN:
-                    pointerMouseDown(event.getX(), event.getY(), btnCode >= 0 ? btnCode : 0);
+                    mMouseDownBtnCode = btnCode >= 0 ? btnCode : 0;
+                    pointerMouseDown(event.getX(), event.getY(), mMouseDownBtnCode, shiftBypass);
                     return true;
                 case MotionEvent.ACTION_MOVE:
                     pointerMouseMove(event.getX(), event.getY(), btnCode);
                     return true;
                 case MotionEvent.ACTION_UP:
-                    pointerMouseUp(event.getX(), event.getY(), event.getActionButton() == MotionEvent.BUTTON_SECONDARY ? 2 : (event.getActionButton() == MotionEvent.BUTTON_TERTIARY ? 1 : 0), mAutoCopySelection);
+                    int actionBtn = event.getActionButton();
+                    int upBtn = actionBtn == MotionEvent.BUTTON_SECONDARY ? 2
+                        : (actionBtn == MotionEvent.BUTTON_TERTIARY ? 1
+                        : (actionBtn == MotionEvent.BUTTON_PRIMARY ? 0
+                        : (mMouseDownBtnCode >= 0 ? mMouseDownBtnCode : 0)));
+                    mMouseDownBtnCode = -1;
+                    pointerMouseUp(event.getX(), event.getY(), upBtn, mAutoCopySelection);
                     return true;
                 case MotionEvent.ACTION_CANCEL:
+                    mMouseDownBtnCode = -1;
+                    mRightMouseForwarded = false;
                     resetMouseSelectionState();
                     if (mScrollbarDragging && mScrollbarDragByMouse) {
                         mScrollbarDragging = false;
@@ -1198,7 +1210,7 @@ public final class TerminalView extends View {
             return true;
         }
         if (mEmulator == null) return true;
-        if (isSelectingText()) {
+        if (isSelectingText() && !KeyEvent.isModifierKey(keyCode)) {
             stopTextSelectionMode(true);
         }
 
@@ -2589,7 +2601,43 @@ public final class TerminalView extends View {
     }
 
     public void pointerMouseDown(float xPx, float yPx, int btnCode) {
+        pointerMouseDown(xPx, yPx, btnCode, false);
+    }
+
+    public void pointerMouseDown(float xPx, float yPx, int btnCode, boolean bypassMouseTracking) {
         if (mEmulator == null || mRenderer == null) return;
+        boolean shiftBypass = bypassMouseTracking || (mClient != null && mClient.readShiftKey());
+        if (btnCode == 2) {
+            resetMouseSelectionState();
+            mRightMouseForwarded = false;
+            // Match Windows Terminal: no context menu; right-click copies active selection
+            // (even in mouse-tracking TUIs), otherwise forwards to mouse-tracking TUIs
+            // unless Shift is held, else pastes from clipboard.
+            if (isSelectingText()) {
+                String txt = getSelectedText();
+                clearSelection();
+                if (txt != null && !txt.isEmpty() && mLdqCallbacks != null) {
+                    mLdqCallbacks.onAutoCopySelection(txt);
+                }
+                invalidate();
+                return;
+            }
+            if (mEmulator.isMouseTrackingActive() && !shiftBypass) {
+                mRightMouseForwarded = true;
+                int col1 = Math.max(1, Math.min(mEmulator.mColumns, getCursorX(xPx) + 1));
+                int row1 = Math.max(1, Math.min(mEmulator.mRows, getCursorY(yPx) - mTopRow + 1));
+                mEmulator.sendMouseEvent(2, col1, row1, true);
+                return;
+            }
+            if (mTopRow != 0) {
+                setTopRow(0);
+                invalidate();
+            }
+            if (mLdqCallbacks != null) {
+                mLdqCallbacks.onRequestPaste();
+            }
+            return;
+        }
         if (mEmulator.isMouseTrackingActive()) {
             resetMouseSelectionState();
             int col1 = Math.max(1, Math.min(mEmulator.mColumns, getCursorX(xPx) + 1));
@@ -2696,6 +2744,16 @@ public final class TerminalView extends View {
 
     public void pointerMouseUp(float xPx, float yPx, int btnCode, boolean autoCopyIfSelected) {
         if (mEmulator == null || mRenderer == null) return;
+        if (btnCode == 2) {
+            if (mRightMouseForwarded) {
+                mRightMouseForwarded = false;
+                int col1 = Math.max(1, Math.min(mEmulator.mColumns, getCursorX(xPx) + 1));
+                int row1 = Math.max(1, Math.min(mEmulator.mRows, getCursorY(yPx) - mTopRow + 1));
+                mEmulator.sendMouseEvent(2, col1, row1, false);
+            }
+            resetMouseSelectionState();
+            return;
+        }
         if (mEmulator.isMouseTrackingActive()) {
             int col1 = Math.max(1, Math.min(mEmulator.mColumns, getCursorX(xPx) + 1));
             int row1 = Math.max(1, Math.min(mEmulator.mRows, getCursorY(yPx) - mTopRow + 1));
@@ -2734,7 +2792,7 @@ public final class TerminalView extends View {
             }
             clearSelection();
             if (mLdqCallbacks != null) mLdqCallbacks.onPointerClickNonTracked();
-        } else if (btnCode == 2 || btnCode == 1) {
+        } else if (btnCode == 1) {
             resetMouseSelectionState();
             if (isSelectingText()) {
                 String txt = getSelectedText();

@@ -689,6 +689,12 @@ private:
       if (t->localId == activeTabId_) updateWindowTitle();
       repaint();
     });
+    buf->setClipboardCallback([this](int mask, const std::string& utf8) {
+      if (utf8.empty()) return;
+      if (mask == 0 || (mask & (VTERM_SELECTION_CLIPBOARD | VTERM_SELECTION_SELECT)) != 0) {
+        setClipboardUtf8(hwnd_, utf8);
+      }
+    });
     return buf;
   }
 

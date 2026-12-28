@@ -42,6 +42,12 @@ extern "C" {
 #define LDQ_TERM_MOUSE_DRAG  2
 #define LDQ_TERM_MOUSE_MOVE  3
 
+/* Selection masks matching libvterm VTermSelectionMask */
+#define LDQ_TERM_SELECTION_CLIPBOARD (1 << 0)
+#define LDQ_TERM_SELECTION_PRIMARY   (1 << 1)
+#define LDQ_TERM_SELECTION_SECONDARY (1 << 2)
+#define LDQ_TERM_SELECTION_SELECT    (1 << 3)
+
 typedef struct LdqTermColorScheme {
     const char* id;
     const char* name;
@@ -90,6 +96,7 @@ typedef struct LdqTermBuffer LdqTermBuffer;
 
 typedef void (*LdqTermOutputCallback)(const char* data, size_t len, void* user_data);
 typedef void (*LdqTermTitleCallback)(const char* utf8_title, void* user_data);
+typedef void (*LdqTermClipboardCallback)(int32_t selection_mask, const char* utf8_text, size_t len, void* user_data);
 
 /* Color scheme registry */
 int32_t ldq_term_scheme_count(void);
@@ -108,6 +115,10 @@ void ldq_term_buffer_set_callbacks(LdqTermBuffer* buf,
                                    LdqTermOutputCallback on_output,
                                    LdqTermTitleCallback on_title,
                                    void* user_data);
+
+void ldq_term_buffer_set_clipboard_callback(LdqTermBuffer* buf,
+                                            LdqTermClipboardCallback on_clipboard,
+                                            void* user_data);
 
 void ldq_term_buffer_apply_scheme(LdqTermBuffer* buf, const LdqTermColorScheme* scheme);
 void ldq_term_buffer_set_contrast_boost(LdqTermBuffer* buf, int32_t mode);

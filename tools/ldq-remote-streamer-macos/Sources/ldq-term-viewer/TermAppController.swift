@@ -1,4 +1,5 @@
 import AppKit
+import CLdqTermCore
 import Darwin
 import Foundation
 
@@ -1031,6 +1032,21 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             if !cur.customTitle && !title.isEmpty {
                 cur.title = Self.normalizeAutoTitle(title)
                 self.refreshTabBar()
+            }
+        }
+        tab.buffer.onClipboard = { mask, text in
+            guard !text.isEmpty else { return }
+            let wantClipboard = mask == 0 || (mask & (LDQ_TERM_SELECTION_CLIPBOARD | LDQ_TERM_SELECTION_SELECT)) != 0
+            guard wantClipboard else { return }
+            let write = {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+            }
+            if Thread.isMainThread {
+                write()
+            } else {
+                DispatchQueue.main.async(execute: write)
             }
         }
         return tab

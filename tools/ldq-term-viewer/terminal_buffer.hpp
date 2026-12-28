@@ -55,6 +55,7 @@ public:
 
   using OutputFn = std::function<void(const char*, size_t)>;
   using TitleFn = std::function<void(const std::string&)>;
+  using ClipboardFn = std::function<void(int selectionMask, const std::string& utf8)>;
 
   TerminalBuffer(int cols, int rows, const ColorScheme& scheme);
   ~TerminalBuffer();
@@ -64,6 +65,7 @@ public:
 
   void setOutputCallback(OutputFn fn) { onOutput_ = std::move(fn); }
   void setTitleCallback(TitleFn fn) { onTitle_ = std::move(fn); }
+  void setClipboardCallback(ClipboardFn fn) { onClipboard_ = std::move(fn); }
 
   void applyColorScheme(const ColorScheme& scheme);
   void writeBytes(const void* data, size_t len);
@@ -157,11 +159,17 @@ private:
   static int cbSbPushLine(int cols, const VTermScreenCell* cells, void* user);
   static int cbSbPopLine(int cols, VTermScreenCell* cells, void* user);
   static int cbSbClear(void* user);
+  static int cbSelectionSet(VTermSelectionMask mask, VTermStringFragment frag, void* user);
 
   VTerm* vt_ = nullptr;
   VTermState* state_ = nullptr;
   VTermScreen* screen_ = nullptr;
   VTermScreenCallbacks cbs_{};
+  VTermSelectionCallbacks selCbs_{};
+  static constexpr size_t kMaxOsc52Bytes = 1024 * 1024;
+  char selDecodeBuf_[4096]{};
+  std::string selAccum_;
+  bool selOverflow_ = false;
 
   int cols_ = 80;
   int rows_ = 24;
@@ -192,6 +200,7 @@ private:
   mutable ContrastCacheEntry contrastCache_[kContrastCacheSize]{};
   OutputFn onOutput_;
   TitleFn onTitle_;
+  ClipboardFn onClipboard_;
 };
 
 } // namespace ldq::termui

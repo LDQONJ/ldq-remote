@@ -38,6 +38,9 @@ TerminalBuffer::TerminalBuffer(int cols, int rows, const ColorScheme& scheme)
   cbs_.sb_clear = &TerminalBuffer::cbSbClear;
 
   vterm_screen_set_callbacks(screen_, &cbs_, this);
+  selCbs_.set = &TerminalBuffer::cbSelectionSet;
+  selCbs_.query = nullptr; // Write-only OSC 52 so remote programs cannot silently read host clipboard.
+  vterm_state_set_selection_callbacks(state_, &selCbs_, this, selDecodeBuf_, sizeof(selDecodeBuf_));
   vterm_screen_enable_altscreen(screen_, 1);
   vterm_screen_enable_reflow(screen_, true);
   vterm_screen_set_damage_merge(screen_, VTERM_DAMAGE_SCROLL);
@@ -894,6 +897,37 @@ int TerminalBuffer::cbSbClear(void* user) {
   self->scrollOffset_ = 0;
   self->hasSelection_ = false;
   self->dirty_ = true;
+  return 1;
+}
+
+int TerminalBuffer::cbSelectionSet(VTermSelectionMask mask, VTermStringFragment frag, void* user) {
+  auto* self = static_cast<TerminalBuffer*>(user);
+  if (!self) return 0;
+  if (frag.initial) {
+    self->selAccum_.clear();
+    self->selOverflow_ = false;
+  }
+  if (!frag.str || frag.len == 0) {
+    if (frag.initial && frag.final) {
+      self->selAccum_.clear();
+      self->selOverflow_ = false;
+      return 1;
+    }
+  } else if (!self->selOverflow_) {
+    if (self->selAccum_.size() + frag.len > kMaxOsc52Bytes) {
+      self->selAccum_.clear();
+      self->selOverflow_ = true;
+    } else {
+      self->selAccum_.append(frag.str, frag.len);
+    }
+  }
+  if (frag.final) {
+    if (!self->selOverflow_ && !self->selAccum_.empty() && self->onClipboard_) {
+      self->onClipboard_(static_cast<int>(mask), self->selAccum_);
+    }
+    self->selAccum_.clear();
+    self->selOverflow_ = false;
+  }
   return 1;
 }
 

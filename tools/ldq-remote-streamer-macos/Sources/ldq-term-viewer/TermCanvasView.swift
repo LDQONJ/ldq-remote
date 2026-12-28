@@ -66,6 +66,7 @@ final class TermCanvasView: NSView, NSTextInputClient {
     private var scrollbarThumbRect: NSRect = .zero
     private var lastMouseRow: Int = -1
     private var lastMouseCol: Int = -1
+    private var rightMouseForwarded = false
     private var lastUrlHover = false
 
     // IME preedit state
@@ -1129,43 +1130,33 @@ final class TermCanvasView: NSView, NSTextInputClient {
         let pt = convert(event.locationInWindow, from: nil)
         let st = buffer.state()
         let (row, col, _) = pointToCell(pt)
+        rightMouseForwarded = false
+        // Match Windows Terminal: no context menu; right-click copies active terminal selection
+        // (even in mouse-tracking TUIs after Option+drag), otherwise forwards to mouse-tracking TUIs
+        // unless Option is held, else pastes from clipboard.
+        if st.hasSelection {
+            let txt = buffer.copySelectedText()
+            if !txt.isEmpty {
+                delegate?.canvasDidRequestCopy(txt)
+            }
+            buffer.clearSelection()
+            needsDisplay = true
+            return
+        }
         if st.mouseMode != LDQ_TERM_MOUSE_NONE && !event.modifierFlags.contains(.option) {
+            rightMouseForwarded = true
             buffer.sendMouseMove(row: row, col: col, mod: vtermMods(from: event.modifierFlags))
             buffer.sendMouseButton(button: 3, pressed: true, mod: vtermMods(from: event.modifierFlags))
             return
         }
-
-        let menu = NSMenu()
-        let copyItem = NSMenuItem(title: "复制", action: #selector(ctxCopy), keyEquivalent: "")
-        copyItem.target = self
-        copyItem.isEnabled = st.hasSelection
-        menu.addItem(copyItem)
-
-        let pasteItem = NSMenuItem(title: "粘贴", action: #selector(ctxPaste), keyEquivalent: "")
-        pasteItem.target = self
-        menu.addItem(pasteItem)
-
-        let selAllItem = NSMenuItem(title: "全选", action: #selector(ctxSelectAll), keyEquivalent: "")
-        selAllItem.target = self
-        menu.addItem(selAllItem)
-
-        menu.addItem(.separator())
-
-        let ctrlCItem = NSMenuItem(title: "发送 Ctrl+C", action: #selector(ctxSendCtrlC), keyEquivalent: "")
-        ctrlCItem.target = self
-        menu.addItem(ctrlCItem)
-
-        let newTabItem = NSMenuItem(title: "新建标签页", action: #selector(ctxNewTab), keyEquivalent: "")
-        newTabItem.target = self
-        menu.addItem(newTabItem)
-
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        buffer.scrollToBottom()
+        delegate?.canvasDidRequestPaste()
     }
 
     override func rightMouseUp(with event: NSEvent) {
         guard let buffer else { return }
-        let st = buffer.state()
-        if st.mouseMode != LDQ_TERM_MOUSE_NONE && !event.modifierFlags.contains(.option) {
+        if rightMouseForwarded {
+            rightMouseForwarded = false
             let pt = convert(event.locationInWindow, from: nil)
             let (row, col, _) = pointToCell(pt)
             buffer.sendMouseMove(row: row, col: col, mod: vtermMods(from: event.modifierFlags))
@@ -1229,28 +1220,5 @@ final class TermCanvasView: NSView, NSTextInputClient {
         }
         buffer.scrollBy(lines)
         flashScrollbar()
-    }
-
-    @objc private func ctxCopy() {
-        if let txt = buffer?.copySelectedText(), !txt.isEmpty {
-            delegate?.canvasDidRequestCopy(txt)
-        }
-    }
-
-    @objc private func ctxPaste() {
-        delegate?.canvasDidRequestPaste()
-    }
-
-    @objc private func ctxSelectAll() {
-        buffer?.selectAll()
-        needsDisplay = true
-    }
-
-    @objc private func ctxSendCtrlC() {
-        delegate?.canvasDidSendBytes(Data([0x03]))
-    }
-
-    @objc private func ctxNewTab() {
-        delegate?.canvasDidRequestNewTab()
     }
 }
