@@ -19,31 +19,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
-	"github.com/quic-go/quic-go"
 )
-
-const (
-	mountDefaultCacheTTL    = 3 * time.Second
-	mountDefaultNegTTL      = 1 * time.Second
-	mountRangeChunkBytes    = 1024 * 1024 // 1 MiB chunked range reads
-	mountFullCacheThreshold = 2 * 1024 * 1024
-)
-
-type mountConnProvider interface {
-	Conn(ctx context.Context) (*quic.Conn, error)
-}
-
-type cachedDirListing struct {
-	ordered   []FileEntry
-	byName    map[string]FileEntry
-	expiresAt time.Time
-}
-
-type cachedStatEntry struct {
-	entry     FileEntry
-	exists    bool
-	expiresAt time.Time
-}
 
 type dirtyOverlayInfo struct {
 	mu        sync.Mutex
@@ -363,23 +339,6 @@ func (f *ldqMountFS) statRemote(ctx context.Context, remotePath string, isVirtua
 	}
 	f.putStatCache(remotePath, ent, true)
 	return ent, true, nil
-}
-
-func isRemoteNotExistErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no such file") ||
-		strings.Contains(msg, "not exist") ||
-		strings.Contains(msg, "cannot find the file") ||
-		strings.Contains(msg, "cannot find the path") ||
-		strings.Contains(msg, "system cannot find") ||
-		strings.Contains(msg, "找不到指定的文件") ||
-		strings.Contains(msg, "找不到指定的路径")
 }
 
 func mapRemoteErrToErrno(err error) syscall.Errno {
@@ -1367,13 +1326,6 @@ func mountFUSEServer(mountPoint string, root *ldqMountNode, peerName string, rea
 		return nil, fmt.Errorf("挂载 %s 失败: %w", mountPoint, err)
 	}
 	return srv, nil
-}
-
-func formatMountSingleLineError(err error) string {
-	if err == nil {
-		return ""
-	}
-	return strings.Join(strings.Fields(err.Error()), " ")
 }
 
 // unmountFUSEPath cleanly unmounts a FUSE server and falls back to lazy unmount if busy.

@@ -262,6 +262,7 @@ func RunSetupInstall(cfg SetupInstallConfig, cancelCh <-chan struct{}, emit func
 	if _, active, _ := winupdate.ServiceQueryState(winupdate.ServiceName); !active {
 		winupdate.TerminateProcessesByNames([]string{winupdate.ServiceExeName}, 5*time.Second, logger.Logf)
 	}
+	winupdate.CleanupStaleLDQWebDAVDrives(logger.Logf)
 
 	report("更新文件", "替换程序文件", 78, true)
 	swapOps := winupdate.SwapOps{

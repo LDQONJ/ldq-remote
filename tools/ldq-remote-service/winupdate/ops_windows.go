@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -979,6 +981,7 @@ func RunUninstall(opts UninstallOptions, emit func(ProgressUpdate)) error {
 	TerminateProcessesByNames(uninstallProcs, 8*time.Second, logger.Logf)
 	if _, svcActive, _ := ServiceQueryState(ServiceName); !svcActive {
 		TerminateProcessesByNames([]string{ServiceExeName}, 5*time.Second, logger.Logf)
+		CleanupStaleLDQWebDAVDrives(logger.Logf)
 	}
 
 	report("正在卸载", "移除快捷方式与启动项", 55, true)
@@ -1073,6 +1076,7 @@ func ApplyPortableUpdate(cfg PortableUpdateConfig) error {
 	TerminateProcessesByNames(desktopAppProcess, 8*time.Second, logger.Logf)
 	if !wasSvcRunning || svcStopped {
 		TerminateProcessesByNames([]string{ServiceExeName}, 5*time.Second, logger.Logf)
+		CleanupStaleLDQWebDAVDrives(logger.Logf)
 	}
 
 	files, err := CollectRegularFiles(stagingDir)
@@ -1177,4 +1181,67 @@ func fileExists(p string) bool {
 func dirExists(p string) bool {
 	st, err := os.Stat(p)
 	return err == nil && st.IsDir()
+}
+
+// CleanupStaleLDQWebDAVDrives removes orphaned LDQ loopback WebDAV drive mappings whose
+// backing 127.0.0.1:<port> server is no longer listening (e.g. after force-killing
+// ldq-remote-service.exe during an upgrade/uninstall), preventing Explorer hangs.
+func CleanupStaleLDQWebDAVDrives(logf func(string, ...any)) {
+	cmd := exec.Command("net", "use")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		low := strings.ToLower(line)
+		idx := strings.Index(low, "127.0.0.1@")
+		if idx < 0 || (!strings.Contains(low, `\ldq-`) && !strings.Contains(low, `/ldq-`)) {
+			continue
+		}
+		drive := ""
+		for _, tok := range strings.Fields(line) {
+			if len(tok) == 2 && tok[1] == ':' && ((tok[0] >= 'A' && tok[0] <= 'Z') || (tok[0] >= 'a' && tok[0] <= 'z')) {
+				drive = strings.ToUpper(tok)
+				break
+			}
+		}
+		if drive == "" {
+			continue
+		}
+		rest := low[idx+len("127.0.0.1@"):]
+		end := 0
+		for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+			end++
+		}
+		if end == 0 {
+			continue
+		}
+		port, pErr := strconv.Atoi(rest[:end])
+		if pErr != nil || port <= 0 || port > 65535 {
+			continue
+		}
+		conn, dErr := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), 300*time.Millisecond)
+		if dErr == nil {
+			_ = conn.Close()
+			continue
+		}
+		del := exec.Command("net", "use", drive, "/delete", "/y")
+		del.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
+		if _, uErr := del.CombinedOutput(); uErr == nil && logf != nil {
+			logf("已清理失效的 LDQ 残留盘符 %s（端口 %d 已关闭）", drive, port)
+		}
+		mpRoot, oErr := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2`, registry.ENUMERATE_SUB_KEYS)
+		if oErr == nil {
+			prefix := fmt.Sprintf("##127.0.0.1@%d#", port)
+			if subs, rErr := mpRoot.ReadSubKeyNames(-1); rErr == nil {
+				for _, sub := range subs {
+					if strings.HasPrefix(strings.ToLower(sub), prefix) && strings.Contains(strings.ToLower(sub), "ldq-") {
+						_ = registry.DeleteKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\`+sub)
+					}
+				}
+			}
+			_ = mpRoot.Close()
+		}
+	}
 }

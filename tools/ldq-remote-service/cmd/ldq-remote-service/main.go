@@ -1007,6 +1007,7 @@ func formatMainUsageForOS(goos string) string {
      ldq devices                                  统一管理已配对设备、在线状态与双向权限
      ldq term [local|<设备>]                      打开本机或远端设备的多标签持久化终端
      ldq forward run <设备> -L 8080:80            前台运行正/反向 TCP 端口映射
+     ldq mount <设备> [目录]                      挂载远端设备文件系统（零驱动 NFSv3）
      ldq status                                   查看本机后台被控服务状态
      ldq pair                                     生成终端二维码与配对码
      ldq relay                                    查看或管理信令/中继节点
@@ -1027,6 +1028,7 @@ func formatMainUsageForOS(goos string) string {
      ldq devices                                  统一管理已配对设备、在线状态与双向权限
      ldq term [local|<设备>]                      打开本机或远端设备的多标签持久化终端
      ldq forward run <设备> -L 8080:80            前台运行正/反向 TCP 端口映射
+     ldq mount <设备> [盘符]                      挂载远端设备为本地盘符（零驱动 WebDAV）
      ldq status                                   查看本机后台被控服务状态
      ldq pair                                     生成终端二维码与配对码（需管理员）
      ldq relay                                    查看或管理信令/中继节点
