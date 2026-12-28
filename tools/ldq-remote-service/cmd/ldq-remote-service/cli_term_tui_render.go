@@ -108,9 +108,10 @@ type tuiTab struct {
 	shellLabel  string
 	username    string
 	elevated    bool
-	state       string // "running" | "exited" | "disconnected"
-	exitCode    int
-	errMsg      string
+	state        string // "running" | "exited" | "disconnected"
+	exitCode     int
+	errMsg       string
+	reconnecting bool
 
 	cli          tuiTermStream
 	emu          *cvt.Emulator
@@ -590,7 +591,11 @@ func (ui *termTUI) buildFrame() *tuiRenderedFrame {
 			bRow := fillRow(w, bannerStyle)
 			msg := fmt.Sprintf(" 会话已退出 (exitCode=%d) · 按 Enter 重开新会话 | x 关闭标签 | d 分离 ", tab.exitCode)
 			if tab.state == "disconnected" {
-				msg = fmt.Sprintf(" 会话连接已断开 (%s) · 按 Enter 重连/新建 | x 关闭 | d 分离 ", tab.errMsg)
+				if tab.reconnecting {
+					msg = fmt.Sprintf(" %s | d 分离 ", tab.errMsg)
+				} else {
+					msg = fmt.Sprintf(" 会话连接已断开 (%s) · 按 Enter 重连 | x 关闭 | d 分离 ", tab.errMsg)
+				}
 			}
 			writeTextToRow(bRow, 0, w, truncateDisplayWidth(msg, w), bannerStyle)
 			rows[h-1] = bRow

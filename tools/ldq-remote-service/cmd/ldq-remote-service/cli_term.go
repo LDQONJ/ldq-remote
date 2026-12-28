@@ -334,9 +334,10 @@ func runTermCmd(ctx context.Context, args []string) {
 		if err != nil {
 			log.Fatalf("连接「%s」失败: %v", peer.Name, err)
 		}
-		defer sess.Close()
+		rb := &remoteTermBackend{peerName: peer.Name, cfg: cfg, sess: sess}
+		defer rb.Close()
 		remoteSess = sess
-		backend = &remoteTermBackend{peerName: peer.Name, sess: sess}
+		backend = rb
 		targetName = peer.Name
 	}
 

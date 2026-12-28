@@ -107,6 +107,18 @@ func isHostUpdatingQUICError(err error) bool {
 	return errors.As(err, &appErr) && appErr.ErrorCode == QuicAppErrHostUpdating
 }
 
+// IsHostUpdatingError reports whether err was caused by the remote host shutting down
+// cleanly for an in-place upgrade/reinstall (QuicAppErrHostUpdating / 0x4C51).
+func IsHostUpdatingError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isHostUpdatingQUICError(err) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(err.Error()), HostUpdatingReason)
+}
+
 type sessionEndedWirePayload struct {
 	Reason string `json:"reason"`
 	By     string `json:"by,omitempty"`

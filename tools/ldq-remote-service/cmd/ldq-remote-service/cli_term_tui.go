@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -30,6 +31,8 @@ type tuiTermBackend interface {
 	Kill(ctx context.Context, sessionID string) (tunnel.TerminalOpenResponse, error)
 	Rename(ctx context.Context, sessionID, title string) (tunnel.TerminalOpenResponse, error)
 	StatusBrief() (connected bool, routeBrief string)
+	IsHostUpdating() bool
+	Reconnect(ctx context.Context) error
 	IsLocal() bool
 	DisplayName() string
 	ReattachCmdHint() string
@@ -37,15 +40,42 @@ type tuiTermBackend interface {
 
 type remoteTermBackend struct {
 	peerName string
+	cfg      tunnel.ClientConfig
+	mu       sync.RWMutex
+	reconnMu sync.Mutex
 	sess     *tunnel.ClientSession
 }
 
+func (b *remoteTermBackend) currentSession() *tunnel.ClientSession {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.sess
+}
+
+func (b *remoteTermBackend) Close() {
+	b.mu.Lock()
+	s := b.sess
+	b.sess = nil
+	b.mu.Unlock()
+	if s != nil {
+		_ = s.Close()
+	}
+}
+
 func (b *remoteTermBackend) List(ctx context.Context) (tunnel.TerminalOpenResponse, error) {
-	return tunnel.ListRemoteTerminals(ctx, b.sess.QUICConn())
+	s := b.currentSession()
+	if s == nil {
+		return tunnel.TerminalOpenResponse{}, fmt.Errorf("未连接")
+	}
+	return tunnel.ListRemoteTerminals(ctx, s.QUICConn())
 }
 
 func (b *remoteTermBackend) Open(ctx context.Context, req tunnel.TerminalOpenRequest) (tuiTermStream, tunnel.TerminalOpenResponse, error) {
-	cli, resp, err := tunnel.OpenRemoteTerminal(ctx, b.sess.QUICConn(), req)
+	s := b.currentSession()
+	if s == nil {
+		return nil, tunnel.TerminalOpenResponse{}, fmt.Errorf("未连接")
+	}
+	cli, resp, err := tunnel.OpenRemoteTerminal(ctx, s.QUICConn(), req)
 	if err != nil {
 		return nil, resp, err
 	}
@@ -53,19 +83,31 @@ func (b *remoteTermBackend) Open(ctx context.Context, req tunnel.TerminalOpenReq
 }
 
 func (b *remoteTermBackend) Kill(ctx context.Context, sessionID string) (tunnel.TerminalOpenResponse, error) {
-	return tunnel.KillRemoteTerminal(ctx, b.sess.QUICConn(), sessionID)
+	s := b.currentSession()
+	if s == nil {
+		return tunnel.TerminalOpenResponse{}, fmt.Errorf("未连接")
+	}
+	return tunnel.KillRemoteTerminal(ctx, s.QUICConn(), sessionID)
 }
 
 func (b *remoteTermBackend) Rename(ctx context.Context, sessionID, title string) (tunnel.TerminalOpenResponse, error) {
-	return tunnel.RenameRemoteTerminal(ctx, b.sess.QUICConn(), sessionID, title)
+	s := b.currentSession()
+	if s == nil {
+		return tunnel.TerminalOpenResponse{}, fmt.Errorf("未连接")
+	}
+	return tunnel.RenameRemoteTerminal(ctx, s.QUICConn(), sessionID, title)
 }
 
 func (b *remoteTermBackend) StatusBrief() (bool, string) {
-	if b.sess == nil {
-		return false, "未连接"
+	s := b.currentSession()
+	if s == nil {
+		return false, "已断开"
 	}
-	st := b.sess.Status()
+	st := s.Status()
 	if !st.Connected {
+		if s.IsHostUpdating() {
+			return false, "更新中"
+		}
 		return false, "已断开"
 	}
 	rLbl := formatRouteLabelShort(st.ActiveRoute)
@@ -78,8 +120,33 @@ func (b *remoteTermBackend) StatusBrief() (bool, string) {
 	return true, rLbl
 }
 
-func (b *remoteTermBackend) IsLocal() bool           { return false }
-func (b *remoteTermBackend) DisplayName() string     { return b.peerName }
+func (b *remoteTermBackend) IsHostUpdating() bool {
+	s := b.currentSession()
+	return s != nil && s.IsHostUpdating()
+}
+
+func (b *remoteTermBackend) Reconnect(ctx context.Context) error {
+	b.reconnMu.Lock()
+	defer b.reconnMu.Unlock()
+
+	if cur := b.currentSession(); cur != nil && cur.Status().Connected && !cur.IsHostUpdating() {
+		return nil
+	}
+	b.Close()
+	cfg := b.cfg
+	cfg.MaxTotalTimeout = 20 * time.Second
+	next, err := tunnel.StartClient(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	b.sess = next
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *remoteTermBackend) IsLocal() bool       { return false }
+func (b *remoteTermBackend) DisplayName() string { return b.peerName }
 func (b *remoteTermBackend) ReattachCmdHint() string {
 	return "ldq-agent term " + quoteShellArg(b.peerName)
 }
@@ -117,7 +184,9 @@ func (b *localTermBackend) Rename(ctx context.Context, sessionID, title string) 
 }
 
 func (b *localTermBackend) StatusBrief() (bool, string) { return true, "本机" }
-func (b *localTermBackend) IsLocal() bool               { return true }
+func (b *localTermBackend) IsHostUpdating() bool          { return false }
+func (b *localTermBackend) Reconnect(context.Context) error { return nil }
+func (b *localTermBackend) IsLocal() bool                 { return true }
 func (b *localTermBackend) DisplayName() string         { return b.hostName }
 func (b *localTermBackend) ReattachCmdHint() string     { return "ldq-agent term" }
 
@@ -176,9 +245,10 @@ type termTUI struct {
 	height          int
 	tabs            []*tuiTab
 	activeIdx       int
-	killedIDs       map[string]time.Time
-	tunnelConnected bool
-	routeBrief      string
+	killedIDs          map[string]time.Time
+	tunnelConnected    bool
+	routeBrief         string
+	hostUpdatingActive bool
 
 	prefixArmed bool
 	modal       tuiModalKind
@@ -686,12 +756,21 @@ func (ui *termTUI) handleTabEvent(sessionID string, ev tunnel.RemoteTerminalEven
 	case "closed":
 		if tab.state == "running" {
 			tab.state = "disconnected"
+			tab.cli = nil
+			isUpdating := !ui.isLocal && (ui.backend.IsHostUpdating() || tunnel.IsHostUpdatingError(ev.Err))
+			if isUpdating {
+				tab.errMsg = "对端正在更新，等待自动重连..."
+				ui.refreshTunnelStatus()
+				ui.dirty = true
+				ui.scheduleHostUpdatingReconnect()
+				return
+			}
 			if ev.Err != nil {
 				tab.errMsg = ev.Err.Error()
 			} else {
 				tab.errMsg = "连接关闭"
 			}
-			tab.cli = nil
+			ui.refreshTunnelStatus()
 			ui.dirty = true
 		}
 	}
@@ -835,6 +914,175 @@ func (ui *termTUI) openRenameModal() {
 	ui.renameCursor = len(ui.renameBuf)
 	ui.prefixArmed = false
 	ui.dirty = true
+}
+
+func isTerminalSessionMissingError(resp tunnel.TerminalOpenResponse, err error) bool {
+	code := strings.ToLower(strings.TrimSpace(resp.ErrorCode))
+	if code == "not_found" || code == "session_not_found" || code == "exited" || code == "closed" {
+		return true
+	}
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "does not exist") ||
+		strings.Contains(msg, "no such session") ||
+		strings.Contains(msg, "不存在") ||
+		strings.Contains(msg, "已结束") ||
+		strings.Contains(msg, "已退出")
+}
+
+func (ui *termTUI) scheduleHostUpdatingReconnect() {
+	if ui.isLocal || ui.hostUpdatingActive {
+		return
+	}
+	ui.hostUpdatingActive = true
+	ui.setToast("对端正在更新，将在恢复后自动重连...", false)
+	go func() {
+		const maxAttempts = 20
+		// Wait briefly for the remote host to finish replacing binaries and restart.
+		select {
+		case <-ui.ctx.Done():
+			return
+		case <-time.After(2 * time.Second):
+		}
+		var lastErr error
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			if ui.ctx.Err() != nil {
+				return
+			}
+			rCtx, rCancel := context.WithTimeout(ui.ctx, 12*time.Second)
+			err := ui.backend.Reconnect(rCtx)
+			rCancel()
+			if err == nil {
+				ui.postAsync(func(u *termTUI) {
+					u.hostUpdatingActive = false
+					u.refreshTunnelStatus()
+					u.setToast("对端更新完成，正在恢复原终端会话...", false)
+					for _, t := range u.tabs {
+						if t.state == "disconnected" {
+							u.reattachTabAsync(t.sessionID, false)
+						}
+					}
+					u.triggerRemoteTabSync(false)
+				})
+				return
+			}
+			lastErr = err
+			select {
+			case <-ui.ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+		ui.postAsync(func(u *termTUI) {
+			u.hostUpdatingActive = false
+			u.refreshTunnelStatus()
+			msg := "对端更新后重连失败，按 Enter 重试"
+			if lastErr != nil {
+				msg = fmt.Sprintf("对端更新后重连失败 (%v)，按 Enter 重试", lastErr)
+			}
+			for _, t := range u.tabs {
+				if t.state == "disconnected" {
+					t.errMsg = msg
+				}
+			}
+			u.setToast(msg, true)
+		})
+	}()
+}
+
+func (ui *termTUI) reattachTabAsync(sessionID string, allowFallbackCreate bool) {
+	idx := ui.findTabIndex(sessionID)
+	if idx < 0 {
+		return
+	}
+	tab := ui.tabs[idx]
+	if tab.reconnecting || tab.state == "running" {
+		return
+	}
+	tab.reconnecting = true
+	tab.errMsg = "正在重连原会话..."
+	ui.dirty = true
+
+	paneW := uint16(max(20, ui.width))
+	paneH := uint16(max(4, ui.height-1))
+	shellID := tab.shellID
+	elevated := tab.elevated
+	clientName := tunnel.DefaultHostDisplayName()
+	if ui.isLocal {
+		clientName = "本机终端"
+	}
+
+	go func() {
+		if !ui.isLocal {
+			connOK, _ := ui.backend.StatusBrief()
+			if !connOK || ui.backend.IsHostUpdating() {
+				rCtx, rCancel := context.WithTimeout(ui.ctx, 18*time.Second)
+				rErr := ui.backend.Reconnect(rCtx)
+				rCancel()
+				if rErr != nil {
+					ui.postAsync(func(u *termTUI) {
+						u.refreshTunnelStatus()
+						if ti := u.findTabIndex(sessionID); ti >= 0 {
+							t := u.tabs[ti]
+							t.reconnecting = false
+							t.errMsg = "重连对端失败: " + rErr.Error()
+						}
+						u.setToast("重连失败: "+rErr.Error(), true)
+					})
+					return
+				}
+			}
+		}
+
+		oCtx, oCancel := context.WithTimeout(ui.ctx, 10*time.Second)
+		cli, resp, err := ui.backend.Open(oCtx, tunnel.TerminalOpenRequest{
+			Action:     "attach",
+			SessionID:  sessionID,
+			Cols:       paneW,
+			Rows:       paneH,
+			ClientName: clientName,
+		})
+		oCancel()
+
+		ui.postAsync(func(u *termTUI) {
+			u.refreshTunnelStatus()
+			ti := u.findTabIndex(sessionID)
+			if ti < 0 {
+				if cli != nil {
+					_ = cli.Detach()
+				}
+				return
+			}
+			t := u.tabs[ti]
+			t.reconnecting = false
+			if err != nil {
+				if allowFallbackCreate && isTerminalSessionMissingError(resp, err) {
+					u.setToast("原会话已不存在，正在新建标签页...", false)
+					u.createNewTabAsync(shellID, elevated, ti)
+					return
+				}
+				t.errMsg = "接入原会话失败: " + err.Error()
+				u.setToast(t.errMsg, true)
+				return
+			}
+			if len(resp.AvailableShells) > 0 {
+				u.availableShells = append([]tunnel.TerminalShellOption(nil), resp.AvailableShells...)
+			}
+			if t.cli != nil {
+				_ = t.cli.Detach()
+			}
+			t.cli = cli
+			t.state = "running"
+			t.errMsg = ""
+			t.lastSentCols = paneW
+			t.lastSentRows = paneH
+			u.startTabForwarder(t)
+			u.setToast("已恢复原会话: "+t.title, false)
+		})
+	}()
 }
 
 func (ui *termTUI) createNewTabAsync(shellID string, elevated bool, replaceIdx int) {
@@ -1363,7 +1611,11 @@ func (ui *termTUI) handleKeyBytes(data []byte) {
 	if tab != nil && tab.state != "running" {
 		switch {
 		case bytes.Equal(data, []byte{'\r'}) || bytes.Equal(data, []byte{'\n'}):
-			ui.createNewTabAsync(tab.shellID, tab.elevated, ui.activeIdx)
+			if tab.state == "disconnected" {
+				ui.reattachTabAsync(tab.sessionID, true)
+			} else {
+				ui.createNewTabAsync(tab.shellID, tab.elevated, ui.activeIdx)
+			}
 		case bytes.Equal(data, []byte{'x'}) || bytes.Equal(data, []byte{'X'}):
 			ui.killTab(ui.activeIdx)
 		case bytes.Equal(data, []byte{'d'}) || bytes.Equal(data, []byte{'D'}) || bytes.Equal(data, []byte{'q'}):
