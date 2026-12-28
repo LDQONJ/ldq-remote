@@ -2,6 +2,8 @@
 
 #include "display_backend.hpp"
 #include "privacy_config.hpp"
+#include "privacy_manager.hpp"
+#include "x11_display_config.hpp"
 
 #include <X11/Xlib.h>
 #include <X11/extensions/XShm.h>
@@ -25,8 +27,11 @@ class X11Backend final : public IDisplayBackend {
   X11Backend& operator=(const X11Backend&) = delete;
 
   const char* backend_name() const override { return "x11"; }
+  void set_vdd_ctl_fd(int fd) { vdd_ctl_fd_ = fd; }
   bool open(const std::string& display_name = "") override;
   void close() override;
+  bool lock_and_release_on_disconnect() override;
+  bool handles_lock_on_disconnect() const override { return vdd_acquired_; }
 
   std::vector<DisplayDescriptor> enumerate_displays() const override;
   bool select_display(const std::string& display_id) override;
@@ -80,10 +85,54 @@ class X11Backend final : public IDisplayBackend {
   void tick_privacy() override;
 
  private:
+  struct SavedXrrOutputState {
+    RROutput output = None;
+    RRCrtc crtc = None;
+    RRMode mode = None;
+    Rotation rotation = RR_Rotate_0;
+    int x = 0;
+    int y = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool primary = false;
+  };
+
   bool init_capture_resources();
   void destroy_capture_resources();
   void destroy_created_modes();
   void drain_damage_events();
+  bool is_greeter_session() const;
+  bool send_vdd_ctl_cmd(const std::string& cmd, std::string& reply);
+  void ensure_sink_providers_bound();
+  std::set<RROutput> snapshot_connected_outputs();
+  RROutput find_virtual_xrandr_output(
+      const std::string& kind,
+      const std::string& drm_conn,
+      const std::set<RROutput>& prev_connected,
+      std::string& out_name);
+  RRMode ensure_vdd_mode_on_output(RROutput output, uint32_t w, uint32_t h);
+  void snapshot_physical_topology_once();
+  bool apply_vdd_layout(
+      uint32_t vw,
+      uint32_t vh,
+      bool want_blackout,
+      bool want_curtain,
+      int& out_vx,
+      int& out_vy,
+      uint32_t& out_vw,
+      uint32_t& out_vh,
+      std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs);
+  bool apply_vdd_layout_xrandr(
+      uint32_t vw,
+      uint32_t vh,
+      RRMode vmode,
+      bool want_blackout,
+      std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs);
+  bool restore_saved_xrandr_topology();
+  bool activate_or_update_virtual_display(uint32_t req_w, uint32_t req_h, uint32_t fps, int target_scale_percent);
+  void teardown_virtual_display();
+  void refresh_vdd_privacy_mode(bool force);
+  std::vector<DisplayDescriptor> enumerate_live_xrandr_displays() const;
   bool apply_screen_and_crtc(
       XRRScreenResources* res,
       RRCrtc crtc,
@@ -146,6 +195,29 @@ class X11Backend final : public IDisplayBackend {
   void apply_privacy_state(bool force);
   void restore_dpms_if_needed();
   bool is_single_virtual_output() const;
+
+  int vdd_ctl_fd_ = -1;  // borrowed fd from ldq-remote-service; not closed here
+  X11MutterDisplayClient mutter_disp_;
+  PrivacyCurtainClient privacy_curtain_;
+  bool vdd_acquired_ = false;
+  std::string vdd_kind_;
+  std::string vdd_drm_conn_;
+  std::string vdd_xrandr_name_;
+  RROutput vdd_xrandr_output_ = None;
+  uint32_t vdd_active_w_ = 0;
+  uint32_t vdd_active_h_ = 0;
+  uint32_t vdd_active_fps_ = 60;
+  bool vdd_blackout_active_ = false;
+  bool vdd_curtain_active_ = false;
+  bool vdd_used_mutter_ = false;
+  bool has_saved_vdd_topology_ = false;
+  X11MutterState saved_mutter_state_{};
+  std::vector<SavedXrrOutputState> saved_xrr_outputs_;
+  int saved_xrr_fb_w_ = 0;
+  int saved_xrr_fb_h_ = 0;
+  int saved_xrr_mm_w_ = 0;
+  int saved_xrr_mm_h_ = 0;
+  std::vector<DisplayDescriptor> saved_physical_displays_;
 
   bool privacy_screen_enabled_ = false;
   bool privacy_last_screensaver_ = false;

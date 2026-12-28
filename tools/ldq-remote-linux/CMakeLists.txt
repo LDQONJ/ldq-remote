@@ -40,6 +40,7 @@ endif()
 set(LDQ_STREAMER_SOURCES
     src/streamer/streamer_main.cpp
     src/streamer/x11_backend.cpp
+    src/streamer/x11_display_config.cpp
     src/streamer/caret_probe.cpp
     src/streamer/video_encoder.cpp
     src/streamer/clipboard_sync.cpp

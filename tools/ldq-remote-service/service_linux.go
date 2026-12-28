@@ -1206,6 +1206,10 @@ func RunService(hostArgs []string) error {
 		}
 	}
 
+	if isLinuxSystemMode() {
+		cleanupOrphanedLinuxX11VirtualDisplay()
+	}
+
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 

@@ -12,7 +12,11 @@ import (
 	"time"
 )
 
-const linuxMutterVirtualDisplayReadyDetail = "Linux 原生虚拟显示 (Mutter RecordVirtual) 已就绪，支持串流自适应分辨率与缩放（扩展屏暂未支持）"
+const (
+	linuxMutterVirtualDisplayReadyDetail   = "Linux 原生虚拟显示 (Mutter RecordVirtual) 已就绪，支持串流自适应分辨率与缩放（扩展屏暂未支持）"
+	linuxX11VKMSVirtualDisplayReadyDetail  = "Linux X11 虚拟显示 (VKMS) 已就绪，支持自适应分辨率、缩放与隐私屏"
+	linuxX11DRMForceVirtualDisplayReadyDet = "Linux X11 虚拟显示 (DRM) 已就绪，支持自适应分辨率、缩放与隐私屏"
+)
 
 type CustomVddMode struct {
 	Width  uint32
@@ -83,11 +87,21 @@ var linuxCheckPortalDesktopOwnerFn = func() (bool, error) {
 	return strings.Contains(strings.ToLower(string(out)), "true"), nil
 }
 
+var linuxProbeX11VDDSupportFn = probeLinuxX11VirtualDisplaySupport
+
 func QueryVDDStatus() (bool, string) {
 	sessionType := strings.ToLower(strings.TrimSpace(os.Getenv("XDG_SESSION_TYPE")))
 	hasWayland := sessionType == "wayland" || strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) != ""
 	if !hasWayland {
-		return false, "当前会话非 Wayland，暂不支持动态虚拟屏"
+		if ok, kindOrReason := linuxProbeX11VDDSupportFn(); ok {
+			if kindOrReason == linuxX11VDDKindVKMS {
+				return true, linuxX11VKMSVirtualDisplayReadyDetail
+			}
+			return true, linuxX11DRMForceVirtualDisplayReadyDet
+		} else if kindOrReason != "" {
+			return false, kindOrReason
+		}
+		return false, "当前 X11 会话暂不支持动态虚拟屏"
 	}
 	owned, err := linuxCheckMutterScreenCastOwnerFn()
 	if err == nil {

@@ -675,6 +675,7 @@ void rebuild_curtain_windows(CurtainApp& app) {
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(win), TRUE);
     gtk_window_set_skip_pager_hint(GTK_WINDOW(win), TRUE);
     gtk_window_set_keep_above(GTK_WINDOW(win), TRUE);
+    gtk_window_stick(GTK_WINDOW(win));
     gtk_window_set_accept_focus(GTK_WINDOW(win), FALSE);
     gtk_window_set_focus_on_map(GTK_WINDOW(win), FALSE);
     gtk_widget_set_app_paintable(win, TRUE);

@@ -21,6 +21,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <map>
+#include <poll.h>
+#include <sstream>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -343,6 +345,13 @@ bool X11Backend::open(const std::string& display_name) {
   }
 
   auto displays = enumerate_displays();
+  if (displays.empty() && !is_greeter_session()) {
+    // Recover if an earlier abnormal crash left all physical outputs turned off.
+    if (X11MutterDisplayClient::restore_from_backup_file(X11MutterDisplayClient::default_backup_path())) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+      displays = enumerate_displays();
+    }
+  }
   if (displays.empty()) {
     std::fprintf(stderr, "[x11] no displays enumerated on %s\n", display_name_.c_str());
     close();
@@ -373,6 +382,8 @@ bool X11Backend::open(const std::string& display_name) {
 }
 
 void X11Backend::close() {
+  teardown_virtual_display();
+  privacy_curtain_.stop();
   restore_dpms_if_needed();
   release_all_held_inputs();
   restore_original_scale();
@@ -393,12 +404,980 @@ void X11Backend::close() {
   resize_fail_logged_ = false;
 }
 
+bool X11Backend::lock_and_release_on_disconnect() {
+  if (!vdd_acquired_) {
+    close();
+    return false;
+  }
+  int lock_rc = std::system("loginctl lock-session 2>/dev/null || true");
+  std::printf("[x11-vdd] locked session before releasing virtual display (rc=%d)\n", lock_rc);
+  std::fflush(stdout);
+  std::this_thread::sleep_for(std::chrono::milliseconds(350));
+  close();
+  return true;
+}
+
+bool X11Backend::is_greeter_session() const {
+  const char* sess_class = std::getenv("XDG_SESSION_CLASS");
+  return sess_class && std::strcmp(sess_class, "greeter") == 0;
+}
+
+bool X11Backend::send_vdd_ctl_cmd(const std::string& cmd, std::string& reply) {
+  reply.clear();
+  if (vdd_ctl_fd_ < 0) return false;
+  std::string line = cmd;
+  if (line.empty() || line.back() != '\n') line.push_back('\n');
+
+  const char* p = line.data();
+  size_t left = line.size();
+  while (left > 0) {
+    ssize_t n = ::write(vdd_ctl_fd_, p, left);
+    if (n > 0) {
+      p += n;
+      left -= static_cast<size_t>(n);
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      return false;
+    }
+  }
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5000);
+  char ch = 0;
+  while (reply.size() < 1024) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) return false;
+    int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+    struct pollfd pfd{};
+    pfd.fd = vdd_ctl_fd_;
+    pfd.events = POLLIN;
+    int pr = ::poll(&pfd, 1, std::clamp(rem, 1, 250));
+    if (pr < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (pr == 0) continue;
+    ssize_t n = ::read(vdd_ctl_fd_, &ch, 1);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    if (ch == '\n') break;
+    if (ch != '\r') reply.push_back(ch);
+  }
+  return !reply.empty();
+}
+
+void X11Backend::ensure_sink_providers_bound() {
+  if (!cap_dpy_ || !use_xrandr_) return;
+  XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+  if (!res) return;
+  XRRProviderResources* pres = XRRGetProviderResources(cap_dpy_, root_);
+  if (!pres) {
+    XRRFreeScreenResources(res);
+    return;
+  }
+
+  RRProvider source_prov = None;
+  struct ProvEntry {
+    RRProvider id = None;
+    unsigned int caps = 0;
+    std::vector<RRProvider> assoc;
+  };
+  std::vector<ProvEntry> entries;
+  entries.reserve(static_cast<size_t>(std::max(0, pres->nproviders)));
+
+  for (int i = 0; i < pres->nproviders; ++i) {
+    XRRProviderInfo* pi = XRRGetProviderInfo(cap_dpy_, res, pres->providers[i]);
+    if (!pi) continue;
+    ProvEntry e;
+    e.id = pres->providers[i];
+    e.caps = pi->capabilities;
+    if (pi->nassociatedproviders > 0 && pi->associated_providers) {
+      e.assoc.assign(pi->associated_providers, pi->associated_providers + pi->nassociatedproviders);
+    }
+    if (source_prov == None && (pi->capabilities & RR_Capability_SourceOutput) != 0) {
+      source_prov = e.id;
+    }
+    entries.push_back(std::move(e));
+    XRRFreeProviderInfo(pi);
+  }
+
+  if (source_prov != None) {
+    for (const auto& e : entries) {
+      if (e.id == source_prov) continue;
+      if ((e.caps & RR_Capability_SinkOutput) == 0) continue;
+      const bool already_bound =
+          std::find(e.assoc.begin(), e.assoc.end(), source_prov) != e.assoc.end();
+      if (!already_bound) {
+        g_last_x11_err.store(0);
+        XRRSetProviderOutputSource(cap_dpy_, e.id, source_prov);
+        XSync(cap_dpy_, False);
+        std::printf("[x11-vdd] bound PRIME sink provider 0x%lx -> source 0x%lx (err=%d)\n",
+                    static_cast<unsigned long>(e.id),
+                    static_cast<unsigned long>(source_prov),
+                    g_last_x11_err.load());
+        std::fflush(stdout);
+      }
+    }
+  }
+
+  XRRFreeProviderResources(pres);
+  XRRFreeScreenResources(res);
+}
+
+std::set<RROutput> X11Backend::snapshot_connected_outputs() {
+  std::set<RROutput> out;
+  if (!cap_dpy_ || !use_xrandr_) return out;
+  XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+  if (!res) return out;
+  for (int i = 0; i < res->noutput; ++i) {
+    XRROutputInfo* oi = XRRGetOutputInfo(cap_dpy_, res, res->outputs[i]);
+    if (oi) {
+      if (oi->connection == RR_Connected) {
+        out.insert(res->outputs[i]);
+      }
+      XRRFreeOutputInfo(oi);
+    }
+  }
+  XRRFreeScreenResources(res);
+  return out;
+}
+
+RROutput X11Backend::find_virtual_xrandr_output(
+    const std::string& kind,
+    const std::string& drm_conn,
+    const std::set<RROutput>& prev_connected,
+    std::string& out_name) {
+  out_name.clear();
+  if (!cap_dpy_ || !use_xrandr_) return None;
+
+  std::string drm_prefix;
+  {
+    std::string low = ldq::linux_privacy::to_lower_ascii(drm_conn);
+    if (low.rfind("hdmi", 0) == 0) drm_prefix = "hdmi";
+    else if (low.rfind("dp-", 0) == 0) drm_prefix = "dp-";
+    else if (low.rfind("dvi", 0) == 0) drm_prefix = "dvi";
+    else if (low.rfind("vga", 0) == 0) drm_prefix = "vga";
+    else if (low.rfind("virtual", 0) == 0) drm_prefix = "virtual";
+  }
+
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    if (attempt > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    }
+    if (attempt == 0 || attempt == 5) {
+      ensure_sink_providers_bound();
+    }
+    // Full probe (not Current) forces Xorg modesetting DDX to re-query DRM status & EDID.
+    XRRScreenResources* res = XRRGetScreenResources(cap_dpy_, root_);
+    if (!res) continue;
+
+    RROutput best = None;
+    std::string best_name;
+    int best_score = 0;
+    for (int i = 0; i < res->noutput; ++i) {
+      RROutput oid = res->outputs[i];
+      XRROutputInfo* oi = XRRGetOutputInfo(cap_dpy_, res, oid);
+      if (!oi) continue;
+      if (oi->connection == RR_Connected && oi->name && oi->name[0] != '\0') {
+        std::string name(oi->name);
+        std::string low = ldq::linux_privacy::to_lower_ascii(name);
+        const bool is_new = (prev_connected.find(oid) == prev_connected.end());
+        int score = 0;
+        if (kind == "vkms") {
+          if (low.rfind("virtual", 0) == 0) {
+            score = is_new ? 200 : 150;
+          }
+        } else {
+          if (is_new) {
+            score = 100;
+            if (!drm_prefix.empty() && low.rfind(drm_prefix, 0) == 0) {
+              score = 200;
+            }
+          }
+        }
+        if (score > best_score) {
+          best_score = score;
+          best = oid;
+          best_name = name;
+        }
+      }
+      XRRFreeOutputInfo(oi);
+    }
+    XRRFreeScreenResources(res);
+    if (best != None) {
+      out_name = best_name;
+      return best;
+    }
+  }
+  return None;
+}
+
+RRMode X11Backend::ensure_vdd_mode_on_output(RROutput output, uint32_t w, uint32_t h) {
+  if (!cap_dpy_ || !use_xrandr_ || output == None || w == 0 || h == 0) return None;
+  XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+  if (!res) return None;
+
+  RRMode matched = None;
+  int best_diff = 10000;
+  XRROutputInfo* oi = XRRGetOutputInfo(cap_dpy_, res, output);
+  if (oi) {
+    for (int i = 0; i < oi->nmode; ++i) {
+      if (const XRRModeInfo* mi = find_mode_info(res, oi->modes[i])) {
+        if (mi->width == w && mi->height == h) {
+          int diff = std::abs(mode_refresh_hz(*mi) - 60);
+          if (matched == None || diff < best_diff) {
+            matched = mi->id;
+            best_diff = diff;
+          }
+        }
+      }
+    }
+    XRRFreeOutputInfo(oi);
+  }
+  if (matched != None) {
+    XRRFreeScreenResources(res);
+    return matched;
+  }
+
+  char mode_name[64]{};
+  std::snprintf(mode_name, sizeof(mode_name), "ldq_vdd_%ux%u", w, h);
+  if (const XRRModeInfo* existing = find_mode_by_name(res, mode_name)) {
+    matched = existing->id;
+    g_last_x11_err.store(0);
+    XRRAddOutputMode(cap_dpy_, output, matched);
+    XSync(cap_dpy_, False);
+    created_output_modes_.push_back({output, matched});
+  } else {
+    XRRModeInfo new_mi = build_cvt_rb_mode_info(w, h, 60, mode_name, sizeof(mode_name));
+    g_last_x11_err.store(0);
+    RRMode created = XRRCreateMode(cap_dpy_, root_, &new_mi);
+    XSync(cap_dpy_, False);
+    if (created != None && g_last_x11_err.load() == 0) {
+      g_last_x11_err.store(0);
+      XRRAddOutputMode(cap_dpy_, output, created);
+      XSync(cap_dpy_, False);
+      if (g_last_x11_err.load() == 0) {
+        matched = created;
+        created_output_modes_.push_back({output, created});
+        std::printf("[x11-vdd] created mode %s (id=0x%lx) on output 0x%lx\n",
+                    mode_name, static_cast<unsigned long>(created), static_cast<unsigned long>(output));
+        std::fflush(stdout);
+      } else {
+        XRRDestroyMode(cap_dpy_, created);
+        XSync(cap_dpy_, False);
+      }
+    }
+  }
+  XRRFreeScreenResources(res);
+  return matched;
+}
+
+void X11Backend::snapshot_physical_topology_once() {
+  if (has_saved_vdd_topology_ || !cap_dpy_) return;
+
+  saved_physical_displays_.clear();
+  auto live = enumerate_live_xrandr_displays();
+  for (const auto& d : live) {
+    if (ldq::linux_privacy::is_virtual_monitor_fields(d.name, "", d.name)) continue;
+    if (d.id == "x11-root") continue;
+    saved_physical_displays_.push_back(d);
+  }
+
+  saved_mutter_state_ = X11MutterState{};
+  if (mutter_disp_.is_available()) {
+    X11MutterState st;
+    if (mutter_disp_.get_current_state(st) && !st.logical_monitors.empty()) {
+      saved_mutter_state_ = st;
+      (void)X11MutterDisplayClient::save_backup_file(
+          X11MutterDisplayClient::default_backup_path(), st);
+    }
+  }
+
+  saved_xrr_outputs_.clear();
+  saved_xrr_fb_w_ = DisplayWidth(cap_dpy_, screen_);
+  saved_xrr_fb_h_ = DisplayHeight(cap_dpy_, screen_);
+  {
+    Window gw_root = 0;
+    int gx = 0, gy = 0;
+    unsigned int gw = 0, gh = 0, gbw = 0, gd = 0;
+    if (XGetGeometry(cap_dpy_, root_, &gw_root, &gx, &gy, &gw, &gh, &gbw, &gd) && gw > 0 && gh > 0) {
+      saved_xrr_fb_w_ = static_cast<int>(gw);
+      saved_xrr_fb_h_ = static_cast<int>(gh);
+    }
+  }
+  saved_xrr_mm_w_ = DisplayWidthMM(cap_dpy_, screen_);
+  saved_xrr_mm_h_ = DisplayHeightMM(cap_dpy_, screen_);
+  if (use_xrandr_) {
+    XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+    if (res) {
+      RROutput primary_out = XRRGetOutputPrimary(cap_dpy_, root_);
+      for (int i = 0; i < res->noutput; ++i) {
+        RROutput oid = res->outputs[i];
+        XRROutputInfo* oi = XRRGetOutputInfo(cap_dpy_, res, oid);
+        if (!oi) continue;
+        std::string oname = oi->name ? oi->name : "";
+        if (oi->connection == RR_Connected && oi->crtc != None &&
+            !ldq::linux_privacy::is_virtual_monitor_fields(oname, "", oname)) {
+          XRRCrtcInfo* ci = XRRGetCrtcInfo(cap_dpy_, res, oi->crtc);
+          if (ci) {
+            if (ci->mode != None && ci->width > 0 && ci->height > 0) {
+              SavedXrrOutputState st;
+              st.output = oid;
+              st.crtc = oi->crtc;
+              st.mode = ci->mode;
+              st.rotation = ci->rotation;
+              st.x = ci->x;
+              st.y = ci->y;
+              st.width = static_cast<uint32_t>(ci->width);
+              st.height = static_cast<uint32_t>(ci->height);
+              st.primary = (oid == primary_out);
+              saved_xrr_outputs_.push_back(st);
+            }
+            XRRFreeCrtcInfo(ci);
+          }
+        }
+        XRRFreeOutputInfo(oi);
+      }
+      XRRFreeScreenResources(res);
+    }
+  }
+  has_saved_vdd_topology_ = true;
+}
+
+bool X11Backend::apply_vdd_layout_xrandr(
+    uint32_t vw,
+    uint32_t vh,
+    RRMode vmode,
+    bool want_blackout,
+    std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs) {
+  out_phys_specs.clear();
+  if (!cap_dpy_ || !use_xrandr_ || vdd_xrandr_output_ == None || vmode == None) return false;
+  XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+  if (!res) return false;
+
+  XRROutputInfo* voi = XRRGetOutputInfo(cap_dpy_, res, vdd_xrandr_output_);
+  if (!voi) {
+    XRRFreeScreenResources(res);
+    return false;
+  }
+
+  std::set<RRCrtc> reserved_phys_crtcs;
+  if (!want_blackout) {
+    for (const auto& s : saved_xrr_outputs_) {
+      if (s.crtc != None) reserved_phys_crtcs.insert(s.crtc);
+    }
+  }
+
+  RRCrtc vcrtc = voi->crtc;
+  if (vcrtc == None || reserved_phys_crtcs.count(vcrtc) > 0) {
+    vcrtc = None;
+    for (int i = 0; i < voi->ncrtc; ++i) {
+      RRCrtc cand = voi->crtcs[i];
+      if (reserved_phys_crtcs.count(cand) == 0) {
+        vcrtc = cand;
+        break;
+      }
+    }
+    if (vcrtc == None && voi->ncrtc > 0) {
+      vcrtc = voi->crtcs[0];
+    }
+  }
+  XRRFreeOutputInfo(voi);
+  if (vcrtc == None) {
+    XRRFreeScreenResources(res);
+    return false;
+  }
+
+  int fb_w = static_cast<int>(vw);
+  int fb_h = static_cast<int>(vh);
+  int min_px = 0, min_py = 0;
+  bool have_min = false;
+  if (!want_blackout) {
+    for (const auto& s : saved_xrr_outputs_) {
+      if (!have_min) {
+        min_px = s.x;
+        min_py = s.y;
+        have_min = true;
+      } else {
+        min_px = std::min(min_px, s.x);
+        min_py = std::min(min_py, s.y);
+      }
+    }
+    for (const auto& s : saved_xrr_outputs_) {
+      int sx = static_cast<int>(vw) + (s.x - min_px);
+      int sy = s.y - min_py;
+      fb_w = std::max(fb_w, sx + static_cast<int>(s.width));
+      fb_h = std::max(fb_h, sy + static_cast<int>(s.height));
+    }
+  }
+
+  XGrabServer(cap_dpy_);
+  for (int ci = 0; ci < res->ncrtc; ++ci) {
+    g_last_x11_err.store(0);
+    XRRSetCrtcConfig(cap_dpy_, res, res->crtcs[ci], CurrentTime, 0, 0, None, RR_Rotate_0, nullptr, 0);
+  }
+  XSync(cap_dpy_, False);
+
+  g_last_x11_err.store(0);
+  XRRSetScreenSize(cap_dpy_, root_, fb_w, fb_h, mm_for_pixels_96dpi(fb_w), mm_for_pixels_96dpi(fb_h));
+  XSync(cap_dpy_, False);
+  bool ok = (g_last_x11_err.load() == 0);
+
+  if (ok) {
+    RROutput vout_arr[1] = {vdd_xrandr_output_};
+    g_last_x11_err.store(0);
+    Status st = XRRSetCrtcConfig(cap_dpy_, res, vcrtc, CurrentTime, 0, 0, vmode, RR_Rotate_0, vout_arr, 1);
+    XSync(cap_dpy_, False);
+    ok = (st == RRSetConfigSuccess && g_last_x11_err.load() == 0);
+  }
+
+  if (ok && !want_blackout) {
+    for (size_t idx = 0; idx < saved_xrr_outputs_.size(); ++idx) {
+      const auto& s = saved_xrr_outputs_[idx];
+      if (s.crtc == None || s.crtc == vcrtc || s.mode == None) continue;
+      int sx = static_cast<int>(vw) + (s.x - min_px);
+      int sy = s.y - min_py;
+      RROutput oarr[1] = {s.output};
+      g_last_x11_err.store(0);
+      Status st = XRRSetCrtcConfig(cap_dpy_, res, s.crtc, CurrentTime, sx, sy, s.mode, s.rotation, oarr, 1);
+      XSync(cap_dpy_, False);
+      if (st == RRSetConfigSuccess && g_last_x11_err.load() == 0) {
+        ldq::linux_privacy::PhysicalMonitorSpec sp;
+        sp.connector = (idx < saved_physical_displays_.size()) ? saved_physical_displays_[idx].name : ("phys-" + std::to_string(idx));
+        sp.x = sx;
+        sp.y = sy;
+        sp.phys_w = s.width;
+        sp.phys_h = s.height;
+        sp.scale_percent = 100;
+        out_phys_specs.push_back(std::move(sp));
+      }
+    }
+  }
+
+  if (ok) {
+    XRRSetOutputPrimary(cap_dpy_, root_, vdd_xrandr_output_);
+  }
+  XUngrabServer(cap_dpy_);
+  XSync(cap_dpy_, False);
+  XRRFreeScreenResources(res);
+  return ok;
+}
+
+bool X11Backend::restore_saved_xrandr_topology() {
+  if (!cap_dpy_ || !use_xrandr_ || saved_xrr_outputs_.empty()) return false;
+  XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+  if (!res) return false;
+
+  int fb_w = saved_xrr_fb_w_;
+  int fb_h = saved_xrr_fb_h_;
+  for (const auto& s : saved_xrr_outputs_) {
+    fb_w = std::max(fb_w, s.x + static_cast<int>(s.width));
+    fb_h = std::max(fb_h, s.y + static_cast<int>(s.height));
+  }
+  int mm_w = saved_xrr_mm_w_ > 0 ? saved_xrr_mm_w_ : mm_for_pixels_96dpi(fb_w);
+  int mm_h = saved_xrr_mm_h_ > 0 ? saved_xrr_mm_h_ : mm_for_pixels_96dpi(fb_h);
+
+  XGrabServer(cap_dpy_);
+  for (int ci = 0; ci < res->ncrtc; ++ci) {
+    g_last_x11_err.store(0);
+    XRRSetCrtcConfig(cap_dpy_, res, res->crtcs[ci], CurrentTime, 0, 0, None, RR_Rotate_0, nullptr, 0);
+  }
+  XSync(cap_dpy_, False);
+
+  g_last_x11_err.store(0);
+  XRRSetScreenSize(cap_dpy_, root_, fb_w, fb_h, mm_w, mm_h);
+  XSync(cap_dpy_, False);
+
+  RROutput primary_out = None;
+  for (const auto& s : saved_xrr_outputs_) {
+    if (s.crtc == None || s.mode == None) continue;
+    RROutput oarr[1] = {s.output};
+    g_last_x11_err.store(0);
+    XRRSetCrtcConfig(cap_dpy_, res, s.crtc, CurrentTime, s.x, s.y, s.mode, s.rotation, oarr, 1);
+    XSync(cap_dpy_, False);
+    if (s.primary) primary_out = s.output;
+  }
+  if (primary_out == None && !saved_xrr_outputs_.empty()) {
+    primary_out = saved_xrr_outputs_[0].output;
+  }
+  if (primary_out != None) {
+    XRRSetOutputPrimary(cap_dpy_, root_, primary_out);
+  }
+  XUngrabServer(cap_dpy_);
+  XSync(cap_dpy_, False);
+  XRRFreeScreenResources(res);
+  return true;
+}
+
+bool X11Backend::apply_vdd_layout(
+    uint32_t vw,
+    uint32_t vh,
+    bool want_blackout,
+    bool want_curtain,
+    int& out_vx,
+    int& out_vy,
+    uint32_t& out_vw,
+    uint32_t& out_vh,
+    std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs) {
+  out_phys_specs.clear();
+  out_vx = 0;
+  out_vy = 0;
+  out_vw = vw;
+  out_vh = vh;
+  if (!cap_dpy_ || vdd_xrandr_output_ == None) return false;
+
+  RRMode vmode = ensure_vdd_mode_on_output(vdd_xrandr_output_, vw, vh);
+  if (vmode == None) {
+    std::fprintf(stderr, "[x11-vdd] failed to create/attach %ux%u mode on %s\n",
+                 vw, vh, vdd_xrandr_name_.c_str());
+    std::fflush(stderr);
+    return false;
+  }
+
+  bool applied = false;
+  if (mutter_disp_.is_available()) {
+    X11MutterState cur;
+    std::string vmode_id;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+      if (attempt > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      }
+      if (!mutter_disp_.get_current_state(cur)) continue;
+      for (const auto& m : cur.monitors) {
+        if (m.connector == vdd_xrandr_name_) {
+          if (X11MutterDisplayClient::find_mode_for_size(m, vw, vh, vmode_id)) {
+            break;
+          }
+        }
+      }
+      if (!vmode_id.empty()) break;
+    }
+
+    if (!vmode_id.empty()) {
+      auto build_layout = [&](const X11MutterState& st,
+                              std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& specs) {
+        specs.clear();
+        std::vector<X11MutterApplyLogical> layout;
+        X11MutterApplyLogical v_entry;
+        v_entry.x = 0;
+        v_entry.y = 0;
+        v_entry.scale = 1.0;
+        v_entry.transform = 0;
+        v_entry.primary = true;
+        v_entry.connector_modes.emplace_back(vdd_xrandr_name_, vmode_id);
+        layout.push_back(std::move(v_entry));
+
+        if (!want_blackout && !saved_mutter_state_.logical_monitors.empty()) {
+          int min_x = 0, min_y = 0;
+          bool have_min = false;
+          for (const auto& slm : saved_mutter_state_.logical_monitors) {
+            bool has_phys = false;
+            for (const auto& c : slm.connectors) {
+              if (!ldq::linux_privacy::is_virtual_monitor_fields(c, "", "")) {
+                has_phys = true;
+                break;
+              }
+            }
+            if (!has_phys) continue;
+            if (!have_min) {
+              min_x = slm.x;
+              min_y = slm.y;
+              have_min = true;
+            } else {
+              min_x = std::min(min_x, slm.x);
+              min_y = std::min(min_y, slm.y);
+            }
+          }
+
+          auto find_mon = [](const X11MutterState& s, const std::string& conn) -> const X11MutterMonitor* {
+            for (const auto& m : s.monitors) {
+              if (m.connector == conn) return &m;
+            }
+            return nullptr;
+          };
+
+          for (const auto& slm : saved_mutter_state_.logical_monitors) {
+            X11MutterApplyLogical pe;
+            pe.x = static_cast<int>(vw) + (slm.x - min_x);
+            pe.y = slm.y - min_y;
+            pe.scale = slm.scale > 0.0 ? slm.scale : 1.0;
+            pe.transform = slm.transform;
+            pe.primary = false;
+
+            for (const auto& conn : slm.connectors) {
+              if (ldq::linux_privacy::is_virtual_monitor_fields(conn, "", "")) continue;
+              const X11MutterMonitor* cur_m = find_mon(st, conn);
+              if (!cur_m || cur_m->modes.empty()) continue;
+
+              std::string pmode_id;
+              uint32_t pm_w = cur_m->modes[0].width;
+              uint32_t pm_h = cur_m->modes[0].height;
+              if (const X11MutterMonitor* sav_m = find_mon(saved_mutter_state_, conn)) {
+                const std::string want_id = X11MutterDisplayClient::current_or_preferred_mode_id(*sav_m);
+                for (const auto& cm : cur_m->modes) {
+                  if (cm.id == want_id) {
+                    pmode_id = cm.id;
+                    pm_w = cm.width;
+                    pm_h = cm.height;
+                    break;
+                  }
+                }
+              }
+              if (pmode_id.empty()) {
+                pmode_id = X11MutterDisplayClient::current_or_preferred_mode_id(*cur_m);
+                for (const auto& cm : cur_m->modes) {
+                  if (cm.id == pmode_id) {
+                    pm_w = cm.width;
+                    pm_h = cm.height;
+                    break;
+                  }
+                }
+              }
+              if (!pmode_id.empty()) {
+                pe.connector_modes.emplace_back(conn, pmode_id);
+                const bool swap_axes = (pe.transform & 1U) == 1U;
+                ldq::linux_privacy::PhysicalMonitorSpec sp;
+                sp.connector = conn;
+                sp.vendor = cur_m->vendor;
+                sp.product = cur_m->product;
+                sp.x = pe.x;
+                sp.y = pe.y;
+                sp.phys_w = swap_axes ? pm_h : pm_w;
+                sp.phys_h = swap_axes ? pm_w : pm_h;
+                sp.scale_percent = std::clamp<int>(static_cast<int>(std::llround(pe.scale * 100.0)), 100, 300);
+                specs.push_back(std::move(sp));
+              }
+            }
+            if (!pe.connector_modes.empty()) {
+              layout.push_back(std::move(pe));
+            }
+          }
+        }
+        return layout;
+      };
+
+      for (int round = 0; round < 3; ++round) {
+        if (round > 0 && !mutter_disp_.get_current_state(cur)) break;
+        auto layout = build_layout(cur, out_phys_specs);
+        if (mutter_disp_.apply_monitors_config(cur.serial, layout)) {
+          applied = true;
+          vdd_used_mutter_ = true;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    }
+  }
+
+  if (!applied) {
+    applied = apply_vdd_layout_xrandr(vw, vh, vmode, want_blackout, out_phys_specs);
+    if (applied) {
+      vdd_used_mutter_ = false;
+    }
+  }
+
+  if (!applied) return false;
+
+  bool confirmed = false;
+  for (int i = 0; i < 12; ++i) {
+    if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    drain_damage_events();
+    auto live = enumerate_live_xrandr_displays();
+    const std::string want_id = "x11-" + vdd_xrandr_name_;
+    for (const auto& d : live) {
+      if (d.id == want_id && d.width == vw && d.height == vh) {
+        out_vx = d.x;
+        out_vy = d.y;
+        out_vw = d.width;
+        out_vh = d.height;
+        confirmed = true;
+        break;
+      }
+    }
+    if (confirmed) break;
+  }
+  (void)want_curtain;
+  return confirmed;
+}
+
+bool X11Backend::activate_or_update_virtual_display(
+    uint32_t req_w,
+    uint32_t req_h,
+    uint32_t fps,
+    int target_scale_percent) {
+  if (!cap_dpy_ || !use_xrandr_ || vdd_ctl_fd_ < 0 || is_greeter_session()) return false;
+
+  uint32_t vw = (req_w > 0) ? std::clamp<uint32_t>(req_w, 640, 4096) & ~1U : 1920U;
+  uint32_t vh = (req_h > 0) ? std::clamp<uint32_t>(req_h, 480, 4096) & ~1U : 1080U;
+  int min_w = 0, min_h = 0, max_w = 0, max_h = 0;
+  if (XRRGetScreenSizeRange(cap_dpy_, root_, &min_w, &min_h, &max_w, &max_h)) {
+    if (max_w > 0 && static_cast<int>(vw) > max_w) vw = static_cast<uint32_t>(max_w) & ~1U;
+    if (max_h > 0 && static_cast<int>(vh) > max_h) vh = static_cast<uint32_t>(max_h) & ~1U;
+    if (min_w > 0 && static_cast<int>(vw) < min_w) vw = static_cast<uint32_t>(min_w);
+    if (min_h > 0 && static_cast<int>(vh) < min_h) vh = static_cast<uint32_t>(min_h);
+  }
+  const uint32_t eff_fps = (fps > 0) ? std::clamp<uint32_t>(fps, 15, 120) : 60U;
+
+  snapshot_physical_topology_once();
+
+  const std::string conf_path = ldq::linux_privacy::default_privacy_conf_path();
+  const std::string json_path = ldq::linux_privacy::sibling_settings_json_path(conf_path);
+  privacy_conf_stamp_ = ldq::linux_privacy::stat_privacy_file(conf_path);
+  privacy_json_stamp_ = ldq::linux_privacy::stat_privacy_file(json_path);
+  const auto pcfg = ldq::linux_privacy::load_privacy_active_config(conf_path);
+  privacy_last_screensaver_ = pcfg.screensaver_mode;
+
+  const bool has_phys = !saved_physical_displays_.empty();
+  const bool want_curtain = privacy_screen_enabled_ && pcfg.screensaver_mode && has_phys;
+  const bool want_blackout = privacy_screen_enabled_ && !want_curtain && has_phys;
+
+  if (vdd_acquired_ && vdd_active_w_ == vw && vdd_active_h_ == vh &&
+      vdd_blackout_active_ == want_blackout && vdd_curtain_active_ == want_curtain) {
+    vdd_active_fps_ = eff_fps;
+    if (target_scale_percent > 0) {
+      (void)try_set_display_scale(target_scale_percent);
+    } else if (has_saved_scale()) {
+      restore_original_scale();
+    }
+    const CursorMetrics cm = query_cursor_metrics();
+    active_disp_.scale_percent = cm.scale_percent;
+    active_disp_.refresh_hz = static_cast<int>(eff_fps);
+    return true;
+  }
+
+  const bool initial_activation = !vdd_acquired_;
+  if (!vdd_acquired_) {
+    auto prev_connected = snapshot_connected_outputs();
+    char cmd_buf[96]{};
+    std::snprintf(cmd_buf, sizeof(cmd_buf), "ACQUIRE %u %u %u", vw, vh, eff_fps);
+    std::string reply;
+    if (!send_vdd_ctl_cmd(cmd_buf, reply) || reply.rfind("OK ", 0) != 0) {
+      std::fprintf(stderr, "[x11-vdd] ACQUIRE failed: %s\n", reply.empty() ? "(no reply)" : reply.c_str());
+      std::fflush(stderr);
+      return false;
+    }
+    std::string kind, drm_conn;
+    std::istringstream iss(reply.substr(3));
+    std::string tok;
+    while (iss >> tok) {
+      if (tok.rfind("kind=", 0) == 0) kind = tok.substr(5);
+      else if (tok.rfind("drm_conn=", 0) == 0) drm_conn = tok.substr(9);
+    }
+    std::string xrandr_name;
+    RROutput vout = find_virtual_xrandr_output(kind, drm_conn, prev_connected, xrandr_name);
+    if (vout == None || xrandr_name.empty()) {
+      std::fprintf(stderr, "[x11-vdd] virtual output (kind=%s drm=%s) did not appear in XRandR; releasing\n",
+                   kind.c_str(), drm_conn.c_str());
+      std::fflush(stderr);
+      std::string dummy;
+      (void)send_vdd_ctl_cmd("RELEASE", dummy);
+      return false;
+    }
+    vdd_acquired_ = true;
+    vdd_kind_ = kind;
+    vdd_drm_conn_ = drm_conn;
+    vdd_xrandr_name_ = xrandr_name;
+    vdd_xrandr_output_ = vout;
+    std::printf("[x11-vdd] virtual output online: %s (kind=%s drm=%s)\n",
+                vdd_xrandr_name_.c_str(), vdd_kind_.c_str(), vdd_drm_conn_.c_str());
+    std::fflush(stdout);
+  }
+
+  restore_dpms_if_needed();
+
+  int vx = 0, vy = 0;
+  uint32_t actual_vw = vw, actual_vh = vh;
+  std::vector<ldq::linux_privacy::PhysicalMonitorSpec> phys_specs;
+  if (!want_curtain && !want_blackout && vdd_curtain_active_) {
+    privacy_curtain_.hide();
+    vdd_curtain_active_ = false;
+  }
+
+  if (!apply_vdd_layout(vw, vh, want_blackout, want_curtain, vx, vy, actual_vw, actual_vh, phys_specs)) {
+    std::fprintf(stderr, "[x11-vdd] failed to apply virtual display layout %ux%u on %s\n",
+                 vw, vh, vdd_xrandr_name_.c_str());
+    std::fflush(stderr);
+    if (initial_activation) {
+      teardown_virtual_display();
+    }
+    return false;
+  }
+
+  if (want_curtain && !phys_specs.empty()) {
+    const uint64_t tok = privacy_curtain_.next_ready_token();
+    if (privacy_curtain_.show("screensaver", vdd_xrandr_name_, phys_specs, conf_path, tok)) {
+      (void)privacy_curtain_.wait_ready(tok, 1200);
+      vdd_curtain_active_ = true;
+    }
+  } else {
+    privacy_curtain_.hide();
+    vdd_curtain_active_ = false;
+  }
+
+  vdd_active_w_ = actual_vw;
+  vdd_active_h_ = actual_vh;
+  vdd_active_fps_ = eff_fps;
+  vdd_blackout_active_ = want_blackout;
+
+  if (target_scale_percent > 0) {
+    (void)try_set_display_scale(target_scale_percent);
+  } else if (has_saved_scale()) {
+    restore_original_scale();
+  }
+
+  const CursorMetrics cm = query_cursor_metrics();
+  active_disp_ = DisplayDescriptor{};
+  active_disp_.id = "vdd";
+  active_disp_.name = "虚拟显示器 (" + vdd_xrandr_name_ + ")";
+  active_disp_.is_primary = true;
+  active_disp_.x = vx;
+  active_disp_.y = vy;
+  active_disp_.width = actual_vw;
+  active_disp_.height = actual_vh;
+  active_disp_.native_width = actual_vw;
+  active_disp_.native_height = actual_vh;
+  active_disp_.refresh_hz = static_cast<int>(eff_fps);
+  active_disp_.scale_percent = cm.scale_percent;
+  active_disp_.native_scale_percent = 100;
+  active_disp_.modes = {
+      {actual_vw, actual_vh, static_cast<int>(eff_fps)},
+      {3840, 2160, 60},
+      {2560, 1600, 60},
+      {2560, 1440, 60},
+      {1920, 1200, 60},
+      {1920, 1080, 60},
+      {1600, 900, 60},
+      {1280, 800, 60},
+      {1280, 720, 60},
+  };
+
+  if (!init_capture_resources()) {
+    if (initial_activation) {
+      teardown_virtual_display();
+    }
+    return false;
+  }
+  reset_cursor_tracking();
+
+  if (initial_activation && inp_dpy_) {
+    Window rr = 0, rc = 0;
+    int rx = 0, ry = 0, wx = 0, wy = 0;
+    unsigned int mask = 0;
+    bool outside = true;
+    if (XQueryPointer(cap_dpy_, root_, &rr, &rc, &rx, &ry, &wx, &wy, &mask)) {
+      outside = rx < vx || ry < vy ||
+                rx >= vx + static_cast<int>(actual_vw) ||
+                ry >= vy + static_cast<int>(actual_vh);
+    }
+    if (outside) {
+      std::lock_guard<std::mutex> lk(inp_mu_);
+      XWarpPointer(inp_dpy_, None, root_, 0, 0, 0, 0,
+                   vx + static_cast<int>(actual_vw / 2),
+                   vy + static_cast<int>(actual_vh / 2));
+      XFlush(inp_dpy_);
+    }
+  }
+
+  std::printf("[x11-vdd] active %s %ux%u+%d+%d@%uHz scale=%d%% privacy=%d (blackout=%d curtain=%d mutter=%d)\n",
+              vdd_xrandr_name_.c_str(), actual_vw, actual_vh, vx, vy, eff_fps, cm.scale_percent,
+              privacy_screen_enabled_ ? 1 : 0, want_blackout ? 1 : 0,
+              vdd_curtain_active_ ? 1 : 0, vdd_used_mutter_ ? 1 : 0);
+  std::fflush(stdout);
+  return true;
+}
+
+void X11Backend::refresh_vdd_privacy_mode(bool force) {
+  if (!vdd_acquired_ || !privacy_screen_enabled_) return;
+  const std::string conf_path = ldq::linux_privacy::default_privacy_conf_path();
+  const std::string json_path = ldq::linux_privacy::sibling_settings_json_path(conf_path);
+  const auto st = ldq::linux_privacy::stat_privacy_file(conf_path);
+  const auto jst = ldq::linux_privacy::stat_privacy_file(json_path);
+  if (!force && st == privacy_conf_stamp_ && jst == privacy_json_stamp_) {
+    return;
+  }
+  const int cur_scale = applied_scale_percent_;
+  (void)activate_or_update_virtual_display(vdd_active_w_, vdd_active_h_, vdd_active_fps_, cur_scale);
+}
+
+void X11Backend::teardown_virtual_display() {
+  if (!vdd_acquired_) return;
+
+  std::printf("[x11-vdd] tearing down virtual display %s...\n", vdd_xrandr_name_.c_str());
+  std::fflush(stdout);
+
+  restore_original_scale();
+  privacy_curtain_.hide();
+  vdd_curtain_active_ = false;
+
+  bool restored = false;
+  if (vdd_used_mutter_ && !saved_mutter_state_.logical_monitors.empty()) {
+    restored = mutter_disp_.restore_saved_state(saved_mutter_state_);
+  }
+  if (!restored && !saved_xrr_outputs_.empty()) {
+    restored = restore_saved_xrandr_topology();
+  }
+  if (!restored && cap_dpy_ && use_xrandr_ && vdd_xrandr_output_ != None) {
+    XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+    if (res) {
+      XRROutputInfo* oi = XRRGetOutputInfo(cap_dpy_, res, vdd_xrandr_output_);
+      if (oi && oi->crtc != None) {
+        XRRSetCrtcConfig(cap_dpy_, res, oi->crtc, CurrentTime, 0, 0, None, RR_Rotate_0, nullptr, 0);
+        XSync(cap_dpy_, False);
+      }
+      if (oi) XRRFreeOutputInfo(oi);
+      XRRFreeScreenResources(res);
+    }
+  }
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(120));
+  destroy_created_modes();
+
+  std::string reply;
+  (void)send_vdd_ctl_cmd("RELEASE", reply);
+  (void)X11MutterDisplayClient::remove_backup_file(X11MutterDisplayClient::default_backup_path());
+
+  if (cap_dpy_ && use_xrandr_) {
+    if (XRRScreenResources* res = XRRGetScreenResources(cap_dpy_, root_)) {
+      XRRFreeScreenResources(res);
+    }
+    XSync(cap_dpy_, False);
+  }
+
+  vdd_acquired_ = false;
+  vdd_kind_.clear();
+  vdd_drm_conn_.clear();
+  vdd_xrandr_name_.clear();
+  vdd_xrandr_output_ = None;
+  vdd_active_w_ = 0;
+  vdd_active_h_ = 0;
+  vdd_blackout_active_ = false;
+  vdd_used_mutter_ = false;
+  has_saved_vdd_topology_ = false;
+  saved_mutter_state_ = X11MutterState{};
+  saved_xrr_outputs_.clear();
+  saved_physical_displays_.clear();
+
+  std::printf("[x11-vdd] virtual display released and physical layout restored (restored=%d)\n",
+              restored ? 1 : 0);
+  std::fflush(stdout);
+}
+
 void X11Backend::set_privacy_screen(bool enabled) {
   privacy_screen_enabled_ = enabled;
   if (!enabled) {
     privacy_screensaver_warned_ = false;
     privacy_greeter_warned_ = false;
+    privacy_curtain_.hide();
+    vdd_curtain_active_ = false;
     restore_dpms_if_needed();
+    return;
+  }
+  if (vdd_acquired_ || (vdd_ctl_fd_ >= 0 && !is_greeter_session())) {
+    // configure_stream() runs right after set_privacy_screen() and applies resolution,
+    // privacy layout (blackout vs screensaver curtain), and scale in one atomic step.
     return;
   }
   apply_privacy_state(true);
@@ -406,6 +1385,10 @@ void X11Backend::set_privacy_screen(bool enabled) {
 
 void X11Backend::tick_privacy() {
   if (!privacy_screen_enabled_) return;
+  if (vdd_acquired_) {
+    refresh_vdd_privacy_mode(false);
+    return;
+  }
   apply_privacy_state(false);
 }
 
@@ -508,7 +1491,7 @@ CursorMetrics X11Backend::query_cursor_metrics() const {
 }
 
 bool X11Backend::is_single_virtual_output() const {
-  auto displays = enumerate_displays();
+  auto displays = enumerate_live_xrandr_displays();
   if (displays.size() != 1) return false;
   const auto& d = displays.front();
   if (d.id == "x11-root") return true;
@@ -524,6 +1507,7 @@ bool X11Backend::is_single_virtual_output() const {
 }
 
 bool X11Backend::can_resize_display() const {
+  if (vdd_acquired_) return true;
   return resize_supported_ && is_single_virtual_output();
 }
 
@@ -540,15 +1524,38 @@ bool X11Backend::configure_stream(
     uint32_t& out_target_w,
     uint32_t& out_target_h,
     bool& out_virtual_active) {
-  (void)fps;
-  if (!select_display(display_id)) {
+  out_target_w = 0;
+  out_target_h = 0;
+  out_virtual_active = false;
+
+  const bool explicit_physical =
+      !display_id.empty() && display_id != "vdd" &&
+      (vdd_xrandr_name_.empty() || display_id != ("x11-" + vdd_xrandr_name_)) &&
+      !privacy_screen_enabled_;
+  const bool want_dynamic_vdd =
+      !is_greeter_session() && use_vdd && !explicit_physical &&
+      (vdd_ctl_fd_ >= 0) && (vdd_acquired_ || !is_single_virtual_output());
+
+  if (want_dynamic_vdd) {
+    if (activate_or_update_virtual_display(req_w, req_h, fps, target_scale_percent)) {
+      out_target_w = active_disp_.width;
+      out_target_h = active_disp_.height;
+      out_virtual_active = true;
+      return true;
+    }
+    if (privacy_screen_enabled_) {
+      apply_privacy_state(true);
+    }
+  } else if (vdd_acquired_) {
+    teardown_virtual_display();
+  }
+
+  const std::string phys_display_id = (display_id == "vdd") ? "" : display_id;
+  if (!select_display(phys_display_id)) {
     return false;
   }
   const std::string active_id = active_display().id;
   const bool virtual_out = is_single_virtual_output();
-  out_target_w = 0;
-  out_target_h = 0;
-  out_virtual_active = false;
 
   if (virtual_out && use_vdd) {
     out_target_w = req_w;
@@ -608,7 +1615,7 @@ bool X11Backend::try_set_display_scale(int scale_percent) {
     restore_original_scale();
     return true;
   }
-  if (!is_single_virtual_output()) {
+  if (!vdd_acquired_ && !is_single_virtual_output()) {
     return false;
   }
   const int pct = std::clamp(scale_percent, 100, 300);
@@ -696,6 +1703,20 @@ void X11Backend::restore_original_scale() {
 }
 
 std::vector<DisplayDescriptor> X11Backend::enumerate_displays() const {
+  if (vdd_acquired_) {
+    std::vector<DisplayDescriptor> out;
+    out.push_back(active_disp_);
+    for (const auto& phys : saved_physical_displays_) {
+      DisplayDescriptor d = phys;
+      d.is_primary = false;
+      out.push_back(std::move(d));
+    }
+    return out;
+  }
+  return enumerate_live_xrandr_displays();
+}
+
+std::vector<DisplayDescriptor> X11Backend::enumerate_live_xrandr_displays() const {
   std::vector<DisplayDescriptor> out;
   if (!cap_dpy_) return out;
 
@@ -1396,6 +2417,28 @@ bool X11Backend::poll_topology_changed(const std::string& preferred_display_id) 
   if (!topology_dirty_ && !periodic_due) return false;
   topology_dirty_ = false;
   last_topology_poll_ms_ = now_ms;
+
+  if (vdd_acquired_) {
+    auto live = enumerate_live_xrandr_displays();
+    const std::string want_id = "x11-" + vdd_xrandr_name_;
+    for (const auto& d : live) {
+      if (d.id == want_id) {
+        const bool changed = d.x != active_disp_.x || d.y != active_disp_.y ||
+                             d.width != active_disp_.width || d.height != active_disp_.height;
+        if (changed) {
+          std::printf("[x11-vdd] virtual monitor geometry drifted: %ux%u+%d+%d -> %ux%u+%d+%d\n",
+                      active_disp_.width, active_disp_.height, active_disp_.x, active_disp_.y,
+                      d.width, d.height, d.x, d.y);
+          std::fflush(stdout);
+        }
+        return changed;
+      }
+    }
+    std::printf("[x11-vdd] virtual monitor %s vanished from XRandR; triggering resync\n",
+                vdd_xrandr_name_.c_str());
+    std::fflush(stdout);
+    return true;
+  }
 
   auto displays = enumerate_displays();
   if (displays.empty()) return false;

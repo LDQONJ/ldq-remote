@@ -41,6 +41,7 @@ using namespace ldq::linux_streamer;
 
 std::atomic<bool> g_shutdown{false};
 std::atomic<int> g_listen_fd{-1};
+int g_vdd_ctl_fd = -1;
 
 void on_signal(int) {
   g_shutdown.store(true);
@@ -235,6 +236,18 @@ struct SessionConfig {
     }
     if (next_audio != redirect_audio) {
       audio_dirty = true;
+    }
+    if (next_priv) {
+      if (has_display_select && !selected_display_id.empty() && selected_display_id != "vdd") {
+        selected_display_id = "vdd";
+        reinit = true;
+      }
+    } else if (use_vdd && !next_vdd && selected_display_id == "vdd") {
+      selected_display_id.clear();
+      display_override_w = 0;
+      display_override_h = 0;
+      display_override_scale = 0;
+      reinit = true;
     }
     if (next_vdd && !use_vdd) {
       display_override_w = 0;
@@ -802,6 +815,9 @@ std::unique_ptr<IDisplayBackend> create_display_backend(const std::string& pref,
 #endif
 
   auto x11 = std::make_unique<X11Backend>();
+  if (g_vdd_ctl_fd >= 0) {
+    x11->set_vdd_ctl_fd(g_vdd_ctl_fd);
+  }
   if (x11->open()) {
     return x11;
   }
@@ -1463,6 +1479,8 @@ void print_usage() {
       "Options:\n"
       "  --listen <addr>         Listen address (default: 127.0.0.1:34890)\n"
       "  --backend <mode>        Display backend: auto | wayland | mutter | portal | x11 (default: auto)\n"
+      "  --vdd-ctl-fd <fd>       Inherited Unix socket fd for root-managed X11 virtual display control\n"
+      "  --restore-x11-displays  Restore saved X11 Mutter display layout backup if present and exit\n"
       "  --watch-stdin           Exit automatically when stdin closes\n"
       "  --require-auth-stdin    Read \"AUTH <token>\" from stdin before accepting sessions\n"
       "  --list-encoders         Probe available hardware/CPU encoders and print JSON\n"
@@ -1485,6 +1503,12 @@ int main(int argc, char** argv) {
       listen_addr = argv[++i];
     } else if (arg == "--backend" && i + 1 < argc) {
       backend_pref = argv[++i];
+    } else if (arg == "--vdd-ctl-fd" && i + 1 < argc) {
+      g_vdd_ctl_fd = std::atoi(argv[++i]);
+    } else if (arg == "--restore-x11-displays") {
+      const bool ok = X11MutterDisplayClient::restore_from_backup_file(
+          X11MutterDisplayClient::default_backup_path());
+      return ok ? 0 : 1;
     } else if (arg == "--watch-stdin") {
       watch_stdin = true;
     } else if (arg == "--require-auth-stdin") {

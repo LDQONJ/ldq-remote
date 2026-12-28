@@ -28,6 +28,8 @@ type managedStreamerProc struct {
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
 	authToken    string
+	vddCtl       *linuxX11VDDController
+	vddCtlParent *os.File
 	doneCh       chan struct{}
 	killOnce     sync.Once
 }
@@ -752,6 +754,8 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 	var sessID uint32
 	var cmd *exec.Cmd
 	var logSuffix string
+	var vddCtl *linuxX11VDDController
+	var vddParent, vddChild *os.File
 
 	if sess, ok := detectActiveLinuxGraphicalSession(); ok {
 		sessID = sess.sessionID
@@ -766,7 +770,20 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 			return nil, fmt.Errorf("检测到 Wayland 会话 %s (user=%s) 但未发现 WAYLAND_DISPLAY", sess.loginctlID, sess.username)
 		}
 		args = append(args, "--backend", backendMode)
+		if sess.sessType == "x11" && sess.sessClass != "greeter" && os.Geteuid() == 0 {
+			if pf, cf, spErr := createLinuxX11VDDSocketPair(); spErr == nil {
+				vddCtl = newLinuxX11VDDController()
+				vddParent = pf
+				vddChild = cf
+				args = append(args, "--vdd-ctl-fd", "3")
+			} else {
+				log.Printf("[host] ⚠️ 创建 X11 虚拟屏控制通道失败: %v", spErr)
+			}
+		}
 		cmd = exec.Command(binPath, args...)
+		if vddChild != nil {
+			cmd.ExtraFiles = []*os.File{vddChild}
+		}
 		cmd.Env = buildLinuxStreamerEnv(sess)
 		if sess.uid != uint32(os.Geteuid()) {
 			cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -787,14 +804,35 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 	cmd.Stderr = os.Stderr
 	stdinPipe, pErr := cmd.StdinPipe()
 	if pErr != nil {
+		if vddParent != nil {
+			_ = vddParent.Close()
+		}
+		if vddChild != nil {
+			_ = vddChild.Close()
+		}
 		return nil, fmt.Errorf("创建 stdin 管道失败: %w", pErr)
 	}
 	if err := cmd.Start(); err != nil {
 		_ = stdinPipe.Close()
+		if vddParent != nil {
+			_ = vddParent.Close()
+		}
+		if vddChild != nil {
+			_ = vddChild.Close()
+		}
 		return nil, fmt.Errorf("启动 %s 失败: %w", binPath, err)
+	}
+	if vddChild != nil {
+		_ = vddChild.Close()
+	}
+	if vddCtl != nil && vddParent != nil {
+		go vddCtl.ServeSocketPair(vddParent)
 	}
 	if _, wErr := io.WriteString(stdinPipe, "AUTH "+authToken+"\n"); wErr != nil {
 		_ = stdinPipe.Close()
+		if vddParent != nil {
+			_ = vddParent.Close()
+		}
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
@@ -807,6 +845,8 @@ func startStreamerProcessForHost(binPath, target string, onExit func()) (*manage
 		cmd:          cmd,
 		stdin:        stdinPipe,
 		authToken:    authToken,
+		vddCtl:       vddCtl,
+		vddCtlParent: vddParent,
 		doneCh:       doneCh,
 	}
 	go func() {
@@ -834,11 +874,19 @@ func (p *managedStreamerProc) kill() {
 		}
 		if p.cmd != nil && p.cmd.Process != nil {
 			_ = p.cmd.Process.Signal(syscall.SIGTERM)
+			waitDur := 400 * time.Millisecond
+			if p.vddCtl != nil && p.vddCtl.IsAcquired() {
+				// Allow streamer to restore Mutter/XRandR topology before force kill.
+				waitDur = 1500 * time.Millisecond
+			}
 			if p.doneCh != nil {
 				select {
 				case <-p.doneCh:
+					if p.vddCtl != nil {
+						_ = p.vddCtl.Release()
+					}
 					return
-				case <-time.After(400 * time.Millisecond):
+				case <-time.After(waitDur):
 				}
 			}
 			_ = p.cmd.Process.Kill()
@@ -848,6 +896,12 @@ func (p *managedStreamerProc) kill() {
 			case <-p.doneCh:
 			case <-time.After(400 * time.Millisecond):
 			}
+		}
+		if p.vddCtlParent != nil {
+			_ = p.vddCtlParent.Close()
+		}
+		if p.vddCtl != nil {
+			_ = p.vddCtl.Release()
 		}
 	})
 }
