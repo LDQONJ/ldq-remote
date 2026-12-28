@@ -680,9 +680,11 @@ class RemoteViewerApp {
       if (GdkDisplay* disp = gdk_window_get_display(gtk_widget_get_window(mainWin_))) {
         if (GdkSeat* seat = gdk_display_get_default_seat(disp)) {
           gdk_seat_ungrab(seat);
+          x11KbdGrabbed_ = false;
         }
       }
     }
+    updateShortcutInterceptState();
     updateResizeHoverCursor(hoverResizeWin_, 0);
     if (!shuttingDown_) {
       scheduleDynamicResize(true);
@@ -1874,6 +1876,24 @@ class RemoteViewerApp {
     streamClient_.setAudioPlaybackEnabled(cfg_.redirectAudio && !mutedByFocus);
   }
 
+  bool isMainWinFocusedX11() const {
+    if (!mainWin_ || isWaylandDisplay()) return true;
+    GdkWindow* gwin = gtk_widget_get_window(mainWin_);
+    if (!gwin) return false;
+    return (gdk_window_get_state(gwin) & GDK_WINDOW_STATE_FOCUSED) != 0;
+  }
+
+  void dropStaleX11GrabIfUnfocused() {
+    if (isWaylandDisplay() || !x11KbdGrabbed_ || isMainWinFocusedX11()) return;
+    hasFocus_ = false;
+    releaseAllHeldKeys();
+    if (imCtx_) {
+      gtk_im_context_focus_out(imCtx_);
+    }
+    syncLocalAudioMuteState();
+    updateShortcutInterceptState();
+  }
+
   void updateShortcutInterceptState() {
     bool wantGrab = cfg_.interceptSystemKeys &&
                     !interceptPaused_ &&
@@ -1894,19 +1914,16 @@ class RemoteViewerApp {
     if (mainWin_ && gtk_widget_get_window(mainWin_)) {
       GdkWindow* gwin = gtk_widget_get_window(mainWin_);
       GdkDisplay* disp = gdk_window_get_display(gwin);
-      bool isWayland = false;
-#ifdef GDK_WINDOWING_WAYLAND
-      isWayland = GDK_IS_WAYLAND_DISPLAY(disp);
-#endif
-      if (!isWayland && disp) {
+      if (!isWaylandDisplay() && disp) {
         GdkSeat* seat = gdk_display_get_default_seat(disp);
         if (seat) {
-          if (wantGrab && !x11KbdGrabbed_) {
+          if (wantGrab && !x11KbdGrabbed_ && isMainWinFocusedX11()) {
             if (gdk_seat_grab(seat, gwin, GDK_SEAT_CAPABILITY_KEYBOARD, FALSE, nullptr, nullptr, nullptr, nullptr) == GDK_GRAB_SUCCESS) {
               x11KbdGrabbed_ = true;
             }
           } else if (!wantGrab && x11KbdGrabbed_) {
             gdk_seat_ungrab(seat);
+            gdk_display_flush(disp);
             x11KbdGrabbed_ = false;
           }
         }
@@ -2902,6 +2919,22 @@ class RemoteViewerApp {
     self->isMinimized_ = (ev->new_window_state & GDK_WINDOW_STATE_ICONIFIED) != 0;
     self->fullscreen_ = (ev->new_window_state & GDK_WINDOW_STATE_FULLSCREEN) != 0;
     self->isTiled_ = (ev->new_window_state & tiledMask) != 0;
+    // On X11, an active keyboard grab suppresses FocusOut (NotifyWhileGrabbed) when another window
+    // becomes active; _NET_WM_STATE_FOCUSED (GDK_WINDOW_STATE_FOCUSED) still tracks real activation.
+    if ((ev->changed_mask & GDK_WINDOW_STATE_FOCUSED) != 0) {
+      const bool winFocused = (ev->new_window_state & GDK_WINDOW_STATE_FOCUSED) != 0;
+      const bool wasFocused = self->hasFocus_;
+      self->hasFocus_ = winFocused;
+      if (!winFocused) {
+        self->releaseAllHeldKeys();
+        if (self->imCtx_) {
+          gtk_im_context_focus_out(self->imCtx_);
+        }
+      } else if (!wasFocused && self->interceptPaused_) {
+        self->interceptPaused_ = false;
+        self->queueCanvasRedraw();
+      }
+    }
     self->syncWindowRoundedState();
     self->syncX11AspectHints();
     self->streamClient_.setMinimized(self->isMinimized_);
@@ -2925,8 +2958,11 @@ class RemoteViewerApp {
 
   static gboolean onFocusIn(GtkWidget*, GdkEventFocus*, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
+    const bool wasFocused = self->hasFocus_;
     self->hasFocus_ = true;
-    if (self->interceptPaused_) {
+    // Only auto-resume hotkey interception on a real unfocused -> focused transition;
+    // synthetic NotifyUngrab FocusIn after Ctrl+Alt ungrab must NOT immediately re-grab.
+    if (!wasFocused && self->interceptPaused_) {
       self->interceptPaused_ = false;
       self->queueCanvasRedraw();
     }
@@ -3270,6 +3306,10 @@ class RemoteViewerApp {
   }
 
   gboolean handleKeyEvent(GdkEventKey* ev, bool isDown) {
+    if (!isWaylandDisplay() && x11KbdGrabbed_ && !isMainWinFocusedX11()) {
+      dropStaleX11GrabIfUnfocused();
+      return FALSE;
+    }
     if (hudPanel_.isWaitModalVisible()) {
       if (isDown && ev->keyval == GDK_KEY_Escape) {
         shutdownInternal(true);
@@ -3376,6 +3416,7 @@ class RemoteViewerApp {
   }
 
   void onTick() {
+    dropStaleX11GrabIfUnfocused();
     const int64_t now = nowMs();
     if (hudPanel_.isWaitModalVisible() && !sessionEnded_) {
       if (waitStartMs_ == 0) waitStartMs_ = now;
