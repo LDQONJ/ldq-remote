@@ -393,6 +393,17 @@ void compute_stream_dimensions(
     out_h = 720;
     return;
   }
+  if (req_w > 0 && req_h > 0 && cap_w >= req_w && cap_h >= req_h) {
+    const double cap_ratio = static_cast<double>(cap_w) / static_cast<double>(cap_h);
+    const double req_ratio = static_cast<double>(req_w) / static_cast<double>(req_h);
+    // Avoid 2px rounding drift when downscaling a Retina-supersampled virtual display
+    // whose aspect ratio matches the client viewport within 0.5%.
+    if (std::fabs(cap_ratio - req_ratio) / req_ratio <= 0.005) {
+      out_w = std::max<uint32_t>(320, req_w & ~1U);
+      out_h = std::max<uint32_t>(240, req_h & ~1U);
+      return;
+    }
+  }
   double scale = 1.0;
   if (req_w > 0 && req_h > 0) {
     scale = std::min(1.0,

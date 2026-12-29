@@ -131,6 +131,12 @@ bool X11MutterDisplayClient::get_current_state(X11MutterState& out) {
           md.width = mw > 0 ? static_cast<uint32_t>(mw) : 0;
           md.height = mh > 0 ? static_cast<uint32_t>(mh) : 0;
           md.refresh = mref;
+          if (sc_iter) {
+            gdouble sc = 1.0;
+            while (g_variant_iter_loop(sc_iter, "d", &sc)) {
+              if (sc > 0.0) md.supported_scales.push_back(sc);
+            }
+          }
           if (mp_iter) {
             const gchar* pk = nullptr;
             GVariant* pv = nullptr;
@@ -189,7 +195,20 @@ bool X11MutterDisplayClient::get_current_state(X11MutterState& out) {
     g_variant_iter_free(lm_iter);
   }
 
-  if (props_iter) g_variant_iter_free(props_iter);
+  if (props_iter) {
+    const gchar* pk = nullptr;
+    GVariant* pv = nullptr;
+    while (g_variant_iter_loop(props_iter, "{&sv}", &pk, &pv)) {
+      if (!pk || !pv) continue;
+      if (std::strcmp(pk, "layout-mode") == 0 && g_variant_is_of_type(pv, G_VARIANT_TYPE_UINT32)) {
+        out.layout_mode = g_variant_get_uint32(pv);
+      } else if (std::strcmp(pk, "global-scale-required") == 0 &&
+                 g_variant_is_of_type(pv, G_VARIANT_TYPE_BOOLEAN)) {
+        out.global_scale_required = (g_variant_get_boolean(pv) != FALSE);
+      }
+    }
+    g_variant_iter_free(props_iter);
+  }
   g_variant_unref(res);
   return true;
 }
@@ -252,12 +271,25 @@ bool X11MutterDisplayClient::apply_monitors_config(
   return true;
 }
 
+bool X11MutterDisplayClient::mode_supports_scale(const X11MutterMode& mode, double scale) {
+  if (scale <= 0.0) return false;
+  if (mode.supported_scales.empty()) {
+    return std::fabs(scale - 1.0) < 0.01;
+  }
+  for (double s : mode.supported_scales) {
+    if (std::fabs(s - scale) < 0.01) return true;
+  }
+  return false;
+}
+
 bool X11MutterDisplayClient::find_mode_for_size(
     const X11MutterMonitor& mon,
     uint32_t width,
     uint32_t height,
-    std::string& out_mode_id) {
+    std::string& out_mode_id,
+    const X11MutterMode** out_mode) {
   out_mode_id.clear();
+  if (out_mode) *out_mode = nullptr;
   double best_diff = 1e9;
   for (const auto& md : mon.modes) {
     if (md.width == width && md.height == height) {
@@ -265,6 +297,7 @@ bool X11MutterDisplayClient::find_mode_for_size(
       double diff = std::fabs(md.refresh - 60.0);
       if (out_mode_id.empty() || diff < best_diff) {
         out_mode_id = md.id;
+        if (out_mode) *out_mode = &md;
         best_diff = diff;
       }
     }

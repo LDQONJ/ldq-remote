@@ -4,9 +4,13 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -468,6 +472,231 @@ std::string format_encoder_inventory_json(const EncoderInventory& inv) {
   return oss.str();
 }
 
+struct VideoEncoder::FastBgraScaler {
+  FastBgraScaler() {
+    const unsigned hw = std::thread::hardware_concurrency();
+    const int total_threads = std::clamp(static_cast<int>(hw == 0 ? 4 : hw / 2), 2, 6);
+    const int helpers = std::max(0, total_threads - 1);
+    workers_.reserve(static_cast<size_t>(helpers));
+    for (int i = 0; i < helpers; ++i) {
+      workers_.emplace_back([this, i]() { worker_loop(i + 1); });
+    }
+    total_threads_ = helpers + 1;
+  }
+
+  ~FastBgraScaler() {
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+      ++gen_;
+    }
+    cv_start_.notify_all();
+    for (auto& th : workers_) {
+      if (th.joinable()) th.join();
+    }
+  }
+
+  void scale(
+      const uint8_t* src,
+      int src_stride,
+      uint32_t sw,
+      uint32_t sh,
+      uint8_t* dst,
+      int dst_stride,
+      uint32_t dw,
+      uint32_t dh) {
+    if (!src || !dst || sw == 0 || sh == 0 || dw == 0 || dh == 0) return;
+    ensure_tables(sw, sh, dw, dh);
+
+    if (total_threads_ <= 1 || dh < 128) {
+      scale_rows(src, src_stride, dst, dst_stride, 0, dh);
+      return;
+    }
+
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      job_src_ = src;
+      job_src_stride_ = src_stride;
+      job_dst_ = dst;
+      job_dst_stride_ = dst_stride;
+      job_dh_ = dh;
+      active_helpers_ = static_cast<int>(workers_.size());
+      ++gen_;
+    }
+    cv_start_.notify_all();
+
+    const uint32_t step = (dh + static_cast<uint32_t>(total_threads_) - 1U) / static_cast<uint32_t>(total_threads_);
+    scale_rows(src, src_stride, dst, dst_stride, 0, std::min(dh, step));
+
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_done_.wait(lk, [this]() { return active_helpers_ == 0; });
+  }
+
+ private:
+  void ensure_tables(uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh) {
+    if (sw == sw_ && sh == sh_ && dw == dw_ && dh == dh_) return;
+    sw_ = sw;
+    sh_ = sh;
+    dw_ = dw;
+    dh_ = dh;
+    x0_.resize(dw);
+    x1_.resize(dw);
+    wx_.resize(dw);
+    const int64_t max_x = static_cast<int64_t>(sw - 1) * 256;
+    for (uint32_t x = 0; x < dw; ++x) {
+      int64_t pos = ((static_cast<int64_t>(x) * 2 + 1) * static_cast<int64_t>(sw) * 128) / static_cast<int64_t>(dw) - 128;
+      if (pos < 0) pos = 0;
+      if (pos > max_x) pos = max_x;
+      const uint32_t ix = static_cast<uint32_t>(pos >> 8);
+      x0_[x] = ix * 4U;
+      x1_[x] = (ix + 1U < sw ? ix + 1U : ix) * 4U;
+      wx_[x] = static_cast<uint16_t>(pos & 255);
+    }
+    y0_.resize(dh);
+    y1_.resize(dh);
+    wy_.resize(dh);
+    const int64_t max_y = static_cast<int64_t>(sh - 1) * 256;
+    for (uint32_t y = 0; y < dh; ++y) {
+      int64_t pos = ((static_cast<int64_t>(y) * 2 + 1) * static_cast<int64_t>(sh) * 128) / static_cast<int64_t>(dh) - 128;
+      if (pos < 0) pos = 0;
+      if (pos > max_y) pos = max_y;
+      const uint32_t iy = static_cast<uint32_t>(pos >> 8);
+      y0_[y] = iy;
+      y1_[y] = (iy + 1U < sh) ? (iy + 1U) : iy;
+      wy_[y] = static_cast<uint16_t>(pos & 255);
+    }
+  }
+
+  void scale_rows(
+      const uint8_t* src,
+      int src_stride,
+      uint8_t* dst,
+      int dst_stride,
+      uint32_t yb,
+      uint32_t ye) const {
+    const uint32_t dw = dw_;
+    const uint32_t* x0 = x0_.data();
+    const uint32_t* x1 = x1_.data();
+    const uint16_t* wx = wx_.data();
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i v_256 = _mm_set1_epi16(256);
+    const __m128i v_round = _mm_set1_epi16(128);
+#endif
+    for (uint32_t y = yb; y < ye; ++y) {
+      const uint8_t* r0 = src + static_cast<size_t>(y0_[y]) * static_cast<size_t>(src_stride);
+      const uint8_t* r1 = src + static_cast<size_t>(y1_[y]) * static_cast<size_t>(src_stride);
+      uint8_t* drow = dst + static_cast<size_t>(y) * static_cast<size_t>(dst_stride);
+      const uint16_t wy = wy_[y];
+#if defined(__SSE2__)
+      const __m128i v_wy = _mm_set1_epi16(static_cast<short>(wy));
+      const __m128i v_iwy = _mm_set1_epi16(static_cast<short>(256 - wy));
+      for (uint32_t x = 0; x < dw; ++x) {
+        const uint32_t o0 = x0[x];
+        const uint32_t o1 = x1[x];
+        uint32_t p00, p01, p10, p11;
+        std::memcpy(&p00, r0 + o0, 4);
+        std::memcpy(&p01, r0 + o1, 4);
+        std::memcpy(&p10, r1 + o0, 4);
+        std::memcpy(&p11, r1 + o1, 4);
+        const __m128i a0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(p00)), zero);
+        const __m128i a1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(p01)), zero);
+        const __m128i b0 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(p10)), zero);
+        const __m128i b1 = _mm_unpacklo_epi8(_mm_cvtsi32_si128(static_cast<int>(p11)), zero);
+        const __m128i f = _mm_set1_epi16(static_cast<short>(wx[x]));
+        const __m128i invf = _mm_sub_epi16(v_256, f);
+        const __m128i top = _mm_srli_epi16(
+            _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(a0, invf), _mm_mullo_epi16(a1, f)), v_round), 8);
+        const __m128i bot = _mm_srli_epi16(
+            _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(b0, invf), _mm_mullo_epi16(b1, f)), v_round), 8);
+        const __m128i res = _mm_srli_epi16(
+            _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(top, v_iwy), _mm_mullo_epi16(bot, v_wy)), v_round), 8);
+        const uint32_t out_px = static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(res, zero))) | 0xFF000000u;
+        std::memcpy(drow + static_cast<size_t>(x) * 4U, &out_px, 4);
+      }
+#else
+      const uint32_t iwy = 256U - wy;
+      for (uint32_t x = 0; x < dw; ++x) {
+        const uint32_t o0 = x0[x];
+        const uint32_t o1 = x1[x];
+        const uint32_t f = wx[x];
+        const uint32_t invf = 256U - f;
+        const uint32_t w00 = invf * iwy;
+        const uint32_t w01 = f * iwy;
+        const uint32_t w10 = invf * wy;
+        const uint32_t w11 = f * wy;
+        uint8_t* dp = drow + static_cast<size_t>(x) * 4U;
+        dp[0] = static_cast<uint8_t>((r0[o0 + 0] * w00 + r0[o1 + 0] * w01 + r1[o0 + 0] * w10 + r1[o1 + 0] * w11 + 32768U) >> 16);
+        dp[1] = static_cast<uint8_t>((r0[o0 + 1] * w00 + r0[o1 + 1] * w01 + r1[o0 + 1] * w10 + r1[o1 + 1] * w11 + 32768U) >> 16);
+        dp[2] = static_cast<uint8_t>((r0[o0 + 2] * w00 + r0[o1 + 2] * w01 + r1[o0 + 2] * w10 + r1[o1 + 2] * w11 + 32768U) >> 16);
+        dp[3] = 255;
+      }
+#endif
+    }
+  }
+
+  void worker_loop(int slot) {
+    uint64_t seen_gen = 0;
+    while (true) {
+      const uint8_t* src = nullptr;
+      int src_stride = 0;
+      uint8_t* dst = nullptr;
+      int dst_stride = 0;
+      uint32_t dh = 0;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_start_.wait(lk, [this, seen_gen]() { return stop_ || gen_ != seen_gen; });
+        if (stop_) return;
+        seen_gen = gen_;
+        src = job_src_;
+        src_stride = job_src_stride_;
+        dst = job_dst_;
+        dst_stride = job_dst_stride_;
+        dh = job_dh_;
+      }
+      const uint32_t step = (dh + static_cast<uint32_t>(total_threads_) - 1U) / static_cast<uint32_t>(total_threads_);
+      const uint32_t yb = std::min(dh, static_cast<uint32_t>(slot) * step);
+      const uint32_t ye = std::min(dh, yb + step);
+      if (yb < ye) {
+        scale_rows(src, src_stride, dst, dst_stride, yb, ye);
+      }
+      {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (--active_helpers_ == 0) {
+          cv_done_.notify_one();
+        }
+      }
+    }
+  }
+
+  uint32_t sw_ = 0;
+  uint32_t sh_ = 0;
+  uint32_t dw_ = 0;
+  uint32_t dh_ = 0;
+  std::vector<uint32_t> x0_;
+  std::vector<uint32_t> x1_;
+  std::vector<uint16_t> wx_;
+  std::vector<uint32_t> y0_;
+  std::vector<uint32_t> y1_;
+  std::vector<uint16_t> wy_;
+
+  int total_threads_ = 1;
+  std::vector<std::thread> workers_;
+  std::mutex mu_;
+  std::condition_variable cv_start_;
+  std::condition_variable cv_done_;
+  bool stop_ = false;
+  uint64_t gen_ = 0;
+  int active_helpers_ = 0;
+  const uint8_t* job_src_ = nullptr;
+  int job_src_stride_ = 0;
+  uint8_t* job_dst_ = nullptr;
+  int job_dst_stride_ = 0;
+  uint32_t job_dh_ = 0;
+};
+
+VideoEncoder::VideoEncoder() = default;
+
 VideoEncoder::~VideoEncoder() {
   close();
 }
@@ -492,6 +721,8 @@ void VideoEncoder::close() {
     sws_freeContext(sws_);
     sws_ = nullptr;
   }
+  bgra_scaler_.reset();
+  scaled_bgra_buf_.clear();
   if (pkt_) {
     av_packet_free(&pkt_);
   }
@@ -504,6 +735,8 @@ void VideoEncoder::close() {
   sws_dst_fmt_ = AV_PIX_FMT_NONE;
   sws_src_w_ = 0;
   sws_src_h_ = 0;
+  sws_in_w_ = 0;
+  sws_in_h_ = 0;
 }
 
 bool VideoEncoder::allocate_sw_frame() {
@@ -885,24 +1118,25 @@ bool VideoEncoder::init(
     return false;
   }
 
-  if (src_w > 0 && src_h > 0 && !(src_w == dst_w_ && src_h == dst_h_ && sw_pix_fmt_ == AV_PIX_FMT_BGR0)) {
-    sws_ = create_threaded_sws(src_w, src_h, dst_w_, dst_h_, sw_pix_fmt_);
-    sws_src_w_ = src_w;
-    sws_src_h_ = src_h;
-    sws_dst_fmt_ = sw_pix_fmt_;
-  } else {
-    sws_src_w_ = src_w;
-    sws_src_h_ = src_h;
-    sws_dst_fmt_ = sw_pix_fmt_;
+  sws_src_w_ = src_w;
+  sws_src_h_ = src_h;
+  sws_dst_fmt_ = sw_pix_fmt_;
+  sws_in_w_ = 0;
+  sws_in_h_ = 0;
+  if (src_w > 0 && src_h > 0 && sw_pix_fmt_ != AV_PIX_FMT_BGR0) {
+    // Resize is handled by FastBgraScaler so libswscale only performs 1:1 color conversion.
+    sws_ = create_threaded_sws(dst_w_, dst_h_, dst_w_, dst_h_, sw_pix_fmt_);
+    sws_in_w_ = dst_w_;
+    sws_in_h_ = dst_h_;
   }
 
   const char* pix_name = (sw_pix_fmt_ == AV_PIX_FMT_BGR0)
                              ? "BGR0(direct)"
                              : (sw_pix_fmt_ == AV_PIX_FMT_NV12 ? "NV12" : "YUV420P");
-  std::printf("[enc] opened %s (%s, hw=%d, id=%s, pix=%s) %ux%u @%ufps cap=%ukbps pref=%s\n",
+  std::printf("[enc] opened %s (%s, hw=%d, id=%s, pix=%s) src=%ux%u -> %ux%u @%ufps cap=%ukbps pref=%s\n",
               codec_name_.c_str(), is_hevc_ ? "HEVC" : "H.264",
               is_hw_ ? 1 : 0, active_encoder_id_.c_str(), pix_name,
-              dst_w_, dst_h_, fps_, bitrate_bps_ / 1000,
+              src_w, src_h, dst_w_, dst_h_, fps_, bitrate_bps_ / 1000,
               encoder_pref_.empty() ? "auto" : encoder_pref_.c_str());
   std::fflush(stdout);
   return true;
@@ -974,17 +1208,48 @@ bool VideoEncoder::encode_bgra(
       return true;
     }
 
-    if (!sws_ || sws_src_w_ != src_w || sws_src_h_ != src_h || sws_dst_fmt_ != sw_pix_fmt_) {
-      if (sws_) sws_freeContext(sws_);
-      sws_ = create_threaded_sws(src_w, src_h, dst_w_, dst_h_, sw_pix_fmt_);
-      if (!sws_) return false;
+    if (sw_pix_fmt_ == AV_PIX_FMT_BGR0) {
+      // Fast multi-threaded SSE2 center-aligned bilinear downscale directly into NVENC BGR0 frame.
+      if (!bgra_scaler_) {
+        bgra_scaler_ = std::make_unique<FastBgraScaler>();
+      }
+      bgra_scaler_->scale(bgra, src_stride, src_w, src_h,
+                          sw_frame_->data[0], sw_frame_->linesize[0], dst_w_, dst_h_);
       sws_src_w_ = src_w;
       sws_src_h_ = src_h;
+      return true;
+    }
+
+    const uint8_t* color_src = bgra;
+    int color_stride = src_stride;
+    if (src_w != dst_w_ || src_h != dst_h_) {
+      if (!bgra_scaler_) {
+        bgra_scaler_ = std::make_unique<FastBgraScaler>();
+      }
+      const size_t need_bytes = static_cast<size_t>(dst_w_) * static_cast<size_t>(dst_h_) * 4U;
+      if (scaled_bgra_buf_.size() != need_bytes) {
+        scaled_bgra_buf_.resize(need_bytes);
+      }
+      const int scratch_stride = static_cast<int>(dst_w_ * 4U);
+      bgra_scaler_->scale(bgra, src_stride, src_w, src_h,
+                          scaled_bgra_buf_.data(), scratch_stride, dst_w_, dst_h_);
+      color_src = scaled_bgra_buf_.data();
+      color_stride = scratch_stride;
+    }
+
+    if (!sws_ || sws_in_w_ != dst_w_ || sws_in_h_ != dst_h_ || sws_dst_fmt_ != sw_pix_fmt_) {
+      if (sws_) sws_freeContext(sws_);
+      sws_ = create_threaded_sws(dst_w_, dst_h_, dst_w_, dst_h_, sw_pix_fmt_);
+      if (!sws_) return false;
+      sws_in_w_ = dst_w_;
+      sws_in_h_ = dst_h_;
       sws_dst_fmt_ = sw_pix_fmt_;
     }
-    const uint8_t* src_slices[1] = {bgra};
-    int src_strides[1] = {src_stride};
-    sws_scale(sws_, src_slices, src_strides, 0, static_cast<int>(src_h),
+    sws_src_w_ = src_w;
+    sws_src_h_ = src_h;
+    const uint8_t* src_slices[1] = {color_src};
+    int src_strides[1] = {color_stride};
+    sws_scale(sws_, src_slices, src_strides, 0, static_cast<int>(dst_h_),
               sw_frame_->data, sw_frame_->linesize);
     return true;
   };
@@ -1157,6 +1422,44 @@ int run_video_encoder_self_test() {
   }
   if (inv.cpu_available) {
     all_ok = test_one("cpu:h264", "cpu", false, false) && all_ok;
+  }
+
+  // Also verify Retina-supersampled downscale path (3732x2336 -> 2800x1752) on default auto encoder.
+  {
+    constexpr uint32_t kSupW = 3732;
+    constexpr uint32_t kSupH = 2336;
+    constexpr uint32_t kDstW = 2800;
+    constexpr uint32_t kDstH = 1752;
+    std::vector<uint8_t> sup_bgra(static_cast<size_t>(kSupW) * kSupH * 4U, 0x80);
+    VideoEncoder enc;
+    if (!enc.init(kSupW, kSupH, kDstW, kDstH, 60, 16000000, true, "")) {
+      std::fprintf(stderr, "[enc-test] FAIL supersample: init failed\n");
+      all_ok = false;
+    } else {
+      int64_t total_us = 0;
+      size_t total_bytes = 0;
+      bool ok_sup = true;
+      for (int f = 0; f < 6; ++f) {
+        std::vector<EncodedPacket> pkts;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!enc.encode_bgra(sup_bgra.data(), static_cast<int>(kSupW * 4U), kSupW, kSupH,
+                             f * 16666LL, f == 0, pkts) || pkts.empty()) {
+          ok_sup = false;
+          break;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        total_us += std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+        for (const auto& p : pkts) total_bytes += p.data.size();
+      }
+      if (!ok_sup) {
+        std::fprintf(stderr, "[enc-test] FAIL supersample encode\n");
+        all_ok = false;
+      } else {
+        std::printf("[enc-test] PASS %-18s codec=%-11s id=%-10s avg=%.2fms bytes=%zu\n",
+                    "supersample:150%", enc.codec_name().c_str(), enc.active_encoder_id().c_str(),
+                    static_cast<double>(total_us) / 6000.0, total_bytes);
+      }
+    }
   }
   if (!all_ok) return 1;
   std::printf("[enc-test] ALL PASSED\n");

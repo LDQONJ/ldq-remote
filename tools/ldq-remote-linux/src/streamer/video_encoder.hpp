@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -44,7 +45,7 @@ int run_video_encoder_self_test();
 
 class VideoEncoder {
  public:
-  VideoEncoder() = default;
+  VideoEncoder();
   ~VideoEncoder();
 
   VideoEncoder(const VideoEncoder&) = delete;
@@ -130,6 +131,9 @@ class VideoEncoder {
   AVFrame* hw_frame_ = nullptr;
   AVPacket* pkt_ = nullptr;
   SwsContext* sws_ = nullptr;
+  struct FastBgraScaler;
+  std::unique_ptr<FastBgraScaler> bgra_scaler_;
+  std::vector<uint8_t> scaled_bgra_buf_;
 
   BackendKind backend_kind_ = BackendKind::Software;
   AVPixelFormat sw_pix_fmt_ = AV_PIX_FMT_YUV420P;
@@ -137,6 +141,8 @@ class VideoEncoder {
 
   uint32_t sws_src_w_ = 0;
   uint32_t sws_src_h_ = 0;
+  uint32_t sws_in_w_ = 0;
+  uint32_t sws_in_h_ = 0;
   uint32_t dst_w_ = 0;
   uint32_t dst_h_ = 0;
   uint32_t fps_ = 60;

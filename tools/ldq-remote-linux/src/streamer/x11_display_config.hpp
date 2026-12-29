@@ -14,6 +14,7 @@ struct X11MutterMode {
   uint32_t width = 0;
   uint32_t height = 0;
   double refresh = 60.0;
+  std::vector<double> supported_scales;
   bool is_current = false;
   bool is_preferred = false;
 };
@@ -38,6 +39,8 @@ struct X11MutterLogicalMonitor {
 
 struct X11MutterState {
   uint32_t serial = 0;
+  uint32_t layout_mode = 2;  // 1 = logical, 2 = physical (default on X11)
+  bool global_scale_required = true;
   std::vector<X11MutterMonitor> monitors;
   std::vector<X11MutterLogicalMonitor> logical_monitors;
 };
@@ -69,11 +72,13 @@ class X11MutterDisplayClient {
   static bool remove_backup_file(const std::string& path);
   static bool restore_from_backup_file(const std::string& path);
 
+  static bool mode_supports_scale(const X11MutterMode& mode, double scale);
   static bool find_mode_for_size(
       const X11MutterMonitor& mon,
       uint32_t width,
       uint32_t height,
-      std::string& out_mode_id);
+      std::string& out_mode_id,
+      const X11MutterMode** out_mode = nullptr);
   static std::string current_or_preferred_mode_id(const X11MutterMonitor& mon);
   static std::vector<X11MutterApplyLogical> build_restore_layout(
       const X11MutterState& saved,

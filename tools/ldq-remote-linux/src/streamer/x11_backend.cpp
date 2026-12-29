@@ -915,18 +915,21 @@ bool X11Backend::restore_saved_xrandr_topology() {
 bool X11Backend::apply_vdd_layout(
     uint32_t vw,
     uint32_t vh,
+    int target_ui_scale,
     bool want_blackout,
     bool want_curtain,
     int& out_vx,
     int& out_vy,
     uint32_t& out_vw,
     uint32_t& out_vh,
+    int& out_applied_ui_scale,
     std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs) {
   out_phys_specs.clear();
   out_vx = 0;
   out_vy = 0;
   out_vw = vw;
   out_vh = vh;
+  out_applied_ui_scale = 1;
   if (!cap_dpy_ || vdd_xrandr_output_ == None) return false;
 
   RRMode vmode = ensure_vdd_mode_on_output(vdd_xrandr_output_, vw, vh);
@@ -941,6 +944,7 @@ bool X11Backend::apply_vdd_layout(
   if (mutter_disp_.is_available()) {
     X11MutterState cur;
     std::string vmode_id;
+    const X11MutterMode* vmode_ptr = nullptr;
     for (int attempt = 0; attempt < 20; ++attempt) {
       if (attempt > 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(60));
@@ -948,7 +952,7 @@ bool X11Backend::apply_vdd_layout(
       if (!mutter_disp_.get_current_state(cur)) continue;
       for (const auto& m : cur.monitors) {
         if (m.connector == vdd_xrandr_name_) {
-          if (X11MutterDisplayClient::find_mode_for_size(m, vw, vh, vmode_id)) {
+          if (X11MutterDisplayClient::find_mode_for_size(m, vw, vh, vmode_id, &vmode_ptr)) {
             break;
           }
         }
@@ -956,15 +960,77 @@ bool X11Backend::apply_vdd_layout(
       if (!vmode_id.empty()) break;
     }
 
-    if (!vmode_id.empty()) {
+    if (!vmode_id.empty() && vmode_ptr) {
+      int eff_ui_scale = std::clamp(target_ui_scale, 1, 3);
+      while (eff_ui_scale > 1 &&
+             !X11MutterDisplayClient::mode_supports_scale(*vmode_ptr, static_cast<double>(eff_ui_scale))) {
+        --eff_ui_scale;
+      }
+
+      auto find_mon = [](const X11MutterState& s, const std::string& conn) -> const X11MutterMonitor* {
+        for (const auto& m : s.monitors) {
+          if (m.connector == conn) return &m;
+        }
+        return nullptr;
+      };
+
+      auto find_phys_mode = [&](const X11MutterState& st, const std::string& conn) -> const X11MutterMode* {
+        const X11MutterMonitor* cur_m = find_mon(st, conn);
+        if (!cur_m || cur_m->modes.empty()) return nullptr;
+        if (const X11MutterMonitor* sav_m = find_mon(saved_mutter_state_, conn)) {
+          const std::string want_id = X11MutterDisplayClient::current_or_preferred_mode_id(*sav_m);
+          for (const auto& cm : cur_m->modes) {
+            if (cm.id == want_id) return &cm;
+          }
+        }
+        const std::string fallback_id = X11MutterDisplayClient::current_or_preferred_mode_id(*cur_m);
+        for (const auto& cm : cur_m->modes) {
+          if (cm.id == fallback_id) return &cm;
+        }
+        return &cur_m->modes[0];
+      };
+
+      if (eff_ui_scale > 1 && !want_blackout && cur.global_scale_required &&
+          !saved_mutter_state_.logical_monitors.empty()) {
+        while (eff_ui_scale > 1) {
+          bool all_phys_ok = true;
+          for (const auto& slm : saved_mutter_state_.logical_monitors) {
+            for (const auto& conn : slm.connectors) {
+              if (ldq::linux_privacy::is_virtual_monitor_fields(conn, "", "")) continue;
+              const X11MutterMode* pm = find_phys_mode(cur, conn);
+              if (pm && !X11MutterDisplayClient::mode_supports_scale(*pm, static_cast<double>(eff_ui_scale))) {
+                all_phys_ok = false;
+                break;
+              }
+            }
+            if (!all_phys_ok) break;
+          }
+          if (all_phys_ok) break;
+          --eff_ui_scale;
+        }
+      }
+
+      // If the caller specifically asked for supersampled HiDPI (target_ui_scale > 1)
+      // and Mutter cannot apply that exact integer scale to this oversized mode, bail out
+      // so the caller can re-plan with a matching resolution instead of applying 1x to a huge canvas.
+      if (target_ui_scale > 1 && eff_ui_scale != target_ui_scale) {
+        std::fprintf(stderr,
+                     "[x11-vdd] Mutter mode %ux%u / active outputs cannot apply scale=%d (max=%d); re-planning\n",
+                     vw, vh, target_ui_scale, eff_ui_scale);
+        std::fflush(stderr);
+        out_applied_ui_scale = eff_ui_scale;
+        return false;
+      }
+
       auto build_layout = [&](const X11MutterState& st,
                               std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& specs) {
         specs.clear();
         std::vector<X11MutterApplyLogical> layout;
+        const bool is_logical_layout = (st.layout_mode == 1);
         X11MutterApplyLogical v_entry;
         v_entry.x = 0;
         v_entry.y = 0;
-        v_entry.scale = 1.0;
+        v_entry.scale = static_cast<double>(eff_ui_scale);
         v_entry.transform = 0;
         v_entry.primary = true;
         v_entry.connector_modes.emplace_back(vdd_xrandr_name_, vmode_id);
@@ -992,64 +1058,43 @@ bool X11Backend::apply_vdd_layout(
             }
           }
 
-          auto find_mon = [](const X11MutterState& s, const std::string& conn) -> const X11MutterMonitor* {
-            for (const auto& m : s.monitors) {
-              if (m.connector == conn) return &m;
-            }
-            return nullptr;
-          };
+          const int v_offset_x = is_logical_layout
+                                     ? static_cast<int>(vw / static_cast<uint32_t>(std::max(1, eff_ui_scale)))
+                                     : static_cast<int>(vw);
 
           for (const auto& slm : saved_mutter_state_.logical_monitors) {
             X11MutterApplyLogical pe;
-            pe.x = static_cast<int>(vw) + (slm.x - min_x);
+            pe.x = v_offset_x + (slm.x - min_x);
             pe.y = slm.y - min_y;
-            pe.scale = slm.scale > 0.0 ? slm.scale : 1.0;
+            pe.scale = st.global_scale_required
+                           ? static_cast<double>(eff_ui_scale)
+                           : (slm.scale > 0.0 ? slm.scale : 1.0);
             pe.transform = slm.transform;
             pe.primary = false;
 
             for (const auto& conn : slm.connectors) {
               if (ldq::linux_privacy::is_virtual_monitor_fields(conn, "", "")) continue;
               const X11MutterMonitor* cur_m = find_mon(st, conn);
-              if (!cur_m || cur_m->modes.empty()) continue;
+              const X11MutterMode* pm = find_phys_mode(st, conn);
+              if (!cur_m || !pm || pm->id.empty()) continue;
 
-              std::string pmode_id;
-              uint32_t pm_w = cur_m->modes[0].width;
-              uint32_t pm_h = cur_m->modes[0].height;
-              if (const X11MutterMonitor* sav_m = find_mon(saved_mutter_state_, conn)) {
-                const std::string want_id = X11MutterDisplayClient::current_or_preferred_mode_id(*sav_m);
-                for (const auto& cm : cur_m->modes) {
-                  if (cm.id == want_id) {
-                    pmode_id = cm.id;
-                    pm_w = cm.width;
-                    pm_h = cm.height;
-                    break;
-                  }
-                }
-              }
-              if (pmode_id.empty()) {
-                pmode_id = X11MutterDisplayClient::current_or_preferred_mode_id(*cur_m);
-                for (const auto& cm : cur_m->modes) {
-                  if (cm.id == pmode_id) {
-                    pm_w = cm.width;
-                    pm_h = cm.height;
-                    break;
-                  }
-                }
-              }
-              if (!pmode_id.empty()) {
-                pe.connector_modes.emplace_back(conn, pmode_id);
-                const bool swap_axes = (pe.transform & 1U) == 1U;
-                ldq::linux_privacy::PhysicalMonitorSpec sp;
-                sp.connector = conn;
-                sp.vendor = cur_m->vendor;
-                sp.product = cur_m->product;
-                sp.x = pe.x;
-                sp.y = pe.y;
-                sp.phys_w = swap_axes ? pm_h : pm_w;
-                sp.phys_h = swap_axes ? pm_w : pm_h;
-                sp.scale_percent = std::clamp<int>(static_cast<int>(std::llround(pe.scale * 100.0)), 100, 300);
-                specs.push_back(std::move(sp));
-              }
+              pe.connector_modes.emplace_back(conn, pm->id);
+              const bool swap_axes = (pe.transform & 1U) == 1U;
+              ldq::linux_privacy::PhysicalMonitorSpec sp;
+              sp.connector = conn;
+              sp.vendor = cur_m->vendor;
+              sp.product = cur_m->product;
+              // GDK X11 monitor geometry reports logical coordinates (physical / scale).
+              sp.x = is_logical_layout
+                         ? pe.x
+                         : static_cast<int>(std::llround(static_cast<double>(pe.x) / std::max(1.0, pe.scale)));
+              sp.y = is_logical_layout
+                         ? pe.y
+                         : static_cast<int>(std::llround(static_cast<double>(pe.y) / std::max(1.0, pe.scale)));
+              sp.phys_w = swap_axes ? pm->height : pm->width;
+              sp.phys_h = swap_axes ? pm->width : pm->height;
+              sp.scale_percent = std::clamp<int>(static_cast<int>(std::llround(pe.scale * 100.0)), 100, 300);
+              specs.push_back(std::move(sp));
             }
             if (!pe.connector_modes.empty()) {
               layout.push_back(std::move(pe));
@@ -1065,6 +1110,7 @@ bool X11Backend::apply_vdd_layout(
         if (mutter_disp_.apply_monitors_config(cur.serial, layout)) {
           applied = true;
           vdd_used_mutter_ = true;
+          out_applied_ui_scale = eff_ui_scale;
           break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -1072,10 +1118,11 @@ bool X11Backend::apply_vdd_layout(
     }
   }
 
-  if (!applied) {
+  if (!applied && target_ui_scale <= 1) {
     applied = apply_vdd_layout_xrandr(vw, vh, vmode, want_blackout, out_phys_specs);
     if (applied) {
       vdd_used_mutter_ = false;
+      out_applied_ui_scale = 1;
     }
   }
 
@@ -1110,16 +1157,21 @@ bool X11Backend::activate_or_update_virtual_display(
     int target_scale_percent) {
   if (!cap_dpy_ || !use_xrandr_ || vdd_ctl_fd_ < 0 || is_greeter_session()) return false;
 
-  uint32_t vw = (req_w > 0) ? std::clamp<uint32_t>(req_w, 640, 4096) & ~1U : 1920U;
-  uint32_t vh = (req_h > 0) ? std::clamp<uint32_t>(req_h, 480, 4096) & ~1U : 1080U;
+  uint32_t clean_req_w = (req_w > 0) ? (std::clamp<uint32_t>(req_w, 640, 4096) & ~1U) : 1920U;
+  uint32_t clean_req_h = (req_h > 0) ? (std::clamp<uint32_t>(req_h, 480, 4096) & ~1U) : 1080U;
   int min_w = 0, min_h = 0, max_w = 0, max_h = 0;
+  uint32_t xrr_max_w = 7680U;
+  uint32_t xrr_max_h = 4320U;
   if (XRRGetScreenSizeRange(cap_dpy_, root_, &min_w, &min_h, &max_w, &max_h)) {
-    if (max_w > 0 && static_cast<int>(vw) > max_w) vw = static_cast<uint32_t>(max_w) & ~1U;
-    if (max_h > 0 && static_cast<int>(vh) > max_h) vh = static_cast<uint32_t>(max_h) & ~1U;
-    if (min_w > 0 && static_cast<int>(vw) < min_w) vw = static_cast<uint32_t>(min_w);
-    if (min_h > 0 && static_cast<int>(vh) < min_h) vh = static_cast<uint32_t>(min_h);
+    if (max_w > 0) xrr_max_w = std::min<uint32_t>(xrr_max_w, static_cast<uint32_t>(max_w));
+    if (max_h > 0) xrr_max_h = std::min<uint32_t>(xrr_max_h, static_cast<uint32_t>(max_h));
+    if (max_w > 0 && static_cast<int>(clean_req_w) > max_w) clean_req_w = static_cast<uint32_t>(max_w) & ~1U;
+    if (max_h > 0 && static_cast<int>(clean_req_h) > max_h) clean_req_h = static_cast<uint32_t>(max_h) & ~1U;
+    if (min_w > 0 && static_cast<int>(clean_req_w) < min_w) clean_req_w = static_cast<uint32_t>(min_w);
+    if (min_h > 0 && static_cast<int>(clean_req_h) < min_h) clean_req_h = static_cast<uint32_t>(min_h);
   }
   const uint32_t eff_fps = (fps > 0) ? std::clamp<uint32_t>(fps, 15, 120) : 60U;
+  const int clean_scale_pct = (target_scale_percent > 0) ? std::clamp(target_scale_percent, 100, 300) : 100;
 
   snapshot_physical_topology_once();
 
@@ -1134,16 +1186,10 @@ bool X11Backend::activate_or_update_virtual_display(
   const bool want_curtain = privacy_screen_enabled_ && pcfg.screensaver_mode && has_phys;
   const bool want_blackout = privacy_screen_enabled_ && !want_curtain && has_phys;
 
-  if (vdd_acquired_ && vdd_active_w_ == vw && vdd_active_h_ == vh &&
+  if (vdd_acquired_ && vdd_req_w_ == clean_req_w && vdd_req_h_ == clean_req_h &&
+      vdd_req_scale_pct_ == clean_scale_pct &&
       vdd_blackout_active_ == want_blackout && vdd_curtain_active_ == want_curtain) {
     vdd_active_fps_ = eff_fps;
-    if (target_scale_percent > 0) {
-      (void)try_set_display_scale(target_scale_percent);
-    } else if (has_saved_scale()) {
-      restore_original_scale();
-    }
-    const CursorMetrics cm = query_cursor_metrics();
-    active_disp_.scale_percent = cm.scale_percent;
     active_disp_.refresh_hz = static_cast<int>(eff_fps);
     return true;
   }
@@ -1152,7 +1198,7 @@ bool X11Backend::activate_or_update_virtual_display(
   if (!vdd_acquired_) {
     auto prev_connected = snapshot_connected_outputs();
     char cmd_buf[96]{};
-    std::snprintf(cmd_buf, sizeof(cmd_buf), "ACQUIRE %u %u %u", vw, vh, eff_fps);
+    std::snprintf(cmd_buf, sizeof(cmd_buf), "ACQUIRE %u %u %u", clean_req_w, clean_req_h, eff_fps);
     std::string reply;
     if (!send_vdd_ctl_cmd(cmd_buf, reply) || reply.rfind("OK ", 0) != 0) {
       std::fprintf(stderr, "[x11-vdd] ACQUIRE failed: %s\n", reply.empty() ? "(no reply)" : reply.c_str());
@@ -1188,15 +1234,113 @@ bool X11Backend::activate_or_update_virtual_display(
 
   restore_dpms_if_needed();
 
+  // Plan integer Mutter HiDPI supersampling (Retina-style: integer scale=2/3 on a larger
+  // virtual monitor, downscaled cleanly to req_w x req_h by VideoEncoder, with zero XRandR
+  // CRTC transform matrix so NVIDIA click coordinates and menus stay 100% distortion-free).
+  int desired_ui_scale = 1;
+  uint32_t vw = clean_req_w;
+  uint32_t vh = clean_req_h;
+  if (mutter_disp_.is_available() && clean_scale_pct > 100) {
+    int max_ui_scale = 3;
+    X11MutterState cur_st;
+    if (mutter_disp_.get_current_state(cur_st) && !want_blackout && cur_st.global_scale_required &&
+        !saved_mutter_state_.logical_monitors.empty()) {
+      auto find_mon = [](const X11MutterState& s, const std::string& conn) -> const X11MutterMonitor* {
+        for (const auto& m : s.monitors) {
+          if (m.connector == conn) return &m;
+        }
+        return nullptr;
+      };
+      while (max_ui_scale > 1) {
+        bool ok_all = true;
+        for (const auto& slm : saved_mutter_state_.logical_monitors) {
+          for (const auto& conn : slm.connectors) {
+            if (ldq::linux_privacy::is_virtual_monitor_fields(conn, "", "")) continue;
+            const X11MutterMonitor* cur_m = find_mon(cur_st, conn);
+            if (!cur_m || cur_m->modes.empty()) continue;
+            const X11MutterMode* pm = nullptr;
+            if (const X11MutterMonitor* sav_m = find_mon(saved_mutter_state_, conn)) {
+              const std::string want_id = X11MutterDisplayClient::current_or_preferred_mode_id(*sav_m);
+              for (const auto& cm : cur_m->modes) {
+                if (cm.id == want_id) {
+                  pm = &cm;
+                  break;
+                }
+              }
+            }
+            if (!pm) {
+              const std::string fb_id = X11MutterDisplayClient::current_or_preferred_mode_id(*cur_m);
+              for (const auto& cm : cur_m->modes) {
+                if (cm.id == fb_id) {
+                  pm = &cm;
+                  break;
+                }
+              }
+            }
+            if (pm && !X11MutterDisplayClient::mode_supports_scale(*pm, static_cast<double>(max_ui_scale))) {
+              ok_all = false;
+              break;
+            }
+          }
+          if (!ok_all) break;
+        }
+        if (ok_all) break;
+        --max_ui_scale;
+      }
+    }
+
+    int cand_ui = std::min(max_ui_scale, (clean_scale_pct + 99) / 100);
+    while (cand_ui > 1) {
+      const uint32_t align = 2U * static_cast<uint32_t>(cand_ui);
+      const double raw_w = static_cast<double>(clean_req_w) * static_cast<double>(cand_ui) * 100.0 /
+                           static_cast<double>(clean_scale_pct);
+      const double raw_h = static_cast<double>(clean_req_h) * static_cast<double>(cand_ui) * 100.0 /
+                           static_cast<double>(clean_scale_pct);
+      const uint32_t cw = static_cast<uint32_t>(std::llround(raw_w / static_cast<double>(align))) * align;
+      const uint32_t ch = static_cast<uint32_t>(std::llround(raw_h / static_cast<double>(align))) * align;
+      const uint32_t lw = cw / static_cast<uint32_t>(cand_ui);
+      const uint32_t lh = ch / static_cast<uint32_t>(cand_ui);
+      // Mutter requires logical dimensions >= 800x480 to advertise integer scale,
+      // and VKMS/Xorg cap virtual modes at 8192 (we keep <= 7680x4320 and XRandR max).
+      if (cw <= xrr_max_w && ch <= xrr_max_h && lw >= 800 && lh >= 480) {
+        desired_ui_scale = cand_ui;
+        vw = cw;
+        vh = ch;
+        break;
+      }
+      --cand_ui;
+    }
+  }
+
+  // Restore any legacy Xft.dpi / text-scaling-factor override BEFORE applying Mutter HiDPI
+  // (or 100% scale) so gsd-xsettings cleanly controls Gdk/WindowScalingFactor & Xft.dpi
+  // without double-scaling fonts.
+  if (has_saved_scale() && (desired_ui_scale > 1 || clean_scale_pct <= 100)) {
+    restore_original_scale();
+  }
+
   int vx = 0, vy = 0;
   uint32_t actual_vw = vw, actual_vh = vh;
+  int applied_ui_scale = 1;
   std::vector<ldq::linux_privacy::PhysicalMonitorSpec> phys_specs;
   if (!want_curtain && !want_blackout && vdd_curtain_active_) {
     privacy_curtain_.hide();
     vdd_curtain_active_ = false;
   }
 
-  if (!apply_vdd_layout(vw, vh, want_blackout, want_curtain, vx, vy, actual_vw, actual_vh, phys_specs)) {
+  bool layout_ok = apply_vdd_layout(
+      vw, vh, desired_ui_scale, want_blackout, want_curtain,
+      vx, vy, actual_vw, actual_vh, applied_ui_scale, phys_specs);
+  if (!layout_ok && desired_ui_scale > 1) {
+    // Graceful fallback to 1:1 virtual resolution + DPI/text-scaling if Mutter rejected HiDPI.
+    vw = clean_req_w;
+    vh = clean_req_h;
+    desired_ui_scale = 1;
+    layout_ok = apply_vdd_layout(
+        vw, vh, 1, want_blackout, want_curtain,
+        vx, vy, actual_vw, actual_vh, applied_ui_scale, phys_specs);
+  }
+  if (!layout_ok) {
     std::fprintf(stderr, "[x11-vdd] failed to apply virtual display layout %ux%u on %s\n",
                  vw, vh, vdd_xrandr_name_.c_str());
     std::fflush(stderr);
@@ -1219,16 +1363,25 @@ bool X11Backend::activate_or_update_virtual_display(
 
   vdd_active_w_ = actual_vw;
   vdd_active_h_ = actual_vh;
+  vdd_req_w_ = clean_req_w;
+  vdd_req_h_ = clean_req_h;
+  vdd_req_scale_pct_ = clean_scale_pct;
+  vdd_mutter_ui_scale_ = applied_ui_scale;
   vdd_active_fps_ = eff_fps;
   vdd_blackout_active_ = want_blackout;
 
-  if (target_scale_percent > 0) {
-    (void)try_set_display_scale(target_scale_percent);
-  } else if (has_saved_scale()) {
-    restore_original_scale();
+  if (applied_ui_scale > 1) {
+    vdd_effective_scale_pct_ = clean_scale_pct;
+  } else if (clean_scale_pct > 100) {
+    (void)try_set_display_scale(clean_scale_pct);
+    vdd_effective_scale_pct_ = (applied_scale_percent_ > 0) ? applied_scale_percent_ : 100;
+  } else {
+    if (has_saved_scale()) {
+      restore_original_scale();
+    }
+    vdd_effective_scale_pct_ = 100;
   }
 
-  const CursorMetrics cm = query_cursor_metrics();
   active_disp_ = DisplayDescriptor{};
   active_disp_.id = "vdd";
   active_disp_.name = "虚拟显示器 (" + vdd_xrandr_name_ + ")";
@@ -1237,13 +1390,13 @@ bool X11Backend::activate_or_update_virtual_display(
   active_disp_.y = vy;
   active_disp_.width = actual_vw;
   active_disp_.height = actual_vh;
-  active_disp_.native_width = actual_vw;
-  active_disp_.native_height = actual_vh;
+  active_disp_.native_width = clean_req_w;
+  active_disp_.native_height = clean_req_h;
   active_disp_.refresh_hz = static_cast<int>(eff_fps);
-  active_disp_.scale_percent = cm.scale_percent;
+  active_disp_.scale_percent = vdd_effective_scale_pct_;
   active_disp_.native_scale_percent = 100;
   active_disp_.modes = {
-      {actual_vw, actual_vh, static_cast<int>(eff_fps)},
+      {clean_req_w, clean_req_h, static_cast<int>(eff_fps)},
       {3840, 2160, 60},
       {2560, 1600, 60},
       {2560, 1440, 60},
@@ -1281,9 +1434,10 @@ bool X11Backend::activate_or_update_virtual_display(
     }
   }
 
-  std::printf("[x11-vdd] active %s %ux%u+%d+%d@%uHz scale=%d%% privacy=%d (blackout=%d curtain=%d mutter=%d)\n",
-              vdd_xrandr_name_.c_str(), actual_vw, actual_vh, vx, vy, eff_fps, cm.scale_percent,
-              privacy_screen_enabled_ ? 1 : 0, want_blackout ? 1 : 0,
+  std::printf("[x11-vdd] active %s cap=%ux%u+%d+%d stream=%ux%u@%uHz scale=%d%% (mutter_ui=%dx) privacy=%d (blackout=%d curtain=%d mutter=%d)\n",
+              vdd_xrandr_name_.c_str(), actual_vw, actual_vh, vx, vy,
+              clean_req_w, clean_req_h, eff_fps, vdd_effective_scale_pct_,
+              vdd_mutter_ui_scale_, privacy_screen_enabled_ ? 1 : 0, want_blackout ? 1 : 0,
               vdd_curtain_active_ ? 1 : 0, vdd_used_mutter_ ? 1 : 0);
   std::fflush(stdout);
   return true;
@@ -1298,8 +1452,17 @@ void X11Backend::refresh_vdd_privacy_mode(bool force) {
   if (!force && st == privacy_conf_stamp_ && jst == privacy_json_stamp_) {
     return;
   }
-  const int cur_scale = applied_scale_percent_;
-  (void)activate_or_update_virtual_display(vdd_active_w_, vdd_active_h_, vdd_active_fps_, cur_scale);
+  const uint32_t prev_w = active_disp_.width;
+  const uint32_t prev_h = active_disp_.height;
+  const int prev_ui = vdd_mutter_ui_scale_;
+  const uint32_t rw = vdd_req_w_ > 0 ? vdd_req_w_ : vdd_active_w_;
+  const uint32_t rh = vdd_req_h_ > 0 ? vdd_req_h_ : vdd_active_h_;
+  const int rscale = vdd_req_scale_pct_ > 0 ? vdd_req_scale_pct_ : applied_scale_percent_;
+  if (activate_or_update_virtual_display(rw, rh, vdd_active_fps_, rscale)) {
+    if (active_disp_.width != prev_w || active_disp_.height != prev_h || vdd_mutter_ui_scale_ != prev_ui) {
+      vdd_pipeline_dirty_ = true;
+    }
+  }
 }
 
 void X11Backend::teardown_virtual_display() {
@@ -1353,8 +1516,14 @@ void X11Backend::teardown_virtual_display() {
   vdd_xrandr_output_ = None;
   vdd_active_w_ = 0;
   vdd_active_h_ = 0;
+  vdd_req_w_ = 0;
+  vdd_req_h_ = 0;
+  vdd_req_scale_pct_ = 0;
+  vdd_mutter_ui_scale_ = 1;
+  vdd_effective_scale_pct_ = 100;
   vdd_blackout_active_ = false;
   vdd_used_mutter_ = false;
+  vdd_pipeline_dirty_ = false;
   has_saved_vdd_topology_ = false;
   saved_mutter_state_ = X11MutterState{};
   saved_xrr_outputs_.clear();
@@ -1487,6 +1656,15 @@ CursorMetrics X11Backend::query_cursor_metrics() const {
       XrmDestroyDatabase(db);
     }
   }
+  if (vdd_acquired_ && vdd_mutter_ui_scale_ > 1) {
+    // CursorMetrics is expressed in capture-pixel coordinates (e.g. 3732x2336 at 2x HiDPI),
+    // which the viewer scales by viewWidth/captureWidth to match exact 150% cursor size.
+    out.scale_percent = static_cast<uint16_t>(std::clamp(vdd_mutter_ui_scale_ * 100, 100, 300));
+    const uint16_t min_scaled_cur = static_cast<uint16_t>(std::clamp(24 * vdd_mutter_ui_scale_, 24, 128));
+    if (out.ref_height_px < min_scaled_cur) {
+      out.ref_height_px = min_scaled_cur;
+    }
+  }
   return out;
 }
 
@@ -1538,8 +1716,8 @@ bool X11Backend::configure_stream(
 
   if (want_dynamic_vdd) {
     if (activate_or_update_virtual_display(req_w, req_h, fps, target_scale_percent)) {
-      out_target_w = active_disp_.width;
-      out_target_h = active_disp_.height;
+      out_target_w = vdd_req_w_ > 0 ? vdd_req_w_ : active_disp_.width;
+      out_target_h = vdd_req_h_ > 0 ? vdd_req_h_ : active_disp_.height;
       out_virtual_active = true;
       return true;
     }
@@ -1705,7 +1883,15 @@ void X11Backend::restore_original_scale() {
 std::vector<DisplayDescriptor> X11Backend::enumerate_displays() const {
   if (vdd_acquired_) {
     std::vector<DisplayDescriptor> out;
-    out.push_back(active_disp_);
+    DisplayDescriptor vd = active_disp_;
+    if (vdd_req_w_ > 0 && vdd_req_h_ > 0) {
+      vd.width = vdd_req_w_;
+      vd.height = vdd_req_h_;
+      vd.native_width = vdd_req_w_;
+      vd.native_height = vdd_req_h_;
+    }
+    vd.scale_percent = vdd_effective_scale_pct_;
+    out.push_back(std::move(vd));
     for (const auto& phys : saved_physical_displays_) {
       DisplayDescriptor d = phys;
       d.is_primary = false;
@@ -2419,6 +2605,10 @@ bool X11Backend::poll_topology_changed(const std::string& preferred_display_id) 
   last_topology_poll_ms_ = now_ms;
 
   if (vdd_acquired_) {
+    if (vdd_pipeline_dirty_) {
+      vdd_pipeline_dirty_ = false;
+      return true;
+    }
     auto live = enumerate_live_xrandr_displays();
     const std::string want_id = "x11-" + vdd_xrandr_name_;
     for (const auto& d : live) {

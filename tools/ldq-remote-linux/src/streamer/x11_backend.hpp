@@ -115,12 +115,14 @@ class X11Backend final : public IDisplayBackend {
   bool apply_vdd_layout(
       uint32_t vw,
       uint32_t vh,
+      int target_ui_scale,
       bool want_blackout,
       bool want_curtain,
       int& out_vx,
       int& out_vy,
       uint32_t& out_vw,
       uint32_t& out_vh,
+      int& out_applied_ui_scale,
       std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs);
   bool apply_vdd_layout_xrandr(
       uint32_t vw,
@@ -206,10 +208,16 @@ class X11Backend final : public IDisplayBackend {
   RROutput vdd_xrandr_output_ = None;
   uint32_t vdd_active_w_ = 0;
   uint32_t vdd_active_h_ = 0;
+  uint32_t vdd_req_w_ = 0;
+  uint32_t vdd_req_h_ = 0;
+  int vdd_req_scale_pct_ = 0;
+  int vdd_mutter_ui_scale_ = 1;
+  int vdd_effective_scale_pct_ = 100;
   uint32_t vdd_active_fps_ = 60;
   bool vdd_blackout_active_ = false;
   bool vdd_curtain_active_ = false;
   bool vdd_used_mutter_ = false;
+  bool vdd_pipeline_dirty_ = false;
   bool has_saved_vdd_topology_ = false;
   X11MutterState saved_mutter_state_{};
   std::vector<SavedXrrOutputState> saved_xrr_outputs_;
