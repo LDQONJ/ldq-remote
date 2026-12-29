@@ -2694,6 +2694,15 @@ void HudPanel::rebuildNetworkPage(GtkBox* content) {
     gtk_widget_set_margin_top(body, 4);
     gtk_widget_set_margin_bottom(body, 6);
 
+    const char* protoText = snap_.cfg.isAndroidHost() ? "会话协议：低延迟视频串流（Android）"
+                          : (snap_.cfg.isLinuxHost() ? "会话协议：低延迟视频串流（Linux 原生）"
+                          : (snap_.cfg.isMacHost() ? "会话协议：低延迟视频串流（macOS 原生）"
+                                                   : "会话协议：低延迟视频串流（Windows 原生）"));
+    GtkWidget* protoLbl = gtk_label_new(protoText);
+    gtk_label_set_xalign(GTK_LABEL(protoLbl), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(protoLbl), "ldq-label-mut");
+    gtk_box_pack_start(GTK_BOX(body), protoLbl, FALSE, FALSE, 0);
+
     // Transport mode pills (UDP P2P | 服务器中继)
     GtkWidget* modeBar = makeSegmentedBar({
         {"UDP P2P", draftTransportMode_ == "P2P_FIRST", true, [this]() {

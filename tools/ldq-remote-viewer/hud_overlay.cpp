@@ -3237,8 +3237,11 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
             innerY += wh + scalePx(8, dpi);
           }
         } else {
+          const wchar_t* protoText = cfg_.isAndroidHost() ? L"会话协议：低延迟视频串流（Android）"
+                                   : (cfg_.isLinuxHost() ? L"会话协议：低延迟视频串流（Linux 原生）"
+                                                         : L"会话协议：低延迟视频串流（macOS 原生）");
           panelTexts_.push_back({{inLeft, innerY, inRight, innerY + scalePx(20, dpi)},
-                                 L"会话协议：低延迟视频串流（macOS 原生）", 2, 2, false});
+                                 protoText, 2, 2, false});
           innerY += scalePx(24, dpi);
         }
 

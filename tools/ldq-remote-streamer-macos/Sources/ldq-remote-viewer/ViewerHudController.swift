@@ -3901,10 +3901,20 @@ final class ViewerHudController: NSObject {
     }
 
     private func buildProtocolConfigExpandedContent(into stack: NSStackView) {
-        // 1. Session protocol header + macOS native stream capability pill
+        // 1. Session protocol header + host-matched native stream capability label
+        let protoRightText: String
+        if config.isHostAndroid {
+            protoRightText = "串流模式（Android）"
+        } else if config.isHostLinux {
+            protoRightText = "串流模式（Linux 原生）"
+        } else if config.isHostDarwin {
+            protoRightText = "串流模式（macOS 原生）"
+        } else {
+            protoRightText = "串流模式（Windows 原生）"
+        }
         let protoSplit = HudUiFactory.makeSplitRow(
             left: HudUiFactory.makeLabel("会话协议", size: 11.5, weight: .medium, color: palette.textMuted),
-            right: HudUiFactory.makeLabel("串流模式（macOS 原生）", size: 11.5, weight: .medium, color: palette.textSecondary)
+            right: HudUiFactory.makeLabel(protoRightText, size: 11.5, weight: .medium, color: palette.textSecondary)
         )
         stack.addArrangedSubview(protoSplit)
         protoSplit.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true

@@ -2119,10 +2119,10 @@ internal fun RemoteSessionControlPanelCard(
                           }
                         } else {
                           Text(
-                            text = if (profile.isAndroidHost) {
-                              "会话协议：低延迟视频串流（Android）"
-                            } else {
-                              "会话协议：低延迟视频串流（macOS 原生）"
+                            text = when {
+                              profile.isAndroidHost -> "会话协议：低延迟视频串流（Android）"
+                              profile.isLinuxHost -> "会话协议：低延迟视频串流（Linux 原生）"
+                              else -> "会话协议：低延迟视频串流（macOS 原生）"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = TextMuted,
