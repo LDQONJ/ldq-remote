@@ -3825,7 +3825,7 @@ public final class TerminalEmulator {
 
     public GhostSuggestion getGhostSuggestion() {
         if (!mGhostActive || mGhostSuffix.isEmpty()) return null;
-        if (isAlternateBufferActive() || isMouseTrackingActive() || !shouldCursorBeVisible()) return null;
+        if (isAlternateBufferActive() || isMouseTrackingActive() || !isCursorEnabled()) return null;
         if (mGhostRow < 0 || mGhostRow >= mRows || mGhostCol < 0 || mGhostCol >= mColumns) return null;
         return new GhostSuggestion(mGhostRow, mGhostCol, mGhostCursorAtEnd, mGhostSuffix);
     }
@@ -3841,7 +3841,7 @@ public final class TerminalEmulator {
 
     public boolean canAcceptGhostAtCursor() {
         if (!mGhostActive || !mGhostCursorAtEnd || mGhostSuffix.isEmpty()) return false;
-        if (isAlternateBufferActive() || isMouseTrackingActive() || !shouldCursorBeVisible()) return false;
+        if (isAlternateBufferActive() || isMouseTrackingActive() || !isCursorEnabled()) return false;
         if (mGhostOptimisticCols > 0) return true;
         return mCursorRow == mGhostRow && mCursorCol == mGhostCol;
     }

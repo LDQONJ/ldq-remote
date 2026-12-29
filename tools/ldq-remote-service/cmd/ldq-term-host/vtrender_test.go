@@ -359,6 +359,49 @@ func (m *mockQueryPTY) Wait() int                   { return 0 }
 func (m *mockQueryPTY) Close()                      {}
 func (m *mockQueryPTY) Meta() daemonPTYMeta         { return daemonPTYMeta{ShellID: "sh", ShellLabel: "Sh"} }
 
+type recordingResizePTY struct {
+	mockQueryPTY
+	lastCols uint16
+	lastRows uint16
+	calls    int
+}
+
+func (r *recordingResizePTY) Resize(c, rows uint16) error {
+	r.lastCols = c
+	r.lastRows = rows
+	r.calls++
+	return nil
+}
+
+func TestSyncPTYSizeAlwaysAppliesLatestAuthoritativeDims(t *testing.T) {
+	pty := &recordingResizePTY{
+		mockQueryPTY: mockQueryPTY{
+			readCh:  make(chan []byte, 4),
+			writeCh: make(chan []byte, 4),
+		},
+	}
+	d := newSessionDaemon("term-resize-sync", "linux", pty, "", "", "", 177, 49)
+	defer d.emu.Close()
+
+	// Simulate state changing 177x49 -> 170x48 while an earlier goroutine still intends to sync.
+	d.mu.Lock()
+	d.cols = 170
+	d.rows = 48
+	d.emu.Resize(170, 48)
+	d.mu.Unlock()
+
+	if !d.syncPTYSize() {
+		t.Fatalf("expected syncPTYSize to issue resize ioctl")
+	}
+	if pty.lastCols != 170 || pty.lastRows != 48 || pty.calls != 1 {
+		t.Fatalf("unexpected resize state: %dx%d calls=%d", pty.lastCols, pty.lastRows, pty.calls)
+	}
+	// Redundant syncPTYSize at same dims must be a no-op.
+	if d.syncPTYSize() || pty.calls != 1 {
+		t.Fatalf("expected redundant syncPTYSize to be skipped, calls=%d", pty.calls)
+	}
+}
+
 func TestDrainEmuResponsesDoesNotDeadlockOnQueryBurst(t *testing.T) {
 	pty := &mockQueryPTY{
 		readCh:  make(chan []byte, 4),

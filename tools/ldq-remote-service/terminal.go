@@ -684,7 +684,11 @@ func (s *TerminalSession) Resize(cols, rows uint16) error {
 		s.mu.Unlock()
 		return nil
 	}
-	if s.cols == cols && s.rows == rows {
+	// External ldq-term-host daemons can be resized by other attached clients (e.g. desktop
+	// ldq-term-viewer) without updating s.cols/s.rows here, so never suppress client resize
+	// claims against a forceResizableBackend.
+	_, external := s.backend.(forceResizableBackend)
+	if !external && s.cols == cols && s.rows == rows {
 		s.mu.Unlock()
 		return nil
 	}
@@ -693,6 +697,9 @@ func (s *TerminalSession) Resize(cols, rows uint16) error {
 	s.lastActiveMs = time.Now().UnixMilli()
 	backend := s.backend
 	s.mu.Unlock()
+	if fr, ok := backend.(forceResizableBackend); ok {
+		return fr.ForceResize(cols, rows)
+	}
 	return backend.Resize(cols, rows)
 }
 

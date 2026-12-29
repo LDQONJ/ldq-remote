@@ -642,4 +642,42 @@ func TestExternalBackendUnexpectedEOFDoesNotEmitExit(t *testing.T) {
 	}
 }
 
+type fakeForceResizeBackend struct {
+	fakeExitReportedBackend
+	forceCalls int
+	lastCols   uint16
+	lastRows   uint16
+}
+
+func (f *fakeForceResizeBackend) ForceResize(cols, rows uint16) error {
+	f.forceCalls++
+	f.lastCols = cols
+	f.lastRows = rows
+	return nil
+}
+
+func TestTerminalSessionResizeForwardsSameDimsToExternalDaemon(t *testing.T) {
+	fb := &fakeForceResizeBackend{}
+	s := &TerminalSession{
+		id:      "ext-resize-same",
+		state:   "running",
+		cols:    170,
+		rows:    48,
+		backend: fb,
+		ring:    newTermRingBuffer(64),
+		subs:    make(map[uint64]*termSubscriber),
+		doneCh:  make(chan struct{}),
+	}
+
+	// Even when s.cols/s.rows already equal 170x48 (e.g. desktop viewer resized the external
+	// ldq-term-host daemon directly to 177x49), Resize() must still forward via ForceResize.
+	if err := s.Resize(170, 48); err != nil {
+		t.Fatalf("Resize returned error: %v", err)
+	}
+	if fb.forceCalls != 1 || fb.lastCols != 170 || fb.lastRows != 48 {
+		t.Fatalf("expected ForceResize(170,48) called once, got calls=%d dims=%dx%d", fb.forceCalls, fb.lastCols, fb.lastRows)
+	}
+}
+
+
 

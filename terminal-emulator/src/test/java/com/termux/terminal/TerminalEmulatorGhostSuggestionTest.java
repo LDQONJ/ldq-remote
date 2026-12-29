@@ -109,4 +109,42 @@ public class TerminalEmulatorGhostSuggestionTest {
         emu.resize(50, 12, 10, 20);
         assertNull(emu.getGhostSuggestion());
     }
+
+    @Test
+    public void ghostSuggestionDoesNotFlickerDuringCursorBlinkOff() {
+        TerminalEmulator emu = new TerminalEmulator(new DummyOutput(), 80, 24, 10, 20, 100, null);
+        feed(emu, "$ gcloud ");
+        feed(emu, oscSuggest(0, 9, true, "compute snapshots create"));
+
+        // Enable cursor blinking and flip to the blink-off phase: shouldCursorBeVisible() becomes false,
+        // but DECTCEM is still enabled so ghost suggestion MUST remain visible and acceptable.
+        emu.setCursorBlinkingEnabled(true);
+        emu.setCursorBlinkState(false);
+        assertFalse(emu.shouldCursorBeVisible());
+        assertTrue(emu.isCursorEnabled());
+        assertNotNull("ghost suggestion must not blink off with cursor blinker", emu.getGhostSuggestion());
+        assertTrue("right-arrow accept must work during cursor blink-off phase", emu.canAcceptGhostAtCursor());
+
+        // When DECTCEM actually hides the cursor (?25l), ghost suggestion MUST hide.
+        feed(emu, "\033[?25l");
+        assertFalse(emu.isCursorEnabled());
+        assertNull(emu.getGhostSuggestion());
+        assertFalse(emu.canAcceptGhostAtCursor());
+    }
+
+    @Test
+    public void gcloudSpaceClearInPlaceDoesNotWrapAtMatchedWidth() {
+        TerminalEmulator emu = new TerminalEmulator(new DummyOutput(), 170, 48, 10, 20, 200, null);
+        feed(emu, "root# gcloud\r\n");
+        StringBuilder clear169 = new StringBuilder(171);
+        clear169.append('\r');
+        for (int i = 0; i < 169; i++) clear169.append(' ');
+        clear169.append('\r');
+        String[] marks = {"\u280b", "\u2819", "\u2839", "\u2838", "\u283c", "\u2834"};
+        for (int i = 0; i < 30; i++) {
+            feed(emu, clear169.toString() + "Creating gce snapshot hk-win-snap..." + marks[i % marks.length]);
+        }
+        assertEquals("in-place gcloud spinner at matched width must stay on row 1", 1, emu.getCursorRow());
+        assertEquals(37, emu.getCursorCol());
+    }
 }

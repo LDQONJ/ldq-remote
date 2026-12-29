@@ -1503,6 +1503,7 @@ internal fun RemoteTerminalScreen(
   val writeJobs = remember { mutableMapOf<String, Job>() }
   val recentlyKilledSessionIds = remember { mutableSetOf<String>() }
   val paneDims = remember { mutableMapOf<String, Pair<Int, Int>>() }
+  val sentDims = remember { mutableMapOf<String, Pair<Int, Int>>() }
   val lastClaimSizeMs = remember { LongArray(1) }
   val sessionMap = remember { mutableMapOf<String, TerminalSession>() }
   val latestProfile by rememberUpdatedState(profile)
@@ -2630,11 +2631,12 @@ internal fun RemoteTerminalScreen(
         override fun resizeRemote(columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) {
           val c = columns.coerceIn(20, 500)
           val r = rows.coerceIn(5, 200)
-          val prev = paneDims[localId]
-          if (prev == c to r) return
-          paneDims[localId] = c to r
+          val next = c to r
+          paneDims[localId] = next
           val tab = tabs.firstOrNull { it.localId == localId } ?: return
           if (tab.termHandle > 0L) {
+            if (sentDims[localId] == next) return
+            sentDims[localId] = next
             val th = tab.termHandle
             scope.launch(Dispatchers.IO) {
               tunnelManager.terminalResize(th, c, r)
@@ -2673,6 +2675,7 @@ internal fun RemoteTerminalScreen(
     }
     val size = measured ?: paneDims[activeId] ?: return
     paneDims[activeId] = size
+    sentDims[activeId] = size
     val th = active.termHandle
     scope.launch(Dispatchers.IO) {
       tunnelManager.terminalResize(th, size.first, size.second)
@@ -2734,6 +2737,7 @@ internal fun RemoteTerminalScreen(
     closeTerminalWriteQueue(localId)
     sessionMap.remove(localId)?.finishIfRunning()
     paneDims.remove(localId)
+    sentDims.remove(localId)
     notifyDispatcher.cancelForTab(localId)
     val idx = tabs.indexOfFirst { it.localId == localId }
     if (idx < 0) return
@@ -2961,6 +2965,23 @@ internal fun RemoteTerminalScreen(
             scope.launch(Dispatchers.IO) {
               tunnelManager.terminalRename(h, resolvedSid, pendingLocalRename)
             }
+          }
+          // Reconcile viewport/emulator dimensions if layout, font, or keyboard overlap changed
+          // while terminalOpen was in flight (when termHandle was still 0 and resizeRemote skipped).
+          val liveEmu = sessionMap[localId]?.emulator
+          val latestDims = if (liveEmu != null && liveEmu.mColumns >= 20 && liveEmu.mRows >= 5) {
+            liveEmu.mColumns.coerceIn(20, 500) to liveEmu.mRows.coerceIn(5, 200)
+          } else {
+            paneDims[localId]
+          }
+          if (latestDims != null && latestDims != dims) {
+            paneDims[localId] = latestDims
+            sentDims[localId] = latestDims
+            scope.launch(Dispatchers.IO) {
+              tunnelManager.terminalResize(th, latestDims.first, latestDims.second)
+            }
+          } else {
+            sentDims[localId] = dims
           }
 
           val connectedAtMs = System.currentTimeMillis()
@@ -3294,7 +3315,14 @@ internal fun RemoteTerminalScreen(
       }
       val running = listRes.sessions.filter { it.state == "running" }
       if (running.isNotEmpty()) {
-        running.forEach { attachExistingSession(it) }
+        if (tabs.isEmpty()) {
+          // Attach only the primary tab immediately; keep background host tabs lazy/detached
+          // so opening Android never steals/shrinks PTYs actively running commands on desktop.
+          attachExistingSession(running.first())
+          running.drop(1).forEach { syncRemoteSessionSilent(it) }
+        } else {
+          running.forEach { syncRemoteSessionSilent(it) }
+        }
         applyRemoteSessionOrder(running)
       } else if (autoCreateIfEmpty && tabs.isEmpty()) {
         createNewTab(elevated = defaultElevated)

@@ -92,6 +92,9 @@ type sessionDaemon struct {
 	pendingCursorHeal bool
 	cols         uint16
 	rows         uint16
+	ptyResizeMu  sync.Mutex
+	lastPTYCols  uint16
+	lastPTYRows  uint16
 	activeSubID  uint64
 	createdAtMs  int64
 	lastActiveMs int64
@@ -134,6 +137,8 @@ func newSessionDaemon(id, goos string, proc daemonPTYProc, titleFlag, ownerFP, o
 		customTitle:  isCustom,
 		cols:         cols,
 		rows:         rows,
+		lastPTYCols:  cols,
+		lastPTYRows:  rows,
 		createdAtMs:  nowMs,
 		lastActiveMs: nowMs,
 		ownerFP:      strings.TrimSpace(ownerFP),
@@ -279,6 +284,35 @@ func (d *sessionDaemon) notifyDirty() {
 	}
 }
 
+// syncPTYSize serializes kernel PTY TIOCSWINSZ updates against concurrent attach/resize/detach
+// goroutines so out-of-order calls can never leave the PTY stuck at a stale width behind d.emu.
+// Returns true when an actual PTY resize ioctl was issued.
+func (d *sessionDaemon) syncPTYSize() bool {
+	d.ptyResizeMu.Lock()
+	defer d.ptyResizeMu.Unlock()
+
+	d.mu.Lock()
+	if d.state != "running" || d.proc == nil {
+		d.mu.Unlock()
+		return false
+	}
+	targetCols, targetRows := d.cols, d.rows
+	d.mu.Unlock()
+
+	if targetCols == 0 || targetRows == 0 {
+		return false
+	}
+	if targetCols == d.lastPTYCols && targetRows == d.lastPTYRows {
+		return false
+	}
+	if err := d.proc.Resize(targetCols, targetRows); err == nil {
+		d.lastPTYCols = targetCols
+		d.lastPTYRows = targetRows
+		return true
+	}
+	return false
+}
+
 // activateSubLocked switches active PTY ownership to sub, resizes d.emu when dimensions
 // differ, and queues clean matched snapshots or framed renders for vtMode subs.
 // When preserveSelfIfMatched is true and sub was already the active matched client,
@@ -375,11 +409,10 @@ func (d *sessionDaemon) detachSub(sub *daemonSub) {
 	}
 	var (
 		needResize bool
-		rw, rh     uint16
 		dropped    []*daemonSub
 	)
 	if nextActive != nil {
-		needResize, rw, rh, dropped = d.activateSubLocked(nextActive, false, false)
+		needResize, _, _, dropped = d.activateSubLocked(nextActive, false, false)
 	} else if wasActive {
 		d.activeSubID = 0
 	}
@@ -392,7 +425,7 @@ func (d *sessionDaemon) detachSub(sub *daemonSub) {
 		d.detachSub(ds)
 	}
 	if needResize {
-		_ = d.proc.Resize(rw, rh)
+		d.syncPTYSize()
 	}
 	if exited && remaining == 0 {
 		d.requestStop()
@@ -755,7 +788,6 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 			replayBase uint64
 			endSeq     uint64
 			needResize bool
-			rw, rh     uint16
 			dropped    []*daemonSub
 		)
 		if vtMode {
@@ -771,7 +803,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 				d.subs[sub.id] = sub
 				if req.Cols > 0 && req.Rows > 0 {
 					sub.viewCols, sub.viewRows = termhostproto.ClampSize(req.Cols, req.Rows)
-					needResize, rw, rh, dropped = d.activateSubLocked(sub, true, false)
+					needResize, _, _, dropped = d.activateSubLocked(sub, true, false)
 				} else {
 					sub.viewCols = uint16(d.emu.Width())
 					sub.viewRows = uint16(d.emu.Height())
@@ -855,21 +887,22 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 
 		if vtMode {
 			if needResize {
-				_ = d.proc.Resize(rw, rh)
+				d.syncPTYSize()
 			}
 		} else if req.Cols > 0 && req.Rows > 0 {
 			// Legacy raw attach: apply requested size only after the snapshot replay has been flushed.
 			c, r := termhostproto.ClampSize(req.Cols, req.Rows)
 			d.mu.Lock()
-			if d.state == "running" && (d.cols != c || d.rows != r) {
+			changed := d.state == "running" && (d.cols != c || d.rows != r)
+			if changed {
 				d.cols = c
 				d.rows = r
 				d.emu.Resize(int(c), int(r))
 				d.lastActiveMs = time.Now().UnixMilli()
-				d.mu.Unlock()
-				_ = d.proc.Resize(c, r)
-			} else {
-				d.mu.Unlock()
+			}
+			d.mu.Unlock()
+			if changed {
+				d.syncPTYSize()
 			}
 		}
 
@@ -912,7 +945,6 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 				if len(payload) > 0 {
 					var (
 						claimResize bool
-						crw, crh    uint16
 						claimDrop   []*daemonSub
 						clearOSC    []byte
 						clearSubs   []*daemonSub
@@ -922,7 +954,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 					d.lastActiveMs = time.Now().UnixMilli()
 					if sub.vtMode && sub.viewCols > 0 && sub.viewRows > 0 && !isFocusReportOnly(payload) {
 						if d.activeSubID != sub.id || sub.isFramed || int(sub.viewCols) != d.emu.Width() || int(sub.viewRows) != d.emu.Height() {
-							claimResize, crw, crh, claimDrop = d.activateSubLocked(sub, false, false)
+							claimResize, _, _, claimDrop = d.activateSubLocked(sub, false, false)
 						}
 					}
 					if osc := d.suggest.OnUserInput(d.emu, d.proc, payload); len(osc) > 0 {
@@ -943,7 +975,12 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 						cs.trySend(daemonOutMsg{msgType: termhostproto.MsgData, seqEnd: clearSeq, data: clearOSC})
 					}
 					if claimResize {
-						_ = d.proc.Resize(crw, crh)
+						if d.syncPTYSize() {
+							// Give nested PTYs (sudo -i, ssh, tmux) a brief window to propagate
+							// SIGWINCH before writing pasted/typed command bytes so CLI tools
+							// like gcloud read the updated TIOCGWINSZ width instead of the stale one.
+							time.Sleep(15 * time.Millisecond)
+						}
 					}
 					_, _ = d.proc.Write(payload)
 				}
@@ -958,18 +995,17 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 						sub.viewRows = r
 						var (
 							doResize bool
-							rw2, rh2 uint16
 							drop2    []*daemonSub
 						)
 						if d.state == "running" {
-							doResize, rw2, rh2, drop2 = d.activateSubLocked(sub, false, true)
+							doResize, _, _, drop2 = d.activateSubLocked(sub, false, true)
 						}
 						d.mu.Unlock()
 						for _, ds := range drop2 {
 							d.detachSub(ds)
 						}
 						if doResize {
-							_ = d.proc.Resize(rw2, rh2)
+							d.syncPTYSize()
 						}
 					} else {
 						d.mu.Lock()
@@ -982,7 +1018,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 						}
 						d.mu.Unlock()
 						if changed {
-							_ = d.proc.Resize(c, r)
+							d.syncPTYSize()
 						}
 					}
 				}
