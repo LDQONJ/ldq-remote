@@ -257,15 +257,13 @@ func mergeFreeP2PNodesIntoState(
 	kept := make([]RelayPoolEntry, 0, len(st.Entries))
 	for _, e := range st.Entries {
 		pk := strings.TrimSpace(e.PresetKey)
-		if pk != "" && !activePresets[pk] {
-			stats.Removed++
-			if hostSet[e.ID] {
-				stats.HostTouched = true
+		retired := pk != "" && !activePresets[pk]
+		legacy := len(stats.SyncedIDs) > 0 && isLegacyFreeP2PRelayCandidate(e)
+		if retired || legacy {
+			// Keep the group selected even when every member has been replaced.
+			if len(stats.SyncedIDs) > 0 {
+				rebind[e.ID] = stats.SyncedIDs[0]
 			}
-			continue
-		}
-		if pk == "" && isLegacyFreeP2PRelayCandidate(e) && len(stats.SyncedIDs) > 0 {
-			rebind[e.ID] = stats.SyncedIDs[0]
 			stats.Removed++
 			if hostSet[e.ID] {
 				stats.HostTouched = true

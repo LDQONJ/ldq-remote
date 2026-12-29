@@ -293,12 +293,11 @@ fun mergeFreeP2PNodes(
   val keptEntries = mutableListOf<RelayPoolEntry>()
   for (entry in mutableEntries) {
     val pk = entry.presetKey.trim()
-    if (pk.isNotEmpty() && !activePresets.contains(pk)) {
-      removed++
-      continue
-    }
-    if (pk.isEmpty() && isLegacyFreeP2PCandidate(entry) && syncedIds.isNotEmpty()) {
-      rebind[entry.id] = syncedIds.first()
+    val retired = pk.isNotEmpty() && pk !in activePresets
+    val legacy = syncedIds.isNotEmpty() && isLegacyFreeP2PCandidate(entry)
+    if (retired || legacy) {
+      // Keep the group selected even when every member has been replaced.
+      syncedIds.firstOrNull()?.let { rebind[entry.id] = it }
       removed++
       continue
     }

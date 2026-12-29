@@ -171,6 +171,45 @@ class FreeP2PNodeSyncTest {
   }
 
   @Test
+  fun replacingAllFreePresetsPreservesGroupAndPrivateSelections() {
+    val privateNode = RelayPoolEntry(id = "mine", name = "自建", addr = "private.test:34880", token = "local", p2pOnly = true)
+    val old = RelayPoolEntry(id = "old", name = "Free", addr = "old.test:34880", presetKey = "old-key")
+    val state = RelayPoolState(entries = listOf(privateNode, old), defaultPairIds = listOf("mine", "old"))
+    fun profile(id: String, vararg ids: String) = bindProfileToRelayPool(
+      ConnectionProfile(id = id, name = id, host = "127.0.0.1"), ids.toList(), state.entries,
+    )
+    val privateOnly = profile("pc3", "mine")
+    val manifest = parseFreeP2PNodesManifest(
+      """{"nodes":[{"presetKey":"new","addr":"new.test:34880","token":"new-token"},{"addr":"other.test:34880"}]}""",
+    )
+    var seq = 1
+    val result = mergeFreeP2PNodes(
+      currentState = state,
+      currentProfiles = listOf(profile("pc1", "old"), profile("pc2", "mine", "old"), privateOnly),
+      manifest = manifest,
+      currentHostRelayIds = listOf("mine", "old"),
+      generateId = { "new-${seq++}" },
+    )
+    val group = listOf("new-1", "new-2")
+    val mixed = listOf("mine") + group
+    assertEquals(group, result.profiles[0].relayPoolIds)
+    assertEquals("new-token", result.profiles[0].relayServers.first().token)
+    assertEquals(mixed, result.profiles[1].relayPoolIds)
+    assertEquals("local", result.profiles[1].relayServers.first().token)
+    assertEquals(privateOnly, result.profiles[2])
+    assertEquals(mixed, result.hostRelayPoolIds)
+    assertEquals(mixed, result.poolState.defaultPairIds)
+
+    val again = mergeFreeP2PNodes(result.poolState, result.profiles, manifest)
+    assertFalse(again.profilesChanged)
+
+    val disabled = parseFreeP2PNodesManifest("""{"nodes":[{"presetKey":"old-key","enabled":false}]}""")
+    val off = mergeFreeP2PNodes(state, listOf(profile("pc1", "old"), profile("pc2", "mine", "old")), disabled)
+    assertTrue(off.profiles[0].relayPoolIds.isEmpty())
+    assertEquals(listOf("mine"), off.profiles[1].relayPoolIds)
+  }
+
+  @Test
   fun freshBootstrapChecksExistingStateAndAutoMountsHostRelaysWithRebindAndPrune() {
     assertTrue(
       shouldAutoBootstrapFreeP2P(

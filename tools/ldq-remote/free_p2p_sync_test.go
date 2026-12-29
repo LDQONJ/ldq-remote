@@ -422,6 +422,49 @@ func TestFreeP2PGroupEditBlockGroupDeleteAndViewerCollapse(t *testing.T) {
 	}
 }
 
+func TestFreeP2PReplacingAllPresetsPreservesSelections(t *testing.T) {
+	private := RelayPoolEntry{ID: "mine", Name: "自建", Addr: "private.test:34880", Token: "local", P2POnly: true}
+	st := relayPoolDiskState{
+		Entries:        []RelayPoolEntry{private, {ID: "old", Addr: "old.test:34880", PresetKey: "old-key"}},
+		HostRelayIDs:   []string{"mine", "old"},
+		DefaultPairIDs: []string{"mine", "old"},
+	}
+	profiles := []RemoteHostProfile{
+		{ID: "pc1", RelayPoolIDs: []string{"old"}},
+		{ID: "pc2", RelayPoolIDs: []string{"mine", "old"}},
+		{ID: "pc3", RelayPoolIDs: []string{"mine"}},
+	}
+	nodes, _, err := parseFreeP2PNodesManifest([]byte(`{"nodes":[{"presetKey":"new","addr":"new.test:34880","token":"new-token"},{"addr":"other.test:34880"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, updated, _ := mergeFreeP2PNodesIntoState(&st, profiles, nodes)
+	if len(stats.SyncedIDs) != 2 || !stringSlicesEqual(updated[0].RelayPoolIDs, stats.SyncedIDs) {
+		t.Fatalf("lost free group after rotation: %v", updated[0].RelayPoolIDs)
+	}
+	mixed := append([]string{"mine"}, stats.SyncedIDs...)
+	for _, ids := range [][]string{st.HostRelayIDs, st.DefaultPairIDs, updated[1].RelayPoolIDs} {
+		if !stringSlicesEqual(ids, mixed) {
+			t.Errorf("mixed selection = %v, want %v", ids, mixed)
+		}
+	}
+	if !stringSlicesEqual(updated[2].RelayPoolIDs, []string{"mine"}) || st.Entries[0] != private {
+		t.Error("private selection or node changed")
+	}
+	if got := updated[1].RelayServers; len(got) != 3 || got[0].Token != private.Token || got[1].Token != "new-token" {
+		t.Error("unexpected relay credentials after rotation")
+	}
+	if _, _, changed := mergeFreeP2PNodesIntoState(&st, updated, nodes); changed {
+		t.Error("repeating the same sync changed profiles")
+	}
+
+	// With no enabled replacements, keep only the selected private node.
+	_, off, _ := mergeFreeP2PNodesIntoState(&st, updated, nil)
+	if len(off[0].RelayPoolIDs) != 0 || !stringSlicesEqual(off[1].RelayPoolIDs, []string{"mine"}) {
+		t.Error("unexpected selection after all free nodes were disabled")
+	}
+}
+
 func TestFreeP2PSyncPreservesPrivateP2POnlyRelay(t *testing.T) {
 	private := RelayPoolEntry{ID: "private", Name: "自建直连", Addr: "private.test:34880", Token: "local", P2POnly: true}
 	st := relayPoolDiskState{
