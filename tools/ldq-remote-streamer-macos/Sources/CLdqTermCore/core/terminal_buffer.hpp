@@ -97,6 +97,7 @@ public:
   // Inline ghost command suggestion (populated via private OSC 7771 from ldq-term-host)
   const TermGhostSuggestion& ghostSuggestion() const { return ghost_; }
   void clearGhostSuggestion();
+  bool canRenderGhost() const;
   bool canAcceptGhostAtCursor() const;
   std::string consumeGhostAll();
   std::string consumeGhostNextWord();

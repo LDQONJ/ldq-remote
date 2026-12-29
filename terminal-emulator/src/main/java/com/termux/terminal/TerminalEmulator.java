@@ -3837,6 +3837,13 @@ public final class TerminalEmulator {
         if (!mGhostActive || mGhostSuffix.isEmpty()) return null;
         if (isAlternateBufferActive() || isMouseTrackingActive() || !isCursorEnabled()) return null;
         if (mGhostRow < 0 || mGhostRow >= mRows || mGhostCol < 0 || mGhostCol >= mColumns) return null;
+        if (mGhostOptimisticCols <= 0) {
+            if (mGhostCursorAtEnd) {
+                if (mCursorRow != mGhostRow || mCursorCol != mGhostCol) return null;
+            } else if (mCursorRow < 0 || mCursorRow > mGhostRow || (mGhostRow - mCursorRow) > 3) {
+                return null;
+            }
+        }
         return new GhostSuggestion(mGhostRow, mGhostCol, mGhostCursorAtEnd, mGhostSuffix);
     }
 

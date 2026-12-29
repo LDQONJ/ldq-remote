@@ -1723,8 +1723,7 @@ void TermRenderer::drawTerminalGrid(const RenderFrameState& st) {
   }
 
   // 2.5. Inline ghost command suggestion overlay (visual-only, never mutates TerminalBuffer)
-  if (st.prefs.inlineSuggestEnabled && st.imeCompStr.empty() &&
-      buf->scrollOffset() == 0 && !buf->altScreen() && buf->mouseMode() == 0 && buf->cursorVisible()) {
+  if (st.prefs.inlineSuggestEnabled && st.imeCompStr.empty() && buf->canRenderGhost()) {
     const auto& ghost = buf->ghostSuggestion();
     if (ghost.active && !ghost.suffix.empty() && ghost.row >= 0 && ghost.row < rows && ghost.col >= 0 && ghost.col < cols) {
       const float ghostAlpha = st.scheme.isLight ? 0.44f : 0.42f;

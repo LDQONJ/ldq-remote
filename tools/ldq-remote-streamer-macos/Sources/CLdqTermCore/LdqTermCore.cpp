@@ -404,7 +404,7 @@ char* ldq_term_buffer_copy_ghost_suggestion(const LdqTermBuffer* buf, LdqTermGho
         out_meta->col = 0;
         out_meta->cursor_at_end = false;
     }
-    if (!buf || !buf->impl) return nullptr;
+    if (!buf || !buf->impl || !buf->impl->canRenderGhost()) return nullptr;
     const ldq::termui::TermGhostSuggestion& g = buf->impl->ghostSuggestion();
     if (!g.active || g.suffix.empty()) return nullptr;
     if (out_meta) {

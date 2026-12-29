@@ -5890,8 +5890,7 @@ class TermViewerApp {
     }
 
     // Inline ghost command suggestion overlay (pure visual layer, never mutates TerminalBuffer)
-    if (prefs_.inlineSuggestEnabled && preedit_text_.empty() &&
-        buf.scrollOffset() == 0 && !buf.altScreen() && buf.mouseMode() == 0 && buf.cursorVisible()) {
+    if (prefs_.inlineSuggestEnabled && preedit_text_.empty() && buf.canRenderGhost()) {
       const auto& ghost = buf.ghostSuggestion();
       if (ghost.active && !ghost.suffix.empty() && ghost.row >= 0 && ghost.row < rows && ghost.col >= 0 && ghost.col < cols) {
         pango_layout_set_font_description(layout, desc_ital);

@@ -145,9 +145,71 @@ func TestActivateSubResizePreservesAlreadyMatchedClient(t *testing.T) {
 	if len(active.ch) != 0 {
 		t.Fatalf("expected active matched client not to receive synthetic snapshot on self-resize, got %d msgs", len(active.ch))
 	}
+	if !active.needsPrimarySync {
+		t.Fatalf("expected self-resize to queue needsPrimarySync for next alt-screen exit")
+	}
 	if len(passive.ch) == 0 {
 		t.Fatalf("expected passive framed client to receive refreshed frame")
 	}
+}
+
+func TestAltScreenExitAfterSelfResizeResyncsCursorAndClearsGhost(t *testing.T) {
+	pty := &mockQueryPTY{readCh: make(chan []byte, 16), writeCh: make(chan []byte, 16)}
+	emu := cvt.NewEmulator(80, 24)
+	d := newSessionDaemon("s-alt-resize", "linux", pty, "bash", "", "", 80, 24)
+	d.emu.Close()
+	d.emu = emu
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.readLoop()
+	}()
+
+	var fill strings.Builder
+	for i := 0; i < 30; i++ {
+		fill.WriteString("line\r\n")
+	}
+	fill.WriteString("prompt$ btop\r\n\x1b[?1049h\x1b[?25l\x1b[Hinside-btop")
+	pty.readCh <- []byte(fill.String())
+	time.Sleep(40 * time.Millisecond)
+
+	sub := &daemonSub{id: 1, ch: make(chan daemonOutMsg, 64), vtMode: true, viewCols: 80, viewRows: 24}
+	d.mu.Lock()
+	d.subs[1] = sub
+	d.activeSubID = 1
+	// Resize down 1 row and back up while inside alt screen as active matched client.
+	sub.viewRows = 23
+	d.activateSubLocked(sub, false, true)
+	sub.viewRows = 24
+	d.activateSubLocked(sub, false, true)
+	if !sub.needsPrimarySync {
+		d.mu.Unlock()
+		t.Fatalf("expected needsPrimarySync to be set after alt-screen self-resize")
+	}
+	d.mu.Unlock()
+
+	pty.readCh <- []byte("\x1b[2J\x1b[0;0f\x1b[?1049l\x1b[?25h")
+	time.Sleep(40 * time.Millisecond)
+
+	var subOut bytes.Buffer
+	for {
+		select {
+		case m := <-sub.ch:
+			subOut.Write(m.data)
+		default:
+			goto drained
+		}
+	}
+drained:
+	got := subOut.String()
+	// Authoritative cvt cursor row is 23 (1-based row 24), col 0 (1-based col 1).
+	if !strings.Contains(got, "\x1b[24;1H") || !strings.Contains(got, "\x1b]7771;c\x1b\\") {
+		t.Fatalf("expected authoritative cursor resync and ghost clear on btop exit, got %q", got)
+	}
+
+	close(pty.readCh)
+	<-done
 }
 
 func TestFramedDiffPreservesRightmostColumn(t *testing.T) {

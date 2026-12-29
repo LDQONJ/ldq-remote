@@ -44,7 +44,9 @@ TerminalBuffer::TerminalBuffer(int cols, int rows, const ColorScheme& scheme)
   selCbs_.query = nullptr; // Write-only OSC 52 so remote programs cannot silently read host clipboard.
   vterm_state_set_selection_callbacks(state_, &selCbs_, this, selDecodeBuf_, sizeof(selDecodeBuf_));
   vterm_screen_enable_altscreen(screen_, 1);
-  vterm_screen_enable_reflow(screen_, true);
+  // Authoritative host emulator (charm.land/cvt) does not reflow lines on resize;
+  // disable client-side reflow so cursor rows stay aligned across window resizes.
+  vterm_screen_enable_reflow(screen_, false);
   vterm_screen_set_damage_merge(screen_, VTERM_DAMAGE_SCROLL);
   vterm_screen_reset(screen_, 1);
   applyColorScheme(scheme);
@@ -1154,6 +1156,16 @@ void TerminalBuffer::clearGhostSuggestion() {
     ghostOptimisticCols_ = 0;
     dirty_ = true;
   }
+}
+
+bool TerminalBuffer::canRenderGhost() const {
+  if (!ghost_.active || ghost_.suffix.empty()) return false;
+  if (altScreen_ || !cursorVisible_ || mouseMode_ != 0 || scrollOffset_ != 0) return false;
+  if (ghostOptimisticCols_ > 0) return true;
+  if (ghost_.cursorAtEnd) {
+    return cursorPos_.row == ghost_.row && cursorPos_.col == ghost_.col;
+  }
+  return cursorPos_.row >= 0 && cursorPos_.row <= ghost_.row && (ghost_.row - cursorPos_.row) <= 3;
 }
 
 bool TerminalBuffer::canAcceptGhostAtCursor() const {
