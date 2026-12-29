@@ -422,6 +422,39 @@ func TestFreeP2PGroupEditBlockGroupDeleteAndViewerCollapse(t *testing.T) {
 	}
 }
 
+func TestFreeP2PSyncPreservesPrivateP2POnlyRelay(t *testing.T) {
+	private := RelayPoolEntry{ID: "private", Name: "自建直连", Addr: "private.test:34880", Token: "local", P2POnly: true}
+	st := relayPoolDiskState{
+		Entries:        []RelayPoolEntry{private},
+		HostRelayIDs:   []string{private.ID},
+		DefaultPairIDs: []string{private.ID},
+	}
+	if needsFreeP2PPresetBackfill(st) || hasFreeP2PRelayNodes(st) {
+		t.Error("a private P2P-only relay must not trigger free-node sync")
+	}
+	profiles := []RemoteHostProfile{{
+		ID:           "pc",
+		RelayPoolIDs: []string{private.ID},
+		RelayServers: []tunnel.RelayServerEntry{{Name: private.Name, Addr: private.Addr, Token: private.Token, P2POnly: true}},
+		TunnelServer: private.Addr,
+	}}
+	nodes := []normalizedFreeP2PNode{
+		{PresetKey: "free-1", Name: "LDQ免费P2P节点-1", Addr: "free.test:34880", AddrKey: "free.test:34880", Token: "free", P2POnly: true},
+	}
+	stats, updated, changed := mergeFreeP2PNodesIntoState(&st, profiles, nodes)
+	if len(st.Entries) != 2 || st.Entries[0] != private {
+		t.Fatalf("sync replaced the private relay: %+v", st.Entries)
+	}
+	if stats.HostTouched || changed || len(updated) != 1 {
+		t.Fatalf("unexpected changes: host=%v profiles=%v count=%d", stats.HostTouched, changed, len(updated))
+	}
+	for _, ids := range [][]string{st.HostRelayIDs, st.DefaultPairIDs, updated[0].RelayPoolIDs} {
+		if len(ids) != 1 || ids[0] != private.ID {
+			t.Errorf("sync changed private relay selection: %v", ids)
+		}
+	}
+}
+
 func TestAutoBackfillLegacyFreeP2PWithoutPresetKeyMergesAutomatically(t *testing.T) {
 	tmpDir := t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -511,7 +544,7 @@ func TestPeriodicFreeP2PAutoSyncOnlyRunsWhenFreeNodesExist(t *testing.T) {
 
 	// Only manual node -> must NOT fetch upstream.
 	if _, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
-		Name:  "自建节点",
+		Name:  "自建（非 LDQ 免费 P2P）",
 		Addr:  "priv.example.com:34880",
 		Token: "ptok",
 	}); err != nil {

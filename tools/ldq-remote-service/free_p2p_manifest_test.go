@@ -28,11 +28,16 @@ func TestMergeFreeP2PIntoRelayEntries(t *testing.T) {
 		t.Fatalf("expected manual-only relays untouched, got changed=%v next=%+v", changed, next)
 	}
 
+	manualOnly[0].P2POnly = true
+	if next, changed := MergeFreeP2PIntoRelayEntries(manualOnly, enabled); changed || !RelayServerEntriesEqual(next, manualOnly) {
+		t.Fatalf("private P2P-only relay was replaced: %+v", next)
+	}
+
 	// Mixed list with legacy un-keyed free node + private relay -> preserve private relay, replace free nodes in place.
 	mixed := []RelayServerEntry{
 		{Name: "自建广州", Addr: "gz.priv.test:34890", Token: "priv-tok"},
-		{Name: "LDQ免费P2P节点-1", Addr: "p2p-1-old.test:34880", Token: "t1-old", P2POnly: true},
-		{Name: "自建香港", Addr: "hk.priv.test:34880", Token: "hk-tok"},
+		{Name: "ldq　免费 P2P 节点-1", Addr: "p2p-1-old.test:34880", Token: "t1-old", P2POnly: true},
+		{Name: "自建（非 LDQ 免费 P2P）", Addr: "hk.priv.test:34880", Token: "hk-tok"},
 		{Name: "LDQ免费P2P节点-2", Addr: "p2p-2.test:34880", Token: "t2-old", PresetKey: "k2", P2POnly: true},
 	}
 	next, changed := MergeFreeP2PIntoRelayEntries(mixed, enabled)
@@ -119,7 +124,7 @@ func TestRunServiceFreeP2PAutoSyncOnce(t *testing.T) {
 		Room:  "win-pc",
 		Token: "room-tok",
 		RelayServers: []RelayServerEntry{
-			{Name: "自建", Addr: "priv.test:34880", Token: "pt"},
+			{Name: "自建", Addr: "priv.test:34880", Token: "pt", P2POnly: true},
 			{Name: "LDQ免费P2P节点-1", Addr: "p2p-1.test:34880", Token: "t1", PresetKey: "k1", P2POnly: true},
 		},
 	}
@@ -135,7 +140,7 @@ func TestRunServiceFreeP2PAutoSyncOnce(t *testing.T) {
 	if err != nil || !ran || !appliedOk {
 		t.Fatalf("expected sync apply success, got ran=%v applied=%v err=%v", ran, appliedOk, err)
 	}
-	if len(applied) != 3 || applied[0].Addr != "priv.test:34880" || CanonicalRelayAddrKey(applied[2].Addr, 34880) != "p2p-4.test:34880" {
+	if len(applied) != 3 || applied[0] != curCfg.RelayServers[0] || CanonicalRelayAddrKey(applied[2].Addr, 34880) != "p2p-4.test:34880" {
 		t.Fatalf("unexpected applied relays: %+v", applied)
 	}
 }

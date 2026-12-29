@@ -202,12 +202,13 @@ func FreeP2PNodesToRelayServerEntries(nodes []NormalizedFreeP2PNode) []RelayServ
 // IsLegacyFreeP2PDisplayName reports whether a relay entry display name matches legacy LDQ free P2P naming.
 func IsLegacyFreeP2PDisplayName(name string) bool {
 	compact := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(name), " ", ""), "　", ""))
-	return strings.Contains(compact, "ldq免费p2p")
+	return strings.HasPrefix(compact, "ldq免费p2p")
 }
 
 // IsLegacyFreeP2PRelayEntry reports whether an un-keyed relay entry looks like a legacy managed free P2P node.
 func IsLegacyFreeP2PRelayEntry(e RelayServerEntry) bool {
-	return strings.TrimSpace(e.PresetKey) == "" && (e.P2POnly || IsLegacyFreeP2PDisplayName(e.Name))
+	// Self-hosted relays can also be P2P-only.
+	return strings.TrimSpace(e.PresetKey) == "" && IsLegacyFreeP2PDisplayName(e.Name)
 }
 
 // IsFreeP2PRelayServerEntry reports whether a relay server entry belongs to the managed LDQ free P2P node set.

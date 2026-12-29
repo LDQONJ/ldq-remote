@@ -92,22 +92,23 @@ data class FreeP2PSyncOutcome(
   val hostRelayAutoMounted: Boolean = false,
 )
 
+private fun isLegacyFreeP2PDisplayName(name: String): Boolean {
+  val compact = name.trim().replace(" ", "").replace("　", "").lowercase()
+  return compact.startsWith("ldq免费p2p")
+}
+
+// A self-hosted relay can also be P2P-only.
+fun isLegacyFreeP2PCandidate(entry: RelayPoolEntry): Boolean =
+  entry.presetKey.trim().isEmpty() && isLegacyFreeP2PDisplayName(entry.name)
+
+fun needsFreeP2PPresetBackfill(poolState: RelayPoolState): Boolean =
+  poolState.entries.any(::isLegacyFreeP2PCandidate)
+
 /**
  * Returns true when this device appears freshly installed (no relay pool entries,
  * no paired remote profiles, and no host-mounted relay IDs) and auto-bootstrap
  * has not yet completed.
  */
-private fun isLegacyFreeP2PDisplayName(name: String): Boolean {
-  val compact = name.trim().replace(" ", "").replace("　", "").lowercase()
-  return compact.contains("ldq免费p2p")
-}
-
-fun isLegacyFreeP2PCandidate(entry: RelayPoolEntry): Boolean =
-  entry.presetKey.trim().isEmpty() && (entry.p2pOnly || isLegacyFreeP2PDisplayName(entry.name))
-
-fun needsFreeP2PPresetBackfill(poolState: RelayPoolState): Boolean =
-  poolState.entries.any(::isLegacyFreeP2PCandidate)
-
 fun shouldAutoBootstrapFreeP2P(
   poolState: RelayPoolState,
   profiles: List<ConnectionProfile>,
