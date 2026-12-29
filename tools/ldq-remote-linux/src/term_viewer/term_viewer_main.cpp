@@ -592,13 +592,41 @@ void drawIconNetwork(cairo_t* cr, double w, double h, uint32_t fg) {
 void drawIconChevronDown(cairo_t* cr, double w, double h, uint32_t fg) {
   double cx = w * 0.5;
   double cy = h * 0.5;
-  cairo_set_line_width(cr, 1.4);
+  cairo_set_line_width(cr, 1.45);
   cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
   cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-  cairoSetRgb(cr, fg);
+  cairoSetRgb(cr, fg, 0.92);
   cairo_move_to(cr, cx - 3.8, cy - 1.8);
-  cairo_line_to(cr, cx, cy + 2.0);
+  cairo_line_to(cr, cx, cy + 2.2);
   cairo_line_to(cr, cx + 3.8, cy - 1.8);
+  cairo_stroke(cr);
+}
+
+void drawIconTitlePlus(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5;
+  double cy = h * 0.5;
+  double r = 4.6;
+  cairo_set_line_width(cr, 1.45);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairoSetRgb(cr, fg, 0.92);
+  cairo_move_to(cr, cx - r, cy);
+  cairo_line_to(cr, cx + r, cy);
+  cairo_move_to(cr, cx, cy - r);
+  cairo_line_to(cr, cx, cy + r);
+  cairo_stroke(cr);
+}
+
+void drawIconTabClose(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5;
+  double cy = h * 0.5;
+  double r = 3.6;
+  cairo_set_line_width(cr, 1.3);
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairoSetRgb(cr, fg, 0.78);
+  cairo_move_to(cr, cx - r, cy - r);
+  cairo_line_to(cr, cx + r, cy + r);
+  cairo_move_to(cr, cx + r, cy - r);
+  cairo_line_to(cr, cx - r, cy + r);
   cairo_stroke(cr);
 }
 
@@ -1331,7 +1359,7 @@ class TermViewerApp {
 
   GtkWidget* makeWinCtrlButton(int kind) {
     GtkWidget* da = gtk_drawing_area_new();
-    gtk_widget_set_size_request(da, 42, 34);
+    gtk_widget_set_size_request(da, 46, 36);
     gtk_widget_add_events(da, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
                               GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
     auto* ctx = new std::pair<TermViewerApp*, int>(this, kind);
@@ -1348,7 +1376,7 @@ class TermViewerApp {
       bool hover = (kind == 0 ? self->min_hover_ : kind == 1 ? self->max_hover_ : self->close_hover_);
       if (hover) {
         if (kind == 2) {
-          cairoSetRgb(cr, 0xE81123, 0.92);
+          cairoSetRgb(cr, 0xC42B1Cu, 0.96);
           drawTopRightRoundedRect(cr, 0, 0, bw, bh, self->win_maximized_ ? 0.0 : 10.0);
         } else {
           cairoSetRgb(cr, self->scheme_->tabHoverBg, 0.95);
@@ -1360,10 +1388,11 @@ class TermViewerApp {
       if (hover && kind != 2) fg = self->scheme_->textPrimary;
       cairoSetRgb(cr, fg);
       cairo_set_line_width(cr, 1.15);
-      double cx = bw * 0.5, cy = bh * 0.5;
+      double cx = std::floor(bw * 0.5) + 0.5;
+      double cy = std::floor(bh * 0.5) + 0.5;
       if (kind == 0) {
-        cairo_move_to(cr, cx - 5.0, cy + 0.5);
-        cairo_line_to(cr, cx + 5.0, cy + 0.5);
+        cairo_move_to(cr, cx - 5.0, cy);
+        cairo_line_to(cr, cx + 5.0, cy);
         cairo_stroke(cr);
       } else if (kind == 1) {
         if (self->win_maximized_) {
@@ -1376,10 +1405,11 @@ class TermViewerApp {
           cairo_rectangle(cr, cx - 5.0, cy - 3.0, 8.0, 8.0);
           cairo_stroke(cr);
         } else {
-          cairo_rectangle(cr, cx - 4.5, cy - 4.5, 9.0, 9.0);
+          cairo_rectangle(cr, cx - 5.0, cy - 5.0, 10.0, 10.0);
           cairo_stroke(cr);
         }
       } else {
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
         cairo_move_to(cr, cx - 4.5, cy - 4.5); cairo_line_to(cr, cx + 4.5, cy + 4.5);
         cairo_move_to(cr, cx + 4.5, cy - 4.5); cairo_line_to(cr, cx - 4.5, cy + 4.5);
         cairo_stroke(cr);
@@ -1492,33 +1522,62 @@ class TermViewerApp {
     }), nullptr);
 
     title_bar_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_size_request(title_bar_, -1, 34);
+    gtk_widget_set_size_request(title_bar_, -1, 36);
     gtk_container_add(GTK_CONTAINER(title_ev), title_bar_);
 
-    // Left: tabs + split "+ | v" button
+    // Left: tabs + Windows-Terminal-style split "+ | v" vector button
     tabs_box_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
-    gtk_widget_set_margin_start(tabs_box_, 6);
+    gtk_widget_set_margin_start(tabs_box_, 8);
+    gtk_widget_set_hexpand(tabs_box_, FALSE);
+    gtk_widget_set_halign(tabs_box_, GTK_ALIGN_START);
     gtk_widget_set_valign(tabs_box_, GTK_ALIGN_FILL);
     gtk_box_pack_start(GTK_BOX(title_bar_), tabs_box_, FALSE, FALSE, 0);
 
     GtkWidget* split_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_name(split_box, "ldq-newtab-split");
-    gtk_widget_set_margin_start(split_box, 4);
+    gtk_widget_set_margin_start(split_box, 6);
+    gtk_widget_set_margin_top(split_box, 4);
     gtk_widget_set_valign(split_box, GTK_ALIGN_CENTER);
-    GtkWidget* add_btn = gtk_button_new_with_label("+");
+
+    GtkWidget* add_btn = gtk_button_new();
     gtk_widget_set_name(add_btn, "ldq-split-plus");
     gtk_widget_set_tooltip_text(add_btn, "新建终端 (Ctrl+Shift+T)");
+    GtkWidget* add_ico = gtk_drawing_area_new();
+    gtk_widget_set_size_request(add_ico, 14, 14);
+    g_signal_connect(add_ico, "draw", G_CALLBACK(+[](GtkWidget* w, cairo_t* cr, gpointer data) -> gboolean {
+      auto* self = static_cast<TermViewerApp*>(data);
+      GtkWidget* parent = gtk_widget_get_parent(w);
+      bool hovered = parent && ((gtk_widget_get_state_flags(parent) & GTK_STATE_FLAG_PRELIGHT) != 0);
+      uint32_t fg = hovered ? self->scheme_->textPrimary : self->scheme_->textMuted;
+      drawIconTitlePlus(cr, gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w), fg);
+      return FALSE;
+    }), this);
+    gtk_container_add(GTK_CONTAINER(add_btn), add_ico);
     g_signal_connect(add_btn, "clicked", G_CALLBACK(+[](GtkWidget*, gpointer data) {
       static_cast<TermViewerApp*>(data)->openNewTab("");
     }), this);
+
     GtkWidget* sep = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
     gtk_widget_set_name(sep, "ldq-split-sep");
-    gtk_widget_set_margin_top(sep, 4);
-    gtk_widget_set_margin_bottom(sep, 4);
-    GtkWidget* shell_btn = gtk_button_new_with_label("⌄");
+    gtk_widget_set_margin_top(sep, 6);
+    gtk_widget_set_margin_bottom(sep, 6);
+
+    GtkWidget* shell_btn = gtk_button_new();
     gtk_widget_set_name(shell_btn, "ldq-split-drop");
     gtk_widget_set_tooltip_text(shell_btn, "选择 Shell 新建");
+    GtkWidget* drop_ico = gtk_drawing_area_new();
+    gtk_widget_set_size_request(drop_ico, 12, 14);
+    g_signal_connect(drop_ico, "draw", G_CALLBACK(+[](GtkWidget* w, cairo_t* cr, gpointer data) -> gboolean {
+      auto* self = static_cast<TermViewerApp*>(data);
+      GtkWidget* parent = gtk_widget_get_parent(w);
+      bool hovered = parent && ((gtk_widget_get_state_flags(parent) & GTK_STATE_FLAG_PRELIGHT) != 0);
+      uint32_t fg = hovered ? self->scheme_->textPrimary : self->scheme_->textMuted;
+      drawIconChevronDown(cr, gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w), fg);
+      return FALSE;
+    }), this);
+    gtk_container_add(GTK_CONTAINER(shell_btn), drop_ico);
     g_signal_connect(shell_btn, "clicked", G_CALLBACK(&TermViewerApp::onShellMenuClicked), this);
+
     gtk_box_pack_start(GTK_BOX(split_box), add_btn, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(split_box), sep, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(split_box), shell_btn, FALSE, FALSE, 0);
@@ -2035,8 +2094,8 @@ class TermViewerApp {
         << "window.popup { background-color: " << menu_bg << "; background-image: none; color: " << text_fg << "; }\n"
         << "menu { background-color: " << menu_bg << "; background-image: none; color: " << text_fg << "; border: 1px solid " << border_strong << "; padding: 4px; }\n"
         << "menu separator { background-color: " << border << "; min-height: 1px; margin: 4px 6px; }\n"
-        << "menuitem { background-color: transparent; background-image: none; color: " << text_fg << "; border-radius: 5px; padding: 5px 10px; min-height: 22px; }\n"
-        << "menuitem label { color: " << text_fg << "; font-size: 12px; }\n"
+        << "menuitem { background-color: transparent; background-image: none; color: " << text_fg << "; border-radius: 5px; padding: 6px 12px; min-height: 24px; }\n"
+        << "menuitem label { color: " << text_fg << "; font-size: 13px; }\n"
         << "menuitem:hover { background-color: " << menu_hover_bg << "; color: " << text_fg << "; }\n"
         << "menuitem:hover label { color: " << text_fg << "; }\n"
         << "menuitem:disabled, menuitem:disabled label { color: " << muted_fg << "; }\n"
@@ -2047,28 +2106,29 @@ class TermViewerApp {
         << "decoration { border-radius: 10px; }\n"
         << "window.maximized decoration { border-radius: 0; }\n"
         << "#ldq-canvas { background: transparent; }\n"
-        << "#ldq-title-strip { background: " << strip_bg << "; border: none; border-bottom: 1px solid " << border << "; border-radius: 10px 10px 0 0; min-height: 34px; padding: 0; margin: 0; }\n"
+        << "#ldq-title-strip { background: " << strip_bg << "; border: none; border-radius: 10px 10px 0 0; min-height: 36px; padding: 0; margin: 0; }\n"
         << "window.maximized #ldq-title-strip { border-radius: 0; }\n"
         << "#ldq-title-strip button { min-height: 0; min-width: 0; outline: none; background-image: none; }\n"
-        << ".ldq-tab { background: transparent; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; padding: 0 4px 0 0; margin: 4px 0 0 0; }\n"
+        << ".ldq-tab { background: transparent; border: none; border-radius: 7px 7px 0 0; padding: 0; margin: 5px 0 0 0; min-width: 132px; }\n"
         << ".ldq-tab:hover { background: " << hover_bg << "; }\n"
-        << ".ldq-tab-active { background: " << active_bg << "; border: 1px solid " << border << "; border-bottom: none; border-radius: 6px 6px 0 0; padding: 0 4px 0 0; margin: 4px 0 -1px 0; }\n"
-        << ".ldq-tab-dragging { background: " << active_bg << "; border: 1px solid " << border_strong << "; border-bottom: none; border-radius: 6px 6px 0 0; padding: 0 4px 0 0; margin: 4px 0 -1px 0; }\n"
+        << ".ldq-tab-active { background: " << active_bg << "; border: none; border-radius: 7px 7px 0 0; padding: 0; margin: 5px 0 0 0; min-width: 132px; }\n"
+        << ".ldq-tab-dragging { background: " << active_bg << "; border: 1px solid " << border_strong << "; border-bottom: none; border-radius: 7px 7px 0 0; padding: 0; margin: 5px 0 0 0; min-width: 132px; }\n"
         << ".ldq-tab-ev { background: transparent; }\n"
-        << ".ldq-tab-label { background: transparent; padding: 0 3px; margin: 0; color: " << muted_fg << "; font-size: 11.5px; min-height: 26px; }\n"
-        << ".ldq-tab-active .ldq-tab-label { color: " << text_fg << "; font-weight: 500; }\n"
-        << ".ldq-tab-rename-entry { background: " << active_bg << "; color: " << text_fg << "; border: 1px solid " << accent_bg << "; border-radius: 4px; padding: 0 4px; margin: 2px 0; min-height: 22px; font-size: 11.5px; box-shadow: none; outline: none; }\n"
-        << ".ldq-tab-btn { background: transparent; border: none; box-shadow: none; padding: 0 3px; margin: 0; color: " << muted_fg << "; font-size: 11.5px; min-height: 26px; }\n"
-        << ".ldq-tab-active .ldq-tab-btn { color: " << text_fg << "; font-weight: 500; }\n"
-        << ".ldq-tab-close { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; color: " << muted_fg << "; font-size: 12px; min-height: 18px; min-width: 18px; border-radius: 4px; }\n"
-        << ".ldq-tab-close:hover { background: " << hover_bg << "; color: " << text_fg << "; }\n"
-        << "#ldq-newtab-split { background: transparent; border-radius: 5px; padding: 0; margin: 0; }\n"
-        << "#ldq-split-plus, #ldq-split-drop { background: transparent; border: none; box-shadow: none; color: " << text_fg << "; opacity: 0.78; padding: 0 6px; margin: 0; min-height: 22px; border-radius: 4px; font-size: 13px; }\n"
-        << "#ldq-split-plus:hover, #ldq-split-drop:hover { background: " << hover_bg << "; opacity: 1.0; }\n"
-        << "#ldq-split-sep { background: " << border_strong << "; min-width: 1px; margin: 5px 0; }\n"
-        << "#ldq-status-pill { background: " << hover_bg << "; border: 1px solid " << border << "; border-radius: 10px; padding: 1px 8px; margin: 0; }\n"
-        << "#ldq-status-dot { color: " << dot_col << "; font-size: 8px; }\n"
-        << "#ldq-status-label { color: " << sec_fg << "; font-size: 10.5px; }\n"
+        << ".ldq-tab-label { background: transparent; padding: 0 4px; margin: 0; color: " << muted_fg << "; font-size: 13px; min-height: 28px; }\n"
+        << ".ldq-tab-active .ldq-tab-label { color: " << text_fg << "; font-weight: 600; }\n"
+        << ".ldq-tab-rename-entry { background: " << strip_bg << "; color: " << text_fg << "; border: 1px solid " << border_strong << "; border-radius: 5px; padding: 0 6px; margin: 3px 2px; min-height: 22px; font-size: 13px; box-shadow: none; outline: none; }\n"
+        << ".ldq-tab-btn { background: transparent; border: none; box-shadow: none; padding: 0 4px; margin: 0; color: " << muted_fg << "; font-size: 13px; min-height: 28px; }\n"
+        << ".ldq-tab-active .ldq-tab-btn { color: " << text_fg << "; font-weight: 600; }\n"
+        << ".ldq-tab-close { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0 5px 0 2px; min-height: 22px; min-width: 22px; border-radius: 5px; }\n"
+        << ".ldq-tab-close:hover { background: " << (is_light_ ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.12)") << "; }\n"
+        << "#ldq-newtab-split { background: transparent; border-radius: 6px; padding: 0; margin: 0; }\n"
+        << "#ldq-split-plus { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; min-width: 28px; min-height: 26px; border-radius: 6px; }\n"
+        << "#ldq-split-drop { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; min-width: 24px; min-height: 26px; border-radius: 6px; }\n"
+        << "#ldq-split-plus:hover, #ldq-split-drop:hover { background: " << hover_bg << "; }\n"
+        << "#ldq-split-sep { background: " << (is_light_ ? "rgba(0,0,0,0.14)" : "rgba(255,255,255,0.14)") << "; min-width: 1px; margin: 6px 1px; }\n"
+        << "#ldq-status-pill { background: " << (is_light_ ? "rgba(0,0,0,0.06)" : "rgba(255,255,255,0.08)") << "; border: none; border-radius: 12px; padding: 2px 10px; margin: 0; min-height: 22px; }\n"
+        << "#ldq-status-dot { color: " << dot_col << "; font-size: 8.5px; }\n"
+        << "#ldq-status-label { color: " << sec_fg << "; font-size: 12px; font-weight: 500; }\n"
         << "#ldq-banner { background: " << hud_.bannerBg << "; color: " << hud_.bannerFg << "; padding: 5px 10px; border-bottom: 1px solid " << border << "; }\n"
         << "#ldq-banner label { color: " << hud_.bannerFg << "; font-size: 12px; }\n"
         << "#ldq-banner-btn { background: " << hover_bg << "; color: " << text_fg << "; border: 1px solid " << border_strong << "; border-radius: 6px; padding: 2px 9px; font-size: 11px; min-height: 22px; }\n"
@@ -2179,6 +2239,7 @@ class TermViewerApp {
 
     std::string s = css.str();
     gtk_css_provider_load_from_data(css_provider_, s.c_str(), static_cast<gssize>(s.size()), nullptr);
+    if (title_bar_) gtk_widget_queue_draw(title_bar_);
   }
 
   void clearContainer(GtkWidget* box) {
@@ -4293,12 +4354,12 @@ class TermViewerApp {
       GtkWidget* pill = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
       gtk_style_context_add_class(gtk_widget_get_style_context(pill), is_active ? "ldq-tab-active" : "ldq-tab");
 
-      uint32_t ico_col = is_active ? hud_.textPrimary : hud_.textMuted;
+      uint32_t ico_col = is_active ? scheme_->textPrimary : scheme_->textMuted;
       GtkWidget* icon = makeIconWidget(15, 15, drawIconTerminalPrompt, &ico_col);
 
       if (is_editing) {
-        gtk_widget_set_margin_start(icon, 6);
-        gtk_box_pack_start(GTK_BOX(pill), icon, FALSE, FALSE, 1);
+        gtk_widget_set_margin_start(icon, 10);
+        gtk_box_pack_start(GTK_BOX(pill), icon, FALSE, FALSE, 2);
         GtkWidget* entry = gtk_entry_new();
         rename_entry_ = entry;
         gtk_style_context_add_class(gtk_widget_get_style_context(entry), "ldq-tab-rename-entry");
@@ -4368,14 +4429,14 @@ class TermViewerApp {
         GtkWidget* lbl = gtk_label_new(label_txt.c_str());
         gtk_style_context_add_class(gtk_widget_get_style_context(lbl), "ldq-tab-label");
         gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
-        gtk_label_set_max_width_chars(GTK_LABEL(lbl), 24);
+        gtk_label_set_max_width_chars(GTK_LABEL(lbl), 22);
         gtk_label_set_xalign(GTK_LABEL(lbl), 0.0f);
 
-        GtkWidget* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
-        gtk_widget_set_margin_start(inner, 6);
+        GtkWidget* inner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_set_margin_start(inner, 10);
         gtk_widget_set_margin_end(inner, 2);
-        gtk_box_pack_start(GTK_BOX(inner), icon, FALSE, FALSE, 1);
-        gtk_box_pack_start(GTK_BOX(inner), lbl, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(inner), icon, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(inner), lbl, TRUE, TRUE, 0);
 
         GtkWidget* tab_ev = gtk_event_box_new();
         gtk_style_context_add_class(gtk_widget_get_style_context(tab_ev), "ldq-tab-ev");
@@ -4547,12 +4608,15 @@ class TermViewerApp {
         g_signal_connect(tab_ev, "button-release-event", G_CALLBACK(tabReleaseCb), nullptr);
         g_signal_connect(tab_ev, "grab-broken-event", G_CALLBACK(tabGrabBrokenCb), nullptr);
 
-        gtk_box_pack_start(GTK_BOX(pill), tab_ev, FALSE, FALSE, 0);
+        gtk_box_pack_start(GTK_BOX(pill), tab_ev, TRUE, TRUE, 0);
       }
 
-      GtkWidget* close_btn = gtk_button_new_with_label("×");
+      GtkWidget* close_btn = gtk_button_new();
       gtk_style_context_add_class(gtk_widget_get_style_context(close_btn), "ldq-tab-close");
+      gtk_widget_set_valign(close_btn, GTK_ALIGN_CENTER);
       gtk_widget_set_tooltip_text(close_btn, "关闭标签页并结束会话 (Ctrl+Shift+W)");
+      GtkWidget* close_ico = makeIconWidget(10, 10, drawIconTabClose, &ico_col);
+      gtk_container_add(GTK_CONTAINER(close_btn), close_ico);
       auto* cctx = new std::pair<TermViewerApp*, uint32_t>(this, lid);
       g_object_set_data_full(G_OBJECT(close_btn), "ldq-cctx", cctx, +[](gpointer d) {
         delete static_cast<std::pair<TermViewerApp*, uint32_t>*>(d);
