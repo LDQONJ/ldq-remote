@@ -622,6 +622,7 @@ public final class TerminalEmulator {
         }
 
         resizeScreen();
+        clearGhostSuggestion();
     }
 
     private void resizeScreen() {
@@ -2887,6 +2888,9 @@ public final class TerminalEmulator {
                     }
                 }
                 break;
+            case 7771: // ldq-remote private inline command ghost suggestion
+                handleOsc7771Suggestion(textParameter);
+                break;
             case 10: // Set foreground color.
             case 11: // Set background color.
             case 12: // Set cursor color.
@@ -3718,6 +3722,224 @@ public final class TerminalEmulator {
             }
         }
         return new String(buf, 0, outLen, java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    public static final class GhostSuggestion {
+        public final int row;
+        public final int col;
+        public final boolean cursorAtEnd;
+        public final String suffix;
+
+        public GhostSuggestion(int row, int col, boolean cursorAtEnd, String suffix) {
+            this.row = row;
+            this.col = col;
+            this.cursorAtEnd = cursorAtEnd;
+            this.suffix = suffix;
+        }
+    }
+
+    private boolean mGhostActive = false;
+    private int mGhostRow = 0;
+    private int mGhostCol = 0;
+    private boolean mGhostCursorAtEnd = false;
+    private String mGhostSuffix = "";
+    private int mGhostOptimisticCols = 0;
+
+    private static String stripGhostControls(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (ch == '\r' || ch == '\n' || ch < 0x20 || ch == 0x7F) continue;
+            sb.append(ch);
+        }
+        return sb.toString();
+    }
+
+    private static boolean isGhostWordCodePoint(int cp) {
+        if (cp <= 0x20 || cp == 0x7F) return false;
+        if (cp < 0x80) {
+            return ";:,.[]{}()/\\|!?^&*-=+'\"".indexOf(cp) < 0;
+        }
+        return cp != 0x2013 && cp != 0x2014 && cp != 0x2015;
+    }
+
+    private static int parseNonNegIntOrMinusOne(String s) {
+        if (s == null || s.isEmpty() || s.length() > 6) return -1;
+        int v = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch < '0' || ch > '9') return -1;
+            v = v * 10 + (ch - '0');
+        }
+        return v;
+    }
+
+    private void handleOsc7771Suggestion(String payload) {
+        if (payload == null || payload.isEmpty() || payload.charAt(0) == 'c') {
+            clearGhostSuggestion();
+            return;
+        }
+        if (payload.length() < 4 || payload.charAt(0) != 's' || payload.charAt(1) != ';') {
+            return;
+        }
+        int p1 = payload.indexOf(';', 2);
+        if (p1 < 0) return;
+        int p2 = payload.indexOf(';', p1 + 1);
+        if (p2 < 0) return;
+        int p3 = payload.indexOf(';', p2 + 1);
+        if (p3 < 0) return;
+
+        int r = parseNonNegIntOrMinusOne(payload.substring(2, p1));
+        int c = parseNonNegIntOrMinusOne(payload.substring(p1 + 1, p2));
+        int atEnd = parseNonNegIntOrMinusOne(payload.substring(p2 + 1, p3));
+        if (r < 0 || c < 0 || atEnd < 0 || r >= mRows || c >= mColumns) {
+            clearGhostSuggestion();
+            return;
+        }
+        String decoded = stripGhostControls(decodeNotifyBase64Utf8(payload.substring(p3 + 1)));
+        if (decoded.isEmpty() || isAlternateBufferActive() || isMouseTrackingActive()) {
+            clearGhostSuggestion();
+            return;
+        }
+        mGhostActive = true;
+        mGhostRow = r;
+        mGhostCol = c;
+        mGhostCursorAtEnd = (atEnd != 0);
+        mGhostSuffix = decoded;
+        mGhostOptimisticCols = 0;
+    }
+
+    public GhostSuggestion getGhostSuggestion() {
+        if (!mGhostActive || mGhostSuffix.isEmpty()) return null;
+        if (isAlternateBufferActive() || isMouseTrackingActive() || !shouldCursorBeVisible()) return null;
+        if (mGhostRow < 0 || mGhostRow >= mRows || mGhostCol < 0 || mGhostCol >= mColumns) return null;
+        return new GhostSuggestion(mGhostRow, mGhostCol, mGhostCursorAtEnd, mGhostSuffix);
+    }
+
+    public void clearGhostSuggestion() {
+        mGhostActive = false;
+        mGhostRow = 0;
+        mGhostCol = 0;
+        mGhostCursorAtEnd = false;
+        mGhostSuffix = "";
+        mGhostOptimisticCols = 0;
+    }
+
+    public boolean canAcceptGhostAtCursor() {
+        if (!mGhostActive || !mGhostCursorAtEnd || mGhostSuffix.isEmpty()) return false;
+        if (isAlternateBufferActive() || isMouseTrackingActive() || !shouldCursorBeVisible()) return false;
+        if (mGhostOptimisticCols > 0) return true;
+        return mCursorRow == mGhostRow && mCursorCol == mGhostCol;
+    }
+
+    public String consumeGhostAll() {
+        if (!canAcceptGhostAtCursor()) return "";
+        String out = stripGhostControls(mGhostSuffix);
+        clearGhostSuggestion();
+        return out;
+    }
+
+    public String consumeGhostNextWord() {
+        if (!canAcceptGhostAtCursor()) return "";
+        String s = mGhostSuffix;
+        int len = s.length();
+        int pos = 0;
+        if (pos < len) {
+            int cp = Character.codePointAt(s, pos);
+            if (!isGhostWordCodePoint(cp)) {
+                pos += Character.charCount(cp);
+                while (pos < len) {
+                    int ncp = Character.codePointAt(s, pos);
+                    if (isGhostWordCodePoint(ncp)) break;
+                    pos += Character.charCount(ncp);
+                }
+            }
+        }
+        while (pos < len) {
+            int cp = Character.codePointAt(s, pos);
+            if (!isGhostWordCodePoint(cp)) break;
+            pos += Character.charCount(cp);
+        }
+        if (pos < len && s.charAt(pos) == ' ') {
+            pos++;
+        }
+        if (pos == 0 && len > 0) {
+            pos = Character.charCount(Character.codePointAt(s, 0));
+        }
+        if (pos == 0) return "";
+
+        String word = stripGhostControls(s.substring(0, pos));
+        int advanceCols = 0;
+        for (int i = 0; i < pos; ) {
+            int cp = Character.codePointAt(s, i);
+            advanceCols += Math.max(1, WcWidth.width(cp));
+            i += Character.charCount(cp);
+        }
+        mGhostSuffix = s.substring(pos);
+        if (mGhostSuffix.isEmpty()) {
+            clearGhostSuggestion();
+        } else if (mColumns > 0) {
+            int totalCol = mGhostCol + advanceCols;
+            mGhostRow += totalCol / mColumns;
+            mGhostCol = totalCol % mColumns;
+            mGhostOptimisticCols += advanceCols;
+            if (mGhostRow >= mRows) {
+                clearGhostSuggestion();
+            }
+        }
+        return word;
+    }
+
+    public void onLocalTypedChar(int codePoint) {
+        if (!mGhostActive || !mGhostCursorAtEnd || mGhostSuffix.isEmpty()) return;
+        if (codePoint < 0x20 || codePoint == 0x7F) return;
+        int firstCp = Character.codePointAt(mGhostSuffix, 0);
+        int firstLen = Character.charCount(firstCp);
+        int a = (firstCp >= 'A' && firstCp <= 'Z') ? (firstCp - 'A' + 'a') : firstCp;
+        int b = (codePoint >= 'A' && codePoint <= 'Z') ? (codePoint - 'A' + 'a') : codePoint;
+        if (a == b) {
+            int adv = Math.max(1, WcWidth.width(firstCp));
+            mGhostSuffix = mGhostSuffix.substring(firstLen);
+            if (mGhostSuffix.isEmpty()) {
+                clearGhostSuggestion();
+            } else if (mColumns > 0) {
+                int totalCol = mGhostCol + adv;
+                mGhostRow += totalCol / mColumns;
+                mGhostCol = totalCol % mColumns;
+                mGhostOptimisticCols += adv;
+                if (mGhostRow >= mRows) {
+                    clearGhostSuggestion();
+                }
+            }
+        } else {
+            clearGhostSuggestion();
+        }
+    }
+
+    public boolean isPointInsideGhost(int viewRow, int col) {
+        GhostSuggestion g = getGhostSuggestion();
+        if (g == null || !g.cursorAtEnd) return false;
+        if (viewRow < g.row || viewRow >= mRows || col < 0 || col >= mColumns) return false;
+        int gr = g.row;
+        int gc = g.col;
+        String s = g.suffix;
+        for (int i = 0; i < s.length(); ) {
+            int cp = Character.codePointAt(s, i);
+            int span = Math.max(1, WcWidth.width(cp));
+            if (gc + span > mColumns) {
+                gr++;
+                gc = 0;
+            }
+            if (gr >= mRows) break;
+            if (viewRow == gr && col >= gc && col < gc + span) {
+                return true;
+            }
+            gc += span;
+            i += Character.charCount(cp);
+        }
+        // Small 1-cell forgiveness immediately after the end of a short ghost suggestion for finger taps.
+        return viewRow == gr && col == gc && gc < mColumns;
     }
 
     public String getSelectedText(int x1, int y1, int x2, int y2) {

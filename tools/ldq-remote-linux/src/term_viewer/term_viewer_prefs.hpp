@@ -33,6 +33,7 @@ struct TermPrefs {
   std::string termFontLatin;              // "" = auto (JetBrains Mono)
   std::string termFontCjk;                // "" = auto (system fallback)
   bool autoCopySelection = false;
+  bool inlineSuggestEnabled = true;
   bool notifyEnabled = true;
   bool notifyAttention = true;
   bool notifyDesktop = true;
@@ -221,6 +222,7 @@ inline TermPrefs loadTermPrefs() {
   p.termFontLatin = v.getString("termFontLatin", "");
   p.termFontCjk = v.getString("termFontCjk", "");
   p.autoCopySelection = v.getBool("autoCopySelection", false);
+  p.inlineSuggestEnabled = v.getBool("inlineSuggestEnabled", true);
   p.notifyEnabled = v.getBool("notifyEnabled", true);
   p.notifyAttention = v.getBool("notifyAttention", true);
   p.notifyDesktop = v.getBool("notifyDesktop", true);
@@ -250,6 +252,7 @@ inline void saveTermPrefs(const TermPrefs& p) {
       << "  \"termFontLatin\": \"" << jsonEscape(p.termFontLatin) << "\",\n"
       << "  \"termFontCjk\": \"" << jsonEscape(p.termFontCjk) << "\",\n"
       << "  \"autoCopySelection\": " << (p.autoCopySelection ? "true" : "false") << ",\n"
+      << "  \"inlineSuggestEnabled\": " << (p.inlineSuggestEnabled ? "true" : "false") << ",\n"
       << "  \"notifyEnabled\": " << (p.notifyEnabled ? "true" : "false") << ",\n"
       << "  \"notifyAttention\": " << (p.notifyAttention ? "true" : "false") << ",\n"
       << "  \"notifyDesktop\": " << (p.notifyDesktop ? "true" : "false") << ",\n"

@@ -24,6 +24,10 @@ type trackedDECModes struct {
 	cursorStyleExplicit bool
 }
 
+func (m trackedDECModes) hasAnyMouse() bool {
+	return m.mouse1000 || m.mouse1002 || m.mouse1003
+}
+
 func (m *trackedDECModes) set(mode ansi.Mode, enabled bool) {
 	switch mode {
 	case ansi.ModeCursorKeys:

@@ -17,11 +17,14 @@ import (
 
 func (p *conptyProc) Meta() daemonPTYMeta {
 	return daemonPTYMeta{
-		ShellID:    p.shellID,
-		ShellLabel: p.shellLabel,
-		Elevated:   p.elevated,
-		Username:   p.username,
-		PID:        p.pid,
+		ShellID:        p.shellID,
+		ShellLabel:     p.shellLabel,
+		Elevated:       p.elevated,
+		Username:       p.username,
+		HomeDir:        p.homeDir,
+		SuggestEnabled: p.suggestEnabled,
+		SuggestStandby: p.suggestStandby,
+		PID:            p.pid,
 	}
 }
 

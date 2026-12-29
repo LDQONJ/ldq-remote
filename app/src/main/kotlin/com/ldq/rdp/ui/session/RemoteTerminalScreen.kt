@@ -1573,6 +1573,53 @@ internal fun RemoteTerminalScreen(
   val preOpenDirtyRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
   val preOpenGuardReadyAtMsRef = remember { java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE) }
 
+  fun interceptGhostInputBytes(localId: String, raw: ByteArray): ByteArray {
+    val emu = sessionMap[localId]?.emulator ?: return raw
+    if (raw.isEmpty()) return raw
+    val suggestOn = latestSettings.inlineSuggestEnabled
+    val isRightArrow = raw.size == 3 &&
+      raw[0] == 0x1b.toByte() &&
+      (raw[1] == '['.code.toByte() || raw[1] == 'O'.code.toByte()) &&
+      raw[2] == 'C'.code.toByte()
+    val isCtrlRightArrow = raw.size == 6 &&
+      raw[0] == 0x1b.toByte() &&
+      raw[1] == '['.code.toByte() &&
+      raw[2] == '1'.code.toByte() &&
+      raw[3] == ';'.code.toByte() &&
+      raw[4] == '5'.code.toByte() &&
+      raw[5] == 'C'.code.toByte()
+    if (suggestOn && (isRightArrow || isCtrlRightArrow) &&
+      (termViewRef?.topRow ?: 0) == 0 && emu.canAcceptGhostAtCursor()
+    ) {
+      val accepted = if (isCtrlRightArrow) emu.consumeGhostNextWord() else emu.consumeGhostAll()
+      if (accepted.isNotEmpty()) {
+        termViewRef?.invalidate()
+        return accepted.toByteArray(StandardCharsets.UTF_8)
+      }
+    }
+    if (raw.size == 1) {
+      val b = raw[0].toInt() and 0xFF
+      if (b == 0x0D || b == 0x0A || b == 0x09 || b == 0x1B || b == 0x03) {
+        emu.clearGhostSuggestion()
+        termViewRef?.invalidate()
+        return raw
+      }
+    }
+    if (suggestOn && (raw[0].toInt() and 0xFF) >= 0x20 && (raw[0].toInt() and 0xFF) != 0x7F &&
+      emu.canAcceptGhostAtCursor()
+    ) {
+      val text = String(raw, StandardCharsets.UTF_8)
+      var i = 0
+      while (i < text.length) {
+        val cp = text.codePointAt(i)
+        emu.onLocalTypedChar(cp)
+        i += Character.charCount(cp)
+      }
+      termViewRef?.invalidate()
+    }
+    return raw
+  }
+
   fun sendBytesToActive(bytes: ByteArray) {
     val active = tabs.firstOrNull { it.localId == activeTabId } ?: return
     if (active.termHandle <= 0L || bytes.isEmpty()) return
@@ -1580,10 +1627,11 @@ internal fun RemoteTerminalScreen(
       bytes[0] == 0x1b.toByte() &&
       bytes[1] == '['.toByte() &&
       (bytes[2] == 'I'.toByte() || bytes[2] == 'O'.toByte())
+    val outBytes = if (isFocusReport) bytes else interceptGhostInputBytes(active.localId, bytes)
     if (!isFocusReport) {
       preOpenDirtyRef.set(true)
     }
-    enqueueTerminalWrite(active.localId, active.termHandle, bytes)
+    enqueueTerminalWrite(active.localId, active.termHandle, outBytes)
   }
 
   fun sendUtf8ToActive(text: String) {
@@ -2574,8 +2622,9 @@ internal fun RemoteTerminalScreen(
             raw = slice,
             extraHeld = accessoryKeyController.currentHeldModifiers(),
           )
+          val outBytes = interceptGhostInputBytes(localId, finalBytes)
           val th = tab.termHandle
-          enqueueTerminalWrite(localId, th, finalBytes)
+          enqueueTerminalWrite(localId, th, outBytes)
         }
 
         override fun resizeRemote(columns: Int, rows: Int, cellWidthPixels: Int, cellHeightPixels: Int) {
@@ -3314,6 +3363,7 @@ internal fun RemoteTerminalScreen(
     settings.naturalScroll,
     settings.tuiWheelLines,
     settings.autoCopySelection,
+    settings.inlineSuggestEnabled,
   ) {
     if (termViewReady) {
       val nativeEnabled = settings.touchInputMode == TouchInputMode.DIRECT_TOUCH
@@ -3322,6 +3372,7 @@ internal fun RemoteTerminalScreen(
         setNaturalScroll(settings.naturalScroll)
         setTuiWheelLines(settings.tuiWheelLines)
         setAutoCopySelection(settings.autoCopySelection)
+        setInlineSuggestEnabled(settings.inlineSuggestEnabled)
       }
     }
   }
@@ -3888,6 +3939,7 @@ internal fun RemoteTerminalScreen(
               setNaturalScroll(settings.naturalScroll)
               setTuiWheelLines(settings.tuiWheelLines)
               setAutoCopySelection(settings.autoCopySelection)
+              setInlineSuggestEnabled(settings.inlineSuggestEnabled)
               setTypeface(Typeface.MONOSPACE)
               setFontSizeDp(fontSizePtToDp(settings.fontSizePt))
               setLineHeight(settings.lineHeight)

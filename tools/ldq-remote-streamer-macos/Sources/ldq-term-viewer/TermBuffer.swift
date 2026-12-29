@@ -344,4 +344,60 @@ final class TermBuffer {
             raw.bindMemory(to: UInt32.self).first ?? 0
         }
     }
+
+    struct GhostSuggestion {
+        let row: Int
+        let col: Int
+        let cursorAtEnd: Bool
+        let suffix: String
+    }
+
+    func ghostSuggestion() -> GhostSuggestion? {
+        guard let handle else { return nil }
+        var meta = LdqTermGhostMeta()
+        guard let cstr = ldq_term_buffer_copy_ghost_suggestion(handle, &meta) else { return nil }
+        defer { ldq_term_free_string(cstr) }
+        guard meta.active else { return nil }
+        let s = String(cString: cstr)
+        guard !s.isEmpty else { return nil }
+        return GhostSuggestion(
+            row: Int(meta.row),
+            col: Int(meta.col),
+            cursorAtEnd: meta.cursor_at_end,
+            suffix: s
+        )
+    }
+
+    func clearGhostSuggestion() {
+        guard let handle else { return }
+        ldq_term_buffer_clear_ghost_suggestion(handle)
+    }
+
+    func canAcceptGhostAtCursor() -> Bool {
+        guard let handle else { return false }
+        return ldq_term_buffer_can_accept_ghost(handle)
+    }
+
+    func consumeGhostAll() -> String? {
+        guard let handle, let cstr = ldq_term_buffer_consume_ghost_all(handle) else { return nil }
+        defer { ldq_term_free_string(cstr) }
+        let s = String(cString: cstr)
+        return s.isEmpty ? nil : s
+    }
+
+    func consumeGhostNextWord() -> String? {
+        guard let handle, let cstr = ldq_term_buffer_consume_ghost_next_word(handle) else { return nil }
+        defer { ldq_term_free_string(cstr) }
+        let s = String(cString: cstr)
+        return s.isEmpty ? nil : s
+    }
+
+    func onLocalTypedChar(_ codepoint: UInt32) {
+        guard let handle else { return }
+        ldq_term_buffer_on_local_typed_char(handle, codepoint)
+    }
+
+    static func codepointDisplayWidth(_ codepoint: UInt32) -> Int {
+        Int(ldq_term_codepoint_display_width(codepoint))
+    }
 }

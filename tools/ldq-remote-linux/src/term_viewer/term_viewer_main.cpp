@@ -3442,6 +3442,34 @@ class TermViewerApp {
     gtk_box_pack_start(GTK_BOX(ac_row), ac_lbl, TRUE, TRUE, 0);
     gtk_box_pack_start(GTK_BOX(ac_row), sw, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(card1), ac_row, FALSE, FALSE, 0);
+
+    addHairline(card1);
+    // Inline command history suggestion switch (Bash/Zsh/CMD, yields to pwsh/fish)
+    GtkWidget* sug_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_margin_top(sug_row, 2);
+    GtkWidget* sug_vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+    GtkWidget* sug_lbl = gtk_label_new("命令历史预测");
+    gtk_style_context_add_class(gtk_widget_get_style_context(sug_lbl), "hud-row-title");
+    gtk_label_set_xalign(GTK_LABEL(sug_lbl), 0.0f);
+    GtkWidget* sug_sub = gtk_label_new("→ 补全，Ctrl+→ 逐词补全");
+    gtk_style_context_add_class(gtk_widget_get_style_context(sug_sub), "hud-hint-lbl");
+    gtk_label_set_xalign(GTK_LABEL(sug_sub), 0.0f);
+    gtk_box_pack_start(GTK_BOX(sug_vbox), sug_lbl, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(sug_vbox), sug_sub, FALSE, FALSE, 0);
+    GtkWidget* sug_sw = gtk_switch_new();
+    gtk_widget_set_name(sug_sw, "ldq-hud-switch");
+    gtk_widget_set_valign(sug_sw, GTK_ALIGN_CENTER);
+    gtk_switch_set_active(GTK_SWITCH(sug_sw), prefs_.inlineSuggestEnabled ? TRUE : FALSE);
+    g_signal_connect(sug_sw, "notify::active", G_CALLBACK(+[](GtkSwitch* w, GParamSpec*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      s->prefs_.inlineSuggestEnabled = (gtk_switch_get_active(w) != FALSE);
+      saveTermPrefs(s->prefs_);
+      if (s->canvas_) gtk_widget_queue_draw(s->canvas_);
+    }), this);
+    gtk_box_pack_start(GTK_BOX(sug_row), sug_vbox, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(sug_row), sug_sw, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(card1), sug_row, FALSE, FALSE, 0);
+
     gtk_box_pack_start(GTK_BOX(outer), card1, FALSE, FALSE, 0);
 
     // Card 2: 终端外观与配色 + 对比度增强 (exact order matching TermHudOverlay.swift)
@@ -5800,6 +5828,76 @@ class TermViewerApp {
       }
     }
 
+    // Inline ghost command suggestion overlay (pure visual layer, never mutates TerminalBuffer)
+    if (prefs_.inlineSuggestEnabled && preedit_text_.empty() &&
+        buf.scrollOffset() == 0 && !buf.altScreen() && buf.mouseMode() == 0 && buf.cursorVisible()) {
+      const auto& ghost = buf.ghostSuggestion();
+      if (ghost.active && !ghost.suffix.empty() && ghost.row >= 0 && ghost.row < rows && ghost.col >= 0 && ghost.col < cols) {
+        pango_layout_set_font_description(layout, desc_ital);
+        cairoSetRgb(cr, scheme_->fg, is_light_ ? 0.44 : 0.42);
+        int gr = ghost.row;
+        int gc = ghost.col;
+        const std::string& suf = ghost.suffix;
+        for (size_t i = 0; i < suf.size(); ) {
+          unsigned char b0 = static_cast<unsigned char>(suf[i]);
+          uint32_t cp = b0;
+          size_t clen = 1;
+          if (b0 >= 0x80u) {
+            if ((b0 & 0xE0u) == 0xC0u && i + 1 < suf.size()) {
+              cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(suf[i + 1]) & 0x3Fu);
+              clen = 2;
+            } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < suf.size()) {
+              cp = ((b0 & 0x0Fu) << 12) | ((static_cast<unsigned char>(suf[i + 1]) & 0x3Fu) << 6) |
+                   (static_cast<unsigned char>(suf[i + 2]) & 0x3Fu);
+              clen = 3;
+            } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < suf.size()) {
+              cp = ((b0 & 0x07u) << 18) | ((static_cast<unsigned char>(suf[i + 1]) & 0x3Fu) << 12) |
+                   ((static_cast<unsigned char>(suf[i + 2]) & 0x3Fu) << 6) |
+                   (static_cast<unsigned char>(suf[i + 3]) & 0x3Fu);
+              clen = 4;
+            }
+          }
+          int span = std::max(1, TerminalBuffer::codepointDisplayWidth(cp));
+          if (gc + span > cols) {
+            gr++;
+            gc = 0;
+          }
+          if (gr >= rows) break;
+
+          // Never paint ghost text over existing non-blank or selected terminal cells.
+          RenderCell underCell{};
+          buf.getViewportCell(gr, gc, underCell);
+          bool cellFree = !underCell.selected &&
+                          (underCell.charCount == 0 || underCell.chars[0] == 0 || underCell.chars[0] == ' ');
+          if (cellFree && span == 2 && gc + 1 < cols) {
+            RenderCell underCell2{};
+            buf.getViewportCell(gr, gc + 1, underCell2);
+            cellFree = !underCell2.selected &&
+                       (underCell2.charCount == 0 || underCell2.chars[0] == 0 || underCell2.chars[0] == ' ');
+          }
+          if (!cellFree) break;
+
+          if (cp != ' ') {
+            double gx = kPadX + gc * cell_w_;
+            double gy = kPadY + gr * cell_h_;
+            pango_layout_set_text(layout, suf.data() + i, static_cast<gint>(clen));
+            double gbl = static_cast<double>(pango_layout_get_baseline(layout)) / PANGO_SCALE;
+            double x_off = 0.0;
+            if (span == 1 && cp >= 0x21u && cp <= 0x7Eu) {
+              PangoRectangle logical{};
+              pango_layout_get_extents(layout, nullptr, &logical);
+              double adv = static_cast<double>(logical.width) / PANGO_SCALE;
+              if (adv > 0.0) x_off = (cell_w_ - adv) * 0.5;
+            }
+            cairo_move_to(cr, gx + x_off, gy + baseline_ - gbl);
+            pango_cairo_show_layout(cr, layout);
+          }
+          gc += span;
+          i += clen;
+        }
+      }
+    }
+
     // Cursor ("bar" | "block" | "underline") + IME preedit (exact match to Windows TermRenderer)
     if (buf.scrollOffset() == 0 && buf.cursorVisible()) {
       VTermPos cp = buf.cursorPos();
@@ -6036,8 +6134,35 @@ class TermViewerApp {
     auto* self = static_cast<TermViewerApp*>(data);
     if (!str || str[0] == '\0') return;
     if (auto* t = self->activeTab()) {
-      self->sendTabInput(t->local_id, str, std::strlen(str));
+      size_t slen = std::strlen(str);
+      if (self->prefs_.inlineSuggestEnabled && t->buffer) {
+        std::string s(str, slen);
+        for (size_t i = 0; i < s.size(); ) {
+          unsigned char b0 = static_cast<unsigned char>(s[i]);
+          uint32_t cp = b0;
+          size_t clen = 1;
+          if (b0 >= 0x80u) {
+            if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+              cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+              clen = 2;
+            } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+              cp = ((b0 & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6) |
+                   (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+              clen = 3;
+            } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+              cp = ((b0 & 0x07u) << 18) | ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12) |
+                   ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6) |
+                   (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+              clen = 4;
+            }
+          }
+          t->buffer->onLocalTypedChar(cp);
+          i += clen;
+        }
+      }
+      self->sendTabInput(t->local_id, str, slen);
       self->cursor_blink_on_ = true;
+      if (self->canvas_) gtk_widget_queue_draw(self->canvas_);
     }
   }
 
@@ -6130,13 +6255,30 @@ class TermViewerApp {
 
     int vmod = gdkStateToVtermMod(ev->state);
     int vkey = gdkKeyToVtermKey(kv);
+    if (self->prefs_.inlineSuggestEnabled && vkey == VTERM_KEY_RIGHT && !shift && !alt &&
+        t->buffer->canAcceptGhostAtCursor()) {
+      std::string accepted = ctrl ? t->buffer->consumeGhostNextWord() : t->buffer->consumeGhostAll();
+      if (!accepted.empty()) {
+        self->sendTabInput(t->local_id, accepted.data(), accepted.size());
+        gtk_widget_queue_draw(self->canvas_);
+        return TRUE;
+      }
+    }
     if (vkey != VTERM_KEY_NONE) {
+      if (vkey == VTERM_KEY_ENTER || vkey == VTERM_KEY_ESCAPE || vkey == VTERM_KEY_TAB) {
+        t->buffer->clearGhostSuggestion();
+      }
       t->buffer->sendKey(vkey, vmod);
       gtk_widget_queue_draw(self->canvas_);
       return TRUE;
     }
     guint32 uc = gdk_keyval_to_unicode(kv);
     if (uc != 0) {
+      if (self->prefs_.inlineSuggestEnabled && !ctrl && !alt) {
+        t->buffer->onLocalTypedChar(uc);
+      } else if (ctrl) {
+        t->buffer->clearGhostSuggestion();
+      }
       t->buffer->sendUnichar(uc, vmod);
       gtk_widget_queue_draw(self->canvas_);
       return TRUE;

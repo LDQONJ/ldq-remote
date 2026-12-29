@@ -1722,6 +1722,95 @@ void TermRenderer::drawTerminalGrid(const RenderFrameState& st) {
     }
   }
 
+  // 2.5. Inline ghost command suggestion overlay (visual-only, never mutates TerminalBuffer)
+  if (st.prefs.inlineSuggestEnabled && st.imeCompStr.empty() &&
+      buf->scrollOffset() == 0 && !buf->altScreen() && buf->mouseMode() == 0 && buf->cursorVisible()) {
+    const auto& ghost = buf->ghostSuggestion();
+    if (ghost.active && !ghost.suffix.empty() && ghost.row >= 0 && ghost.row < rows && ghost.col >= 0 && ghost.col < cols) {
+      const float ghostAlpha = st.scheme.isLight ? 0.44f : 0.42f;
+      int gr = ghost.row;
+      int gc = ghost.col;
+      const std::string& suf = ghost.suffix;
+      for (size_t i = 0; i < suf.size(); ) {
+        unsigned char b0 = static_cast<unsigned char>(suf[i]);
+        uint32_t cp = b0;
+        size_t clen = 1;
+        if (b0 >= 0x80u) {
+          if ((b0 & 0xE0u) == 0xC0u && i + 1 < suf.size()) {
+            cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(suf[i + 1]) & 0x3Fu);
+            clen = 2;
+          } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < suf.size()) {
+            cp = ((b0 & 0x0Fu) << 12) | ((static_cast<unsigned char>(suf[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(suf[i + 2]) & 0x3Fu);
+            clen = 3;
+          } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < suf.size()) {
+            cp = ((b0 & 0x07u) << 18) | ((static_cast<unsigned char>(suf[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<unsigned char>(suf[i + 2]) & 0x3Fu) << 6) |
+                 (static_cast<unsigned char>(suf[i + 3]) & 0x3Fu);
+            clen = 4;
+          }
+        }
+        int span = std::max(1, TerminalBuffer::codepointDisplayWidth(cp));
+        if (gc + span > cols) {
+          gr++;
+          gc = 0;
+        }
+        if (gr >= rows) break;
+
+        RenderCell underCell{};
+        buf->getViewportCell(gr, gc, underCell);
+        bool cellFree = !underCell.selected &&
+                        (underCell.charCount == 0 || underCell.chars[0] == 0 || underCell.chars[0] == ' ');
+        if (cellFree && span == 2 && gc + 1 < cols) {
+          RenderCell underCell2{};
+          buf->getViewportCell(gr, gc + 1, underCell2);
+          cellFree = !underCell2.selected &&
+                     (underCell2.charCount == 0 || underCell2.chars[0] == 0 || underCell2.chars[0] == ' ');
+        }
+        if (!cellFree) break;
+
+        if (cp != ' ') {
+          RenderCell gCell{};
+          gCell.chars[0] = cp;
+          gCell.charCount = 1;
+          gCell.width = static_cast<uint8_t>(span);
+          gCell.fg = st.scheme.fg;
+          gCell.bg = st.scheme.bg;
+          gCell.italic = true;
+          float gx = gridOriginX_ + static_cast<float>(gc) * cellW_;
+          float gy = gridOriginY_ + static_cast<float>(gr) * cellH_;
+          float gw = cellW_ * static_cast<float>(span);
+          bool useCjk = !resolvedCjkFamily_.empty() && termCjkFmt_ &&
+                        (span == 2 || isCjkOrWideCodepoint(cp));
+          if (GlyphCache::Entry* entry = getOrCreateGlyph(gCell, useCjk, gw)) {
+            brush_->SetColor(rgb(st.scheme.fg, ghostAlpha));
+            if (entry->canBatch && entry->fontFace) {
+              UINT16 idx = entry->glyphIndex;
+              FLOAT adv = gw;
+              DWRITE_GLYPH_OFFSET off{entry->advanceOffset, entry->ascenderOffset};
+              DWRITE_GLYPH_RUN run{};
+              run.fontFace = entry->fontFace.get();
+              run.fontEmSize = entry->fontEmSize;
+              run.glyphCount = 1;
+              run.glyphIndices = &idx;
+              run.glyphAdvances = &adv;
+              run.glyphOffsets = &off;
+              run.isSideways = entry->isSideways;
+              run.bidiLevel = entry->bidiLevel;
+              rt_->DrawGlyphRun(D2D1::Point2F(gx + entry->originX, gy + entry->baselineY), &run, brush_.get(),
+                                DWRITE_MEASURING_MODE_NATURAL);
+            } else if (entry->layout) {
+              rt_->DrawTextLayout(D2D1::Point2F(gx, gy), entry->layout.get(), brush_.get(),
+                                  D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+            }
+          }
+        }
+        gc += span;
+        i += clen;
+      }
+    }
+  }
+
   // 3. Cursor (pinned to user preference; live preview even while panel is open!)
   if (buf->scrollOffset() == 0 && buf->cursorVisible()) {
     VTermPos cp = buf->cursorPos();
@@ -2201,7 +2290,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
   } else if (st.panelPage == PanelPage::Display || st.panelPage == PanelPage::Notify || isFontPage) {
     float contentH = 0.0f;
     if (st.panelPage == PanelPage::Display) {
-      contentH = 678.0f; // 12 + 312 + 12 + 330 + 12
+      contentH = 720.0f; // 12 + 354 + 12 + 330 + 12
     } else if (st.panelPage == PanelPage::Notify) {
       contentH = 420.0f; // 12 + 54 + 12 + 294 + 10 + 30 + 8
     } else if (filteredFonts.empty()) {
@@ -2736,8 +2825,8 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
       }
     }
   } else if (st.panelPage == PanelPage::Display) {
-    // Card 1: Font size, Line height, Cell width, Latin/CJK font pickers, Cursor & Auto-copy (height = 312px)
-    D2D1_RECT_F rC1 = D2D1::RectF(ix0, cy, ix1, cy + 312.0f);
+    // Card 1: Font size, Line height, Cell width, Latin/CJK font pickers, Cursor, Auto-copy & Inline Suggest (height = 354px)
+    D2D1_RECT_F rC1 = D2D1::RectF(ix0, cy, ix1, cy + 354.0f);
     fillRoundRect(rC1, 12.0f, th.surfaceSubtle);
     drawRoundRect(rC1, 12.0f, th.hairlineBorder, 1.0f);
     drawText(L"字体与光标", D2D1::RectF(ix0 + 12, cy + 8, ix1 - 12, cy + 26), uiSmallFmt_.get(), th.textSecondary);
@@ -2878,7 +2967,21 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     brush_->SetColor(rgb(st.prefs.autoCopySelection ? th.accentOnPrimary : th.textSecondary));
     rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swX, rSw.top + swH * 0.5f), 7.0f, 7.0f), brush_.get());
     pushClippedHit(rAuto, HitKind::AutoCopySwitch);
-    cy += 324.0f;
+
+    fillRect(D2D1::RectF(ix0 + 12.0f, cy + 309.0f, ix1 - 12.0f, cy + 310.0f), th.hairlineBorder);
+    D2D1_RECT_F rSug = D2D1::RectF(ix0 + 4.0f, cy + 311.0f, ix1 - 4.0f, cy + 350.0f);
+    if (st.hoveredKind == HitKind::InlineSuggestSwitch) fillRoundRect(rSug, 8.0f, th.rowHoverBg, th.rowHoverAlpha);
+    drawText(L"命令历史预测", D2D1::RectF(ix0 + 12.0f, rSug.top + 3.0f, ix1 - 60.0f, rSug.top + 21.0f), uiFmt_.get(), th.textPrimary);
+    drawText(L"→ 补全，Ctrl+→ 逐词补全", D2D1::RectF(ix0 + 12.0f, rSug.top + 21.0f, ix1 - 60.0f, rSug.bottom - 2.0f), uiTinyFmt_.get(), th.textMuted);
+    D2D1_RECT_F rSugSw = D2D1::RectF(ix1 - 12.0f - swW, (rSug.top + rSug.bottom - swH) * 0.5f,
+                                     ix1 - 12.0f, (rSug.top + rSug.bottom + swH) * 0.5f);
+    fillRoundRect(rSugSw, swH * 0.5f, st.prefs.inlineSuggestEnabled ? th.accentPrimary : th.appBg);
+    drawRoundRect(rSugSw, swH * 0.5f, st.prefs.inlineSuggestEnabled ? th.accentPrimary : th.borderStrong, 1.0f);
+    float sugSwX = st.prefs.inlineSuggestEnabled ? (rSugSw.right - 11.0f) : (rSugSw.left + 11.0f);
+    brush_->SetColor(rgb(st.prefs.inlineSuggestEnabled ? th.accentOnPrimary : th.textSecondary));
+    rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sugSwX, rSugSw.top + swH * 0.5f), 7.0f, 7.0f), brush_.get());
+    pushClippedHit(rSug, HitKind::InlineSuggestSwitch);
+    cy += 366.0f;
 
     // Card 2: Theme override, 12 presets & contrast boost (height = 330px)
     D2D1_RECT_F rC2 = D2D1::RectF(ix0, cy, ix1, cy + 330.0f);

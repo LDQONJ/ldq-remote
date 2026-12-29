@@ -75,6 +75,7 @@ struct TermPrefs: Codable {
     var termFontLatin: String = ""       // "" = auto (JetBrains Mono / SF Mono / Menlo / Monaco)
     var termFontCjk: String = ""         // "" = auto (system fallback)
     var autoCopySelection: Bool = false
+    var inlineSuggestEnabled: Bool = true
     var notifyEnabled: Bool = true
     var notifyAttention: Bool = true
     var notifyDesktop: Bool = true
@@ -90,7 +91,7 @@ struct TermPrefs: Codable {
     private enum CodingKeys: String, CodingKey {
         case themeOverride, colorSchemeId, contrastBoost, cursorStyle
         case fontSizePt, fontSize, lineHeight, cellWidth, termFontLatin, termFontCjk
-        case autoCopySelection, notifyEnabled, notifyAttention, notifyDesktop, notifyTabBadge, notifySound, notifyOnBell
+        case autoCopySelection, inlineSuggestEnabled, notifyEnabled, notifyAttention, notifyDesktop, notifyTabBadge, notifySound, notifyOnBell
         case floatOnLeft, floatYFraction
         case winWidthDip, winHeightDip, winMaximized
     }
@@ -113,6 +114,7 @@ struct TermPrefs: Codable {
         termFontLatin = try c.decodeIfPresent(String.self, forKey: .termFontLatin) ?? termFontLatin
         termFontCjk = try c.decodeIfPresent(String.self, forKey: .termFontCjk) ?? termFontCjk
         autoCopySelection = try c.decodeIfPresent(Bool.self, forKey: .autoCopySelection) ?? autoCopySelection
+        inlineSuggestEnabled = try c.decodeIfPresent(Bool.self, forKey: .inlineSuggestEnabled) ?? inlineSuggestEnabled
         notifyEnabled = try c.decodeIfPresent(Bool.self, forKey: .notifyEnabled) ?? notifyEnabled
         notifyAttention = try c.decodeIfPresent(Bool.self, forKey: .notifyAttention) ?? notifyAttention
         notifyDesktop = try c.decodeIfPresent(Bool.self, forKey: .notifyDesktop) ?? notifyDesktop
@@ -139,6 +141,7 @@ struct TermPrefs: Codable {
         try c.encode(termFontLatin, forKey: .termFontLatin)
         try c.encode(termFontCjk, forKey: .termFontCjk)
         try c.encode(autoCopySelection, forKey: .autoCopySelection)
+        try c.encode(inlineSuggestEnabled, forKey: .inlineSuggestEnabled)
         try c.encode(notifyEnabled, forKey: .notifyEnabled)
         try c.encode(notifyAttention, forKey: .notifyAttention)
         try c.encode(notifyDesktop, forKey: .notifyDesktop)

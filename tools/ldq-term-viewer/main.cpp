@@ -2433,6 +2433,11 @@ private:
         savePrefs(prefs_);
         repaint();
         break;
+      case HitKind::InlineSuggestSwitch:
+        prefs_.inlineSuggestEnabled = !prefs_.inlineSuggestEnabled;
+        savePrefs(prefs_);
+        repaint();
+        break;
       case HitKind::ThemeFollow:
         prefs_.themeOverride = "follow";
         prefs_.colorSchemeId = "auto";
@@ -2620,13 +2625,28 @@ private:
         break;
       default: break;
     }
+    if (prefs_.inlineSuggestEnabled && vkey == VTERM_KEY_RIGHT && !shift && !alt &&
+        t->buf->canAcceptGhostAtCursor()) {
+      std::string accepted = ctrl ? t->buf->consumeGhostNextWord() : t->buf->consumeGhostAll();
+      if (!accepted.empty()) {
+        resetCursorBlink();
+        t->buf->scrollToBottom();
+        pipe_.sendTabInput(t->localId, accepted.data(), accepted.size());
+        repaint();
+        return true;
+      }
+    }
     if (vkey != VTERM_KEY_NONE) {
+      if (vkey == VTERM_KEY_ENTER || vkey == VTERM_KEY_ESCAPE || vkey == VTERM_KEY_TAB) {
+        t->buf->clearGhostSuggestion();
+      }
       resetCursorBlink();
       t->buf->scrollToBottom();
       t->buf->sendKey(vkey, vmod);
       return true;
     }
     if (ctrl && !alt && vk >= 'A' && vk <= 'Z') {
+      t->buf->clearGhostSuggestion();
       resetCursorBlink();
       char ch = static_cast<char>(vk - 'A' + 1);
       t->buf->scrollToBottom();
@@ -3084,19 +3104,25 @@ private:
           highSurrogate_ = 0;
         }
         if (wc == '\r') {
+          t->buf->clearGhostSuggestion();
           resetCursorBlink();
           t->buf->scrollToBottom();
           pipe_.sendTabInput(t->localId, "\r", 1);
         } else if (wc == '\t') {
+          t->buf->clearGhostSuggestion();
           resetCursorBlink();
           t->buf->scrollToBottom();
           pipe_.sendTabInput(t->localId, "\t", 1);
         } else {
+          if (prefs_.inlineSuggestEnabled) {
+            t->buf->onLocalTypedChar(cp);
+          }
           resetCursorBlink();
           std::string utf8;
           ldq::json::appendUtf8(utf8, cp);
           t->buf->scrollToBottom();
           pipe_.sendTabInput(t->localId, utf8.data(), utf8.size());
+          repaint();
         }
         return 0;
       }

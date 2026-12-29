@@ -396,4 +396,54 @@ int32_t ldq_term_buffer_get_viewport_row(const LdqTermBuffer* buf,
     return count;
 }
 
+char* ldq_term_buffer_copy_ghost_suggestion(const LdqTermBuffer* buf, LdqTermGhostMeta* out_meta) {
+    if (out_meta) {
+        out_meta->active = false;
+        out_meta->row = 0;
+        out_meta->col = 0;
+        out_meta->cursor_at_end = false;
+    }
+    if (!buf || !buf->impl) return nullptr;
+    const ldq::termui::TermGhostSuggestion& g = buf->impl->ghostSuggestion();
+    if (!g.active || g.suffix.empty()) return nullptr;
+    if (out_meta) {
+        out_meta->active = true;
+        out_meta->row = g.row;
+        out_meta->col = g.col;
+        out_meta->cursor_at_end = g.cursorAtEnd;
+    }
+    return dupString(g.suffix);
+}
+
+void ldq_term_buffer_clear_ghost_suggestion(LdqTermBuffer* buf) {
+    if (!buf || !buf->impl) return;
+    buf->impl->clearGhostSuggestion();
+}
+
+bool ldq_term_buffer_can_accept_ghost(const LdqTermBuffer* buf) {
+    if (!buf || !buf->impl) return false;
+    return buf->impl->canAcceptGhostAtCursor();
+}
+
+char* ldq_term_buffer_consume_ghost_all(LdqTermBuffer* buf) {
+    if (!buf || !buf->impl) return nullptr;
+    std::string s = buf->impl->consumeGhostAll();
+    return s.empty() ? nullptr : dupString(s);
+}
+
+char* ldq_term_buffer_consume_ghost_next_word(LdqTermBuffer* buf) {
+    if (!buf || !buf->impl) return nullptr;
+    std::string s = buf->impl->consumeGhostNextWord();
+    return s.empty() ? nullptr : dupString(s);
+}
+
+void ldq_term_buffer_on_local_typed_char(LdqTermBuffer* buf, uint32_t codepoint) {
+    if (!buf || !buf->impl) return;
+    buf->impl->onLocalTypedChar(codepoint);
+}
+
+int32_t ldq_term_codepoint_display_width(uint32_t codepoint) {
+    return TerminalBuffer::codepointDisplayWidth(codepoint);
+}
+
 } // extern "C"

@@ -26,6 +26,7 @@ struct TermPrefs {
   std::string termFontLatin = "";       // "" = auto (JetBrains Mono / Cascadia Mono / Consolas)
   std::string termFontCjk = "";         // "" = auto (system fallback)
   bool autoCopySelection = false;
+  bool inlineSuggestEnabled = true;
   bool notifyEnabled = true;
   bool notifyAttention = true;
   bool notifyDesktop = true;
@@ -132,6 +133,7 @@ inline TermPrefs loadPrefs() {
   p.termFontLatin = v.getString("termFontLatin", p.termFontLatin);
   p.termFontCjk = v.getString("termFontCjk", p.termFontCjk);
   p.autoCopySelection = v.getBool("autoCopySelection", p.autoCopySelection);
+  p.inlineSuggestEnabled = v.getBool("inlineSuggestEnabled", p.inlineSuggestEnabled);
   p.notifyEnabled = v.getBool("notifyEnabled", p.notifyEnabled);
   p.notifyAttention = v.getBool("notifyAttention", p.notifyAttention);
   p.notifyDesktop = v.getBool("notifyDesktop", p.notifyDesktop);
@@ -160,6 +162,7 @@ inline void savePrefs(const TermPrefs& p) {
   obj.objVal["termFontLatin"] = ldq::json::Value::string(p.termFontLatin);
   obj.objVal["termFontCjk"] = ldq::json::Value::string(p.termFontCjk);
   obj.objVal["autoCopySelection"] = ldq::json::Value::boolean(p.autoCopySelection);
+  obj.objVal["inlineSuggestEnabled"] = ldq::json::Value::boolean(p.inlineSuggestEnabled);
   obj.objVal["notifyEnabled"] = ldq::json::Value::boolean(p.notifyEnabled);
   obj.objVal["notifyAttention"] = ldq::json::Value::boolean(p.notifyAttention);
   obj.objVal["notifyDesktop"] = ldq::json::Value::boolean(p.notifyDesktop);

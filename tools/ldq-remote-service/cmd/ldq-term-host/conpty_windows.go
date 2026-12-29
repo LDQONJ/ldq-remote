@@ -320,12 +320,15 @@ type conptyProc struct {
 	outRead    windows.Handle
 	procHandle windows.Handle
 	jobHandle  windows.Handle
-	pid        uint32
-	shellID    string
-	shellLabel string
-	elevated   bool
-	username   string
-	waitOnce   sync.Once
+	pid            uint32
+	shellID        string
+	shellLabel     string
+	elevated       bool
+	username       string
+	homeDir        string
+	suggestEnabled bool
+	suggestStandby bool
+	waitOnce       sync.Once
 	exitCode   int
 	closed     bool
 }
@@ -383,6 +386,11 @@ func startConPTY(shell shellOption, args []string, cwd, sessionID string, cols, 
 		return nil, fmt.Errorf("UpdateProcThreadAttribute: %w", callErr)
 	}
 
+	args, envOverrides, suggestEnabled, suggestStandby := prepareWindowsShellIntegration(shell.ID, args, map[string]string{
+		"TERM":       "xterm-256color",
+		"COLORTERM":  "truecolor",
+		"WT_SESSION": sessionID,
+	})
 	cmdPtr, err := windows.UTF16PtrFromString(buildCmdLine(shell.Path, args))
 	if err != nil {
 		windows.ClosePseudoConsole(hpc)
@@ -396,11 +404,7 @@ func startConPTY(shell shellOption, args []string, cwd, sessionID string, cols, 
 			cwdPtr, _ = windows.UTF16PtrFromString(cwd)
 		}
 	}
-	envBlock := encodeUTF16Env(mergeEnv(os.Environ(), map[string]string{
-		"TERM":       "xterm-256color",
-		"COLORTERM":  "truecolor",
-		"WT_SESSION": sessionID,
-	}))
+	envBlock := encodeUTF16Env(mergeEnv(os.Environ(), envOverrides))
 	var envPtr *uint16
 	if len(envBlock) > 0 {
 		envPtr = &envBlock[0]
@@ -430,17 +434,21 @@ func startConPTY(shell shellOption, args []string, cwd, sessionID string, cols, 
 	_, _ = windows.ResumeThread(pi.Thread)
 	_ = windows.CloseHandle(pi.Thread)
 
+	homeDir, _ := os.UserHomeDir()
 	p := &conptyProc{
-		hpc:        hpc,
-		inWrite:    inWrite,
-		outRead:    outRead,
-		procHandle: pi.Process,
-		jobHandle:  job,
-		pid:        pi.ProcessId,
-		shellID:    shell.ID,
-		shellLabel: shell.Label,
-		elevated:   windows.GetCurrentProcessToken().IsElevated(),
-		username:   lookupCurrentAccountName(),
+		hpc:            hpc,
+		inWrite:        inWrite,
+		outRead:        outRead,
+		procHandle:     pi.Process,
+		jobHandle:      job,
+		pid:            pi.ProcessId,
+		shellID:        shell.ID,
+		shellLabel:     shell.Label,
+		elevated:       windows.GetCurrentProcessToken().IsElevated(),
+		username:       lookupCurrentAccountName(),
+		homeDir:        homeDir,
+		suggestEnabled: suggestEnabled,
+		suggestStandby: suggestStandby,
 	}
 	go func() {
 		p.Wait()

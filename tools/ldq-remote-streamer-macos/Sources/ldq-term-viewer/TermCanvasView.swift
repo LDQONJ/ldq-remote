@@ -519,6 +519,77 @@ final class TermCanvasView: NSView, NSTextInputClient {
             }
         }
 
+        // Pass 2.5: Inline ghost command suggestion overlay (pure visual layer, never mutates TerminalBuffer)
+        if prefs.inlineSuggestEnabled && markedTextStorage.length == 0
+            && st.scrollOffset == 0 && !st.altScreen && st.mouseMode == 0 && st.cursorVisible,
+           let ghost = buffer.ghostSuggestion(),
+           ghost.row >= 0 && ghost.row < rows && ghost.col >= 0 && ghost.col < cols {
+            let ghostColor = nsColor(rgb: scheme.fg).withAlphaComponent(scheme.isLight ? 0.44 : 0.42)
+            var gr = ghost.row
+            var gc = ghost.col
+            var cachedRowIdx = -1
+            var cachedRowCount = 0
+
+            for sc in ghost.suffix.unicodeScalars {
+                let cp = sc.value
+                let span = max(1, TermBuffer.codepointDisplayWidth(cp))
+                if gc + span > cols {
+                    gr += 1
+                    gc = 0
+                }
+                if gr >= rows { break }
+
+                if gr != cachedRowIdx {
+                    cachedRowCount = buffer.readViewportRow(gr, into: &rowScratch, cols: cols)
+                    cachedRowIdx = gr
+                }
+                if gc < cachedRowCount {
+                    let under = rowScratch[gc]
+                    let ucp = TermBuffer.firstCodepoint(of: under)
+                    let free1 = ((under.flags & 0x20) == 0) && (under.char_count == 0 || ucp == 0 || ucp == 0x20)
+                    var free2 = true
+                    if free1 && span == 2 && gc + 1 < cachedRowCount {
+                        let under2 = rowScratch[gc + 1]
+                        let ucp2 = TermBuffer.firstCodepoint(of: under2)
+                        free2 = ((under2.flags & 0x20) == 0) && (under2.char_count == 0 || ucp2 == 0 || ucp2 == 0x20)
+                    }
+                    if !free1 || !free2 { break }
+                }
+
+                if cp != 0x20 {
+                    let text = String(sc)
+                    let isCjk = Self.isWideOrCjk(cp)
+                    let font = pickFont(isCjk: isCjk, bold: false, italic: true)
+                    let attr = NSAttributedString(
+                        string: text,
+                        attributes: [
+                            NSAttributedString.Key(kCTFontAttributeName as String): font,
+                            NSAttributedString.Key(kCTForegroundColorAttributeName as String): ghostColor.cgColor,
+                            NSAttributedString.Key(kCTLigatureAttributeName as String): 0,
+                        ]
+                    )
+                    let line = CTLineCreateWithAttributedString(attr)
+                    let gx = Self.padLeft + CGFloat(gc) * cellWidth
+                    let gw = CGFloat(span) * cellWidth
+                    let gBaselineY = Self.padTop + CGFloat(gr) * cellHeight + baselineOffset
+                    var drawX = gx
+                    if span >= 2 {
+                        let glyphW = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+                        if glyphW > 0.0 && glyphW < gw {
+                            drawX = gx + (gw - glyphW) * 0.5
+                        }
+                    }
+                    ctx.saveGState()
+                    ctx.translateBy(x: drawX, y: gBaselineY)
+                    ctx.scaleBy(x: 1.0, y: -1.0)
+                    ctx.textPosition = .zero
+                    CTLineDraw(line, ctx)
+                    ctx.restoreGState()
+                }
+                gc += span
+            }
+        }
+
         // Pass 3: Cursor (live screen only when scrolled to bottom)
         if st.scrollOffset == 0 && st.cursorVisible && st.cursorRow >= 0 && st.cursorRow < rows
             && st.cursorCol >= 0 && st.cursorCol < cols {
@@ -834,12 +905,25 @@ final class TermCanvasView: NSView, NSTextInputClient {
                 flashScrollbar()
                 return
             }
+            if prefs.inlineSuggestEnabled && specialKey == LDQ_TERM_KEY_RIGHT && !hasShift && !hasCmd
+                && buffer.canAcceptGhostAtCursor() {
+                let accepted = (hasCtrl || hasOpt) ? buffer.consumeGhostNextWord() : buffer.consumeGhostAll()
+                if let accepted, !accepted.isEmpty, let data = accepted.data(using: .utf8) {
+                    delegate?.canvasDidSendBytes(data)
+                    needsDisplay = true
+                    return
+                }
+            }
+            if specialKey == LDQ_TERM_KEY_ENTER || specialKey == LDQ_TERM_KEY_ESCAPE || specialKey == LDQ_TERM_KEY_TAB {
+                buffer.clearGhostSuggestion()
+            }
             buffer.sendKey(specialKey, mod: mod)
             return
         }
 
         // Ctrl+Letter / Ctrl+symbol control bytes
         if hasCtrl {
+            buffer.clearGhostSuggestion()
             if let ch = event.charactersIgnoringModifiers?.unicodeScalars.first {
                 let v = ch.value
                 if (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
@@ -874,8 +958,12 @@ final class TermCanvasView: NSView, NSTextInputClient {
         if !didInsertTextDuringKeyDown && markedTextStorage.length == 0,
            let chars = event.characters, !chars.isEmpty, !hasCmd {
             for sc in chars.unicodeScalars where sc.value >= 0x20 && sc.value != 0x7F {
+                if prefs.inlineSuggestEnabled {
+                    buffer.onLocalTypedChar(sc.value)
+                }
                 buffer.sendUnichar(sc, mod: LDQ_TERM_MOD_NONE)
             }
+            needsDisplay = true
         }
     }
 
@@ -903,6 +991,11 @@ final class TermCanvasView: NSView, NSTextInputClient {
         }
         if buffer.state().scrollOffset > 0 {
             buffer.scrollToBottom()
+        }
+        if prefs.inlineSuggestEnabled {
+            for sc in text.unicodeScalars where sc.value >= 0x20 && sc.value != 0x7F {
+                buffer.onLocalTypedChar(sc.value)
+            }
         }
         if let data = text.data(using: .utf8) {
             delegate?.canvasDidSendBytes(data)

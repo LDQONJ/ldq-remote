@@ -33,12 +33,16 @@ type darwinPTYProc struct {
 	mu         sync.Mutex
 	master     *os.File
 	cmd        *exec.Cmd
-	pid        uint32
-	shellID    string
-	shellLabel string
-	elevated   bool
-	username   string
-	waitOnce   sync.Once
+	pid            uint32
+	shellID        string
+	shellLabel     string
+	elevated       bool
+	username       string
+	homeDir        string
+	uid            int
+	gid            int
+	suggestEnabled bool
+	waitOnce       sync.Once
 	exitCode   int
 	closed     bool
 }
@@ -74,6 +78,9 @@ func startDarwinPTY(opts darwinSpawnOpts) (*darwinPTYProc, int, int, error) {
 		return nil, uid, gid, fmt.Errorf("chown pty slave for uid %d: %w", uid, err)
 	}
 
+	env := termhostproto.BuildDarwinPTYEnv(username, homeDir, shell.Path, opts.SessionID)
+	shellArgs, env, suggestEnabled := prepareUnixShellIntegration(shell.ID, shellArgs, env, uid, gid)
+
 	cmd := exec.Command(shell.Path, shellArgs...)
 	cmd.Stdin = slave
 	cmd.Stdout = slave
@@ -87,7 +94,7 @@ func startDarwinPTY(opts darwinSpawnOpts) (*darwinPTYProc, int, int, error) {
 			cmd.Dir = cwd
 		}
 	}
-	cmd.Env = termhostproto.BuildDarwinPTYEnv(username, homeDir, shell.Path, opts.SessionID)
+	cmd.Env = env
 	sysAttr := &syscall.SysProcAttr{
 		Setsid:  true,
 		Setctty: true,
@@ -110,13 +117,17 @@ func startDarwinPTY(opts darwinSpawnOpts) (*darwinPTYProc, int, int, error) {
 	_ = slave.Close()
 
 	return &darwinPTYProc{
-		master:     master,
-		cmd:        cmd,
-		pid:        uint32(cmd.Process.Pid),
-		shellID:    shell.ID,
-		shellLabel: shell.Label,
-		elevated:   uid == 0,
-		username:   username,
+		master:         master,
+		cmd:            cmd,
+		pid:            uint32(cmd.Process.Pid),
+		shellID:        shell.ID,
+		shellLabel:     shell.Label,
+		elevated:       uid == 0,
+		username:       username,
+		homeDir:        homeDir,
+		uid:            uid,
+		gid:            gid,
+		suggestEnabled: suggestEnabled,
 	}, uid, gid, nil
 }
 
@@ -205,12 +216,34 @@ func (p *darwinPTYProc) Close() {
 	}
 }
 
+func (p *darwinPTYProc) EchoEnabled() bool {
+	p.mu.Lock()
+	m := p.master
+	closed := p.closed
+	p.mu.Unlock()
+	if closed || m == nil {
+		return false
+	}
+	tios, err := unix.IoctlGetTermios(int(m.Fd()), unix.TIOCGETA)
+	if err != nil || tios == nil {
+		return true
+	}
+	// Interactive line editors (Zsh ZLE, Bash Readline) clear both ICANON and ECHO
+	// because they echo characters themselves; kernel password prompts keep ICANON=1
+	// while clearing ECHO=0.
+	return (tios.Lflag&unix.ICANON) == 0 || (tios.Lflag&unix.ECHO) != 0
+}
+
 func (p *darwinPTYProc) Meta() daemonPTYMeta {
 	return daemonPTYMeta{
-		ShellID:    p.shellID,
-		ShellLabel: p.shellLabel,
-		Elevated:   p.elevated,
-		Username:   p.username,
-		PID:        p.pid,
+		ShellID:        p.shellID,
+		ShellLabel:     p.shellLabel,
+		Elevated:       p.elevated,
+		Username:       p.username,
+		HomeDir:        p.homeDir,
+		UID:            p.uid,
+		GID:            p.gid,
+		SuggestEnabled: p.suggestEnabled,
+		PID:            p.pid,
 	}
 }

@@ -93,6 +93,8 @@ void TerminalBuffer::resize(int cols, int rows) {
   rows_ = nr;
   // Clear stale selection coordinates on grid resize so highlights never detach from reflowed text.
   hasSelection_ = false;
+  ghost_ = {};
+  ghostOptimisticCols_ = 0;
   vterm_set_size(vt_, rows_, cols_);
   vterm_screen_flush_damage(screen_);
   vterm_state_get_cursorpos(state_, &cursorPos_);
@@ -825,6 +827,8 @@ int TerminalBuffer::cbSetTermProp(VTermProp prop, VTermValue* val, void* user) {
       if (self->altScreen_) {
         self->scrollOffset_ = 0;
         self->hasSelection_ = false;
+        self->ghost_ = {};
+        self->ghostOptimisticCols_ = 0;
       }
       self->dirty_ = true;
       break;
@@ -833,6 +837,11 @@ int TerminalBuffer::cbSetTermProp(VTermProp prop, VTermValue* val, void* user) {
       break;
     case VTERM_PROP_MOUSE:
       self->mouseMode_ = val->number;
+      if (self->mouseMode_ != 0 && self->ghost_.active) {
+        self->ghost_ = {};
+        self->ghostOptimisticCols_ = 0;
+        self->dirty_ = true;
+      }
       break;
     case VTERM_PROP_CURSORSHAPE:
     case VTERM_PROP_CURSORBLINK:
@@ -1032,7 +1041,246 @@ bool asciiStartsWithIgnoreCase(const std::string& s, const char* prefix) {
   return true;
 }
 
+bool decodeNextUtf8(const std::string& s, size_t pos, uint32_t& outCp, size_t& outLen) {
+  if (pos >= s.size()) return false;
+  unsigned char b0 = static_cast<unsigned char>(s[pos]);
+  if (b0 < 0x80u) {
+    outCp = b0;
+    outLen = 1;
+    return true;
+  }
+  if ((b0 & 0xE0u) == 0xC0u && pos + 1 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    if ((b1 & 0xC0u) == 0x80u) {
+      outCp = ((b0 & 0x1Fu) << 6) | (b1 & 0x3Fu);
+      outLen = 2;
+      return true;
+    }
+  } else if ((b0 & 0xF0u) == 0xE0u && pos + 2 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+      outCp = ((b0 & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+      outLen = 3;
+      return true;
+    }
+  } else if ((b0 & 0xF8u) == 0xF0u && pos + 3 < s.size()) {
+    unsigned char b1 = static_cast<unsigned char>(s[pos + 1]);
+    unsigned char b2 = static_cast<unsigned char>(s[pos + 2]);
+    unsigned char b3 = static_cast<unsigned char>(s[pos + 3]);
+    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+      outCp = ((b0 & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+      outLen = 4;
+      return true;
+    }
+  }
+  outCp = b0;
+  outLen = 1;
+  return true;
+}
+
+bool isSuggestionWordChar(uint32_t cp) {
+  if (cp <= 0x20u || cp == 0x7Fu) return false;
+  if (cp < 0x80u) {
+    static constexpr const char* kDelims = ";:,.[]{}()/\\|!?^&*-=+'\"";
+    return std::strchr(kDelims, static_cast<int>(cp)) == nullptr;
+  }
+  if (cp == 0x2013u || cp == 0x2014u || cp == 0x2015u) return false;
+  return true;
+}
+
+std::string stripControlAndNewlines(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch == '\r' || ch == '\n' || ch < 0x20u || ch == 0x7Fu) continue;
+    out.push_back(static_cast<char>(ch));
+  }
+  return out;
+}
+
+bool parseNonNegInt(const std::string& s, int& out) {
+  if (s.empty() || s.size() > 6) return false;
+  int v = 0;
+  for (unsigned char ch : s) {
+    if (ch < '0' || ch > '9') return false;
+    v = v * 10 + (ch - '0');
+  }
+  out = v;
+  return true;
+}
+
 } // namespace
+
+int TerminalBuffer::codepointDisplayWidth(uint32_t cp) {
+  if (cp == 0 || cp < 0x20u || (cp >= 0x7Fu && cp < 0xA0u)) return 0;
+  // Common East Asian Wide / Fullwidth & emoji ranges matching wcwidth / PSReadLine.
+  bool wide =
+      (cp >= 0x1100u && cp <= 0x115Fu) ||
+      cp == 0x2329u || cp == 0x232Au ||
+      (cp >= 0x2E80u && cp <= 0xA4CFu && cp != 0x303Fu) ||
+      (cp >= 0xAC00u && cp <= 0xD7A3u) ||
+      (cp >= 0xF900u && cp <= 0xFAFFu) ||
+      (cp >= 0xFE10u && cp <= 0xFE19u) ||
+      (cp >= 0xFE30u && cp <= 0xFE6Fu) ||
+      (cp >= 0xFF00u && cp <= 0xFF60u) ||
+      (cp >= 0xFFE0u && cp <= 0xFFE6u) ||
+      (cp >= 0x1F300u && cp <= 0x1FAFFu) ||
+      (cp >= 0x20000u && cp <= 0x3FFFDu);
+  return wide ? 2 : 1;
+}
+
+void TerminalBuffer::clearGhostSuggestion() {
+  if (ghost_.active || !ghost_.suffix.empty() || ghostOptimisticCols_ != 0) {
+    ghost_ = {};
+    ghostOptimisticCols_ = 0;
+    dirty_ = true;
+  }
+}
+
+bool TerminalBuffer::canAcceptGhostAtCursor() const {
+  if (!ghost_.active || !ghost_.cursorAtEnd || ghost_.suffix.empty()) return false;
+  if (altScreen_ || !cursorVisible_ || mouseMode_ != 0 || scrollOffset_ != 0) return false;
+  if (ghostOptimisticCols_ > 0) return true;
+  return cursorPos_.row == ghost_.row && cursorPos_.col == ghost_.col;
+}
+
+std::string TerminalBuffer::consumeGhostAll() {
+  if (!canAcceptGhostAtCursor()) return {};
+  std::string out = stripControlAndNewlines(ghost_.suffix);
+  ghost_ = {};
+  ghostOptimisticCols_ = 0;
+  dirty_ = true;
+  return out;
+}
+
+std::string TerminalBuffer::consumeGhostNextWord() {
+  if (!canAcceptGhostAtCursor()) return {};
+  const std::string& s = ghost_.suffix;
+  size_t pos = 0;
+  uint32_t cp = 0;
+  size_t len = 0;
+
+  // Match PSReadLine FindForwardSuggestionWordPoint:
+  // 1) Advance over leading delimiters/spaces, 2) Advance through the word, 3) Include one trailing space if present.
+  if (decodeNextUtf8(s, pos, cp, len) && !isSuggestionWordChar(cp)) {
+    pos += len;
+    while (decodeNextUtf8(s, pos, cp, len) && !isSuggestionWordChar(cp)) {
+      pos += len;
+    }
+  }
+  while (decodeNextUtf8(s, pos, cp, len) && isSuggestionWordChar(cp)) {
+    pos += len;
+  }
+  if (pos < s.size() && s[pos] == ' ') {
+    pos += 1;
+  }
+  if (pos == 0) {
+    if (decodeNextUtf8(s, 0, cp, len)) pos = len;
+  }
+  if (pos == 0) return {};
+
+  std::string word = stripControlAndNewlines(s.substr(0, pos));
+  int advanceCols = 0;
+  for (size_t i = 0; i < pos; ) {
+    uint32_t wcp = 0;
+    size_t wlen = 0;
+    if (!decodeNextUtf8(s, i, wcp, wlen)) break;
+    advanceCols += std::max(1, codepointDisplayWidth(wcp));
+    i += wlen;
+  }
+
+  ghost_.suffix.erase(0, pos);
+  if (ghost_.suffix.empty()) {
+    ghost_ = {};
+    ghostOptimisticCols_ = 0;
+  } else if (cols_ > 0) {
+    int totalCol = ghost_.col + advanceCols;
+    ghost_.row += totalCol / cols_;
+    ghost_.col = totalCol % cols_;
+    ghostOptimisticCols_ += advanceCols;
+    if (ghost_.row >= rows_) {
+      ghost_ = {};
+      ghostOptimisticCols_ = 0;
+    }
+  }
+  dirty_ = true;
+  return word;
+}
+
+void TerminalBuffer::onLocalTypedChar(uint32_t cp) {
+  if (!ghost_.active || !ghost_.cursorAtEnd || ghost_.suffix.empty()) return;
+  if (cp < 0x20u || cp == 0x7Fu) return;
+  uint32_t firstCp = 0;
+  size_t firstLen = 0;
+  if (!decodeNextUtf8(ghost_.suffix, 0, firstCp, firstLen)) {
+    clearGhostSuggestion();
+    return;
+  }
+  auto foldAscii = [](uint32_t c) -> uint32_t {
+    return (c >= 'A' && c <= 'Z') ? (c - 'A' + 'a') : c;
+  };
+  if (foldAscii(firstCp) == foldAscii(cp)) {
+    int adv = std::max(1, codepointDisplayWidth(firstCp));
+    ghost_.suffix.erase(0, firstLen);
+    if (ghost_.suffix.empty()) {
+      ghost_ = {};
+      ghostOptimisticCols_ = 0;
+    } else if (cols_ > 0) {
+      int nextCol = ghost_.col + adv;
+      if (nextCol >= cols_) {
+        ghost_.row += nextCol / cols_;
+        ghost_.col = nextCol % cols_;
+      } else {
+        ghost_.col = nextCol;
+      }
+      ghostOptimisticCols_ += adv;
+      if (ghost_.row >= rows_) {
+        ghost_ = {};
+        ghostOptimisticCols_ = 0;
+      }
+    }
+    dirty_ = true;
+  } else {
+    clearGhostSuggestion();
+  }
+}
+
+void TerminalBuffer::handleOsc7771Suggestion(const std::string& payload) {
+  if (payload.empty() || payload == "c" || payload[0] == 'c') {
+    clearGhostSuggestion();
+    return;
+  }
+  if (payload.size() < 4 || payload[0] != 's' || payload[1] != ';') {
+    return;
+  }
+  size_t p1 = payload.find(';', 2);
+  if (p1 == std::string::npos) return;
+  size_t p2 = payload.find(';', p1 + 1);
+  if (p2 == std::string::npos) return;
+  size_t p3 = payload.find(';', p2 + 1);
+  if (p3 == std::string::npos) return;
+
+  int r = 0, c = 0, atEnd = 0;
+  if (!parseNonNegInt(payload.substr(2, p1 - 2), r) ||
+      !parseNonNegInt(payload.substr(p1 + 1, p2 - p1 - 1), c) ||
+      !parseNonNegInt(payload.substr(p2 + 1, p3 - p2 - 1), atEnd)) {
+    clearGhostSuggestion();
+    return;
+  }
+  std::string decoded = stripControlAndNewlines(decodeNotifyBase64(payload.substr(p3 + 1)));
+  if (decoded.empty() || r < 0 || r >= rows_ || c < 0 || c >= cols_ || altScreen_ || mouseMode_ != 0) {
+    clearGhostSuggestion();
+    return;
+  }
+  ghost_.active = true;
+  ghost_.row = r;
+  ghost_.col = c;
+  ghost_.cursorAtEnd = (atEnd != 0);
+  ghost_.suffix = std::move(decoded);
+  ghostOptimisticCols_ = 0;
+  dirty_ = true;
+}
 
 void TerminalBuffer::emitNotification(TermNotificationKind kind, const std::string& title, const std::string& body) {
   if (notificationsSuppressed_ || !onNotification_) return;
@@ -1149,7 +1397,7 @@ void TerminalBuffer::handleOscNotification(int command, const std::string& paylo
 int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* user) {
   auto* self = static_cast<TerminalBuffer*>(user);
   if (!self) return 0;
-  if (command != 9 && command != 99 && command != 777) {
+  if (command != 9 && command != 99 && command != 777 && command != 7771) {
     return 0;
   }
   if (frag.initial) {
@@ -1170,7 +1418,11 @@ int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* u
   }
   if (frag.final) {
     if (!self->oscNotifyOverflow_ && !self->oscNotifyAccum_.empty()) {
-      self->handleOscNotification(command, self->oscNotifyAccum_);
+      if (command == 7771) {
+        self->handleOsc7771Suggestion(self->oscNotifyAccum_);
+      } else {
+        self->handleOscNotification(command, self->oscNotifyAccum_);
+      }
     }
     self->oscNotifyCmd_ = -1;
     self->oscNotifyAccum_.clear();

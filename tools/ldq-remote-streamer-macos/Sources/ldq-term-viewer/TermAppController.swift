@@ -1076,7 +1076,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
         }
         tab.buffer.onNotification = { [weak self] kind, title, body in
-            let dispatch = {
+            let dispatch: () -> Void = {
                 self?.handleTabNotification(localId: lid, kind: kind, title: title, body: body)
             }
             if Thread.isMainThread {

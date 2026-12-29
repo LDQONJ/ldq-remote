@@ -123,6 +123,7 @@ public final class TerminalView extends View {
     private boolean mLastScrollMouseTracking = false;
     private boolean mLastPointerWheelMouseTracking = false;
     private boolean mAutoCopySelection = false;
+    private boolean mInlineSuggestEnabled = true;
     private boolean mNativeTouchEnabled = true;
     private int mBackgroundColor = 0xFF0C0C0C;
     private final Paint mBgPaint = new Paint();
@@ -360,6 +361,18 @@ public final class TerminalView extends View {
                 if (isSelectingText()) {
                     stopTextSelectionMode(true);
                     return true;
+                }
+                if (mInlineSuggestEnabled && mTopRow == 0 && !mEmulator.isMouseTrackingActive()
+                    && mEmulator.canAcceptGhostAtCursor() && mTermSession != null) {
+                    int[] colRow = getColumnAndRow(event, false);
+                    if (mEmulator.isPointInsideGhost(colRow[1], colRow[0])) {
+                        String accepted = mEmulator.consumeGhostAll();
+                        if (accepted != null && !accepted.isEmpty()) {
+                            mTermSession.write(accepted);
+                            invalidate();
+                            return true;
+                        }
+                    }
                 }
                 if (mAllowSystemIme) {
                     requestFocus();
@@ -1358,6 +1371,21 @@ public final class TerminalView extends View {
             return true;
 
         TerminalEmulator term = mTermSession.getEmulator();
+        if (term != null && mInlineSuggestEnabled && keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+            && (keyMod & (KeyHandler.KEYMOD_SHIFT | KeyHandler.KEYMOD_ALT)) == 0
+            && mTopRow == 0 && term.canAcceptGhostAtCursor()) {
+            boolean ctrl = (keyMod & KeyHandler.KEYMOD_CTRL) != 0;
+            String accepted = ctrl ? term.consumeGhostNextWord() : term.consumeGhostAll();
+            if (accepted != null && !accepted.isEmpty()) {
+                mTermSession.write(accepted);
+                invalidate();
+                return true;
+            }
+        }
+        if (term != null && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
+            || keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_TAB)) {
+            term.clearGhostSuggestion();
+        }
         String code = KeyHandler.getCode(keyCode, keyMod, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode());
         if (code == null) return false;
         mTermSession.write(code);
@@ -1516,6 +1544,9 @@ public final class TerminalView extends View {
                 ? mEmulator.mColors.mCurrentColors[TextStyle.COLOR_INDEX_BACKGROUND]
                 : mEmulator.mColors.mCurrentColors[TextStyle.COLOR_INDEX_FOREGROUND];
             mRenderer.render(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3], hasPreedit);
+            if (mInlineSuggestEnabled && !hasPreedit) {
+                mRenderer.renderGhostSuggestion(mEmulator, canvas, mTopRow, sel[0], sel[1], sel[2], sel[3]);
+            }
             if (hasPreedit) {
                 int contentW = Math.max(1, w - mContentPaddingLeft - mContentPaddingRight);
                 preeditDrawn = drawImePreedit(canvas, bgColor, fgColor, contentW, mPreeditAnchorOut);
@@ -2230,6 +2261,13 @@ public final class TerminalView extends View {
 
     public void setAutoCopySelection(boolean autoCopy) {
         mAutoCopySelection = autoCopy;
+    }
+
+    public void setInlineSuggestEnabled(boolean enabled) {
+        if (mInlineSuggestEnabled != enabled) {
+            mInlineSuggestEnabled = enabled;
+            invalidate();
+        }
     }
 
     public void setNativeTouchEnabled(boolean enabled) {

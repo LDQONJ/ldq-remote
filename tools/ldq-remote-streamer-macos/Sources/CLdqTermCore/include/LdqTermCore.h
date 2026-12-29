@@ -181,6 +181,23 @@ int32_t ldq_term_buffer_get_viewport_row(const LdqTermBuffer* buf,
                                          LdqTermCell* out_cells,
                                          int32_t max_cols);
 
+/* Inline ghost command suggestion (populated via private OSC 7771) */
+typedef struct {
+    bool active;
+    int32_t row;
+    int32_t col;
+    bool cursor_at_end;
+} LdqTermGhostMeta;
+
+/* Fills out_meta and returns malloc'd UTF-8 suffix (or NULL if inactive). Caller frees via ldq_term_free_string. */
+char* ldq_term_buffer_copy_ghost_suggestion(const LdqTermBuffer* buf, LdqTermGhostMeta* out_meta);
+void ldq_term_buffer_clear_ghost_suggestion(LdqTermBuffer* buf);
+bool ldq_term_buffer_can_accept_ghost(const LdqTermBuffer* buf);
+char* ldq_term_buffer_consume_ghost_all(LdqTermBuffer* buf);
+char* ldq_term_buffer_consume_ghost_next_word(LdqTermBuffer* buf);
+void ldq_term_buffer_on_local_typed_char(LdqTermBuffer* buf, uint32_t codepoint);
+int32_t ldq_term_codepoint_display_width(uint32_t codepoint);
+
 #ifdef __cplusplus
 }
 #endif

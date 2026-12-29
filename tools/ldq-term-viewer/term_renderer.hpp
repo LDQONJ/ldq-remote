@@ -174,6 +174,7 @@ enum class HitKind {
   CursorBlock,
   CursorUnderline,
   AutoCopySwitch,
+  InlineSuggestSwitch,
   ThemeFollow,
   ThemeDark,
   ThemeLight,

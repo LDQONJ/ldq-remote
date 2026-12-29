@@ -18,11 +18,16 @@ import (
 const vtSnapshotChunkBytes = 32 * 1024
 
 type daemonPTYMeta struct {
-	ShellID    string
-	ShellLabel string
-	Elevated   bool
-	Username   string
-	PID        uint32
+	ShellID        string
+	ShellLabel     string
+	Elevated       bool
+	Username       string
+	HomeDir        string
+	UID            int
+	GID            int
+	SuggestEnabled bool
+	SuggestStandby bool
+	PID            uint32
 }
 
 type daemonPTYProc interface {
@@ -72,8 +77,9 @@ type sessionDaemon struct {
 	goos string
 	proc daemonPTYProc
 	ring *termhostproto.RingBuffer
-	emu  *cvt.Emulator
-	modes trackedDECModes
+	emu     *cvt.Emulator
+	modes   trackedDECModes
+	suggest *inlineSuggestEngine
 
 	mu           sync.Mutex
 	title        string
@@ -117,6 +123,7 @@ func newSessionDaemon(id, goos string, proc daemonPTYProc, titleFlag, ownerFP, o
 		proc:         proc,
 		ring:         termhostproto.NewRingBuffer(termhostproto.RingBufferBytes),
 		emu:          emu,
+		suggest:      newInlineSuggestEngine(meta),
 		title:        title,
 		autoTitle:    defaultTitle,
 		customTitle:  isCustom,
@@ -154,6 +161,10 @@ func newSessionDaemon(id, goos string, proc daemonPTYProc, titleFlag, ownerFP, o
 		CursorStyle: func(_ cvt.CursorStyle, _ bool) {
 			d.modes.cursorStyleExplicit = true
 		},
+	})
+	emu.RegisterOscHandler(133, func(data []byte) bool {
+		d.suggest.HandleOSC133(d.emu, d.proc, data)
+		return true
 	})
 	return d
 }
@@ -303,6 +314,9 @@ func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserve
 			other.framedPrev = nil
 			if matchedSnap == nil {
 				matchedSnap = renderMatchedSnapshot(d.emu, d.modes)
+				if osc := d.suggest.CurrentOSCBytes(); len(osc) > 0 {
+					matchedSnap = append(matchedSnap, osc...)
+				}
 			}
 			if !d.enqueueBytesLocked(other, matchedSnap, seqNow) {
 				dropped = append(dropped, other)
@@ -311,6 +325,9 @@ func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserve
 			other.framedPrev = nil
 			frame, next := renderFramedFrame(d.emu, int(other.viewCols), int(other.viewRows), nil, d.modes.cursorStyleExplicit)
 			other.framedPrev = next
+			if len(frame) > 0 {
+				frame = append(frame, "\x1b]7771;c\x1b\\"...)
+			}
 			if len(frame) > 0 && !d.enqueueBytesLocked(other, frame, seqNow) {
 				dropped = append(dropped, other)
 			}
@@ -492,12 +509,25 @@ func (d *sessionDaemon) readLoop() {
 			nowMs := time.Now().UnixMilli()
 
 			d.mu.Lock()
+			chunk = d.suggest.FilterInternalOSCs(chunk)
+			if len(chunk) == 0 {
+				d.lastActiveMs = nowMs
+				d.mu.Unlock()
+				continue
+			}
 			seqEnd := d.ring.Write(chunk)
 			d.lastActiveMs = nowMs
 			d.pendingTitle = ""
 			_, _ = d.emu.Write(chunk)
 			newTitle := d.pendingTitle
 			d.pendingTitle = ""
+
+			outChunk := chunk
+			if oscSuggest, changed := d.suggest.Evaluate(d.emu, d.modes, d.proc); changed && len(oscSuggest) > 0 {
+				outChunk = make([]byte, len(chunk)+len(oscSuggest))
+				copy(outChunk, chunk)
+				copy(outChunk[len(chunk):], oscSuggest)
+			}
 
 			needFramedFlush := false
 			var dropped []*daemonSub
@@ -507,7 +537,7 @@ func (d *sessionDaemon) readLoop() {
 					sub.framedDirty = true
 					needFramedFlush = true
 				} else {
-					if !sub.trySend(daemonOutMsg{msgType: termhostproto.MsgData, seqEnd: seqEnd, data: chunk}) {
+					if !sub.trySend(daemonOutMsg{msgType: termhostproto.MsgData, seqEnd: seqEnd, data: outChunk}) {
 						dropped = append(dropped, sub)
 						continue
 					}
@@ -702,6 +732,9 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 				}
 			}
 			replay = renderMatchedSnapshot(d.emu, d.modes)
+			if osc := d.suggest.CurrentOSCBytes(); len(osc) > 0 {
+				replay = append(replay, osc...)
+			}
 		} else {
 			replay, replayBase, endSeq = d.ring.SnapshotFrom(req.LastSeq)
 			if !exited {
@@ -829,6 +862,9 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 						claimResize bool
 						crw, crh    uint16
 						claimDrop   []*daemonSub
+						clearOSC    []byte
+						clearSubs   []*daemonSub
+						clearSeq    uint64
 					)
 					d.mu.Lock()
 					d.lastActiveMs = time.Now().UnixMilli()
@@ -837,9 +873,22 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 							claimResize, crw, crh, claimDrop = d.activateSubLocked(sub, false, false)
 						}
 					}
+					if osc := d.suggest.OnUserInput(d.emu, d.proc, payload); len(osc) > 0 {
+						clearOSC = osc
+						clearSeq = d.ring.EndSeq()
+						clearSubs = make([]*daemonSub, 0, len(d.subs))
+						for _, s := range d.subs {
+							if !(s.vtMode && s.isFramed) {
+								clearSubs = append(clearSubs, s)
+							}
+						}
+					}
 					d.mu.Unlock()
 					for _, ds := range claimDrop {
 						d.detachSub(ds)
+					}
+					for _, cs := range clearSubs {
+						cs.trySend(daemonOutMsg{msgType: termhostproto.MsgData, seqEnd: clearSeq, data: clearOSC})
 					}
 					if claimResize {
 						_ = d.proc.Resize(crw, crh)

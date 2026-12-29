@@ -400,6 +400,112 @@ public final class TerminalRenderer {
         }
     }
 
+    /**
+     * Draw the visual-only inline ghost command suggestion overlay without mutating TerminalBuffer.
+     */
+    public final void renderGhostSuggestion(TerminalEmulator emulator, Canvas canvas, int topRow,
+                                            int selectionY1, int selectionY2, int selectionX1, int selectionX2) {
+        if (emulator == null || topRow != 0) return;
+        TerminalEmulator.GhostSuggestion ghost = emulator.getGhostSuggestion();
+        if (ghost == null || ghost.suffix == null || ghost.suffix.isEmpty()) return;
+
+        final int rows = emulator.mRows;
+        final int columns = emulator.mColumns;
+        if (ghost.row < 0 || ghost.row >= rows || ghost.col < 0 || ghost.col >= columns) return;
+
+        final int[] palette = emulator.mColors.mCurrentColors;
+        final boolean reverseVideo = emulator.isReverseVideo();
+        final int fgRgb = reverseVideo
+            ? palette[TextStyle.COLOR_INDEX_BACKGROUND]
+            : palette[TextStyle.COLOR_INDEX_FOREGROUND];
+        final int bgRgb = reverseVideo
+            ? palette[TextStyle.COLOR_INDEX_FOREGROUND]
+            : palette[TextStyle.COLOR_INDEX_BACKGROUND];
+        final int ghostAlpha = isDarkBackground(bgRgb) ? 108 : 114; // ~42-45%
+        final int ghostColor = (ghostAlpha << 24) | (fgRgb & 0x00FFFFFF);
+
+        final com.termux.terminal.TerminalBuffer screen = emulator.getScreen();
+        final Typeface prevTf = mTextPaint.getTypeface();
+        final int prevColor = mTextPaint.getColor();
+        final float prevSkew = mTextPaint.getTextSkewX();
+
+        final Typeface latinItalic = mItalicTypeface != null ? mItalicTypeface : mTypeface;
+        final boolean latinFakeItalic = (mItalicTypeface == null);
+        final char[] glyphBuf = new char[2];
+
+        try {
+            int gr = ghost.row;
+            int gc = ghost.col;
+            int cachedRowIdx = -1;
+            TerminalRow cachedRow = null;
+            String suf = ghost.suffix;
+
+            for (int i = 0; i < suf.length(); ) {
+                int cp = Character.codePointAt(suf, i);
+                int charCount = Character.charCount(cp);
+                int span = Math.max(1, WcWidth.width(cp));
+                if (gc + span > columns) {
+                    gr++;
+                    gc = 0;
+                }
+                if (gr >= rows) break;
+
+                // Stop if target cell is inside active text selection.
+                if (gr >= selectionY1 && gr <= selectionY2) {
+                    int sx1 = (gr == selectionY1) ? selectionX1 : 0;
+                    int sx2 = (gr == selectionY2) ? selectionX2 : columns - 1;
+                    if (gc >= sx1 && gc <= sx2) break;
+                    if (span == 2 && (gc + 1) >= sx1 && (gc + 1) <= sx2) break;
+                }
+
+                // Never paint ghost text over existing non-blank terminal cells.
+                if (gr != cachedRowIdx) {
+                    cachedRow = screen.allocateFullLineIfNecessary(screen.externalToInternalRow(gr));
+                    cachedRowIdx = gr;
+                }
+                if (cachedRow != null) {
+                    int idx = cachedRow.findStartOfColumn(gc);
+                    if (idx < cachedRow.getSpaceUsed()) {
+                        char ch = cachedRow.mText[idx];
+                        if (ch != ' ' && ch != 0) break;
+                    }
+                    if (span == 2 && gc + 1 < columns) {
+                        int idx2 = cachedRow.findStartOfColumn(gc + 1);
+                        if (idx2 < cachedRow.getSpaceUsed()) {
+                            char ch2 = cachedRow.mText[idx2];
+                            if (ch2 != ' ' && ch2 != 0) break;
+                        }
+                    }
+                }
+
+                if (cp != ' ') {
+                    int n = Character.toChars(cp, glyphBuf, 0);
+                    boolean useCjk = mCjkTypeface != null && isCjkCodePoint(cp);
+                    if (useCjk) {
+                        mTextPaint.setTypeface(mCjkTypeface);
+                        mTextPaint.setTextSkewX(-0.22f);
+                    } else {
+                        mTextPaint.setTypeface(latinItalic);
+                        mTextPaint.setTextSkewX(latinFakeItalic ? -0.22f : 0f);
+                    }
+                    mTextPaint.setColor(ghostColor);
+                    float x = gc * mFontWidth;
+                    float y = mFontLineSpacingAndAscent + (gr + 1) * mFontLineSpacing - mFontBaselineOffsetFromBottom;
+                    float slotW = span * mFontWidth;
+                    float measured = mTextPaint.measureText(glyphBuf, 0, n);
+                    float drawX = (measured > 0f && measured < slotW) ? (x + (slotW - measured) * 0.5f) : x;
+                    canvas.drawText(glyphBuf, 0, n, drawX, y, mTextPaint);
+                }
+                gc += span;
+                i += charCount;
+            }
+        } finally {
+            mTextPaint.setTypeface(prevTf);
+            mTextPaint.setColor(prevColor);
+            mTextPaint.setTextSkewX(prevSkew);
+        }
+    }
+
     private static boolean isDarkBackground(int argb) {
         int r = (argb >> 16) & 0xFF;
         int g = (argb >> 8) & 0xFF;

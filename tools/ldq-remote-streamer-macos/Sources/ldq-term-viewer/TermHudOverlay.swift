@@ -139,7 +139,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         case fontDec, fontInc, fontSlider, lhDec, lhInc, lhReset, cwDec, cwInc, cwReset
         case navFontLatin, navFontCjk, searchClear
         case fontItemLatin(String), fontItemCjk(String)
-        case cursorBar, cursorBlock, cursorUnderline, autoCopy
+        case cursorBar, cursorBlock, cursorUnderline, autoCopy, inlineSuggest
         case themeFollow, themeDark, themeLight
         case contrastOff, contrastBalanced, contrastHigh
         case schemeChip(String)
@@ -697,6 +697,8 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             updatePrefs { $0.cursorStyle = "underline" }
         case .autoCopy:
             updatePrefs { $0.autoCopySelection.toggle() }
+        case .inlineSuggest:
+            updatePrefs { $0.inlineSuggestEnabled.toggle() }
         case .themeFollow:
             updatePrefs { $0.themeOverride = "follow"; $0.colorSchemeId = "auto" }
         case .themeDark:
@@ -1122,7 +1124,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         } else if panelPage == .display || panelPage == .notify || isFontPage {
             let contentH: CGFloat
             if panelPage == .display {
-                contentH = 678.0
+                contentH = 720.0
             } else if panelPage == .notify {
                 contentH = 420.0
             } else if filteredFonts.isEmpty {
@@ -1641,7 +1643,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             }
 
         case .display:
-            let rC1 = NSRect(x: ix0, y: cy, width: iw, height: 312.0)
+            let rC1 = NSRect(x: ix0, y: cy, width: iw, height: 354.0)
             drawRoundRect(ctx: ctx, rect: rC1, radius: 12.0, fill: pal.surfaceSubtle, stroke: pal.hairlineBorder)
             drawText("字体与光标", in: NSRect(x: ix0 + 12, y: cy + 8, width: iw - 24, height: 18), size: 11.5, color: pal.textSecondary)
 
@@ -1775,7 +1777,24 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             ctx.fillEllipse(in: CGRect(x: knobX, y: rSw.midY - 7, width: 14, height: 14))
             ctx.restoreGState()
             pushClippedHit(rAuto, .autoCopy)
-            cy += 324.0
+
+            pal.hairlineBorder.setFill()
+            NSRect(x: ix0 + 12, y: cy + 309, width: iw - 24, height: 1).fill()
+            let rSug = NSRect(x: ix0 + 4, y: cy + 311, width: iw - 8, height: 39)
+            if hoveredKind == .inlineSuggest { drawRoundRect(ctx: ctx, rect: rSug, radius: 8, fill: pal.rowHoverBg) }
+            drawText("命令历史预测", in: NSRect(x: ix0 + 12, y: rSug.minY + 3, width: iw - 60, height: 18), size: 12.5, color: pal.textPrimary)
+            drawText("→ 补全，⌥/Ctrl+→ 逐词补全", in: NSRect(x: ix0 + 12, y: rSug.minY + 21, width: iw - 60, height: 15), size: 10.5, color: pal.textMuted)
+            let rSugSw = NSRect(x: ix0 + iw - 52, y: rSug.midY - 11, width: 40, height: 22)
+            drawRoundRect(ctx: ctx, rect: rSugSw, radius: 11,
+                          fill: prefs.inlineSuggestEnabled ? pal.accentPrimary : pal.appBg,
+                          stroke: prefs.inlineSuggestEnabled ? pal.accentPrimary : pal.borderStrong)
+            let sugKnobX = prefs.inlineSuggestEnabled ? (rSugSw.maxX - 18) : (rSugSw.minX + 4)
+            ctx.saveGState()
+            ctx.setFillColor((prefs.inlineSuggestEnabled ? pal.accentOnPrimary : pal.textSecondary).cgColor)
+            ctx.fillEllipse(in: CGRect(x: sugKnobX, y: rSugSw.midY - 7, width: 14, height: 14))
+            ctx.restoreGState()
+            pushClippedHit(rSug, .inlineSuggest)
+            cy += 366.0
 
             // Card 2: Appearance, 12 presets & contrast boost
             let rC2 = NSRect(x: ix0, y: cy, width: iw, height: 330.0)

@@ -181,6 +181,7 @@ internal data class TerminalUiSettings(
   val cursorScalePercent: Int = 150,
   val tapOpensKeyboard: Boolean = false,
   val autoCopySelection: Boolean = false,
+  val inlineSuggestEnabled: Boolean = true,
   val notifyEnabled: Boolean = true,
   val notifyAttention: Boolean = true,
   val notifyDesktop: Boolean = true,
@@ -215,6 +216,7 @@ internal object TerminalUiSettingsPrefs {
   private const val KEY_CURSOR_SCALE_PERCENT = "terminal_cursor_scale_percent"
   private const val KEY_TAP_OPENS_KEYBOARD = "terminal_tap_opens_keyboard_v2"
   private const val KEY_AUTO_COPY_SELECTION = "terminal_auto_copy_selection"
+  private const val KEY_INLINE_SUGGEST_ENABLED = "terminal_inline_suggest_enabled"
   private const val KEY_NOTIFY_ENABLED = "terminal_notify_enabled"
   private const val KEY_NOTIFY_ATTENTION = "terminal_notify_attention"
   private const val KEY_NOTIFY_DESKTOP = "terminal_notify_desktop"
@@ -265,6 +267,7 @@ internal object TerminalUiSettingsPrefs {
       cursorScalePercent = prefs.getInt(KEY_CURSOR_SCALE_PERCENT, 150).coerceIn(100, 300),
       tapOpensKeyboard = prefs.getBoolean(KEY_TAP_OPENS_KEYBOARD, false),
       autoCopySelection = prefs.getBoolean(KEY_AUTO_COPY_SELECTION, false),
+      inlineSuggestEnabled = prefs.getBoolean(KEY_INLINE_SUGGEST_ENABLED, true),
       notifyEnabled = prefs.getBoolean(KEY_NOTIFY_ENABLED, true),
       notifyAttention = prefs.getBoolean(KEY_NOTIFY_ATTENTION, true),
       notifyDesktop = prefs.getBoolean(KEY_NOTIFY_DESKTOP, true),
@@ -306,6 +309,7 @@ internal object TerminalUiSettingsPrefs {
       .putInt(KEY_CURSOR_SCALE_PERCENT, s.cursorScalePercent.coerceIn(100, 300))
       .putBoolean(KEY_TAP_OPENS_KEYBOARD, s.tapOpensKeyboard)
       .putBoolean(KEY_AUTO_COPY_SELECTION, s.autoCopySelection)
+      .putBoolean(KEY_INLINE_SUGGEST_ENABLED, s.inlineSuggestEnabled)
       .putBoolean(KEY_NOTIFY_ENABLED, s.notifyEnabled)
       .putBoolean(KEY_NOTIFY_ATTENTION, s.notifyAttention)
       .putBoolean(KEY_NOTIFY_DESKTOP, s.notifyDesktop)
@@ -1245,6 +1249,13 @@ internal fun TerminalControlPanelCard(
                     onUpdateSettings(settings.copy(cursorStyle = style))
                   },
                   modifier = Modifier.fillMaxWidth(),
+                )
+                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                MinimalSwitchRow(
+                  title = "命令历史预测",
+                  subtitle = "Bash/Zsh/CMD 右侧灰字提示，→ 或点击灰字补全，Ctrl+→ 逐词",
+                  checked = settings.inlineSuggestEnabled,
+                  onCheckedChange = { onUpdateSettings(settings.copy(inlineSuggestEnabled = it)) },
                 )
                 HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                 Row(

@@ -36,6 +36,14 @@ struct TermNotification {
   std::string body;
 };
 
+struct TermGhostSuggestion {
+  bool active = false;
+  int row = 0;       // 0-based viewport row where ghost suffix begins
+  int col = 0;       // 0-based viewport col where ghost suffix begins
+  bool cursorAtEnd = false;
+  std::string suffix; // UTF-8 single-line suffix (no CR/LF)
+};
+
 struct RenderCell {
   uint32_t chars[VTERM_MAX_CHARS_PER_CELL] = {};
   uint8_t charCount = 0;
@@ -83,6 +91,15 @@ public:
   void setNotificationCallback(NotificationFn fn) { onNotification_ = std::move(fn); }
   void setNotificationsSuppressed(bool suppressed) { notificationsSuppressed_ = suppressed; }
   bool notificationsSuppressed() const { return notificationsSuppressed_; }
+
+  // Inline ghost command suggestion (populated via private OSC 7771 from ldq-term-host)
+  const TermGhostSuggestion& ghostSuggestion() const { return ghost_; }
+  void clearGhostSuggestion();
+  bool canAcceptGhostAtCursor() const;
+  std::string consumeGhostAll();
+  std::string consumeGhostNextWord();
+  void onLocalTypedChar(uint32_t cp);
+  static int codepointDisplayWidth(uint32_t cp);
 
   void applyColorScheme(const ColorScheme& scheme);
   void writeBytes(const void* data, size_t len);
@@ -182,6 +199,7 @@ private:
   void emitNotification(TermNotificationKind kind, const std::string& title, const std::string& body);
   void handleOscNotification(int command, const std::string& payload);
   void handleOsc99Notification(const std::string& payload);
+  void handleOsc7771Suggestion(const std::string& payload);
 
   VTerm* vt_ = nullptr;
   VTermState* state_ = nullptr;
@@ -204,6 +222,8 @@ private:
   };
   std::vector<PendingOsc99> osc99Pending_;
   bool notificationsSuppressed_ = false;
+  TermGhostSuggestion ghost_{};
+  int ghostOptimisticCols_ = 0;
 
   int cols_ = 80;
   int rows_ = 24;
