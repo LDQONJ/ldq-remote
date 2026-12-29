@@ -951,18 +951,19 @@ func StartExtendStandby(parent context.Context, cfg ExtendStandbyConfig) (*Exten
 		return nil, fmt.Errorf("load/create client identity: %w", err)
 	}
 
-	bindIP := net.IPv4zero
+	var conn4 *net.UDPConn
 	if strings.TrimSpace(cfg.BindIP) == "127.0.0.1" {
-		bindIP = net.ParseIP("127.0.0.1")
+		conn4, err = net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	} else {
+		conn4, _, err = listenUDPWithBind(cfg.BindIP)
 	}
-	conn4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: bindIP, Port: 0})
 	if err != nil {
 		return nil, fmt.Errorf("listen standby udp4: %w", err)
 	}
 	var lanConn4 *net.UDPConn
 	wifiHint := getAndroidWifiHint()
 	if wifiHint.NetworkHandle != 0 && strings.TrimSpace(cfg.BindIP) != "127.0.0.1" {
-		if lc4, lErr := net.ListenUDP("udp4", &net.UDPAddr{IP: bindIP, Port: 0}); lErr == nil {
+		if lc4, lErr := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0}); lErr == nil {
 			if bErr := bindUDPConnToAndroidNetwork(lc4, wifiHint.NetworkHandle); bErr == nil {
 				lanConn4 = lc4
 			} else {

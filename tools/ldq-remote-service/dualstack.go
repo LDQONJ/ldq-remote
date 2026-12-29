@@ -576,11 +576,28 @@ func lookupDualStackIPsDefault(ctx context.Context, host string) ([]net.IP, erro
 	r6 := <-ch6
 
 	var combined []net.IP
+	var fakeFallback []net.IP
 	seen := make(map[string]struct{})
+	seenFake := make(map[string]struct{})
+	hasRealV4 := false
+	sawFakeV4 := false
 	add := func(ip net.IP) {
 		norm := normalizeIPString(ip)
 		if norm == "" {
 			return
+		}
+		if isFakeIPRange(ip) {
+			if ip.To4() != nil {
+				sawFakeV4 = true
+			}
+			if _, ok := seenFake[norm]; !ok {
+				seenFake[norm] = struct{}{}
+				fakeFallback = append(fakeFallback, ip)
+			}
+			return
+		}
+		if ip.To4() != nil {
+			hasRealV4 = true
 		}
 		if _, ok := seen[norm]; ok {
 			return
@@ -593,6 +610,16 @@ func lookupDualStackIPsDefault(ctx context.Context, host string) ([]net.IP, erro
 	}
 	for _, ip := range r6.ips {
 		add(ip)
+	}
+	if sawFakeV4 && !hasRealV4 && ctx.Err() == nil {
+		// System DNS returned a TUN Fake-IP (e.g. Clash/FlClash 28.0.0.0/8 or 198.18.0.0/15).
+		// Because physical-NIC-bound UDP sockets bypass the TUN device, bypass Fake-IP via direct DNS.
+		dnsCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+		directV4s := resolveIPv4ViaDirectDNS(dnsCtx, "auto", host)
+		cancel()
+		for _, ip := range directV4s {
+			add(ip)
+		}
 	}
 	if len(combined) > 0 {
 		if cacheKey != "" {
@@ -610,10 +637,23 @@ func lookupDualStackIPsDefault(ctx context.Context, host string) ([]net.IP, erro
 		for _, ip := range ips {
 			add(ip)
 		}
+		if sawFakeV4 && !hasRealV4 && ctx.Err() == nil {
+			dnsCtx, dCancel := context.WithTimeout(ctx, 900*time.Millisecond)
+			directV4s := resolveIPv4ViaDirectDNS(dnsCtx, "auto", host)
+			dCancel()
+			for _, ip := range directV4s {
+				add(ip)
+			}
+		}
 		if cacheKey != "" && len(combined) > 0 {
 			storeServerDNSCache(cacheKey, combined)
 		}
-		return combined, nil
+		if len(combined) > 0 {
+			return combined, nil
+		}
+	}
+	if len(fakeFallback) > 0 {
+		return fakeFallback, nil
 	}
 	if r4.err != nil {
 		return nil, r4.err
