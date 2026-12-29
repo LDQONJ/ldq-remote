@@ -198,6 +198,9 @@ class X11Backend final : public IDisplayBackend {
   void apply_privacy_state(bool force);
   void restore_dpms_if_needed();
   bool is_single_virtual_output() const;
+  bool has_active_prime_sink_output() const;
+  void sync_server_cursor_visibility();
+  void restore_server_cursor_if_hidden();
 
   int vdd_ctl_fd_ = -1;  // borrowed fd from ldq-remote-service; not closed here
   X11MutterDisplayClient mutter_disp_;
@@ -235,6 +238,7 @@ class X11Backend final : public IDisplayBackend {
   bool scale_physical_warned_ = false;
   bool dpms_forced_off_ = false;
   bool dpms_was_enabled_ = false;
+  bool server_cursor_hidden_ = false;
   ldq::linux_privacy::PrivacyFileStamp privacy_conf_stamp_{};
   ldq::linux_privacy::PrivacyFileStamp privacy_json_stamp_{};
 

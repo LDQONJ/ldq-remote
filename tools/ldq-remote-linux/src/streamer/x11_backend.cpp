@@ -384,6 +384,7 @@ bool X11Backend::open(const std::string& display_name) {
 void X11Backend::close() {
   teardown_virtual_display();
   privacy_curtain_.stop();
+  restore_server_cursor_if_hidden();
   restore_dpms_if_needed();
   release_all_held_inputs();
   restore_original_scale();
@@ -1440,6 +1441,7 @@ bool X11Backend::activate_or_update_virtual_display(
               vdd_mutter_ui_scale_, privacy_screen_enabled_ ? 1 : 0, want_blackout ? 1 : 0,
               vdd_curtain_active_ ? 1 : 0, vdd_used_mutter_ ? 1 : 0);
   std::fflush(stdout);
+  sync_server_cursor_visibility();
   return true;
 }
 
@@ -1532,6 +1534,7 @@ void X11Backend::teardown_virtual_display() {
   std::printf("[x11-vdd] virtual display released and physical layout restored (restored=%d)\n",
               restored ? 1 : 0);
   std::fflush(stdout);
+  sync_server_cursor_visibility();
 }
 
 void X11Backend::set_privacy_screen(bool enabled) {
@@ -1542,8 +1545,10 @@ void X11Backend::set_privacy_screen(bool enabled) {
     privacy_curtain_.hide();
     vdd_curtain_active_ = false;
     restore_dpms_if_needed();
+    sync_server_cursor_visibility();
     return;
   }
+  sync_server_cursor_visibility();
   if (vdd_acquired_ || (vdd_ctl_fd_ >= 0 && !is_greeter_session())) {
     // configure_stream() runs right after set_privacy_screen() and applies resolution,
     // privacy layout (blackout vs screensaver curtain), and scale in one atomic step.
@@ -2573,8 +2578,79 @@ bool X11Backend::init_capture_resources() {
       damage_ = 0;
     }
   }
+  sync_server_cursor_visibility();
   damage_dirty_ = true;
   return true;
+}
+
+bool X11Backend::has_active_prime_sink_output() const {
+  if (!cap_dpy_ || !use_xrandr_ || root_ == 0) return false;
+  XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
+  if (!res) return false;
+  XRRProviderResources* pres = XRRGetProviderResources(cap_dpy_, root_);
+  if (!pres) {
+    XRRFreeScreenResources(res);
+    return false;
+  }
+  bool active_sink = false;
+  for (int i = 0; i < pres->nproviders && !active_sink; ++i) {
+    XRRProviderInfo* pi = XRRGetProviderInfo(cap_dpy_, res, pres->providers[i]);
+    if (!pi) continue;
+    if ((pi->capabilities & RR_Capability_SinkOutput) != 0 && pi->nassociatedproviders > 0) {
+      for (int j = 0; j < pi->noutputs; ++j) {
+        XRROutputInfo* oi = XRRGetOutputInfo(cap_dpy_, res, pi->outputs[j]);
+        if (oi) {
+          if (oi->connection == RR_Connected && oi->crtc != None) {
+            active_sink = true;
+          }
+          XRRFreeOutputInfo(oi);
+          if (active_sink) break;
+        }
+      }
+    }
+    XRRFreeProviderInfo(pi);
+  }
+  XRRFreeProviderResources(pres);
+  XRRFreeScreenResources(res);
+  return active_sink;
+}
+
+void X11Backend::sync_server_cursor_visibility() {
+  if (!cap_dpy_ || !use_xfixes_ || root_ == 0) return;
+  // When a virtual display (vkms/i915 PRIME SinkOutput) or any PRIME SinkOutput is active,
+  // Xorg has no hardware cursor plane on the sink and falls back to miSprite/miDC software
+  // cursor. Under GLX compositors (e.g. Mutter on NVIDIA), GLX repaints bypass miSprite's
+  // 2D damage hooks so miSpriteGetImage() restores a stale 64x64 save-under square onto the
+  // framebuffer during XShmGetImage(). Hiding the Xorg server cursor via XFixes disables
+  // miSprite save-under completely while XFixesGetCursorImage() continues reporting live
+  // cursor shapes for client-side overlay rendering.
+  const bool want_hide = vdd_acquired_ || privacy_screen_enabled_ || has_active_prime_sink_output();
+  if (want_hide == server_cursor_hidden_) return;
+  g_last_x11_err.store(0);
+  if (want_hide) {
+    XFixesHideCursor(cap_dpy_, root_);
+  } else {
+    XFixesShowCursor(cap_dpy_, root_);
+  }
+  XSync(cap_dpy_, False);
+  if (g_last_x11_err.load() == 0) {
+    server_cursor_hidden_ = want_hide;
+    damage_dirty_ = true;
+    std::printf("[x11] server cursor %s (vdd=%d privacy=%d)\n",
+                server_cursor_hidden_ ? "hidden via XFixes" : "restored via XFixes",
+                vdd_acquired_ ? 1 : 0, privacy_screen_enabled_ ? 1 : 0);
+    std::fflush(stdout);
+  }
+}
+
+void X11Backend::restore_server_cursor_if_hidden() {
+  if (!server_cursor_hidden_) return;
+  if (cap_dpy_ && use_xfixes_ && root_ != 0) {
+    g_last_x11_err.store(0);
+    XFixesShowCursor(cap_dpy_, root_);
+    XSync(cap_dpy_, False);
+  }
+  server_cursor_hidden_ = false;
 }
 
 void X11Backend::drain_damage_events() {
