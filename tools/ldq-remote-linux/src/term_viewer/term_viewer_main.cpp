@@ -671,20 +671,6 @@ void drawIconTitlePlus(cairo_t* cr, double w, double h, uint32_t fg) {
   cairo_stroke(cr);
 }
 
-void drawIconTabClose(cairo_t* cr, double w, double h, uint32_t fg) {
-  double cx = w * 0.5;
-  double cy = h * 0.5;
-  double r = 3.6;
-  cairo_set_line_width(cr, 1.3);
-  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-  cairoSetRgb(cr, fg, 0.78);
-  cairo_move_to(cr, cx - r, cy - r);
-  cairo_line_to(cr, cx + r, cy + r);
-  cairo_move_to(cr, cx + r, cy - r);
-  cairo_line_to(cr, cx - r, cy + r);
-  cairo_stroke(cr);
-}
-
 std::string formatNetBytes(uint64_t b) {
   char buf[48]{};
   if (b >= 1024ULL * 1024ULL * 1024ULL) std::snprintf(buf, sizeof(buf), "%.2f GB", b / 1073741824.0);
@@ -1065,8 +1051,10 @@ class TermViewerApp {
   std::vector<SystemFontItem> cjk_font_items_;
   std::vector<std::string> cjk_fonts_;
   const ColorScheme* scheme_ = nullptr;
+  HudPalette chrome_{};
   HudPalette hud_{};
   bool is_light_ = false;
+  bool hud_is_light_ = false;
 
   double cell_w_ = 8.0;
   double cell_h_ = 18.0;
@@ -1252,10 +1240,10 @@ class TermViewerApp {
 
   void resolveEffectiveTheme() {
     scheme_ = &resolveColorScheme(prefs_.colorSchemeId, prefs_.themeOverride, app_theme);
-    is_light_ = (prefs_.themeOverride == "light")
-                    ? true
-                    : (prefs_.themeOverride == "dark" ? false : (prefs_.colorSchemeId != "auto" ? scheme_->isLight : (app_theme == "light")));
-    hud_ = hudPaletteForTheme(is_light_);
+    is_light_ = scheme_->isLight;
+    chrome_ = hudPaletteForTheme(is_light_);
+    hud_is_light_ = (app_theme == "light");
+    hud_ = hudPaletteForTheme(hud_is_light_);
   }
 
   std::string resolvedLatinFontName() const {
@@ -1316,7 +1304,7 @@ class TermViewerApp {
     std::vector<std::string> args = {
         host_exe, "serve-ui",
         "--socket", local_bridge_sock_,
-        "--theme", is_light_ ? "light" : "dark",
+        "--theme", (app_theme == "light") ? "light" : "dark",
     };
     if (!focus_session_id.empty()) {
       args.push_back("--focus-session");
@@ -1632,9 +1620,13 @@ class TermViewerApp {
 
     GtkWidget* add_btn = gtk_button_new();
     gtk_widget_set_name(add_btn, "ldq-split-plus");
+    gtk_widget_set_size_request(add_btn, 28, 24);
+    gtk_widget_set_valign(add_btn, GTK_ALIGN_CENTER);
     gtk_widget_set_tooltip_text(add_btn, "新建终端 (Ctrl+Shift+T)");
     GtkWidget* add_ico = gtk_drawing_area_new();
     gtk_widget_set_size_request(add_ico, 14, 14);
+    gtk_widget_set_halign(add_ico, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(add_ico, GTK_ALIGN_CENTER);
     g_signal_connect(add_ico, "draw", G_CALLBACK(+[](GtkWidget* w, cairo_t* cr, gpointer data) -> gboolean {
       auto* self = static_cast<TermViewerApp*>(data);
       GtkWidget* parent = gtk_widget_get_parent(w);
@@ -1650,14 +1642,17 @@ class TermViewerApp {
 
     GtkWidget* sep = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
     gtk_widget_set_name(sep, "ldq-split-sep");
-    gtk_widget_set_margin_top(sep, 6);
-    gtk_widget_set_margin_bottom(sep, 6);
+    gtk_widget_set_valign(sep, GTK_ALIGN_CENTER);
 
     GtkWidget* shell_btn = gtk_button_new();
     gtk_widget_set_name(shell_btn, "ldq-split-drop");
+    gtk_widget_set_size_request(shell_btn, 24, 24);
+    gtk_widget_set_valign(shell_btn, GTK_ALIGN_CENTER);
     gtk_widget_set_tooltip_text(shell_btn, "选择 Shell 新建");
     GtkWidget* drop_ico = gtk_drawing_area_new();
     gtk_widget_set_size_request(drop_ico, 12, 14);
+    gtk_widget_set_halign(drop_ico, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(drop_ico, GTK_ALIGN_CENTER);
     g_signal_connect(drop_ico, "draw", G_CALLBACK(+[](GtkWidget* w, cairo_t* cr, gpointer data) -> gboolean {
       auto* self = static_cast<TermViewerApp*>(data);
       GtkWidget* parent = gtk_widget_get_parent(w);
@@ -2184,8 +2179,16 @@ class TermViewerApp {
     std::string active_bg = hexColor(scheme_->bg);
     std::string strip_bg = hexColor(scheme_->stripBg);
     std::string hover_bg = hexColor(scheme_->tabHoverBg);
-    std::string menu_bg = is_light_ ? "#FFFFFF" : hexColor(hud_.surfaceElevated);
-    std::string menu_hover_bg = is_light_ ? "#EBEEF3" : hud_.chipHover;
+    std::string menu_bg = is_light_ ? "#FFFFFF" : hexColor(chrome_.surfaceElevated);
+    std::string menu_hover_bg = is_light_ ? "#EBEEF3" : chrome_.chipHover;
+    std::string tooltip_bg = is_light_ ? "#FFFFFF" : "#2D2D36";
+    std::string tooltip_border = is_light_ ? "#CBD0D8" : "#52525B";
+    std::string chrome_border = hexColor(chrome_.hairlineBorder);
+    std::string chrome_border_strong = hexColor(chrome_.borderStrong);
+    std::string chrome_text_fg = hexColor(chrome_.textPrimary);
+    std::string chrome_sec_fg = hexColor(chrome_.textSecondary);
+    std::string chrome_muted_fg = hexColor(chrome_.textMuted);
+    std::string chrome_dot_col = route_connected_ ? hexColor(chrome_.statusSuccess) : hexColor(chrome_.statusWarning);
     std::string border = hexColor(hud_.hairlineBorder);
     std::string border_strong = hexColor(hud_.borderStrong);
     std::string text_fg = hexColor(hud_.textPrimary);
@@ -2197,17 +2200,17 @@ class TermViewerApp {
     std::string danger_fg = hexColor(hud_.statusDanger);
 
     std::ostringstream css;
-    css << "window#ldq-main-window { color: " << text_fg << "; }\n"
-        << "window.popup { background-color: " << menu_bg << "; background-image: none; color: " << text_fg << "; }\n"
-        << "menu { background-color: " << menu_bg << "; background-image: none; color: " << text_fg << "; border: 1px solid " << border_strong << "; padding: 4px; }\n"
-        << "menu separator { background-color: " << border << "; min-height: 1px; margin: 4px 6px; }\n"
-        << "menuitem { background-color: transparent; background-image: none; color: " << text_fg << "; border-radius: 5px; padding: 6px 12px; min-height: 24px; }\n"
-        << "menuitem label { color: " << text_fg << "; font-size: 13px; }\n"
-        << "menuitem:hover { background-color: " << menu_hover_bg << "; color: " << text_fg << "; }\n"
-        << "menuitem:hover label { color: " << text_fg << "; }\n"
-        << "menuitem:disabled, menuitem:disabled label { color: " << muted_fg << "; }\n"
-        << "window.tooltip { background-color: " << menu_bg << "; background-image: none; color: " << text_fg << "; border: 1px solid " << border_strong << "; border-radius: 6px; }\n"
-        << "window.tooltip label { color: " << text_fg << "; }\n"
+    css << "window#ldq-main-window { color: " << chrome_text_fg << "; }\n"
+        << "window.popup { background-color: " << menu_bg << "; background-image: none; color: " << chrome_text_fg << "; }\n"
+        << "menu { background-color: " << menu_bg << "; background-image: none; color: " << chrome_text_fg << "; border: 1px solid " << chrome_border_strong << "; padding: 4px; }\n"
+        << "menu separator { background-color: " << chrome_border << "; min-height: 1px; margin: 4px 6px; }\n"
+        << "menuitem { background-color: transparent; background-image: none; color: " << chrome_text_fg << "; border-radius: 5px; padding: 6px 12px; min-height: 24px; }\n"
+        << "menuitem label { color: " << chrome_text_fg << "; font-size: 13px; }\n"
+        << "menuitem:hover { background-color: " << menu_hover_bg << "; color: " << chrome_text_fg << "; }\n"
+        << "menuitem:hover label { color: " << chrome_text_fg << "; }\n"
+        << "menuitem:disabled, menuitem:disabled label { color: " << chrome_muted_fg << "; }\n"
+        << "window.tooltip, window.tooltip.background { background-color: " << tooltip_bg << "; background-image: none; color: " << chrome_text_fg << "; border: 1px solid " << tooltip_border << "; border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0," << (is_light_ ? "0.14" : "0.42") << "); }\n"
+        << "window.tooltip label { color: " << chrome_text_fg << "; font-size: 12px; padding: 2px 6px; }\n"
         << "window.background.csd:not(.maximized) { background: transparent; border-radius: 10px; }\n"
         << "window.background.csd.maximized { background: " << active_bg << "; border-radius: 0; }\n"
         << "decoration { border-radius: 10px; }\n"
@@ -2215,40 +2218,40 @@ class TermViewerApp {
         << "#ldq-canvas { background: transparent; }\n"
         << "#ldq-title-strip { background: " << strip_bg << "; border: none; border-radius: 10px 10px 0 0; min-height: 36px; padding: 0; margin: 0; }\n"
         << "window.maximized #ldq-title-strip { border-radius: 0; }\n"
-        << "#ldq-title-strip button { min-height: 0; min-width: 0; outline: none; background-image: none; }\n"
+        << "#ldq-title-strip button { outline: none; background-image: none; }\n"
         << ".ldq-tab { background: transparent; border: none; border-radius: 7px 7px 0 0; padding: 0; margin: 5px 0 0 0; min-width: 132px; }\n"
         << ".ldq-tab:hover { background: " << hover_bg << "; }\n"
         << ".ldq-tab-active { background: " << active_bg << "; border: none; border-radius: 7px 7px 0 0; padding: 0; margin: 5px 0 0 0; min-width: 132px; }\n"
-        << ".ldq-tab-dragging { background: " << active_bg << "; border: 1px solid " << border_strong << "; border-bottom: none; border-radius: 7px 7px 0 0; padding: 0; margin: 5px 0 0 0; min-width: 132px; }\n"
+        << ".ldq-tab-dragging { background: " << active_bg << "; border: 1px solid " << chrome_border_strong << "; border-bottom: none; border-radius: 7px 7px 0 0; padding: 0; margin: 5px 0 0 0; min-width: 132px; }\n"
         << ".ldq-tab-ev { background: transparent; }\n"
-        << ".ldq-tab-label { background: transparent; padding: 0 4px; margin: 0; color: " << muted_fg << "; font-size: 13px; min-height: 28px; }\n"
-        << ".ldq-tab-active .ldq-tab-label { color: " << text_fg << "; font-weight: 600; }\n"
-        << ".ldq-tab-rename-entry { background: " << strip_bg << "; color: " << text_fg << "; border: 1px solid " << border_strong << "; border-radius: 5px; padding: 0 6px; margin: 3px 2px; min-height: 22px; font-size: 13px; box-shadow: none; outline: none; }\n"
-        << ".ldq-tab-btn { background: transparent; border: none; box-shadow: none; padding: 0 4px; margin: 0; color: " << muted_fg << "; font-size: 13px; min-height: 28px; }\n"
-        << ".ldq-tab-active .ldq-tab-btn { color: " << text_fg << "; font-weight: 600; }\n"
-        << ".ldq-tab-close { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0 5px 0 2px; min-height: 22px; min-width: 22px; border-radius: 5px; }\n"
-        << ".ldq-tab-close:hover { background: " << (is_light_ ? "rgba(0,0,0,0.08)" : "rgba(255,255,255,0.12)") << "; }\n"
+        << ".ldq-tab-label { background: transparent; padding: 0 4px; margin: 0; color: " << chrome_muted_fg << "; font-size: 13px; min-height: 28px; }\n"
+        << ".ldq-tab-active .ldq-tab-label { color: " << chrome_text_fg << "; font-weight: 600; }\n"
+        << ".ldq-tab-rename-entry { background: " << strip_bg << "; color: " << chrome_text_fg << "; border: 1px solid " << chrome_border_strong << "; border-radius: 5px; padding: 0 6px; margin: 3px 2px; min-height: 22px; font-size: 13px; box-shadow: none; outline: none; }\n"
+        << "#ldq-title-strip button.ldq-tab-btn { background: transparent; border: none; box-shadow: none; padding: 0 4px; margin: 0; color: " << chrome_muted_fg << "; font-size: 13px; min-height: 28px; }\n"
+        << ".ldq-tab-active .ldq-tab-btn { color: " << chrome_text_fg << "; font-weight: 600; }\n"
+        << "#ldq-title-strip button.ldq-tab-close { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0 6px 0 2px; min-height: 20px; min-width: 20px; border-radius: 4px; }\n"
+        << "#ldq-title-strip button.ldq-tab-close:hover { background: " << (is_light_ ? "rgba(0,0,0,0.16)" : "rgba(255,255,255,0.16)") << "; }\n"
         << "#ldq-newtab-split { background: transparent; border-radius: 6px; padding: 0; margin: 0; }\n"
-        << "#ldq-split-plus { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; min-width: 28px; min-height: 26px; border-radius: 6px; }\n"
-        << "#ldq-split-drop { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; min-width: 24px; min-height: 26px; border-radius: 6px; }\n"
-        << "#ldq-split-plus:hover, #ldq-split-drop:hover { background: " << hover_bg << "; }\n"
-        << "#ldq-split-sep { background: " << (is_light_ ? "rgba(0,0,0,0.14)" : "rgba(255,255,255,0.14)") << "; min-width: 1px; margin: 6px 1px; }\n"
+        << "#ldq-title-strip button#ldq-split-plus { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; min-width: 28px; min-height: 24px; border-radius: 6px; }\n"
+        << "#ldq-title-strip button#ldq-split-drop { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; min-width: 24px; min-height: 24px; border-radius: 6px; }\n"
+        << "#ldq-title-strip button#ldq-split-plus:hover, #ldq-title-strip button#ldq-split-drop:hover { background: " << hover_bg << "; }\n"
+        << "#ldq-split-sep { background: " << (is_light_ ? "rgba(0,0,0,0.14)" : "rgba(255,255,255,0.14)") << "; min-width: 1px; min-height: 12px; margin: 0; }\n"
         << "#ldq-status-pill { background: " << (is_light_ ? "rgba(0,0,0,0.06)" : "rgba(255,255,255,0.08)") << "; border: none; border-radius: 12px; padding: 2px 10px; margin: 0; min-height: 22px; }\n"
-        << "#ldq-status-dot { color: " << dot_col << "; font-size: 8.5px; }\n"
-        << "#ldq-status-label { color: " << sec_fg << "; font-size: 12px; font-weight: 500; }\n"
-        << "#ldq-banner { background: " << hud_.bannerBg << "; color: " << hud_.bannerFg << "; padding: 5px 10px; border-bottom: 1px solid " << border << "; }\n"
-        << "#ldq-banner label { color: " << hud_.bannerFg << "; font-size: 12px; }\n"
-        << "#ldq-banner-btn { background: " << hover_bg << "; color: " << text_fg << "; border: 1px solid " << border_strong << "; border-radius: 6px; padding: 2px 9px; font-size: 11px; min-height: 22px; }\n"
+        << "#ldq-status-dot { color: " << chrome_dot_col << "; font-size: 8.5px; }\n"
+        << "#ldq-status-label { color: " << chrome_sec_fg << "; font-size: 12px; font-weight: 500; }\n"
+        << "#ldq-banner { background: " << chrome_.bannerBg << "; color: " << chrome_.bannerFg << "; padding: 5px 10px; border-bottom: 1px solid " << chrome_border << "; }\n"
+        << "#ldq-banner label { color: " << chrome_.bannerFg << "; font-size: 12px; }\n"
+        << "#ldq-banner-btn { background: " << hover_bg << "; color: " << chrome_text_fg << "; border: 1px solid " << chrome_border_strong << "; border-radius: 6px; padding: 2px 9px; font-size: 11px; min-height: 22px; }\n"
         << "scrollbar#ldq-scrollbar, #ldq-scrollbar contents, #ldq-scrollbar trough { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; min-width: 6px; }\n"
         << "#ldq-scrollbar slider { background: " << (is_light_ ? "rgba(0,0,0,0.22)" : "rgba(255,255,255,0.22)") << "; border: none; box-shadow: none; border-radius: 3px; min-width: 4px; min-height: 24px; margin: 2px 1px; }\n"
         << "#ldq-scrollbar slider:hover { background: " << (is_light_ ? "rgba(0,0,0,0.38)" : "rgba(255,255,255,0.36)") << "; }\n"
         << "#ldq-fab { background: transparent; border: none; box-shadow: none; padding: 0; margin: 0; }\n"
-        << "#ldq-hud-card { background: " << hud_.panelSurfaceRgba << "; border: 1px solid " << hud_.panelBorderRgba << "; border-radius: 16px; padding-bottom: 2px; color: " << text_fg << "; box-shadow: 0 14px 36px rgba(0,0,0," << (is_light_ ? "0.14" : "0.52") << "); }\n"
+        << "#ldq-hud-card { background: " << hud_.panelSurfaceRgba << "; border: 1px solid " << hud_.panelBorderRgba << "; border-radius: 16px; padding-bottom: 2px; color: " << text_fg << "; box-shadow: 0 14px 36px rgba(0,0,0," << (hud_is_light_ ? "0.14" : "0.52") << "); }\n"
         << "#ldq-hud-card button { background-image: none; outline: none; }\n"
         << "#ldq-hud-scroll, #ldq-hud-scroll viewport { background: transparent; border: none; box-shadow: none; border-radius: 0 0 15px 15px; }\n"
         << "#ldq-hud-scroll undershoot.top, #ldq-hud-scroll undershoot.bottom, #ldq-hud-scroll overshoot.top, #ldq-hud-scroll overshoot.bottom { background: none; background-image: none; border: none; box-shadow: none; }\n"
         << "#ldq-hud-scroll scrollbar, #ldq-hud-scroll scrollbar trough { background: transparent; border: none; box-shadow: none; min-width: 5px; margin: 4px 2px; }\n"
-        << "#ldq-hud-scroll scrollbar slider { background: " << (is_light_ ? "rgba(0,0,0,0.18)" : "rgba(255,255,255,0.18)") << "; border: none; border-radius: 3px; min-width: 4px; }\n"
+        << "#ldq-hud-scroll scrollbar slider { background: " << (hud_is_light_ ? "rgba(0,0,0,0.18)" : "rgba(255,255,255,0.18)") << "; border: none; border-radius: 3px; min-width: 4px; }\n"
         << ".hud-header { padding: 10px 12px 9px 12px; border-bottom: 1px solid " << border << "; }\n"
         << ".hud-title { color: " << text_fg << "; font-size: 12.5px; font-weight: 700; }\n"
         << ".hud-subtitle { color: " << sec_fg << "; font-size: 10.5px; }\n"
@@ -2323,11 +2326,11 @@ class TermViewerApp {
         << ".hud-net-action-btn:hover { background: " << hud_.chipHover << "; border-color: " << border_strong << "; }\n"
         << ".hud-net-card { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 10px; padding: 10px; }\n"
         << ".hud-net-card-flush { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 10px; padding: 4px 10px; }\n"
-        << ".hud-notice-banner { background: " << (is_light_ ? "rgba(217,119,6,0.10)" : "rgba(245,158,11,0.14)") << "; border: 1px solid " << (is_light_ ? "rgba(217,119,6,0.42)" : "rgba(245,158,11,0.55)") << "; border-radius: 10px; padding: 7px 10px; color: " << hexColor(hud_.statusWarning) << "; font-size: 11.5px; font-weight: 500; }\n"
+        << ".hud-notice-banner { background: " << (hud_is_light_ ? "rgba(217,119,6,0.10)" : "rgba(245,158,11,0.14)") << "; border: 1px solid " << (hud_is_light_ ? "rgba(217,119,6,0.42)" : "rgba(245,158,11,0.55)") << "; border-radius: 10px; padding: 7px 10px; color: " << hexColor(hud_.statusWarning) << "; font-size: 11.5px; font-weight: 500; }\n"
         << ".hud-route-row { background: " << hexColor(hud_.surfaceSubtle) << "; border: 1px solid " << border << "; border-radius: 8px; padding: 4px 9px; min-height: 22px; color: " << sec_fg << "; box-shadow: none; }\n"
-        << ".hud-route-row:hover { background: " << (is_light_ ? "#EBEEF3" : "#24242C") << "; border-color: " << border_strong << "; }\n"
+        << ".hud-route-row:hover { background: " << (hud_is_light_ ? "#EBEEF3" : "#24242C") << "; border-color: " << border_strong << "; }\n"
         << ".hud-route-row:disabled { opacity: 0.78; }\n"
-        << ".hud-route-active { background: " << (is_light_ ? "rgba(22,163,74,0.10)" : "rgba(52,199,89,0.14)") << "; border: 1px solid " << (is_light_ ? "rgba(22,163,74,0.45)" : "rgba(52,199,89,0.58)") << "; border-radius: 8px; padding: 4px 9px; min-height: 22px; color: " << text_fg << "; box-shadow: none; }\n"
+        << ".hud-route-active { background: " << (hud_is_light_ ? "rgba(22,163,74,0.10)" : "rgba(52,199,89,0.14)") << "; border: 1px solid " << (hud_is_light_ ? "rgba(22,163,74,0.45)" : "rgba(52,199,89,0.58)") << "; border-radius: 8px; padding: 4px 9px; min-height: 22px; color: " << text_fg << "; box-shadow: none; }\n"
         << ".hud-route-title-act { color: " << text_fg << "; font-size: 11.5px; font-weight: 500; }\n"
         << ".hud-route-title-std { color: " << sec_fg << "; font-size: 11.5px; font-weight: 500; }\n"
         << ".hud-route-title-off { color: " << muted_fg << "; font-size: 11.5px; font-weight: 500; }\n"
@@ -2335,11 +2338,11 @@ class TermViewerApp {
         << ".hud-route-met-std { color: " << muted_fg << "; font-size: 11px; font-weight: 500; font-feature-settings: \"tnum\"; }\n"
         << ".hud-net-chip { background: " << hexColor(hud_.appBg) << "; border: 1px solid " << border << "; border-radius: 8px; padding: 2px 9px; min-height: 28px; color: " << sec_fg << "; font-size: 11.5px; font-weight: 500; box-shadow: none; }\n"
         << ".hud-net-chip:hover { background: " << hexColor(hud_.surfaceElevated) << "; border-color: " << border_strong << "; color: " << text_fg << "; }\n"
-        << ".hud-net-chip-active { background: " << (is_light_ ? "#FFFFFF" : "#1B1B20") << "; border: 1px solid " << accent_bg << "; border-radius: 8px; padding: 2px 9px; min-height: 28px; color: " << text_fg << "; font-size: 11.5px; font-weight: 600; box-shadow: none; }\n"
+        << ".hud-net-chip-active { background: " << (hud_is_light_ ? "#FFFFFF" : "#1B1B20") << "; border: 1px solid " << accent_bg << "; border-radius: 8px; padding: 2px 9px; min-height: 28px; color: " << text_fg << "; font-size: 11.5px; font-weight: 600; box-shadow: none; }\n"
         << ".hud-relay-plus { color: " << muted_fg << "; font-size: 12px; font-weight: 500; }\n"
         << ".hud-relay-check { color: " << hexColor(hud_.statusSuccess) << "; font-size: 12px; font-weight: 700; }\n"
         << ".hud-primary-btn { background: " << accent_bg << "; border: 1px solid " << accent_bg << "; border-radius: 9px; color: " << accent_fg << "; font-size: 12px; font-weight: 600; min-height: 33px; padding: 0 12px; box-shadow: none; }\n"
-        << ".hud-primary-btn:hover { background: " << (is_light_ ? "#27272A" : "#FFFFFF") << "; }\n"
+        << ".hud-primary-btn:hover { background: " << (hud_is_light_ ? "#27272A" : "#FFFFFF") << "; }\n"
         << ".hud-warn-lbl { color: " << hexColor(hud_.statusWarning) << "; font-size: 11.5px; font-weight: 500; }\n"
         << ".hud-expand-hdr { background: transparent; border: none; border-radius: 8px; padding: 2px 4px; min-height: 38px; box-shadow: none; }\n"
         << ".hud-expand-hdr:hover { background: " << hud_.rowHoverRgba << "; }\n";
@@ -3487,8 +3490,15 @@ class TermViewerApp {
     gtk_box_pack_start(GTK_BOX(card2),
         makeSegmentedControl({{"follow", "跟随应用"}, {"dark", "深色"}, {"light", "浅色"}}, prefs_.themeOverride,
             +[](TermViewerApp* s, const std::string& val) {
+              const ColorScheme* cur = findColorScheme(s->prefs_.colorSchemeId);
               s->prefs_.themeOverride = val;
-              s->prefs_.colorSchemeId = "auto";
+              if (val == "dark") {
+                if (!cur || cur->isLight) s->prefs_.colorSchemeId = "auto";
+              } else if (val == "light") {
+                if (!cur || !cur->isLight) s->prefs_.colorSchemeId = "auto";
+              } else {
+                s->prefs_.colorSchemeId = "auto";
+              }
               s->applyThemeAndSchemeChange();
               s->rebuildHudPanel();
             }), FALSE, FALSE, 0);
@@ -3516,7 +3526,12 @@ class TermViewerApp {
       auto scCb = +[](GtkWidget* w, gpointer) {
         auto* p = static_cast<std::pair<TermViewerApp*, std::string>*>(g_object_get_data(G_OBJECT(w), "ldq-sc"));
         if (!p) return;
-        p->first->prefs_.colorSchemeId = p->second;
+        if (const ColorScheme* sc = findColorScheme(p->second)) {
+          p->first->prefs_.colorSchemeId = sc->id;
+          p->first->prefs_.themeOverride = sc->isLight ? "light" : "dark";
+        } else {
+          p->first->prefs_.colorSchemeId = p->second;
+        }
         p->first->applyThemeAndSchemeChange();
         p->first->rebuildHudPanel();
       };
@@ -4393,9 +4408,9 @@ class TermViewerApp {
     self->rebuildHudPanel();
   }
 
-  void applyThemeAndSchemeChange() {
+  void applyThemeAndSchemeChange(bool save_prefs = true) {
     resolveEffectiveTheme();
-    saveTermPrefs(prefs_);
+    if (save_prefs) saveTermPrefs(prefs_);
     applyCss();
     for (auto& t : tabs_) {
       if (t->buffer) t->buffer->applyColorScheme(*scheme_);
@@ -4874,7 +4889,7 @@ class TermViewerApp {
       if (tw.icon) {
         auto* c = static_cast<IconDrawCtx*>(g_object_get_data(G_OBJECT(tw.icon), "ldq-ico"));
         if (c) {
-          c->color = is_active ? hud_.textPrimary : hud_.textMuted;
+          c->color = is_active ? scheme_->textPrimary : scheme_->textMuted;
           gtk_widget_queue_draw(tw.icon);
         }
       }
@@ -5214,9 +5229,33 @@ class TermViewerApp {
 
       GtkWidget* close_btn = gtk_button_new();
       gtk_style_context_add_class(gtk_widget_get_style_context(close_btn), "ldq-tab-close");
+      gtk_widget_set_size_request(close_btn, 20, 20);
       gtk_widget_set_valign(close_btn, GTK_ALIGN_CENTER);
       gtk_widget_set_tooltip_text(close_btn, "关闭标签页并结束会话 (Ctrl+Shift+W)");
-      GtkWidget* close_ico = makeIconWidget(10, 10, drawIconTabClose, &ico_col);
+      GtkWidget* close_ico = gtk_drawing_area_new();
+      gtk_widget_set_size_request(close_ico, 10, 10);
+      gtk_widget_set_halign(close_ico, GTK_ALIGN_CENTER);
+      gtk_widget_set_valign(close_ico, GTK_ALIGN_CENTER);
+      g_signal_connect(close_ico, "draw", G_CALLBACK(+[](GtkWidget* w, cairo_t* cr, gpointer data) -> gboolean {
+        auto* self = static_cast<TermViewerApp*>(data);
+        GtkWidget* btn = gtk_widget_get_parent(w);
+        GtkWidget* pill_w = btn ? gtk_widget_get_parent(btn) : nullptr;
+        bool hovered = btn && ((gtk_widget_get_state_flags(btn) & GTK_STATE_FLAG_PRELIGHT) != 0);
+        bool active = pill_w && gtk_style_context_has_class(gtk_widget_get_style_context(pill_w), "ldq-tab-active");
+        uint32_t fg = (hovered || active) ? self->scheme_->textPrimary : self->scheme_->textMuted;
+        double cx = gtk_widget_get_allocated_width(w) * 0.5;
+        double cy = gtk_widget_get_allocated_height(w) * 0.5;
+        double r = 3.6;
+        cairo_set_line_width(cr, 1.3);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairoSetRgb(cr, fg, hovered ? 1.0 : 0.72);
+        cairo_move_to(cr, cx - r, cy - r);
+        cairo_line_to(cr, cx + r, cy + r);
+        cairo_move_to(cr, cx + r, cy - r);
+        cairo_line_to(cr, cx - r, cy + r);
+        cairo_stroke(cr);
+        return FALSE;
+      }), this);
       gtk_container_add(GTK_CONTAINER(close_btn), close_ico);
       auto* cctx = new std::pair<TermViewerApp*, uint32_t>(this, lid);
       g_object_set_data_full(G_OBJECT(close_btn), "ldq-cctx", cctx, +[](gpointer d) {
@@ -5349,8 +5388,9 @@ class TermViewerApp {
         saved_domain_ = root.getString("savedDomain");
         default_username_ = root.getString("defaultUsername");
         if (auto th = root.getString("theme"); !th.empty()) {
-          app_theme = th;
-          applyThemeAndSchemeChange();
+          app_theme = (th == "light") ? "light" : "dark";
+          applyThemeAndSchemeChange(false);
+          rebuildHudPanel();
         }
         updateWindowTitle();
         updateStatusPill();
@@ -5362,10 +5402,12 @@ class TermViewerApp {
         route_connected_ = root.getBool("connected", route_connected_);
         if (auto rl = root.getString("routeLabel"); !rl.empty()) route_label_ = rl;
         rtt_ms_ = root.getNumber("rttMs", rtt_ms_);
-        if (auto th = root.getString("theme"); !th.empty() && th != app_theme) {
-          app_theme = th;
-          if (prefs_.themeOverride == "follow" && prefs_.colorSchemeId == "auto") {
-            applyThemeAndSchemeChange();
+        if (auto th = root.getString("theme"); !th.empty()) {
+          std::string norm = (th == "light") ? "light" : "dark";
+          if (norm != app_theme) {
+            app_theme = norm;
+            applyThemeAndSchemeChange(false);
+            if (hud_open_) rebuildHudPanel();
           }
         }
         updateStatusPill();
@@ -5730,12 +5772,12 @@ class TermViewerApp {
       int c = 0;
       while (c < cols) {
         const auto& cell = row_cells[static_cast<size_t>(c)];
-        uint32_t bg = cell.reverse ? cell.fg : cell.bg;
+        uint32_t bg = cell.bg;
         if (cell.selected) bg = is_light_ ? 0xBFDBFE : 0x2563EB;
         int end = c + 1;
         while (end < cols) {
           const auto& nxt = row_cells[static_cast<size_t>(end)];
-          uint32_t nbg = nxt.reverse ? nxt.fg : nxt.bg;
+          uint32_t nbg = nxt.bg;
           if (nxt.selected) nbg = is_light_ ? 0xBFDBFE : 0x2563EB;
           if (nbg != bg) break;
           end++;
@@ -5761,7 +5803,7 @@ class TermViewerApp {
           c++;
           continue;
         }
-        uint32_t fg = cell.reverse ? cell.bg : cell.fg;
+        uint32_t fg = cell.fg;
         if (cell.selected) fg = is_light_ ? 0x0F172A : 0xFFFFFF;
         const int cell_span = std::max<int>(1, cell.width);
         if (cell.charCount == 1 &&
@@ -6496,7 +6538,9 @@ int main(int argc, char** argv) {
     if (arg == "--local") app.local_mode = true;
     else if (arg == "--socket" && i + 1 < argc) app.sock_path = argv[++i];
     else if (arg == "--profile" && i + 1 < argc) app.profile_id = argv[++i];
-    else if (arg == "--theme" && i + 1 < argc) app.app_theme = argv[++i];
+    else if (arg == "--theme" && i + 1 < argc) {
+      app.app_theme = (std::string(argv[++i]) == "light") ? "light" : "dark";
+    }
     else if (arg == "--focus-session" && i + 1 < argc) app.focus_session_id = argv[++i];
     else if (arg == "--version" || arg == "-v") { std::puts("ldq-term-viewer linux"); return 0; }
   }
