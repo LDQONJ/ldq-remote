@@ -2897,6 +2897,27 @@ unsigned int X11Backend::resolve_x11_keycode_locked(uint16_t scancode, bool exte
   return keymap::win_scancode_to_x11_keycode(scancode, extended);
 }
 
+uint32_t X11Backend::keyboard_repeat_delay_ms() const {
+  const int64_t now_ms = static_cast<int64_t>(steady_now_ms());
+  std::lock_guard<std::mutex> lk(inp_mu_);
+  if (last_repeat_delay_query_ms_ != 0 && (now_ms - last_repeat_delay_query_ms_) < 5000) {
+    return cached_repeat_delay_ms_;
+  }
+  last_repeat_delay_query_ms_ = now_ms;
+  if (!inp_dpy_) return cached_repeat_delay_ms_;
+  XkbDescPtr desc = XkbAllocKeyboard();
+  if (desc) {
+    if (XkbGetControls(inp_dpy_, XkbRepeatKeysMask, desc) == Success && desc->ctrls) {
+      const unsigned int d = desc->ctrls->repeat_delay;
+      if (d >= 100U && d <= 5000U) {
+        cached_repeat_delay_ms_ = static_cast<uint32_t>(d);
+      }
+    }
+    XkbFreeKeyboard(desc, 0, True);
+  }
+  return cached_repeat_delay_ms_;
+}
+
 void X11Backend::inject_key_scancode(
     uint16_t scancode,
     bool is_down,

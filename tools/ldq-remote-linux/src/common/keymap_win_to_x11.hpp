@@ -71,6 +71,34 @@ inline unsigned int win_scancode_to_x11_keycode(uint16_t sc, bool extended) {
   return evdev == 0 ? 0U : static_cast<unsigned int>(evdev + 8);
 }
 
+inline bool is_modifier_or_lock_scancode(uint16_t sc, bool extended) {
+  if (!extended) {
+    switch (sc) {
+      case 0x1D:  // Left Ctrl
+      case 0x2A:  // Left Shift
+      case 0x36:  // Right Shift
+      case 0x38:  // Left Alt
+      case 0x3A:  // CapsLock
+      case 0x45:  // Pause
+      case 0x46:  // ScrollLock
+        return true;
+      default:
+        return false;
+    }
+  }
+  switch (sc) {
+    case 0x1D:  // Right Ctrl
+    case 0x37:  // PrintScreen
+    case 0x38:  // Right Alt / AltGr
+    case 0x45:  // NumLock
+    case 0x5B:  // Left Super / Win
+    case 0x5C:  // Right Super / Win
+      return true;
+    default:
+      return false;
+  }
+}
+
 // Returns the X11 KeySym (from <X11/keysym.h>) for keys whose X11 keycodes differ between
 // XKB "evdev" rules (physical desktops) and "base"/"xfree86" rules (dummy Xorg, XRDP, VNC).
 // Callers should prefer XKeysymToKeycode(dpy, sym) when non-zero, falling back to

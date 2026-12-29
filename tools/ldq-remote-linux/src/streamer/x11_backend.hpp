@@ -68,6 +68,7 @@ class X11Backend final : public IDisplayBackend {
       bool extended,
       bool has_numlock = false,
       bool desired_numlock_on = false) override;
+  uint32_t keyboard_repeat_delay_ms() const override;
   void inject_mouse_move(uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h) override;
   void inject_mouse_button(uint8_t button, bool is_down, uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h) override;
   void inject_mouse_scroll(int16_t dx, int16_t dy) override;
@@ -247,7 +248,9 @@ class X11Backend final : public IDisplayBackend {
   uint32_t prev_frame_h_ = 0;
   bool has_prev_frame_ = false;
 
-  std::mutex inp_mu_;
+  mutable std::mutex inp_mu_;
+  mutable uint32_t cached_repeat_delay_ms_ = 500;
+  mutable int64_t last_repeat_delay_query_ms_ = 0;
   std::set<unsigned int> held_keys_;
   std::set<unsigned int> held_buttons_;
   int scroll_accum_x_ = 0;

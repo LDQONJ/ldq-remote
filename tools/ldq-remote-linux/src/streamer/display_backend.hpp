@@ -183,6 +183,9 @@ class IDisplayBackend {
       bool extended,
       bool has_numlock = false,
       bool desired_numlock_on = false) = 0;
+  // Host display server auto-repeat delay in ms (used by KeyRepeatGuard to release
+  // non-modifier keys before phantom server-side auto-repeat fires during network jitter).
+  virtual uint32_t keyboard_repeat_delay_ms() const { return 500; }
   virtual void inject_mouse_move(uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h) = 0;
   virtual void inject_mouse_button(
       uint8_t button, bool is_down, uint16_t stream_x, uint16_t stream_y, uint32_t stream_w, uint32_t stream_h) = 0;

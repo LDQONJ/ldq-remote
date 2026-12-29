@@ -2,6 +2,7 @@
 #include "caret_probe.hpp"
 #include "clipboard_sync.hpp"
 #include "display_backend.hpp"
+#include "key_repeat_guard.hpp"
 #include "protocol.hpp"
 #include "vdd_keeper_protocol.hpp"
 #include "video_encoder.hpp"
@@ -376,6 +377,7 @@ struct SessionShared {
   bool ime_toggle_pending = false;
   uint8_t ime_toggle_target = IME_MODE_UNKNOWN;
   DesktopRect caret_rect{};
+  KeyRepeatGuard key_guard;
 
   void wake_caret() {
     {
@@ -925,12 +927,20 @@ void recv_loop(SessionShared& s, IDisplayBackend& backend, ClipboardSync& clipbo
         if (body.size() >= 3) {
           uint16_t sc = read_u16be(body.data());
           uint8_t kf = body[2];
-          backend.inject_key_scancode(
+          const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch())
+                                     .count();
+          s.key_guard.handle_key(
               sc,
               (kf & KEY_FLAG_DOWN) != 0,
               (kf & KEY_FLAG_EXTENDED) != 0,
               (kf & KEY_FLAG_HAS_NUMLOCK) != 0,
-              (kf & KEY_FLAG_NUMLOCK_ON) != 0);
+              (kf & KEY_FLAG_NUMLOCK_ON) != 0,
+              now_ms,
+              backend.keyboard_repeat_delay_ms(),
+              [&](uint16_t k_sc, bool k_down, bool k_ext, bool k_hnl, bool k_nl) {
+                backend.inject_key_scancode(k_sc, k_down, k_ext, k_hnl, k_nl);
+              });
           s.wake_caret();
         }
         break;
@@ -1346,6 +1356,15 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
     }
 
     auto now = std::chrono::steady_clock::now();
+    {
+      const int64_t now_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+      shared.key_guard.tick(
+          now_ms,
+          [&](uint16_t k_sc, bool k_down, bool k_ext, bool k_hnl, bool k_nl) {
+            backend->inject_key_scancode(k_sc, k_down, k_ext, k_hnl, k_nl);
+          });
+    }
     if (now - last_privacy_check >= std::chrono::milliseconds(500)) {
       last_privacy_check = now;
       backend->tick_privacy();
@@ -1455,6 +1474,7 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
   clipboard.stop();
   backend->stop_native_clipboard();
 
+  shared.key_guard.reset();
   backend->release_all_held_inputs();
   // Disconnect semantics aligned with Windows ldq-vdd-keeper:
   // - Explicit extend disconnect -> release virtual display immediately.
