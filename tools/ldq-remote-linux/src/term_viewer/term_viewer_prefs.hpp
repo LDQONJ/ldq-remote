@@ -284,6 +284,7 @@ struct SystemFontItem {
   std::string displayName;
   bool isMono = false;
   bool hasCjk = false;
+  bool isSecondaryRegion = false;
 };
 
 inline bool asciiCaseInsensitiveLess(const std::string& a, const std::string& b) {
@@ -296,6 +297,122 @@ inline bool asciiCaseInsensitiveLess(const std::string& a, const std::string& b)
     if (la != lb) return la < lb;
   }
   return a.size() < b.size();
+}
+
+inline std::string asciiToLowerCopy(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    out.push_back(c < 128 ? static_cast<char>(std::tolower(c)) : static_cast<char>(c));
+  }
+  return out;
+}
+
+inline std::string trimAsciiSpaces(const std::string& s) {
+  size_t b = 0;
+  while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
+  size_t e = s.size();
+  while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
+  return s.substr(b, e - b);
+}
+
+inline bool isFontRegionSeparator(char c) {
+  return c == ' ' || c == '-' || c == '_';
+}
+
+// Mirrors Android TerminalFontManager.splitRegionVariant plus Linux Arphic "TW MBE" / "HK MBE" variants.
+inline std::pair<std::string, std::string> splitFontRegionVariant(const std::string& name) {
+  std::string trimmed = trimAsciiSpaces(name);
+  if (trimmed.empty()) return {trimmed, ""};
+
+  std::string upper;
+  upper.reserve(trimmed.size());
+  for (unsigned char c : trimmed) {
+    upper.push_back(c < 128 ? static_cast<char>(std::toupper(c)) : static_cast<char>(c));
+  }
+
+  auto tryStripSuffix = [&](const char* suffix, const char* regionTag) -> std::pair<bool, std::pair<std::string, std::string>> {
+    size_t slen = std::strlen(suffix);
+    if (upper.size() <= slen + 1) return {false, {}};
+    size_t pos = upper.size() - slen;
+    if (upper.compare(pos, slen, suffix) != 0) return {false, {}};
+    if (!isFontRegionSeparator(upper[pos - 1])) return {false, {}};
+    size_t baseEnd = pos - 1;
+    while (baseEnd > 0 && isFontRegionSeparator(trimmed[baseEnd - 1])) --baseEnd;
+    std::string base = trimAsciiSpaces(trimmed.substr(0, baseEnd));
+    if (base.empty()) return {false, {}};
+    return {true, {base, regionTag}};
+  };
+
+  // Handle two-token Linux Arphic MBE variants first (e.g. "AR PL UKai TW MBE").
+  for (const auto& [suf, reg] : std::vector<std::pair<const char*, const char*>>{
+           {"TW MBE", "TW"},
+           {"TW-MBE", "TW"},
+           {"TW_MBE", "TW"},
+           {"HK MBE", "HK"},
+           {"HK-MBE", "HK"},
+           {"HK_MBE", "HK"},
+           {"HANS", "HANS"},
+           {"HANT", "HANT"},
+           {"SC", "SC"},
+           {"TC", "TC"},
+           {"HK", "HK"},
+           {"JP", "JP"},
+           {"KR", "KR"},
+           {"TW", "TW"},
+           {"CN", "CN"},
+           {"SG", "SG"},
+           {"MO", "MO"},
+       }) {
+    auto [matched, res] = tryStripSuffix(suf, reg);
+    if (matched) return res;
+  }
+  return {trimmed, ""};
+}
+
+inline int fontRegionPriority(const std::string& region) {
+  if (region.empty() || region == "SC" || region == "CN" || region == "SG" || region == "HANS") {
+    return 0;
+  }
+  return 1;
+}
+
+inline bool isExcludedUtilityOrSymbolFont(const std::string& canon) {
+  std::string lower = asciiToLowerCopy(canon);
+  static const char* kExcludedTokens[] = {
+      "emoji",
+      "symbol",
+      "dingbat",
+      "wingdings",
+      "webdings",
+      "marlett",
+      "math",
+      "music",
+      "braille",
+      "signwriting",
+      "nushu",
+      "d050000l",  // Ghostscript Dingbats
+  };
+  for (const char* tok : kExcludedTokens) {
+    if (lower.find(tok) != std::string::npos) return true;
+  }
+  return false;
+}
+
+inline bool isMonoFamilyNameHint(const std::string& canon) {
+  std::string lower = asciiToLowerCopy(canon);
+  auto hasWord = [&](const char* word) -> bool {
+    size_t wlen = std::strlen(word);
+    size_t pos = 0;
+    while ((pos = lower.find(word, pos)) != std::string::npos) {
+      bool leftOk = (pos == 0 || !std::isalnum(static_cast<unsigned char>(lower[pos - 1])));
+      bool rightOk = (pos + wlen == lower.size() || !std::isalnum(static_cast<unsigned char>(lower[pos + wlen])));
+      if (leftOk && rightOk) return true;
+      pos += wlen;
+    }
+    return false;
+  };
+  return hasWord("mono") || hasWord("monospace");
 }
 
 inline std::string pickFontDisplayName(FcPattern* font, const std::string& canon) {
@@ -347,8 +464,8 @@ inline void listSystemFontLists(std::vector<SystemFontItem>& latinOut,
                                 std::vector<SystemFontItem>& cjkOut) {
   latinOut.clear();
   cjkOut.clear();
-  latinOut.push_back({"", "自动（默认）", true, true});
-  cjkOut.push_back({"", "自动（默认）", false, true});
+  latinOut.push_back({"", "自动（默认）", true, true, false});
+  cjkOut.push_back({"", "自动（默认）", false, true, false});
 
   std::set<std::string> monoSet;
   for (int spacing : {FC_MONO, FC_DUAL, FC_CHARCELL}) {
@@ -364,6 +481,27 @@ inline void listSystemFontLists(std::vector<SystemFontItem>& latinOut,
     }
     FcObjectSetDestroy(mos);
     FcPatternDestroy(mpat);
+  }
+
+  std::set<std::string> latinSet;
+  {
+    FcPattern* lpat = FcPatternCreate();
+    FcCharSet* cs = FcCharSetCreate();
+    FcCharSetAddChar(cs, 0x0041u);  // 'A'
+    FcCharSetAddChar(cs, 0x0061u);  // 'a'
+    FcCharSetAddChar(cs, 0x0030u);  // '0'
+    FcPatternAddCharSet(lpat, FC_CHARSET, cs);
+    FcObjectSet* los = FcObjectSetBuild(FC_FAMILY, FC_FAMILYLANG, nullptr);
+    if (FcFontSet* fs = FcFontList(nullptr, lpat, los)) {
+      for (int i = 0; i < fs->nfont; ++i) {
+        std::string canon = pickFontCanonicalName(fs->fonts[i]);
+        if (!canon.empty()) latinSet.insert(canon);
+      }
+      FcFontSetDestroy(fs);
+    }
+    FcObjectSetDestroy(los);
+    FcCharSetDestroy(cs);
+    FcPatternDestroy(lpat);
   }
 
   std::set<std::string> cjkSet;
@@ -385,7 +523,11 @@ inline void listSystemFontLists(std::vector<SystemFontItem>& latinOut,
     FcPatternDestroy(cpat);
   }
 
-  std::map<std::string, SystemFontItem> byFamily;
+  struct RawFontInfo {
+    SystemFontItem item;
+    bool hasLatin = false;
+  };
+  std::map<std::string, RawFontInfo> byFamily;
   {
     FcPattern* apat = FcPatternCreate();
     FcObjectSet* aos = FcObjectSetBuild(FC_FAMILY, FC_FAMILYLANG, FC_SPACING, nullptr);
@@ -393,22 +535,27 @@ inline void listSystemFontLists(std::vector<SystemFontItem>& latinOut,
       for (int i = 0; i < fs->nfont; ++i) {
         std::string canon = pickFontCanonicalName(fs->fonts[i]);
         if (canon.empty() || canon[0] == '@') continue;
+        if (isExcludedUtilityOrSymbolFont(canon)) continue;
+        bool hasLatin = (latinSet.count(canon) != 0);
+        bool hasCjk = (cjkSet.count(canon) != 0);
+        if (!hasLatin && !hasCjk) continue;
+
         std::string disp = pickFontDisplayName(fs->fonts[i], canon);
-        bool isMono = (monoSet.count(canon) != 0);
+        bool isMono = (monoSet.count(canon) != 0) || isMonoFamilyNameHint(canon);
         int sp = 0;
         if (FcPatternGetInteger(fs->fonts[i], FC_SPACING, 0, &sp) == FcResultMatch &&
             (sp == FC_MONO || sp == FC_DUAL || sp == FC_CHARCELL)) {
           isMono = true;
         }
-        bool hasCjk = (cjkSet.count(canon) != 0);
         auto it = byFamily.find(canon);
         if (it == byFamily.end()) {
-          byFamily.emplace(canon, SystemFontItem{canon, disp, isMono, hasCjk});
+          byFamily.emplace(canon, RawFontInfo{SystemFontItem{canon, disp, isMono, hasCjk, false}, hasLatin});
         } else {
-          if (isMono) it->second.isMono = true;
-          if (hasCjk) it->second.hasCjk = true;
-          if (it->second.displayName == canon && disp != canon) {
-            it->second.displayName = disp;
+          if (isMono) it->second.item.isMono = true;
+          if (hasCjk) it->second.item.hasCjk = true;
+          if (hasLatin) it->second.hasLatin = true;
+          if (it->second.item.displayName == canon && disp != canon) {
+            it->second.item.displayName = disp;
           }
         }
       }
@@ -418,15 +565,55 @@ inline void listSystemFontLists(std::vector<SystemFontItem>& latinOut,
     FcPatternDestroy(apat);
   }
 
-  for (const auto& [_, item] : byFamily) {
-    latinOut.push_back(item);
-    if (item.hasCjk) cjkOut.push_back(item);
+  // Deduplicate regional CJK variants (e.g. Noto Sans CJK HK/JP/KR/SC/TC, AR PL UKai CN/HK/TW/TW MBE)
+  // down to 1 representative for Latin, and mark secondary regional siblings for CJK (matching Android).
+  struct LatinBest {
+    int prio = 99;
+    SystemFontItem item;
+  };
+  std::map<std::string, LatinBest> latinByBase;
+  std::set<std::string> cjkPrimaryBases;
+  std::vector<SystemFontItem> rawCjk;
+
+  for (const auto& [_, raw] : byFamily) {
+    const auto& item = raw.item;
+    auto [baseName, region] = splitFontRegionVariant(item.family);
+    std::string baseKey = asciiToLowerCopy(baseName);
+    int regPrio = fontRegionPriority(region);
+
+    if (raw.hasLatin) {
+      std::string key = baseKey + (item.isMono ? "|1" : "|0");
+      auto it = latinByBase.find(key);
+      if (it == latinByBase.end() ||
+          regPrio < it->second.prio ||
+          (regPrio == it->second.prio && asciiCaseInsensitiveLess(item.displayName, it->second.item.displayName))) {
+        latinByBase[key] = LatinBest{regPrio, item};
+      }
+    }
+    if (item.hasCjk) {
+      rawCjk.push_back(item);
+      if (regPrio == 0) {
+        cjkPrimaryBases.insert(baseKey);
+      }
+    }
+  }
+
+  for (const auto& [_, best] : latinByBase) {
+    latinOut.push_back(best.item);
+  }
+  for (auto item : rawCjk) {
+    auto [baseName, region] = splitFontRegionVariant(item.family);
+    if (fontRegionPriority(region) > 0 && cjkPrimaryBases.count(asciiToLowerCopy(baseName)) != 0) {
+      item.isSecondaryRegion = true;
+    }
+    cjkOut.push_back(std::move(item));
   }
 
   if (latinOut.size() > 1) {
     std::sort(latinOut.begin() + 1, latinOut.end(),
               [](const SystemFontItem& a, const SystemFontItem& b) {
                 if (a.isMono != b.isMono) return a.isMono;
+                if (a.hasCjk != b.hasCjk) return !a.hasCjk;
                 if (a.displayName != b.displayName) {
                   return asciiCaseInsensitiveLess(a.displayName, b.displayName);
                 }
@@ -436,6 +623,7 @@ inline void listSystemFontLists(std::vector<SystemFontItem>& latinOut,
   if (cjkOut.size() > 1) {
     std::sort(cjkOut.begin() + 1, cjkOut.end(),
               [](const SystemFontItem& a, const SystemFontItem& b) {
+                if (a.isSecondaryRegion != b.isSecondaryRegion) return !a.isSecondaryRegion;
                 if (a.displayName != b.displayName) {
                   return asciiCaseInsensitiveLess(a.displayName, b.displayName);
                 }

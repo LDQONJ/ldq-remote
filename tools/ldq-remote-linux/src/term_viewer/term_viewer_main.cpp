@@ -9,6 +9,7 @@
 #include <cairo.h>
 #include <gtk/gtk.h>
 #include <pango/pangocairo.h>
+#include <pango/pangofc-fontmap.h>
 
 #include <algorithm>
 #include <atomic>
@@ -898,6 +899,14 @@ class TermViewerApp {
 
   bool init() {
     has_jetbrains_font_ = registerBundledJetBrainsFonts(selfExeDir());
+    if (has_jetbrains_font_) {
+      // gtk_init() initializes Pango's default PangoFcFontMap before app.init(), so
+      // notify Pango that Fontconfig's app-font set changed; otherwise Pango ignores
+      // the bundled JetBrains Mono TTFs and falls back to DejaVu Sans Mono.
+      if (PangoFontMap* fm = pango_cairo_font_map_get_default(); fm && PANGO_IS_FC_FONT_MAP(fm)) {
+        pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(fm));
+      }
+    }
     prefs_ = loadTermPrefs();
     listSystemFontLists(latin_font_items_, cjk_font_items_);
     cjk_fonts_ = listCjkFonts();
@@ -1184,8 +1193,17 @@ class TermViewerApp {
 
   std::string resolvedCjkFontName() const {
     if (!prefs_.termFontCjk.empty()) return prefs_.termFontCjk;
-    for (const auto& f : cjk_fonts_) {
-      if (f == "Noto Sans Mono CJK SC") return f;
+    static const char* kPreferred[] = {
+        "Noto Sans Mono CJK SC",
+        "Noto Sans CJK SC",
+        "WenQuanYi Micro Hei Mono",
+        "WenQuanYi Micro Hei",
+        "PingFang SC",
+    };
+    for (const char* pref : kPreferred) {
+      for (const auto& f : cjk_fonts_) {
+        if (f == pref) return f;
+      }
     }
     return cjk_fonts_.empty() ? "Noto Sans Mono CJK SC" : cjk_fonts_.front();
   }
@@ -1200,6 +1218,7 @@ class TermViewerApp {
   PangoFontDescription* createLatinOnlyFontDesc(bool bold = false, bool italic = false) const {
     PangoFontDescription* desc = pango_font_description_new();
     std::string fam = resolvedLatinFontName();
+    fam += ", DejaVu Sans Mono, Ubuntu Mono, Liberation Mono, Monospace";
     pango_font_description_set_family(desc, fam.c_str());
     pango_font_description_set_size(desc, static_cast<int>(std::llround(prefs_.fontSizePt * PANGO_SCALE)));
     pango_font_description_set_weight(desc, bold ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_NORMAL);
@@ -3721,6 +3740,7 @@ class TermViewerApp {
     filtered.reserve(src.size());
     for (const auto& fi : src) {
       if (needle.empty()) {
+        if (fi.isSecondaryRegion && fi.family != selected) continue;
         filtered.push_back(&fi);
       } else {
         std::string dLow = trimUtf8Casefold(fi.displayName);
@@ -3881,7 +3901,15 @@ class TermViewerApp {
     pango_layout_set_text(layout, "MMMMMMMMMM", 10);
     PangoRectangle ink{}, logical{};
     pango_layout_get_extents(layout, &ink, &logical);
-    PangoFontMetrics* metrics = pango_context_get_metrics(pctx, latin_desc, nullptr);
+    // Query metrics directly from the primary Latin monospace font with an explicit
+    // "en" language tag. Passing nullptr on CJK locales (e.g. zh_CN) unions CJK
+    // fallback fontset metrics (Noto Sans CJK), inflating ascent by +3..4px and
+    // pushing the baseline and underscores down toward the next line.
+    PangoLanguage* latin_lang = pango_language_from_string("en");
+    PangoFont* primary_font = pango_context_load_font(pctx, latin_desc);
+    PangoFontMetrics* metrics = primary_font
+                                    ? pango_font_get_metrics(primary_font, latin_lang)
+                                    : pango_context_get_metrics(pctx, latin_desc, latin_lang);
     double measured_w = static_cast<double>(logical.width) / (10.0 * PANGO_SCALE);
     double asc = static_cast<double>(pango_font_metrics_get_ascent(metrics)) / PANGO_SCALE;
     double des = static_cast<double>(pango_font_metrics_get_descent(metrics)) / PANGO_SCALE;
@@ -3899,6 +3927,7 @@ class TermViewerApp {
     baseline_ = asc + glyph_y_offset_;
 
     pango_font_metrics_unref(metrics);
+    if (primary_font) g_object_unref(primary_font);
     pango_font_description_free(latin_desc);
     g_object_unref(layout);
     recomputeGridSize(true);

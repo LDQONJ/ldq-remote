@@ -24,6 +24,7 @@ pkg_check_modules(SWRESAMPLE REQUIRED libswresample)
 pkg_check_modules(PULSE_SIMPLE REQUIRED libpulse-simple)
 pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
 pkg_check_modules(PANGOCAIRO REQUIRED pangocairo)
+pkg_check_modules(PANGOFT2 REQUIRED pangoft2)
 pkg_check_modules(FONTCONFIG REQUIRED fontconfig)
 pkg_check_modules(GDK_PIXBUF REQUIRED gdk-pixbuf-2.0)
 pkg_check_modules(GIO REQUIRED gio-2.0 gio-unix-2.0)
@@ -182,6 +183,7 @@ target_include_directories(ldq-term-viewer PRIVATE
     ${LDQ_VTERM_INC_DIR}
     ${GTK3_INCLUDE_DIRS}
     ${PANGOCAIRO_INCLUDE_DIRS}
+    ${PANGOFT2_INCLUDE_DIRS}
     ${FONTCONFIG_INCLUDE_DIRS}
 )
 
@@ -189,6 +191,7 @@ target_compile_options(ldq-term-viewer PRIVATE
     -Wall -Wextra -Wno-unused-parameter
     ${GTK3_CFLAGS_OTHER}
     ${PANGOCAIRO_CFLAGS_OTHER}
+    ${PANGOFT2_CFLAGS_OTHER}
     ${FONTCONFIG_CFLAGS_OTHER}
 )
 
@@ -197,12 +200,14 @@ target_link_libraries(ldq-term-viewer PRIVATE
     Threads::Threads
     ${GTK3_LIBRARIES}
     ${PANGOCAIRO_LIBRARIES}
+    ${PANGOFT2_LIBRARIES}
     ${FONTCONFIG_LIBRARIES}
 )
 
 target_link_directories(ldq-term-viewer PRIVATE
     ${GTK3_LIBRARY_DIRS}
     ${PANGOCAIRO_LIBRARY_DIRS}
+    ${PANGOFT2_LIBRARY_DIRS}
     ${FONTCONFIG_LIBRARY_DIRS}
 )
 
