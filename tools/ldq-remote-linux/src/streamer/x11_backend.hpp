@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <sys/shm.h>
+#include <unordered_map>
 #include <vector>
 
 namespace ldq::linux_streamer {
@@ -197,10 +198,47 @@ class X11Backend final : public IDisplayBackend {
 
   void apply_privacy_state(bool force);
   void restore_dpms_if_needed();
+  void evacuate_windows_from_physical_monitors(bool force_now);
   bool is_single_virtual_output() const;
   bool has_active_prime_sink_output() const;
   void sync_server_cursor_visibility();
   void restore_server_cursor_if_hidden();
+
+  struct EvacuateAtoms {
+    bool initialized = false;
+    Atom net_client_list = None;
+    Atom net_current_desktop = None;
+    Atom net_workarea = None;
+    Atom net_wm_pid = None;
+    Atom net_wm_window_type = None;
+    Atom net_wm_state = None;
+    Atom net_moveresize_window = None;
+    Atom gtk_frame_extents = None;
+    Atom net_frame_extents = None;
+    Atom type_desktop = None;
+    Atom type_dock = None;
+    Atom type_splash = None;
+    Atom type_notification = None;
+    Atom type_tooltip = None;
+    Atom type_combo = None;
+    Atom type_dnd = None;
+    Atom type_popup_menu = None;
+    Atom type_dropdown_menu = None;
+    Atom type_menu = None;
+    Atom state_hidden = None;
+    Atom state_skip_taskbar = None;
+    Atom state_skip_pager = None;
+    Atom state_max_horz = None;
+    Atom state_max_vert = None;
+    Atom state_fullscreen = None;
+  };
+  struct EvacuateCooldown {
+    int64_t until_ms = 0;
+    int attempts = 0;
+  };
+  EvacuateAtoms evac_atoms_{};
+  std::unordered_map<Window, EvacuateCooldown> evacuate_cooldowns_;
+  bool gnome_evacuate_unsupported_ = false;
 
   int vdd_ctl_fd_ = -1;  // borrowed fd from ldq-remote-service; not closed here
   X11MutterDisplayClient mutter_disp_;

@@ -20,6 +20,9 @@ namespace {
 constexpr const char* kMutterDispBus = "org.gnome.Mutter.DisplayConfig";
 constexpr const char* kMutterDispPath = "/org/gnome/Mutter/DisplayConfig";
 constexpr const char* kMutterDispIface = "org.gnome.Mutter.DisplayConfig";
+constexpr const char* kGnomePrivacyBus = "com.ldq.RemotePrivacy";
+constexpr const char* kGnomePrivacyPath = "/com/ldq/RemotePrivacy";
+constexpr const char* kGnomePrivacyIface = "com.ldq.RemotePrivacy";
 constexpr gint kDbusTimeoutMs = 2000;
 
 bool is_virtual_connector_name(const std::string& conn) {
@@ -389,6 +392,51 @@ bool X11MutterDisplayClient::restore_saved_state(const X11MutterState& saved) {
     ::usleep(120 * 1000);
   }
   return false;
+}
+
+bool X11MutterDisplayClient::evacuate_windows_via_gnome_overlay(
+    const std::string& target_connector,
+    uint32_t& out_moved,
+    bool& out_unsupported) {
+  out_moved = 0;
+  out_unsupported = false;
+  if (target_connector.empty() || !ensure_connected()) {
+    out_unsupported = true;
+    return false;
+  }
+  GError* err = nullptr;
+  GVariant* res = g_dbus_connection_call_sync(
+      conn_,
+      kGnomePrivacyBus,
+      kGnomePrivacyPath,
+      kGnomePrivacyIface,
+      "EvacuatePhysicalWindows",
+      g_variant_new("(s)", target_connector.c_str()),
+      G_VARIANT_TYPE("(bu)"),
+      G_DBUS_CALL_FLAGS_NONE,
+      1000,
+      nullptr,
+      &err);
+  if (err || !res) {
+    if (err) {
+      const char* msg = err->message ? err->message : "";
+      if (std::strstr(msg, "UnknownMethod") != nullptr ||
+          std::strstr(msg, "ServiceUnknown") != nullptr ||
+          std::strstr(msg, "NameHasNoOwner") != nullptr ||
+          std::strstr(msg, "NoSuchObject") != nullptr) {
+        out_unsupported = true;
+      }
+      g_error_free(err);
+    }
+    if (res) g_variant_unref(res);
+    return false;
+  }
+  gboolean ok = FALSE;
+  guint32 moved = 0;
+  g_variant_get(res, "(bu)", &ok, &moved);
+  g_variant_unref(res);
+  out_moved = moved;
+  return ok != FALSE;
 }
 
 std::string X11MutterDisplayClient::default_backup_path() {

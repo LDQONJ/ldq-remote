@@ -1,6 +1,7 @@
 #include "x11_backend.hpp"
 
 #include "keymap_win_to_x11.hpp"
+#include "x11_window_guard.hpp"
 
 #include <X11/XKBlib.h>
 #include <X11/Xatom.h>
@@ -400,6 +401,9 @@ void X11Backend::close() {
     cap_dpy_ = nullptr;
   }
   root_ = 0;
+  evac_atoms_ = EvacuateAtoms{};
+  evacuate_cooldowns_.clear();
+  gnome_evacuate_unsupported_ = false;
   shm_disabled_ = false;
   resize_supported_ = true;
   resize_fail_logged_ = false;
@@ -1442,6 +1446,10 @@ bool X11Backend::activate_or_update_virtual_display(
               vdd_curtain_active_ ? 1 : 0, vdd_used_mutter_ ? 1 : 0);
   std::fflush(stdout);
   sync_server_cursor_visibility();
+  if (privacy_screen_enabled_) {
+    evacuate_cooldowns_.clear();
+    evacuate_windows_from_physical_monitors(true);
+  }
   return true;
 }
 
@@ -1530,6 +1538,8 @@ void X11Backend::teardown_virtual_display() {
   saved_mutter_state_ = X11MutterState{};
   saved_xrr_outputs_.clear();
   saved_physical_displays_.clear();
+  evacuate_cooldowns_.clear();
+  gnome_evacuate_unsupported_ = false;
 
   std::printf("[x11-vdd] virtual display released and physical layout restored (restored=%d)\n",
               restored ? 1 : 0);
@@ -1561,9 +1571,474 @@ void X11Backend::tick_privacy() {
   if (!privacy_screen_enabled_) return;
   if (vdd_acquired_) {
     refresh_vdd_privacy_mode(false);
+    if (vdd_curtain_active_ && !privacy_curtain_.is_running()) {
+      refresh_vdd_privacy_mode(true);
+    }
+    evacuate_windows_from_physical_monitors(false);
     return;
   }
   apply_privacy_state(false);
+}
+
+void X11Backend::evacuate_windows_from_physical_monitors(bool force_now) {
+  if (!cap_dpy_ || !vdd_acquired_ || !privacy_screen_enabled_ ||
+      active_disp_.width == 0 || active_disp_.height == 0) {
+    return;
+  }
+
+  if (!force_now) {
+    Window rr = 0, rc = 0;
+    int rx = 0, ry = 0, wx = 0, wy = 0;
+    unsigned int mask = 0;
+    if (XQueryPointer(cap_dpy_, root_, &rr, &rc, &rx, &ry, &wx, &wy, &mask) &&
+        (mask & (Button1Mask | Button2Mask | Button3Mask)) != 0) {
+      return;
+    }
+  }
+
+  // Fast native path when the updated GNOME Shell privacy overlay extension is loaded:
+  // Meta.Window.move_to_monitor() relocates windows atomically without unmaximizing.
+  if (vdd_used_mutter_ && !gnome_evacuate_unsupported_ && !vdd_xrandr_name_.empty()) {
+    uint32_t moved = 0;
+    bool unsupported = false;
+    if (mutter_disp_.evacuate_windows_via_gnome_overlay(vdd_xrandr_name_, moved, unsupported)) {
+      if (moved > 0) {
+        std::printf("[x11-vdd] evacuated %u window(s) onto %s via gnome-overlay\n",
+                    moved, vdd_xrandr_name_.c_str());
+        std::fflush(stdout);
+      }
+    } else if (unsupported) {
+      gnome_evacuate_unsupported_ = true;
+    }
+  }
+
+  if (!evac_atoms_.initialized) {
+    evac_atoms_.net_client_list = XInternAtom(cap_dpy_, "_NET_CLIENT_LIST", False);
+    evac_atoms_.net_current_desktop = XInternAtom(cap_dpy_, "_NET_CURRENT_DESKTOP", False);
+    evac_atoms_.net_workarea = XInternAtom(cap_dpy_, "_NET_WORKAREA", False);
+    evac_atoms_.net_wm_pid = XInternAtom(cap_dpy_, "_NET_WM_PID", False);
+    evac_atoms_.net_wm_window_type = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE", False);
+    evac_atoms_.net_wm_state = XInternAtom(cap_dpy_, "_NET_WM_STATE", False);
+    evac_atoms_.net_moveresize_window = XInternAtom(cap_dpy_, "_NET_MOVERESIZE_WINDOW", False);
+    evac_atoms_.gtk_frame_extents = XInternAtom(cap_dpy_, "_GTK_FRAME_EXTENTS", False);
+    evac_atoms_.net_frame_extents = XInternAtom(cap_dpy_, "_NET_FRAME_EXTENTS", False);
+    evac_atoms_.type_desktop = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE_DESKTOP", False);
+    evac_atoms_.type_dock = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE_DOCK", False);
+    evac_atoms_.type_splash = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE_SPLASH", False);
+    evac_atoms_.type_notification = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE_NOTIFICATION", False);
+    evac_atoms_.type_tooltip = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE_TOOLTIP", False);
+    evac_atoms_.type_combo = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE_COMBO", False);
+    evac_atoms_.type_dnd = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE_DND", False);
+    evac_atoms_.type_popup_menu = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE_POPUP_MENU", False);
+    evac_atoms_.type_dropdown_menu = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", False);
+    evac_atoms_.type_menu = XInternAtom(cap_dpy_, "_NET_WM_WINDOW_TYPE_MENU", False);
+    evac_atoms_.state_hidden = XInternAtom(cap_dpy_, "_NET_WM_STATE_HIDDEN", False);
+    evac_atoms_.state_skip_taskbar = XInternAtom(cap_dpy_, "_NET_WM_STATE_SKIP_TASKBAR", False);
+    evac_atoms_.state_skip_pager = XInternAtom(cap_dpy_, "_NET_WM_STATE_SKIP_PAGER", False);
+    evac_atoms_.state_max_horz = XInternAtom(cap_dpy_, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+    evac_atoms_.state_max_vert = XInternAtom(cap_dpy_, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+    evac_atoms_.state_fullscreen = XInternAtom(cap_dpy_, "_NET_WM_STATE_FULLSCREEN", False);
+    evac_atoms_.initialized = true;
+  }
+
+  if (evac_atoms_.net_client_list == None || evac_atoms_.net_moveresize_window == None) {
+    return;
+  }
+
+  struct SuppressGuard {
+    SuppressGuard() { g_suppress_x11_err_log.store(true); }
+    ~SuppressGuard() { g_suppress_x11_err_log.store(false); }
+  } suppress_guard;
+
+  auto get_ulong_prop = [&](Window w, Atom prop, Atom req_type, std::vector<unsigned long>& out) -> bool {
+    out.clear();
+    if (prop == None) return false;
+    Atom actual_type = None;
+    int actual_fmt = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char* data = nullptr;
+    g_last_x11_err.store(0);
+    const int rc = XGetWindowProperty(
+        cap_dpy_, w, prop, 0, 1024, False, req_type,
+        &actual_type, &actual_fmt, &nitems, &bytes_after, &data);
+    if (rc == Success && g_last_x11_err.load() == 0 && actual_fmt == 32 && data && nitems > 0) {
+      const auto* vals = reinterpret_cast<const unsigned long*>(data);
+      out.assign(vals, vals + nitems);
+      XFree(data);
+      return true;
+    }
+    if (data) XFree(data);
+    return false;
+  };
+
+  auto read_extents = [&](Window w, Atom prop) -> FrameExtents {
+    FrameExtents ext{};
+    std::vector<unsigned long> vals;
+    if (get_ulong_prop(w, prop, XA_CARDINAL, vals) && vals.size() >= 4) {
+      ext.left = static_cast<int>(std::min<unsigned long>(vals[0], 1024UL));
+      ext.right = static_cast<int>(std::min<unsigned long>(vals[1], 1024UL));
+      ext.top = static_cast<int>(std::min<unsigned long>(vals[2], 1024UL));
+      ext.bottom = static_cast<int>(std::min<unsigned long>(vals[3], 1024UL));
+    }
+    return ext;
+  };
+
+  auto send_wm_state = [&](Window w, long action, Atom a1, Atom a2) {
+    if (evac_atoms_.net_wm_state == None || (a1 == None && a2 == None)) return;
+    XEvent ev{};
+    ev.xclient.type = ClientMessage;
+    ev.xclient.window = w;
+    ev.xclient.message_type = evac_atoms_.net_wm_state;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = action;
+    ev.xclient.data.l[1] = static_cast<long>(a1);
+    ev.xclient.data.l[2] = static_cast<long>(a2);
+    ev.xclient.data.l[3] = 2L;  // source indication: pager / WM utility
+    ev.xclient.data.l[4] = 0L;
+    XSendEvent(cap_dpy_, root_, False, SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+  };
+
+  std::vector<unsigned long> client_ids;
+  if (!get_ulong_prop(root_, evac_atoms_.net_client_list, XA_WINDOW, client_ids) || client_ids.empty()) {
+    return;
+  }
+
+  const WindowRect virtual_rect{
+      active_disp_.x,
+      active_disp_.y,
+      static_cast<int>(active_disp_.width),
+      static_cast<int>(active_disp_.height),
+  };
+
+  unsigned long cur_desk = 0;
+  {
+    std::vector<unsigned long> desk_vals;
+    if (get_ulong_prop(root_, evac_atoms_.net_current_desktop, XA_CARDINAL, desk_vals) && !desk_vals.empty()) {
+      cur_desk = desk_vals[0];
+    }
+  }
+  WindowRect root_workarea{};
+  bool has_root_workarea = false;
+  {
+    std::vector<unsigned long> wa_vals;
+    if (get_ulong_prop(root_, evac_atoms_.net_workarea, XA_CARDINAL, wa_vals) && wa_vals.size() >= 4) {
+      size_t off = static_cast<size_t>(cur_desk) * 4U;
+      if (off + 4U > wa_vals.size()) off = 0;
+      root_workarea.x = static_cast<int>(static_cast<long>(wa_vals[off + 0]));
+      root_workarea.y = static_cast<int>(static_cast<long>(wa_vals[off + 1]));
+      root_workarea.w = static_cast<int>(wa_vals[off + 2]);
+      root_workarea.h = static_cast<int>(wa_vals[off + 3]);
+      has_root_workarea = root_workarea.valid();
+    }
+  }
+  const WindowRect work_area = compute_virtual_work_area(virtual_rect, root_workarea, has_root_workarea);
+
+  const int64_t now_ms = static_cast<int64_t>(steady_now_ms());
+  const pid_t curtain_pid = privacy_curtain_.pid();
+  const pid_t self_pid = ::getpid();
+
+  struct Candidate {
+    Window win = None;
+    std::string label;
+    WindowRect raw_rect{};
+    WindowRect vis_rect{};
+    FrameExtents gtk_ext{};
+    FrameExtents net_ext{};
+    bool was_max_h = false;
+    bool was_max_v = false;
+    bool was_fullscreen = false;
+  };
+  std::vector<Candidate> candidates;
+  std::set<Window> live_set;
+
+  for (unsigned long raw_id : client_ids) {
+    Window win = static_cast<Window>(raw_id);
+    if (win == None || win == root_) continue;
+    live_set.insert(win);
+
+    if (!force_now) {
+      auto cd_it = evacuate_cooldowns_.find(win);
+      if (cd_it != evacuate_cooldowns_.end() && now_ms < cd_it->second.until_ms) {
+        continue;
+      }
+    }
+
+    XWindowAttributes attr{};
+    g_last_x11_err.store(0);
+    if (!XGetWindowAttributes(cap_dpy_, win, &attr) || g_last_x11_err.load() != 0) continue;
+    if (attr.map_state != IsViewable || attr.override_redirect != False) continue;
+    if (attr.width <= 1 || attr.height <= 1) continue;
+
+    // Skip our own processes and privacy curtain windows.
+    {
+      std::vector<unsigned long> pid_vals;
+      if (get_ulong_prop(win, evac_atoms_.net_wm_pid, XA_CARDINAL, pid_vals) && !pid_vals.empty()) {
+        const pid_t wpid = static_cast<pid_t>(pid_vals[0]);
+        if (wpid == self_pid || (curtain_pid > 0 && wpid == curtain_pid)) {
+          continue;
+        }
+      }
+    }
+
+    std::string res_name;
+    std::string res_class;
+    {
+      XClassHint ch{};
+      g_last_x11_err.store(0);
+      if (XGetClassHint(cap_dpy_, win, &ch) && g_last_x11_err.load() == 0) {
+        if (ch.res_name) {
+          res_name = ch.res_name;
+          XFree(ch.res_name);
+        }
+        if (ch.res_class) {
+          res_class = ch.res_class;
+          XFree(ch.res_class);
+        }
+      }
+    }
+    if (is_privacy_curtain_wm_class(res_name, res_class)) {
+      continue;
+    }
+
+    // Skip desktop/dock/panel/splash/popup/menu chrome.
+    {
+      std::vector<unsigned long> types;
+      if (get_ulong_prop(win, evac_atoms_.net_wm_window_type, XA_ATOM, types)) {
+        bool skip_type = false;
+        for (unsigned long t_raw : types) {
+          const Atom t = static_cast<Atom>(t_raw);
+          if (t == evac_atoms_.type_desktop || t == evac_atoms_.type_dock ||
+              t == evac_atoms_.type_splash || t == evac_atoms_.type_notification ||
+              t == evac_atoms_.type_tooltip || t == evac_atoms_.type_combo ||
+              t == evac_atoms_.type_dnd || t == evac_atoms_.type_popup_menu ||
+              t == evac_atoms_.type_dropdown_menu || t == evac_atoms_.type_menu) {
+            skip_type = true;
+            break;
+          }
+        }
+        if (skip_type) continue;
+      }
+    }
+
+    bool is_hidden = false;
+    bool skip_taskbar = false;
+    bool skip_pager = false;
+    bool max_h = false;
+    bool max_v = false;
+    bool is_fs = false;
+    {
+      std::vector<unsigned long> states;
+      if (get_ulong_prop(win, evac_atoms_.net_wm_state, XA_ATOM, states)) {
+        for (unsigned long s_raw : states) {
+          const Atom s = static_cast<Atom>(s_raw);
+          if (s == evac_atoms_.state_hidden) is_hidden = true;
+          else if (s == evac_atoms_.state_skip_taskbar) skip_taskbar = true;
+          else if (s == evac_atoms_.state_skip_pager) skip_pager = true;
+          else if (s == evac_atoms_.state_max_horz) max_h = true;
+          else if (s == evac_atoms_.state_max_vert) max_v = true;
+          else if (s == evac_atoms_.state_fullscreen) is_fs = true;
+        }
+      }
+    }
+    if (is_hidden || (skip_taskbar && skip_pager)) {
+      continue;
+    }
+
+    int abs_x = 0, abs_y = 0;
+    Window child = None;
+    g_last_x11_err.store(0);
+    if (!XTranslateCoordinates(cap_dpy_, win, root_, 0, 0, &abs_x, &abs_y, &child) ||
+        g_last_x11_err.load() != 0) {
+      continue;
+    }
+
+    const FrameExtents gtk_ext = read_extents(win, evac_atoms_.gtk_frame_extents);
+    const FrameExtents net_ext = read_extents(win, evac_atoms_.net_frame_extents);
+    const WindowRect raw_rect{abs_x, abs_y, attr.width, attr.height};
+    const WindowRect vis_rect = compute_visible_window_rect(raw_rect, gtk_ext);
+
+    if (!window_needs_evacuation(vis_rect, virtual_rect)) {
+      evacuate_cooldowns_.erase(win);
+      continue;
+    }
+
+    Candidate cand;
+    cand.win = win;
+    cand.label = !res_class.empty() ? res_class : (!res_name.empty() ? res_name : "unknown");
+    cand.raw_rect = raw_rect;
+    cand.vis_rect = vis_rect;
+    cand.gtk_ext = gtk_ext;
+    cand.net_ext = net_ext;
+    cand.was_max_h = max_h;
+    cand.was_max_v = max_v;
+    cand.was_fullscreen = is_fs;
+    candidates.push_back(std::move(cand));
+  }
+
+  for (auto it = evacuate_cooldowns_.begin(); it != evacuate_cooldowns_.end();) {
+    if (live_set.find(it->first) == live_set.end()) {
+      it = evacuate_cooldowns_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+
+  if (candidates.empty()) {
+    return;
+  }
+
+  // Snapshot physical monitor rects only when we actually have off-virtual windows to relocate.
+  std::vector<WindowRect> phys_rects;
+  for (const auto& d : enumerate_live_xrandr_displays()) {
+    WindowRect r{d.x, d.y, static_cast<int>(d.width), static_cast<int>(d.height)};
+    if (r.x == virtual_rect.x && r.y == virtual_rect.y &&
+        r.w == virtual_rect.w && r.h == virtual_rect.h) {
+      continue;
+    }
+    if (r.valid()) phys_rects.push_back(r);
+  }
+
+  // Phase 1: Temporarily remove maximized/fullscreen state so EWMH WMs (especially Mutter)
+  // allow moving the window to another monitor instead of snapping it back to its old output.
+  bool any_constrained = false;
+  for (const auto& c : candidates) {
+    if (c.was_fullscreen) {
+      send_wm_state(c.win, 0L, evac_atoms_.state_fullscreen, None);
+      any_constrained = true;
+    }
+    if (c.was_max_h || c.was_max_v) {
+      Atom a1 = c.was_max_h ? evac_atoms_.state_max_horz : evac_atoms_.state_max_vert;
+      Atom a2 = (c.was_max_h && c.was_max_v) ? evac_atoms_.state_max_vert : None;
+      send_wm_state(c.win, 0L, a1, a2);
+      any_constrained = true;
+    }
+  }
+  if (any_constrained) {
+    XSync(cap_dpy_, False);
+    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    while (std::chrono::steady_clock::now() < wait_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      bool all_unconstrained = true;
+      for (const auto& c : candidates) {
+        if (!c.was_max_h && !c.was_max_v && !c.was_fullscreen) continue;
+        std::vector<unsigned long> states;
+        if (get_ulong_prop(c.win, evac_atoms_.net_wm_state, XA_ATOM, states)) {
+          for (unsigned long s_raw : states) {
+            const Atom s = static_cast<Atom>(s_raw);
+            if ((c.was_max_h && s == evac_atoms_.state_max_horz) ||
+                (c.was_max_v && s == evac_atoms_.state_max_vert) ||
+                (c.was_fullscreen && s == evac_atoms_.state_fullscreen)) {
+              all_unconstrained = false;
+              break;
+            }
+          }
+        }
+        if (!all_unconstrained) break;
+      }
+      if (all_unconstrained) break;
+    }
+    for (auto& c : candidates) {
+      if (!c.was_max_h && !c.was_max_v && !c.was_fullscreen) continue;
+      XWindowAttributes attr{};
+      int abs_x = 0, abs_y = 0;
+      Window child = None;
+      g_last_x11_err.store(0);
+      if (XGetWindowAttributes(cap_dpy_, c.win, &attr) && g_last_x11_err.load() == 0 &&
+          XTranslateCoordinates(cap_dpy_, c.win, root_, 0, 0, &abs_x, &abs_y, &child) &&
+          g_last_x11_err.load() == 0 && attr.width > 1 && attr.height > 1) {
+        c.gtk_ext = read_extents(c.win, evac_atoms_.gtk_frame_extents);
+        c.net_ext = read_extents(c.win, evac_atoms_.net_frame_extents);
+        c.raw_rect = {abs_x, abs_y, attr.width, attr.height};
+        c.vis_rect = compute_visible_window_rect(c.raw_rect, c.gtk_ext);
+      }
+    }
+  }
+
+  // Phase 2: Relocate each still-off-virtual window onto Virtual-2-1's work area.
+  for (const auto& c : candidates) {
+    if (!window_needs_evacuation(c.vis_rect, virtual_rect)) {
+      continue;
+    }
+    const WindowRect* src_mon = nullptr;
+    for (const auto& pr : phys_rects) {
+      if (pr.contains_point(c.vis_rect.center_x(), c.vis_rect.center_y())) {
+        src_mon = &pr;
+        break;
+      }
+    }
+    const bool constrained = c.was_max_h || c.was_max_v || c.was_fullscreen;
+    const EvacuatedMovePlan plan = compute_evacuated_window_rect(
+        c.raw_rect, c.gtk_ext, c.net_ext, virtual_rect, work_area, src_mon, constrained);
+
+    long flags = 1L /* NorthWestGravity */ | (1L << 8) | (1L << 9) | (2L << 12);
+    if (plan.needs_resize) {
+      flags |= (1L << 10) | (1L << 11);
+    }
+    XEvent ev{};
+    ev.xclient.type = ClientMessage;
+    ev.xclient.window = c.win;
+    ev.xclient.message_type = evac_atoms_.net_moveresize_window;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = flags;
+    ev.xclient.data.l[1] = static_cast<long>(plan.move_x);
+    ev.xclient.data.l[2] = static_cast<long>(plan.move_y);
+    ev.xclient.data.l[3] = static_cast<long>(plan.resize_w);
+    ev.xclient.data.l[4] = static_cast<long>(plan.resize_h);
+    XSendEvent(cap_dpy_, root_, False, SubstructureRedirectMask | SubstructureNotifyMask, &ev);
+
+    auto& cd = evacuate_cooldowns_[c.win];
+    cd.attempts += 1;
+    cd.until_ms = now_ms + (cd.attempts <= 2 ? 700 : 5000);
+
+    std::printf("[x11-vdd] evacuated window 0x%lx (%s) from (%d,%d %dx%d) -> (%d,%d%s) onto %s (max=%d/%d fs=%d)\n",
+                static_cast<unsigned long>(c.win), c.label.c_str(),
+                c.vis_rect.x, c.vis_rect.y, c.vis_rect.w, c.vis_rect.h,
+                plan.move_x, plan.move_y,
+                plan.needs_resize ? " resized" : "",
+                vdd_xrandr_name_.c_str(),
+                c.was_max_h ? 1 : 0, c.was_max_v ? 1 : 0, c.was_fullscreen ? 1 : 0);
+    std::fflush(stdout);
+  }
+  XSync(cap_dpy_, False);
+
+  // Phase 3: Restore maximized/fullscreen state once the WM has registered the move onto Virtual-2-1.
+  if (any_constrained) {
+    const auto move_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    while (std::chrono::steady_clock::now() < move_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      bool all_inside = true;
+      for (const auto& c : candidates) {
+        if (!c.was_max_h && !c.was_max_v && !c.was_fullscreen) continue;
+        XWindowAttributes attr{};
+        int abs_x = 0, abs_y = 0;
+        Window child = None;
+        g_last_x11_err.store(0);
+        if (XGetWindowAttributes(cap_dpy_, c.win, &attr) && g_last_x11_err.load() == 0 &&
+            XTranslateCoordinates(cap_dpy_, c.win, root_, 0, 0, &abs_x, &abs_y, &child) &&
+            g_last_x11_err.load() == 0) {
+          const WindowRect cur_vis = compute_visible_window_rect(
+              {abs_x, abs_y, attr.width, attr.height}, read_extents(c.win, evac_atoms_.gtk_frame_extents));
+          if (window_needs_evacuation(cur_vis, virtual_rect)) {
+            all_inside = false;
+            break;
+          }
+        }
+      }
+      if (all_inside) break;
+    }
+    for (const auto& c : candidates) {
+      if (c.was_max_h || c.was_max_v) {
+        Atom a1 = c.was_max_h ? evac_atoms_.state_max_horz : evac_atoms_.state_max_vert;
+        Atom a2 = (c.was_max_h && c.was_max_v) ? evac_atoms_.state_max_vert : None;
+        send_wm_state(c.win, 1L, a1, a2);
+      }
+      if (c.was_fullscreen) {
+        send_wm_state(c.win, 1L, evac_atoms_.state_fullscreen, None);
+      }
+    }
+    XSync(cap_dpy_, False);
+  }
 }
 
 void X11Backend::apply_privacy_state(bool force) {

@@ -39,6 +39,11 @@ const DBUS_IFACE = `
     <method name="GetOverlayState">
       <arg type="s" name="json" direction="out"/>
     </method>
+    <method name="EvacuatePhysicalWindows">
+      <arg type="s" name="target_connector" direction="in"/>
+      <arg type="b" name="ok" direction="out"/>
+      <arg type="u" name="moved" direction="out"/>
+    </method>
   </interface>
 </node>
 `;
@@ -795,5 +800,51 @@ export default class LdqPrivacyOverlayExtension extends Extension {
             overlays,
         });
         invocation.return_value(new GLib.Variant('(s)', [payload]));
+    }
+
+    EvacuatePhysicalWindowsAsync(params, invocation) {
+        try {
+            const [targetConnector] = params;
+            const conn = trimAscii(targetConnector);
+            if (!conn) {
+                invocation.return_value(new GLib.Variant('(bu)', [false, 0]));
+                return;
+            }
+            const mm = this._getMonitorManager();
+            const targetIdx = mm.get_monitor_for_connector(conn);
+            if (targetIdx < 0) {
+                invocation.return_value(new GLib.Variant('(bu)', [false, 0]));
+                return;
+            }
+            const windows = global.display.list_all_windows?.()
+                ?? (global.get_window_actors?.() ?? []).map((a) => a?.meta_window).filter(Boolean);
+            let moved = 0;
+            for (const win of windows) {
+                if (!win) continue;
+                if (win.is_override_redirect?.() || win.minimized) continue;
+                const wtype = win.window_type;
+                if (wtype !== Meta.WindowType.NORMAL &&
+                    wtype !== Meta.WindowType.DIALOG &&
+                    wtype !== Meta.WindowType.UTILITY) {
+                    continue;
+                }
+                const wmClass = trimAscii(win.get_wm_class?.() ?? '').toLowerCase();
+                const wmInst = trimAscii(win.get_wm_class_instance?.() ?? '').toLowerCase();
+                if (wmClass === 'ldq-privacy-curtain' || wmInst === 'ldq-privacy-curtain' ||
+                    wmClass === 'ldq-privacy-overlay' || wmInst === 'ldq-privacy-overlay') {
+                    continue;
+                }
+                if (win.is_skip_taskbar?.() && wtype === Meta.WindowType.NORMAL) {
+                    continue;
+                }
+                if (win.get_monitor?.() === targetIdx) continue;
+                win.move_to_monitor(targetIdx);
+                moved++;
+            }
+            invocation.return_value(new GLib.Variant('(bu)', [true, moved]));
+        } catch (e) {
+            logError(e, '[ldq-privacy-overlay] EvacuatePhysicalWindows failed');
+            invocation.return_value(new GLib.Variant('(bu)', [false, 0]));
+        }
     }
 }

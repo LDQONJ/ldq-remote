@@ -1778,6 +1778,39 @@ void WaylandMutterBackend::gnome_overlay_hide() const {
   if (res) g_variant_unref(res);
 }
 
+bool WaylandMutterBackend::gnome_overlay_evacuate_windows(
+    const std::string& target_conn, uint32_t& out_moved) const {
+  out_moved = 0;
+  if (!bus_ || target_conn.empty() || gnome_evacuate_unsupported_) return false;
+  GError* err = nullptr;
+  GVariant* res = g_dbus_connection_call_sync(
+      bus_, kGnomeOverlayBus, kGnomeOverlayPath, kGnomeOverlayIface,
+      "EvacuatePhysicalWindows",
+      g_variant_new("(s)", target_conn.c_str()),
+      G_VARIANT_TYPE("(bu)"),
+      G_DBUS_CALL_FLAGS_NONE, 1000, nullptr, &err);
+  if (err || !res) {
+    if (err) {
+      const char* msg = err->message ? err->message : "";
+      if (std::strstr(msg, "UnknownMethod") != nullptr ||
+          std::strstr(msg, "ServiceUnknown") != nullptr ||
+          std::strstr(msg, "NameHasNoOwner") != nullptr ||
+          std::strstr(msg, "NoSuchObject") != nullptr) {
+        gnome_evacuate_unsupported_ = true;
+      }
+      g_error_free(err);
+    }
+    if (res) g_variant_unref(res);
+    return false;
+  }
+  gboolean ok = FALSE;
+  guint32 moved = 0;
+  g_variant_get(res, "(bu)", &ok, &moved);
+  g_variant_unref(res);
+  out_moved = moved;
+  return ok != FALSE;
+}
+
 bool WaylandMutterBackend::build_virtual_plus_physical_layout(
     const DisplayState& cur,
     const std::string& vconn,
@@ -1909,6 +1942,7 @@ void WaylandMutterBackend::set_privacy_screen(bool enabled) {
     privacy_frozen_screensaver_ = false;
     privacy_applied_screensaver_ = false;
     privacy_using_gnome_overlay_ = false;
+    gnome_evacuate_unsupported_ = false;
     last_privacy_mon_gen_ = 0;
     last_privacy_heal_ms_ = 0;
   }
@@ -2298,6 +2332,11 @@ void WaylandMutterBackend::apply_privacy_state_for_virtual(
   if (apply_virtual_plus_physical_layout(vconn, vmode_id, aligned_w, aligned_h, chosen_sc, phys_specs) &&
       !phys_specs.empty()) {
     (void)privacy_curtain_.show("screensaver", vconn, phys_specs, conf_path);
+    uint32_t evacuated = 0;
+    if (gnome_overlay_evacuate_windows(vconn, evacuated) && evacuated > 0) {
+      std::printf("[wayland] privacy mode=screensaver: evacuated %u window(s) onto %s\n",
+                  evacuated, vconn.c_str());
+    }
     (void)park_pointer_on_virtual(0.5, 0.5);
     last_privacy_mon_gen_ = monitors_changed_gen_.load();
     std::printf("[wayland] privacy mode=screensaver: live curtain active on %zu physical monitor(s)\n",
@@ -2345,6 +2384,19 @@ void WaylandMutterBackend::tick_privacy() {
   }
 
   if (!need_curtain_restart && !layout_drift && !conf_changed) {
+    if (!want_sole && !privacy_frozen_screensaver_ && privacy_applied_initialized_) {
+      std::string vconn_cur;
+      {
+        std::lock_guard<std::mutex> lk(disp_mu_);
+        vconn_cur = desired_vconn_;
+      }
+      uint32_t evacuated = 0;
+      if (!vconn_cur.empty() && gnome_overlay_evacuate_windows(vconn_cur, evacuated) && evacuated > 0) {
+        std::printf("[wayland] privacy mode=screensaver: evacuated %u window(s) onto %s\n",
+                    evacuated, vconn_cur.c_str());
+        std::fflush(stdout);
+      }
+    }
     return;
   }
   if (conf_changed) {

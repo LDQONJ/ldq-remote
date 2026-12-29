@@ -38,6 +38,7 @@ class PrivacyCurtainClient {
   void stop();
   bool is_running();
   bool is_visible() const { return visible_; }
+  pid_t pid() const { return pid_; }
 
  private:
   bool ensure_started();

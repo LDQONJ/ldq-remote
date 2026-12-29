@@ -187,6 +187,7 @@ class WaylandMutterBackend final : public IDisplayBackend {
       const std::vector<std::pair<LogicalMonitorInfo, std::vector<std::pair<std::string, std::string>>>>& layout,
       int timeout_ms) const;
   void gnome_overlay_hide() const;
+  bool gnome_overlay_evacuate_windows(const std::string& target_conn, uint32_t& out_moved) const;
   bool build_virtual_plus_physical_layout(
       const DisplayState& cur,
       const std::string& vconn,
@@ -374,6 +375,7 @@ class WaylandMutterBackend final : public IDisplayBackend {
   bool privacy_used_powersave_pulse_ = false;
   bool privacy_using_gnome_overlay_ = false;
   bool privacy_overlay_missing_logged_ = false;
+  mutable bool gnome_evacuate_unsupported_ = false;
   uint64_t last_privacy_mon_gen_ = 0;
   uint64_t last_privacy_heal_ms_ = 0;
   ldq::linux_privacy::PrivacyFileStamp privacy_conf_stamp_{};

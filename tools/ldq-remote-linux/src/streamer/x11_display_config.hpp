@@ -66,6 +66,10 @@ class X11MutterDisplayClient {
   bool get_current_state(X11MutterState& out);
   bool apply_monitors_config(uint32_t serial, const std::vector<X11MutterApplyLogical>& layout);
   bool restore_saved_state(const X11MutterState& saved);
+  bool evacuate_windows_via_gnome_overlay(
+      const std::string& target_connector,
+      uint32_t& out_moved,
+      bool& out_unsupported);
 
   static std::string default_backup_path();
   static bool save_backup_file(const std::string& path, const X11MutterState& state);
