@@ -16,13 +16,8 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-func isLegacyFreeP2PDisplayName(name string) bool {
-	compact := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(name), " ", ""), "　", ""))
-	return strings.Contains(compact, "ldq免费p2p")
-}
-
 func isLegacyFreeP2PRelayCandidate(e RelayPoolEntry) bool {
-	return strings.TrimSpace(e.PresetKey) == "" && (e.P2POnly || isLegacyFreeP2PDisplayName(e.Name))
+	return tunnel.IsLegacyFreeP2PRelayEntry(tunnel.RelayServerEntry{Name: e.Name, PresetKey: e.PresetKey})
 }
 
 func needsFreeP2PPresetBackfill(st relayPoolDiskState) bool {
