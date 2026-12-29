@@ -212,7 +212,8 @@ func renderMatchedSnapshot(emu *cvt.Emulator, modes trackedDECModes) []byte {
 	curStyle, curBlink := emu.CursorStyle()
 
 	// Always reset attributes and disable stale mouse/paste/wrap before painting.
-	buf.WriteString("\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?7l")
+	// Signal OSC 7773;0 so viewers know this is a matched (non-framed) stream.
+	buf.WriteString("\x1b]7773;0\x1b\\\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?7l")
 	if alt {
 		// Emit ?25h before ?1049h so emulators like libvterm save cursor_visible=1 on alt-screen
 		// entry; hide cursor only after entering alt-screen so exiting nano/vim/agy never restores
@@ -480,7 +481,9 @@ func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenSt
 
 	var buf bytes.Buffer
 	if fullPaint {
-		buf.WriteString("\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[2J\x1b[H")
+		// Signal OSC 7773;1 so viewers still claim active PTY size on click/scroll while
+		// skipping synthetic alt-screen Up/Down arrow emission during the framed transition.
+		buf.WriteString("\x1b]7773;1\x1b\\\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[2J\x1b[H")
 		for y := 0; y < viewH; y++ {
 			fmt.Fprintf(&buf, "\x1b[%d;1H", y+1)
 			writeCellSlice(&buf, next.rows[y], true)

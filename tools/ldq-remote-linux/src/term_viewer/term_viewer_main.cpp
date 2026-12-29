@@ -1177,6 +1177,9 @@ class TermViewerApp {
   bool mouse_dragging_sel_ = false;
   bool right_button_forwarded_ = false;
   bool updating_scroll_adj_ = false;
+  int64_t last_claim_ms_ = 0;
+  int64_t last_scroll_ms_ = 0;
+  double smooth_scroll_accum_ = 0.0;
   std::string preedit_text_;
 
   UnixSocketClient client_;
@@ -4683,6 +4686,19 @@ class TermViewerApp {
     attachSessionTab(tmp, true);
   }
 
+  void claimActiveTabSize(bool force = false) {
+    auto* t = activeTab();
+    if (!t || t->status != TabStatus::Connected || !t->buffer) return;
+    if (grid_cols_ < 20 || grid_rows_ < 5) return;
+    int64_t now = nowMonotonicMs();
+    if (!force && (now - last_claim_ms_) < 400) return;
+    last_claim_ms_ = now;
+    if (t->buffer->cols() != grid_cols_ || t->buffer->rows() != grid_rows_) {
+      t->buffer->resize(grid_cols_, grid_rows_);
+    }
+    sendTabResize(t->local_id, static_cast<uint16_t>(grid_cols_), static_cast<uint16_t>(grid_rows_));
+  }
+
   void switchToTab(uint32_t local_id) {
     auto* t = findTab(local_id);
     if (!t) return;
@@ -4694,6 +4710,9 @@ class TermViewerApp {
     closeDbusNotificationForTab(t);
     bool changed = (active_local_id_ != local_id);
     active_local_id_ = local_id;
+    if (changed && t->status == TabStatus::Connected) {
+      claimActiveTabSize(true);
+    }
     if (had_notif && editing_tab_id_ == 0 && !drag_active_) {
       rebuildTabBar();
     } else if (changed) {
@@ -6336,11 +6355,13 @@ class TermViewerApp {
       return TRUE;
     }
     if (t->buffer->mouseMode() != VTERM_PROP_MOUSE_NONE && !shift) {
+      self->claimActiveTabSize(false);
       t->buffer->sendMouseMove(r, c, gdkStateToVtermMod(ev->state));
       t->buffer->sendMouseButton(static_cast<int>(ev->button), true, gdkStateToVtermMod(ev->state));
       return TRUE;
     }
     if (ev->button == 1) {
+      self->claimActiveTabSize(false);
       TermPos pos = t->buffer->viewportToAbs(r, c);
       if (ev->type == GDK_2BUTTON_PRESS) { t->buffer->selectWordAt(pos); self->mouse_dragging_sel_ = false; }
       else if (ev->type == GDK_3BUTTON_PRESS) { t->buffer->selectLineAt(pos.line); self->mouse_dragging_sel_ = false; }
@@ -6407,20 +6428,50 @@ class TermViewerApp {
     auto* self = static_cast<TermViewerApp*>(data);
     auto* t = self->activeTab();
     if (!t || !t->buffer) return TRUE;
-    int delta_lines = 0;
-    if (ev->direction == GDK_SCROLL_UP) delta_lines = 3;
-    else if (ev->direction == GDK_SCROLL_DOWN) delta_lines = -3;
-    else if (ev->direction == GDK_SCROLL_SMOOTH) {
-      if (ev->delta_y < -0.05) delta_lines = 3;
-      else if (ev->delta_y > 0.05) delta_lines = -3;
+    self->claimActiveTabSize(false);
+    double raw_delta = 0.0;
+    if (ev->direction == GDK_SCROLL_UP) raw_delta = -1.0;
+    else if (ev->direction == GDK_SCROLL_DOWN) raw_delta = 1.0;
+    else if (ev->direction == GDK_SCROLL_SMOOTH) raw_delta = ev->delta_y;
+    if (std::abs(raw_delta) < 1e-4) return TRUE;
+
+    int64_t now = nowMonotonicMs();
+    if ((now - self->last_scroll_ms_) > 300 ||
+        (self->smooth_scroll_accum_ != 0.0 && ((raw_delta > 0.0) != (self->smooth_scroll_accum_ > 0.0)))) {
+      self->smooth_scroll_accum_ = 0.0;
     }
-    if (delta_lines == 0) return TRUE;
+    self->last_scroll_ms_ = now;
+    // Scale 1 discrete wheel notch (±1.0) to 3 lines while accumulating fractional touchpad deltas smoothly.
+    self->smooth_scroll_accum_ += raw_delta * 3.0;
+    int delta_down = static_cast<int>(self->smooth_scroll_accum_);
+    if (delta_down == 0) return TRUE;
+    self->smooth_scroll_accum_ -= static_cast<double>(delta_down);
+    int delta_lines = -delta_down; // positive = scroll up
+
     bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
     if (t->buffer->mouseMode() != VTERM_PROP_MOUSE_NONE && !shift) {
       int r = 0, c = 0;
       self->pointToCell(ev->x, ev->y, r, c);
-      t->buffer->sendMouseMove(r, c, gdkStateToVtermMod(ev->state));
-      t->buffer->sendMouseButton(delta_lines > 0 ? 4 : 5, true, gdkStateToVtermMod(ev->state));
+      int mod = gdkStateToVtermMod(ev->state);
+      t->buffer->sendMouseMove(r, c, mod);
+      int btn = delta_lines > 0 ? 4 : 5;
+      int steps = std::clamp(std::abs(delta_lines), 1, 10);
+      if (ev->direction != GDK_SCROLL_SMOOTH) {
+        steps = 1;
+      }
+      for (int i = 0; i < steps; ++i) {
+        t->buffer->sendMouseButton(btn, true, mod);
+      }
+      return TRUE;
+    }
+    if (t->buffer->altScreen() && !shift) {
+      if (!t->buffer->framedMode() && t->status == TabStatus::Connected) {
+        int key = delta_lines > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN;
+        int steps = std::clamp(std::abs(delta_lines), 1, 9);
+        for (int i = 0; i < steps; ++i) {
+          t->buffer->sendKey(key, VTERM_MOD_NONE);
+        }
+      }
       return TRUE;
     }
     t->buffer->scrollBy(delta_lines);

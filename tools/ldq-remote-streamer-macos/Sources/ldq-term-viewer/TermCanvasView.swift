@@ -1303,7 +1303,7 @@ final class TermCanvasView: NSView, NSTextInputClient {
             buffer.sendMouseButton(button: btn, pressed: true, mod: vtermMods(from: event.modifierFlags))
             return
         }
-        if st.altScreen {
+        if st.altScreen && !st.framedMode {
             let key: Int32 = lines > 0 ? LDQ_TERM_KEY_UP : LDQ_TERM_KEY_DOWN
             let steps = min(5, max(1, abs(lines)))
             for _ in 0..<steps {

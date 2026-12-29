@@ -76,4 +76,20 @@ public class TerminalEmulatorTuiExitTest {
         feed(emu, "\u001b[20;1Hbottom");
         assertEquals(19, emu.getCursorRow());
     }
+
+    @Test
+    public void osc7773TracksFramedModeState() {
+        RecordingOutput out = new RecordingOutput();
+        TerminalEmulator emu = new TerminalEmulator(out, 80, 24, 10, 20, 200, null);
+
+        assertFalse(emu.isFramedMode());
+        feed(emu, "\u001b]7773;1\u001b\\");
+        assertTrue(emu.isFramedMode());
+        feed(emu, "\u001b]7773;0\u001b\\");
+        assertFalse(emu.isFramedMode());
+        feed(emu, "\u001b]7773;1\u0007");
+        assertTrue(emu.isFramedMode());
+        emu.reset();
+        assertFalse(emu.isFramedMode());
+    }
 }

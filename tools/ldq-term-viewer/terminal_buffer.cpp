@@ -1415,7 +1415,7 @@ void TerminalBuffer::handleOscNotification(int command, const std::string& paylo
 int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* user) {
   auto* self = static_cast<TerminalBuffer*>(user);
   if (!self) return 0;
-  if (command != 9 && command != 99 && command != 133 && command != 777 && command != 7771) {
+  if (command != 9 && command != 99 && command != 133 && command != 777 && command != 7771 && command != 7773) {
     return 0;
   }
   if (frag.initial) {
@@ -1446,6 +1446,10 @@ int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* u
         }
       } else if (command == 7771) {
         self->handleOsc7771Suggestion(self->oscNotifyAccum_);
+      } else if (command == 7773) {
+        // Private passive-framed indicator from ldq-term-host (1 = framed wrapper, 0 = matched).
+        if (self->oscNotifyAccum_ == "1") self->framedMode_ = true;
+        else if (self->oscNotifyAccum_ == "0") self->framedMode_ = false;
       } else {
         self->handleOscNotification(command, self->oscNotifyAccum_);
       }

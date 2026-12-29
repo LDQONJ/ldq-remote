@@ -3790,6 +3790,16 @@ private:
           }
           return 0;
         }
+        if (!(GetKeyState(VK_SHIFT) & 0x8000) && t->buf->altScreen()) {
+          if (!t->buf->framedMode() && t->status == TabStatus::Connected) {
+            int key = steps > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN;
+            int count = std::min(std::abs(steps) * 3, 10);
+            for (int i = 0; i < count; ++i) {
+              t->buf->sendKey(key, VTERM_MOD_NONE);
+            }
+          }
+          return 0;
+        }
         t->buf->scrollBy(steps * 3);
         scrollbarAlpha_ = 1.0f;
         repaint();

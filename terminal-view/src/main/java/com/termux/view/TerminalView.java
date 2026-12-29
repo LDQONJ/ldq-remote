@@ -865,7 +865,9 @@ public final class TerminalView extends View {
                 int[] colRow = event != null ? getColumnAndRow(event, false) : new int[]{0, 0};
                 mEmulator.sendMouseEvent(up ? TerminalEmulator.MOUSE_WHEELUP_BUTTON : TerminalEmulator.MOUSE_WHEELDOWN_BUTTON, colRow[0] + 1, colRow[1] + 1, true);
             } else if (mEmulator.isAlternateBufferActive()) {
-                handleKeyCode(up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN, 0);
+                if (!mEmulator.isFramedMode()) {
+                    handleKeyCode(up ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN, 0);
+                }
             } else {
                 setTopRow(Math.min(0, Math.max(-(mEmulator.getScreen().getActiveTranscriptRows()), mTopRow + (up ? -1 : 1))));
                 if (!awakenScrollBars()) invalidate();
@@ -2877,10 +2879,12 @@ public final class TerminalView extends View {
                 mEmulator.sendMouseEvent(btn, col1, row1, true);
             }
         } else if (mEmulator.isAlternateBufferActive()) {
-            int count = Math.abs(steps);
-            int key = steps < 0 ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN;
-            for (int i = 0; i < count; i++) {
-                handleKeyCode(key, 0);
+            if (!mEmulator.isFramedMode()) {
+                int count = Math.abs(steps);
+                int key = steps < 0 ? KeyEvent.KEYCODE_DPAD_UP : KeyEvent.KEYCODE_DPAD_DOWN;
+                for (int i = 0; i < count; i++) {
+                    handleKeyCode(key, 0);
+                }
             }
         } else {
             int nextTop = Math.min(0, Math.max(-mEmulator.getScreen().getActiveTranscriptRows(), mTopRow + steps));

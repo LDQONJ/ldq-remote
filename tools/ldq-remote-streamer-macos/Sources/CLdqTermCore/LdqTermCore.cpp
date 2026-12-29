@@ -244,6 +244,7 @@ void ldq_term_buffer_get_state(const LdqTermBuffer* buf, LdqTermState* out_state
     out_state->cursor_col = cp.col;
     out_state->mouse_mode = buf->impl->mouseMode();
     out_state->alt_screen = buf->impl->altScreen();
+    out_state->framed_mode = buf->impl->framedMode();
     out_state->cursor_visible = buf->impl->cursorVisible();
     out_state->has_selection = buf->impl->hasSelection();
 }

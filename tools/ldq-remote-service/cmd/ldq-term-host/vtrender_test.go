@@ -48,6 +48,9 @@ func TestFramedRenderBorderCropAndCJKBoundary(t *testing.T) {
 	if !strings.Contains(sLarge, "12×5") {
 		t.Fatalf("expected remote size hint in status bar, got %q", sLarge)
 	}
+	if !strings.Contains(sLarge, "\x1b]7773;1\x1b\\") {
+		t.Fatalf("expected framed full paint to emit OSC 7773;1 marker, got %q", sLarge)
+	}
 	// Diff render with no changes emits 0 bytes.
 	diffEmpty, _ := renderFramedFrame(emu, 20, 8, stLarge, newTrackedDECModes())
 	if len(diffEmpty) != 0 {
@@ -86,6 +89,9 @@ func TestMatchedSnapshotIncludesScrollbackAndModes(t *testing.T) {
 	}
 	if !bytes.Contains(snap, []byte("\x1b[?1049l\x1b[2J\x1b[3J\x1b[H")) {
 		t.Fatalf("snapshot missing clean main screen reset")
+	}
+	if !bytes.Contains(snap, []byte("\x1b]7773;0\x1b\\")) {
+		t.Fatalf("matched snapshot missing OSC 7773;0 marker: %q", string(snap))
 	}
 
 	// btop enables ?1002h while ?1000 and ?1003 are off; resets must precede ?1002h so

@@ -121,6 +121,7 @@ public:
   int scrollOffset() const { return scrollOffset_; } // 0 = bottom (live screen)
   int totalLines() const { return scrollbackSize() + rows_; }
   bool altScreen() const { return altScreen_; }
+  bool framedMode() const { return framedMode_; }
   bool cursorVisible() const { return cursorVisible_; }
   int mouseMode() const { return mouseMode_; } // VTERM_PROP_MOUSE_*
   VTermPos cursorPos() const { return cursorPos_; }
@@ -234,6 +235,7 @@ private:
   int rows_ = 24;
   int scrollOffset_ = 0;
   bool altScreen_ = false;
+  bool framedMode_ = false;
   bool cursorVisible_ = true;
   int mouseMode_ = VTERM_PROP_MOUSE_NONE;
   VTermPos cursorPos_{0, 0};
