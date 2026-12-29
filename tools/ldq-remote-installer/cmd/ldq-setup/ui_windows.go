@@ -1080,7 +1080,7 @@ func (u *installerUI) onPrimaryClick() {
 		if !u.isUninstall && needsRestart && !u.opts.NoRestart {
 			r, _, _ := procMessageBoxW.Call(
 				uintptr(u.hwnd),
-				uintptr(unsafe.Pointer(mustUTF16("虚拟显示器驱动需要重启后生效，是否立即重启？"))),
+				uintptr(unsafe.Pointer(mustUTF16("驱动变更需要重启后生效，是否立即重启？"))),
 				uintptr(unsafe.Pointer(mustUTF16(winupdate.AppDisplayName))),
 				0x24,
 			)
@@ -1246,6 +1246,7 @@ func (u *installerUI) paintMain(hdc windows.Handle) {
 	case phaseConfig:
 		if !u.isUninstall {
 			drawTextRect(memDC, u.fontSub, u.pal.muted, "安装位置", toWinRect(l.LabelDir), dtLeft|dtSingleLine|dtVCenter)
+			drawTextRect(memDC, u.fontSub, u.pal.muted, "含 VB-CABLE 虚拟音频驱动（捐赠软件） · www.vb-cable.com", toWinRect(l.AudioNotice), dtLeft|dtSingleLine|dtVCenter)
 		} else {
 			drawTextRect(memDC, u.fontSub, u.pal.muted, u.targetDir, winRect{l.Card.X + u.px(18), l.Card.Y + u.px(18), l.Card.right() - u.px(18), l.Card.Y + u.px(38)}, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 		}

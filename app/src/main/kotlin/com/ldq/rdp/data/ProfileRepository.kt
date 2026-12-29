@@ -403,6 +403,7 @@ class ProfileRepository(
               usePointerCapture = obj.optBoolean("usePointerCapture", true),
               interceptSystemKeys = obj.optBoolean("interceptSystemKeys", true),
               redirectAudio = obj.optBoolean("redirectAudio", false),
+              redirectMicrophone = obj.optBoolean("redirectMicrophone", false),
               muteWhenUnfocused = obj.optBoolean(KEY_MUTE_WHEN_UNFOCUSED, DEFAULT_MUTE_WHEN_UNFOCUSED),
               blockHostInput = obj.optBoolean("blockHostInput", false),
               useVirtualDisplay = obj.optBoolean("useVirtualDisplay", hostOs != "android"),
@@ -552,6 +553,7 @@ class ProfileRepository(
           put("usePointerCapture", profile.usePointerCapture)
           put("interceptSystemKeys", profile.interceptSystemKeys)
           put("redirectAudio", profile.redirectAudio)
+          put("redirectMicrophone", profile.redirectMicrophone)
           put(KEY_MUTE_WHEN_UNFOCUSED, profile.muteWhenUnfocused)
           put("blockHostInput", profile.blockHostInput)
           put("useVirtualDisplay", profile.useVirtualDisplay)
@@ -1611,6 +1613,8 @@ class ProfileRepository(
           tunnelServerToken = if (pairedEntries.isNotEmpty()) uniformServerToken else prev.tunnelServerToken,
           relayServers = if (pairedEntries.isNotEmpty()) pairedEntries else prev.relayServers,
           peerCertFingerprint = hostFp,
+          // A room/server match is enough for migration, not microphone consent.
+          redirectMicrophone = prev.redirectMicrophone && hostFp.length == 64,
           peerClientFingerprint = nextPeerCliFp,
           peerPairedAtMs = nextPeerPairedAtMs,
           wallpaperHash = paired.wallpaperHash.ifBlank { prev.wallpaperHash },
@@ -1623,7 +1627,7 @@ class ProfileRepository(
           androidDimScreen = if (isAndroidOs && !switchedToAndroid) prev.androidDimScreen else false,
           overlayHintIps = mergeOverlayHintIps(paired.overlayIps, prev.overlayHintIps),
           touchInputMode = if (isAndroidOs && prev.peerCertFingerprint.isBlank()) TouchInputMode.DIRECT_TOUCH else prev.touchInputMode,
-        )
+        ).retainRdpMicrophoneFrom(prev)
         return existing.mapIndexed { idx, p -> if (idx == matchIdx) next else p }
       }
 

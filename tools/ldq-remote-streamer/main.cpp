@@ -4,6 +4,7 @@
 #include "input_inject.hpp"
 #include "virtual_display.hpp"
 #include "audio_capture.hpp"
+#include "microphone_sink.hpp"
 #include "clipboard_sync.hpp"
 
 #include <algorithm>
@@ -1234,10 +1235,19 @@ void apply_bitrate_cap_msg(SessionShared& s, const uint8_t* payload, size_t len)
 }
 
 void recv_loop(SessionShared& s) {
+  MicrophoneSink microphone;
+  auto mic_reply = [&s](uint32_t request, mic::MicrophoneStatus status) {
+    uint8_t packet[5]{};
+    write_u32be(packet, request);
+    packet[4] = status;
+    std::lock_guard<std::mutex> lk(s.send_mu);
+    if (!send_packet(s.sock, MSG_MIC_STATUS, packet, sizeof(packet))) s.stop = true;
+  };
   uint8_t hdr[5]{};
   std::vector<uint8_t> body;
   while (!s.stop.load()) {
-    if (has_active_touch_contacts() || has_active_pen_state()) {
+    microphone.expire(GetTickCount64());
+    if (microphone.active() || has_active_touch_contacts() || has_active_pen_state()) {
       ::fd_set rfds;
       FD_ZERO(&rfds);
       FD_SET(s.sock, &rfds);
@@ -1271,18 +1281,25 @@ void recv_loop(SessionShared& s) {
     }
 
     DesktopRect rect;
+    bool extend = false;
     uint32_t sw = 1920, sh = 1080;
     {
       std::lock_guard<std::mutex> lk(s.mu);
       rect = s.desktop_rect;
+      extend = s.cfg.extend_display;
       sw = s.stream_w;
       sh = s.stream_h;
     }
 
     switch (msg_type) {
+      case MSG_MIC_CONTROL:
+      case MSG_MIC_FRAME:
+        if (!extend) microphone.receive(msg_type, body, mic_reply);
+        break;
       case MSG_HELLO:
       case MSG_SET_VIDEO_CONFIG:
         apply_video_config_msg(s, body.data(), body.size());
+        if (body.size() >= 7 && (body[6] & CFG_FLAG_EXTEND_DISPLAY)) microphone.close();
         break;
       case MSG_SELECT_DISPLAY:
         apply_select_display_msg(s, body.data(), body.size());
@@ -1899,7 +1916,9 @@ DisconnectOutcome handle_client(SOCKET client_sock, VirtualDisplayManager& vdd_m
 
   std::thread rx_thread([&]() {
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    const HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     recv_loop(shared);
+    if (SUCCEEDED(hr)) ::CoUninitialize();
   });
   std::thread caret_thread([&]() { caret_probe_loop(shared); });
 

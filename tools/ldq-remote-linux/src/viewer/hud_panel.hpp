@@ -42,6 +42,8 @@ struct HudSnapshot {
   bool hasVideoInfo = false;
   bool fullscreen = false;
   bool viewOnly = false;
+  bool microphoneEnabled = false;
+  std::string microphoneHint;
   bool isFloating = false;
   bool showStatsHud = true;
   bool interceptPaused = false;
@@ -64,6 +66,7 @@ struct HudCallbacks {
   std::function<void()> onDisconnect;
   std::function<void()> onToggleFullscreen;
   std::function<void(bool)> onToggleAudio;
+  std::function<void(bool)> onToggleMicrophone;
   std::function<void(bool)> onToggleViewOnly;
   std::function<void()> onToggleFloating;
   std::function<void()> onRotateScreen;

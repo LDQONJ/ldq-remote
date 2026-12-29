@@ -841,6 +841,7 @@ data class ConnectionProfile(
   val usePointerCapture: Boolean = true,
   val interceptSystemKeys: Boolean = true,
   val redirectAudio: Boolean = true,
+  val redirectMicrophone: Boolean = false,
   val muteWhenUnfocused: Boolean = true,
   val blockHostInput: Boolean = false,
   val useVirtualDisplay: Boolean = true,
@@ -884,6 +885,21 @@ data class ConnectionProfile(
 
   val supportsHostVideoEncoderSelection: Boolean
     get() = (isWindowsHost || isLinuxHost) && sessionProtocol == SessionProtocol.DIRECT_STREAM
+
+  // Session edits may keep an existing grant, but cannot grant access to another computer.
+  internal fun retainRdpMicrophoneFrom(previous: ConnectionProfile): ConnectionProfile {
+    if (!redirectMicrophone) return this
+    val sameTarget = if (transportMode == TransportMode.DIRECT_TCP || previous.transportMode == TransportMode.DIRECT_TCP) {
+      transportMode == previous.transportMode && host.trim().equals(previous.host.trim(), ignoreCase = true) &&
+        port == previous.port
+    } else {
+      tunnelRoom == previous.tunnelRoom &&
+        peerCertFingerprint.trim().equals(previous.peerCertFingerprint.trim(), ignoreCase = true)
+    }
+    return if (sameTarget && previous.redirectMicrophone && previous.sessionProtocol == SessionProtocol.RDP &&
+      sessionProtocol == SessionProtocol.RDP && isWindowsHost && !hostHeadless
+    ) this else copy(redirectMicrophone = false)
+  }
 
   val supportsWindowsNativeTouch: Boolean
     get() = isWindowsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM

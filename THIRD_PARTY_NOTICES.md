@@ -32,9 +32,9 @@
 
 ---
 
-## 2. 第三方虚拟显示器驱动及命令行工具资产
+## 2. 第三方驱动及命令行工具资产
 
-下列组件用于安装虚拟显示设备，受各自厂商或开源作者独立许可约束：
+下列组件受各自厂商或开源作者独立许可约束：
 
 1. **Parsec Virtual Display Driver**（`driver/mm.dll`, `driver/mm.inf`, `driver/mm.cat`，版本 `0.45.0.0`）
    - 版权归属：`Parsec Cloud, Inc.`
@@ -48,8 +48,61 @@
    - 来源：MikeTheTech / 社区开源 Virtual Display Driver（Windows ARM64 适配版）
    - 说明：遵循其上游开源许可协议（不含微软 WHQL 徽标签名）。
 
+4. **VB-CABLE**（标准版，Windows 安装程序，Copyright Vincent Burel）
+   - 来源：[www.vb-cable.com](https://www.vb-cable.com/)。VB-CABLE 是捐赠软件（Donationware），欢迎[捐赠或购买许可](https://vb-audio.com/Services/licensing.htm)。
+   - Windows 安装版附带原封不动的官方驱动包，检测到已有驱动时跳过安装。虚拟音频设备供串流麦克风使用。卸载 LDQ 时保留该共享驱动。
+   - 本组件不受 GPLv3 授权。专业使用和分发须遵守 [VB-Audio 许可说明](https://vb-audio.com/Services/licensing.htm)，尤其是组织内的授权要求。
+
 ---
 
 ## 3. 二进制分发与对应源码说明
 
 根据 GNU GPLv3 第 6 条规定，本项目的 Windows 安装包在安装目录中随附本文件与 [`LICENSE`](./LICENSE)。通过本软件仓库构建分发的自研组件均遵循 GPLv3 开源，对应完整源代码均托管于本项目源代码仓库中。
+
+### github.com/go-ole/go-ole v1.3.0（Windows 安装程序）
+
+The MIT License (MIT)
+
+Copyright © 2013-2017 Yasuhiro Matsumoto, <mattn.jp@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the “Software”), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+### github.com/moutend/go-wca v0.3.0（Windows 安装程序）
+
+MIT License
+
+Copyright (c) 2020 Yoshiyuki Koyanagi <moutend@gmail.com>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

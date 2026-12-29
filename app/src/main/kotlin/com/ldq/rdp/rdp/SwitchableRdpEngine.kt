@@ -149,6 +149,14 @@ class SwitchableRdpEngine(
     currentEngine().setCursorListener(listener)
   }
 
+  internal val microphoneState = directStreamEngine.microphoneState
+
+  internal fun setMicrophoneEnabled(enabled: Boolean) {
+    if (!enabled || activeProtocol == SessionProtocol.DIRECT_STREAM) {
+      directStreamEngine.setMicrophoneEnabled(enabled)
+    }
+  }
+
   override fun setForeground(foreground: Boolean) {
     currentEngine().setForeground(foreground)
   }

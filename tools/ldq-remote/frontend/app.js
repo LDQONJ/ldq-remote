@@ -5997,6 +5997,7 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   document.getElementById("reDynResCheck").checked = p.dynamicResolution !== false;
   document.getElementById("reInterceptKeysCheck").checked = p.interceptSystemKeys !== false;
   document.getElementById("reAudioCheck").checked = p.redirectAudio !== false;
+  document.getElementById("reMicrophoneCheck").checked = p.redirectMicrophone === true;
   document.getElementById("reClipCheck").checked = p.redirectClipboard !== false;
   document.getElementById("reVirtualDisplayCheck").checked = p.useVirtualDisplay !== false;
   document.getElementById("rePrivacyScreenCheck").checked = Boolean(p.privacyScreen) && (p.useVirtualDisplay !== false);
@@ -6107,6 +6108,7 @@ function applyRemoteEditorSectionScope(sectionKey, isStream, isHeadless = false)
     allow(document.getElementById("reNameInput")?.closest(".field"));
     if (!isHeadless) {
       allow(document.getElementById("reAudioCheck")?.closest(".switch-row"));
+      allow(document.getElementById("reMicrophoneRow"));
       allow(document.getElementById("reClipCheck")?.closest(".switch-row"));
     }
   }
@@ -6155,6 +6157,7 @@ function syncRemoteEditorUI() {
   document.getElementById("reScaleChips")?.closest(".field")?.classList.toggle("hidden", isHeadless || isAndroidTarget);
   document.getElementById("reInterceptKeysCheck")?.closest(".switch-row")?.classList.toggle("hidden", isHeadless);
   document.getElementById("reAudioCheck")?.closest(".switch-row")?.classList.toggle("hidden", isHeadless);
+  document.getElementById("reMicrophoneRow").classList.toggle("hidden", isStream || isHeadless);
   document.getElementById("reClipCheck")?.closest(".switch-row")?.classList.toggle("hidden", isHeadless);
   document.getElementById("reUnlockPassField").classList.toggle("hidden", isHeadless || isAndroidTarget || !autoUnlock);
   document.getElementById("reStreamUnlockHint").classList.toggle("hidden", isHeadless || isAndroidTarget || !isStream || !(autoUnlock && unlockPassBlank));
@@ -6282,7 +6285,9 @@ function syncRemoteEditorUI() {
   document.getElementById("reStreamBehaviorSection").classList.toggle("hidden", isHeadless || !isStream);
   document.getElementById("reDynResRow").classList.toggle("hidden", isHeadless || isStream || isAndroidTarget);
   document.getElementById("reAudioSub").textContent = isStream
-    ? "将被控端声音转发至本机播放"
+    ? (!isStreamOnlyTarget && !isLocalStreamOnlyController
+        ? "将被控端声音转发至本机。麦克风请在远控时通过「更多设置」开启"
+        : "将被控端声音转发至本机播放")
     : "对应 Windows RDP 音频模式 audiomode:0";
 
   const vddOn = document.getElementById("reVirtualDisplayCheck").checked;
@@ -7089,6 +7094,7 @@ function wireRemoteClientEvents() {
       height: editorState.height,
       scalePercent: editorState.scalePercent,
       redirectAudio: document.getElementById("reAudioCheck").checked,
+      redirectMicrophone: !isStream && document.getElementById("reMicrophoneCheck").checked,
       redirectClipboard: document.getElementById("reClipCheck").checked,
       dynamicResolution: document.getElementById("reDynResCheck").checked,
       interceptSystemKeys: document.getElementById("reInterceptKeysCheck").checked,

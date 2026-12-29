@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "mf_video_decoder.hpp"
+#include "microphone_capture.hpp"
 #include "remote_audio_player.hpp"
 #include "remote_cursor.hpp"
 #include "stream_protocol.hpp"
@@ -100,6 +101,8 @@ class DirectStreamHost {
   void setBottomNavBgra(const uint8_t* bgra, uint32_t w, uint32_t h, bool repaint = true);
   stream::AspectFitRect currentFitRect() const;
   void setViewOnly(bool viewOnly);
+  void setMicrophoneEnabled(bool enabled);
+  stream::MicState microphoneState();
   bool isViewOnly() const { return viewOnly_.load(); }
   void requestIdr();
   bool syncClipboardNow();
@@ -199,6 +202,10 @@ class DirectStreamHost {
   std::mutex sendMu_;
   std::condition_variable sendCv_;
   std::deque<OutboundPacket> sendQueue_;
+  stream::MicrophoneSession mic_;  // guarded by sendMu_
+  std::condition_variable micCv_;
+  std::thread micThread_;
+  void microphoneLoop();
   stream::MouseMoveCoalesceState moveState_{};
   std::atomic<uint16_t> latestTunnelRttMs_{0};
   std::atomic<bool> localFocusMuted_{false};

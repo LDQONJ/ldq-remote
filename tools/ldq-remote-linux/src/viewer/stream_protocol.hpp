@@ -59,6 +59,9 @@ enum MsgType : uint8_t {
   MSG_SET_VIDEO_ENCODER = 0x20,
   MSG_IME_STATE = 0x21,
   MSG_IME_TOGGLE = 0x22,
+  MSG_MIC_CONTROL = 0x23,
+  MSG_MIC_STATUS = 0x24,
+  MSG_MIC_FRAME = 0x25,
 };
 
 enum VideoFlags : uint8_t {

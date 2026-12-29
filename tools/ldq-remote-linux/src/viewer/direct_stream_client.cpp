@@ -145,6 +145,8 @@ void DirectStreamClient::stop() {
   connected_.store(false);
   hasVideoInfo_.store(false);
   audioPlayer_.stop();
+  std::lock_guard<std::mutex> lk(micMu_);
+  pendingMicFrame_.clear();
 }
 
 bool DirectStreamClient::copyLatestFrame(DecodedVideoFrame& dst, uint64_t& lastCopiedSerial) {
@@ -198,6 +200,27 @@ void DirectStreamClient::sendVideoConfig(
       preferHevc, useVirtualDisplay, privacyScreen, true /* enableCursorCache */,
       redirectAudio, lockOnDisconnect, scalePercent, blockHostInput, androidResMode);
   sendPacket(stream::MSG_SET_VIDEO_CONFIG, body.data(), body.size());
+}
+
+void DirectStreamClient::sendMicrophoneControl(uint32_t request, bool enable) {
+  {
+    std::lock_guard<std::mutex> lk(micMu_);
+    pendingMicFrame_.clear();
+  }
+  uint8_t body[5]{};
+  stream::writeU32BE(body, request);
+  body[4] = enable ? 1 : 0;
+  sendPacket(stream::MSG_MIC_CONTROL, body, sizeof(body));
+}
+
+void DirectStreamClient::queueMicrophoneFrame(uint32_t request, const uint8_t* pcm, size_t size) {
+  {
+    std::lock_guard<std::mutex> lk(micMu_);
+    pendingMicFrame_.resize(4 + size);
+    stream::writeU32BE(pendingMicFrame_.data(), request);
+    std::memcpy(pendingMicFrame_.data() + 4, pcm, size);
+  }
+  wakeIoLoop();
 }
 
 void DirectStreamClient::sendRequestIdr() {
@@ -399,6 +422,14 @@ void DirectStreamClient::ioLoop(ViewerConfig cfg, uint32_t initialW, uint32_t in
       }
     }
 
+    // Keep only the latest audio frame if the connection stalls.
+    std::vector<uint8_t> micFrame;
+    {
+      std::lock_guard<std::mutex> lk(micMu_);
+      micFrame.swap(pendingMicFrame_);
+    }
+    if (!micFrame.empty()) sendPacket(stream::MSG_MIC_FRAME, micFrame.data(), micFrame.size());
+
     struct pollfd pfds[2]{};
     pfds[0].fd = s;
     pfds[0].events = POLLIN;
@@ -448,6 +479,11 @@ void DirectStreamClient::ioLoop(ViewerConfig cfg, uint32_t initialW, uint32_t in
     statsRxBytes += 5 + body.size();
 
     switch (msgType) {
+      case stream::MSG_MIC_STATUS:
+        if (body.size() == 5 && cb_.onMicrophoneStatus) {
+          cb_.onMicrophoneStatus(stream::readU32BE(body.data()), body[4]);
+        }
+        break;
       case stream::MSG_VIDEO_INFO: {
         stream::VideoInfo info{};
         if (stream::parseVideoInfo(body.data(), body.size(), info)) {

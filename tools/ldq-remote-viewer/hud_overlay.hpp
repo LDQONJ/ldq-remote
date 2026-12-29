@@ -16,6 +16,7 @@ namespace ldq_viewer {
 struct HudCallbacks {
   std::function<void()> onToggleFullscreen;
   std::function<void()> onToggleViewOnly;
+  std::function<void(bool enabled)> onToggleMicrophone;
   std::function<void()> onToggleFloating;
   std::function<void()> onToggleFloatingSize;
   std::function<void()> onToggleOrientation;
@@ -79,6 +80,7 @@ class HudOverlay {
       bool isFloating = false,
       bool isViewOnly = false);
   void updateStreamStats(double fps, double rxMbps, const std::string& codecTag, int64_t retransTotal = -1);
+  void updateMicrophone(stream::MicState state);
   void updateDisplayList(const stream::HostDisplayList& list);
   const stream::HostDisplayList& currentDisplayList() const { return displayList_; }
   void updateEncoderList(const stream::HostEncoderList& list);
@@ -194,10 +196,12 @@ class HudOverlay {
     if (isReconnecting_) return L"正在自动重连...";
     if (!isConnected_ && isConnecting_) return L"正在连接...";
     if (isAdaptingResolution_) return L"正在适配分辨率...";
+    if (micState_ == stream::MicState::Streaming) return L"控制 · 麦克风开启";
     return isTempSuspended_ ? L"控制 · 已暂停" : L"控制";
   }
   bool isCompactControlIconMode() const {
-    return !isSessionEnded_ && !isHostUpdating_ && !isReconnecting_ && isConnected_ && !isAdaptingResolution_ && !isTempSuspended_;
+    return !isSessionEnded_ && !isHostUpdating_ && !isReconnecting_ && isConnected_ &&
+           !isAdaptingResolution_ && !isTempSuspended_ && micState_ != stream::MicState::Streaming;
   }
   bool isPanelOpen() const { return panelOpen_; }
   bool isFloatingMode() const { return isFloating_; }
@@ -304,6 +308,7 @@ class HudOverlay {
       TOGGLE_STREAM_VDD,
       TOGGLE_STREAM_PRIVACY,
       TOGGLE_STREAM_AUDIO,
+      TOGGLE_MICROPHONE,
       TOGGLE_MUTE_WHEN_UNFOCUSED,
       TOGGLE_STREAM_LOCK,
       TOGGLE_REQUIRE_AUTH,
@@ -511,6 +516,7 @@ class HudOverlay {
   bool isFullscreen_ = false;
   bool isFloating_ = false;
   bool isViewOnly_ = false;
+  stream::MicState micState_ = stream::MicState::Off;
   bool androidKeepUnlocked_ = false;
   bool androidDimScreen_ = false;
   bool androidBottomNav_ = false;

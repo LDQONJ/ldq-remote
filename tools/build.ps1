@@ -280,23 +280,23 @@ function Find-7ZipExe {
     return $null
 }
 
-function Download-ParsecVddInstaller {
+function Get-WindowsDriverPackage {
     param([string]$Url, [string]$OutFile, [string]$ExpectedSha256)
     $parent = Split-Path -Parent $OutFile
     New-Item -ItemType Directory -Force $parent | Out-Null
 
     if ((Test-Path $OutFile -PathType Leaf) -and ((Get-FileSha256Upper $OutFile) -eq $ExpectedSha256)) {
-        Write-Host "==> Using cached Parsec VDD installer: $OutFile"
+        Write-Host "==> Using cached driver package: $OutFile"
         return $OutFile
     }
 
     $tmpFile = "$OutFile.tmp"
     if (Test-Path $tmpFile) { Remove-Item -Force $tmpFile }
 
-    Write-Host "==> Downloading Parsec VDD $ParsecVddVersion from $Url"
+    Write-Host "==> Downloading driver package from $Url"
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($curl) {
-        Invoke-NativeChecked "download parsec-vdd-$ParsecVddVersion.exe" {
+        Invoke-NativeChecked "download $(Split-Path -Leaf $OutFile)" {
             & $curl.Source -fSL --retry 3 --connect-timeout 15 -o $tmpFile $Url
         }
     } else {
@@ -313,7 +313,7 @@ function Download-ParsecVddInstaller {
     $actual = Get-FileSha256Upper $tmpFile
     if ($actual -ne $ExpectedSha256) {
         Remove-Item -Force $tmpFile -ErrorAction SilentlyContinue
-        throw "Downloaded Parsec VDD installer SHA-256 mismatch: expected $ExpectedSha256, got $actual"
+        throw "Downloaded driver package SHA-256 mismatch for $Url expected $ExpectedSha256, got $actual"
     }
     Move-Item -Force $tmpFile $OutFile
     return $OutFile
@@ -349,7 +349,7 @@ function Ensure-ParsecVddAssets {
     }
 
     $installerPath = Join-Path $cacheBaseDir "parsec-vdd-$ParsecVddVersion.exe"
-    Download-ParsecVddInstaller -Url $ParsecVddInstallerUrl -OutFile $installerPath -ExpectedSha256 $ParsecVddInstallerSha256 | Out-Null
+    Get-WindowsDriverPackage -Url $ParsecVddInstallerUrl -OutFile $installerPath -ExpectedSha256 $ParsecVddInstallerSha256 | Out-Null
 
     $tmpExtract = Join-Path $cacheBaseDir "extracted.tmp"
     if (Test-Path $tmpExtract) { Remove-Item -Recurse -Force $tmpExtract }
@@ -426,7 +426,14 @@ function Package-WindowsInstaller {
         Pop-Location
     }
 
+    # The setup package carries the original VB-Audio ZIP. Keep the portable ZIP unchanged.
+    $cableName = "VBCABLE_Driver_Pack46.zip"
+    $cablePath = Join-Path $RepoRoot "build\cache\vbcable\$cableName"
+    Get-WindowsDriverPackage -Url "https://download.vb-audio.com/Download_CABLE/$cableName" `
+        -OutFile $cablePath -ExpectedSha256 "BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90" | Out-Null
+
     $packArgs = @(
+        "-vbcable", $cablePath,
         "-stub", $stubExe,
         "-stage", $stageDir,
         "-repo-root", $RepoRoot,

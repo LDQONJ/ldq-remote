@@ -184,6 +184,9 @@ sign_item() {
   local args=(${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --force --sign "$SIGN_TARGET" -i "$ident")
   if [[ "$HARDENED_RUNTIME" == "1" ]]; then
     args+=(--options runtime)
+    if [[ "$ident" == "com.ldq.remote.viewer" || "$target" == "$APP_DIR" ]]; then
+      args+=(--entitlements "$(dirname "$0")/../ldq-remote-streamer-macos/Support/Microphone.entitlements")
+    fi
   fi
   if [[ "$PIN_SELF_SIGNED_LEAF" -eq 1 && -n "$LEAF_SHA1" ]]; then
     args+=(-r="designated => identifier \"${ident}\" and certificate leaf = H\"${LEAF_SHA1}\"")

@@ -20,6 +20,9 @@ func TestComputeLayoutHasNoOverlapAcrossDPIs(t *testing.T) {
 					if l.ChkLaunch.intersects(l.BtnPrimary) || l.ChkLaunch.bottom() > l.Card.bottom() {
 						t.Fatalf("dpi=%d extra=%v: ChkLaunch (%+v) overflows Card (%+v) or overlaps BtnPrimary (%+v)", dpi, hasExtra, l.ChkLaunch, l.Card, l.BtnPrimary)
 					}
+					if l.AudioNotice.intersects(l.ChkAddToPath) || l.AudioNotice.bottom() > l.Card.bottom() {
+						t.Fatalf("dpi=%d: audio notice overlaps controls or overflows card", dpi)
+					}
 					if l.InputBox.intersects(l.BtnBrowse) {
 						t.Fatalf("dpi=%d: InputBox overlaps BtnBrowse", dpi)
 					}

@@ -1,7 +1,10 @@
 package com.ldq.rdp.data
 
+import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.SessionProtocol
+import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.tunnel.HostProbeStatus
+import com.ldq.rdp.tunnel.PairHostResult
 import com.ldq.rdp.tunnel.RemoteControllerInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -310,6 +313,34 @@ class ProfileRepositoryMigrationTest {
     )
     assertTrue(afterDimOff[0].androidKeepUnlocked)
     assertFalse(afterDimOff[0].androidDimScreen)
+  }
+
+  @Test
+  fun pairingOnlyKeepsRdpMicrophoneForTheSameBoundComputer() {
+    val fp = "A".repeat(64)
+    val paired = PairHostResult(
+      hostName = "new", hostFingerprint = fp, localFingerprint = "C".repeat(64),
+      serverHost = "relay.example.test:34880", serverPort = 34880, room = "lab", token = "new-token",
+      hostOs = "windows",
+    )
+    val old = ConnectionProfile(
+      id = "old", name = "old", host = "pc-a", sessionProtocol = SessionProtocol.RDP,
+      tunnelRoom = paired.room, tunnelServer = paired.serverHost, redirectMicrophone = true,
+    )
+    fun merge(profile: ConnectionProfile, host: PairHostResult = paired): ConnectionProfile =
+      ProfileRepository.mergePairedProfile(listOf(profile), host).single()
+
+    val migrated = merge(old)
+    assertEquals(old.id, migrated.id)
+    assertEquals(fp, migrated.peerCertFingerprint)
+    assertFalse(migrated.redirectMicrophone)
+    assertFalse(merge(old.copy(transportMode = TransportMode.DIRECT_TCP)).redirectMicrophone)
+    val bound = old.copy(peerCertFingerprint = fp.lowercase(), tunnelToken = "old-token")
+    assertTrue(merge(bound).redirectMicrophone)
+    assertFalse(merge(bound.copy(transportMode = TransportMode.DIRECT_TCP)).redirectMicrophone)
+    assertFalse(merge(bound.copy(redirectMicrophone = false)).redirectMicrophone)
+    assertFalse(merge(bound, paired.copy(hostOs = "android")).redirectMicrophone)
+    assertFalse(merge(old.copy(peerCertFingerprint = "AA"), paired.copy(hostFingerprint = "AA")).redirectMicrophone)
   }
 
   @Test

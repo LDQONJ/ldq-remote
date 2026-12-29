@@ -603,6 +603,12 @@ bool RdpAxHost::configureControlBeforeConnect(const ViewerConfig& cfg, std::stri
   dispPutBool(rdpDisp_, 104, false);                        // FullScreen (container-managed)
 
   if (IDispatch* adv = queryAdvancedSettings()) {
+    // AudioCaptureRedirectionMode (IMsRdpClientAdvancedSettings7+).
+    if (FAILED(dispPutBool(adv, 228, cfg.redirectMicrophone)) && cfg.redirectMicrophone) {
+      adv->Release();
+      errOut = "系统 RDP 控件无法启用麦克风，请在更多设置中关闭麦克风重定向后重试";
+      return false;
+    }
     dispPutI4(adv, 108, (cfg.port > 0 && cfg.port <= 65535) ? cfg.port : 3389);  // RDPPort
     if (!cfg.password.empty()) {
       dispPutBstr(adv, 186, utf8ToWide(cfg.password));  // ClearTextPassword
@@ -624,6 +630,9 @@ bool RdpAxHost::configureControlBeforeConnect(const ViewerConfig& cfg, std::stri
     dispPutBool(adv, 236, true);                        // BandwidthDetection = TRUE
     dispPutI4(adv, 235, 6);                             // NetworkConnectionType = LAN (best quality)
     adv->Release();
+  } else if (cfg.redirectMicrophone) {
+    errOut = "无法获取 RDP 高级设置，未启用麦克风重定向";
+    return false;
   }
 
   // Configure MsTscAx KeyboardHookMode before Connect() so IHWindowClass enables

@@ -1,8 +1,10 @@
 package com.ldq.rdp.rdp
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -19,6 +21,7 @@ import com.ldq.rdp.model.CodecMode
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.DeviceDisplayResolver
 import com.ldq.rdp.model.RelayServerEntry
+import com.ldq.rdp.model.SessionProtocol
 import com.ldq.rdp.model.TransportMode
 import com.ldq.rdp.tunnel.TunnelClientManager
 import com.ldq.rdp.tunnel.TunnelStartResult
@@ -1303,7 +1306,11 @@ class FreeRdpEngine(
   }
 
   private fun buildFreeRdpArgs(profile: ConnectionProfile): Array<String> =
-    Companion.buildFreeRdpArgs(profile, hasH264 = LibFreeRDP.hasH264Support())
+    Companion.buildFreeRdpArgs(
+      profile,
+      hasH264 = LibFreeRDP.hasH264Support(),
+      canRecord = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+    )
 
   private fun wheelFlags(wheelFlag: Int, amount: Int): Int {
     var flags = wheelFlag
@@ -1346,7 +1353,11 @@ class FreeRdpEngine(
     internal fun sanitizeDimension(value: Int, min: Int, max: Int): Int =
       (value.coerceIn(min, max) and 1.inv()).coerceIn(min, max)
 
-    internal fun buildFreeRdpArgs(profile: ConnectionProfile, hasH264: Boolean): Array<String> {
+    internal fun buildFreeRdpArgs(
+      profile: ConnectionProfile,
+      hasH264: Boolean,
+      canRecord: Boolean = false,
+    ): Array<String> {
       val gfxArg = when (profile.codecMode) {
         CodecMode.AVC420 -> if (hasH264) "/gfx:AVC420,RFX,progressive,small-cache:off" else "/gfx:RFX,progressive,small-cache:off"
         CodecMode.AVC444 -> if (hasH264) "/gfx:AVC444,AVC420,RFX,progressive,small-cache:off" else "/gfx:RFX,progressive,small-cache:off"
@@ -1400,6 +1411,9 @@ class FreeRdpEngine(
       }
       if (profile.redirectAudio) {
         args += "/sound"
+      }
+      if (canRecord && profile.redirectMicrophone && profile.isWindowsHost && profile.sessionProtocol == SessionProtocol.RDP) {
+        args += "/microphone:sys:opensles"
       }
       if (profile.username.isNotBlank()) {
         args += "/u:${profile.username}"

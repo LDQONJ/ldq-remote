@@ -35,6 +35,7 @@ protocol ViewerHudActionDelegate: AnyObject {
     func hudDidRequestSwitchRoute(kind: String, addr: String)
     func hudDidRequestPortForwards(_ rules: [ViewerPortForwardRule])
     func hudDidRequestToggleFullscreen()
+    func hudDidToggleMicrophone(_ enabled: Bool)
     func hudDidRequestToggleViewOnly()
     func hudDidRequestEnterFloatingPip()
     func hudDidRequestOpenFileTransfer()
@@ -655,6 +656,7 @@ final class ViewerHudController: NSObject {
     private var showStatsHud: Bool = true
     private var isFullscreen: Bool = false
     private var isViewOnly: Bool = false
+    private var micState: MicrophoneState = .off
     private var interceptActive: Bool = false
     private var interceptTempBypassed: Bool = false
     private(set) var isAdaptingResolution: Bool = false
@@ -1049,12 +1051,19 @@ final class ViewerHudController: NSObject {
         syncImeCompositionPill()
     }
 
+    func setMicrophoneState(_ state: MicrophoneState) {
+        guard micState != state else { return }
+        micState = state
+        syncCapsuleAppearance()
+        if isPanelOpen && activeTab == .more { rebuildCurrentTabBody() }
+    }
+
     func setViewOnlyState(_ viewOnly: Bool) {
         guard isViewOnly != viewOnly else { return }
         isViewOnly = viewOnly
         syncImeSwitchAppearance()
         syncBottomNavBar()
-        if isPanelOpen && activeTab == .home {
+        if isPanelOpen && (activeTab == .home || activeTab == .more) {
             rebuildCurrentTabBody()
         }
     }
@@ -2094,13 +2103,14 @@ final class ViewerHudController: NSObject {
 
     private var isCompactControlOrb: Bool {
         if case .hidden = modalState {
-            return !interceptTempBypassed && !isAdaptingResolution
+            return !interceptTempBypassed && !isAdaptingResolution && micState != .streaming
         }
         return false
     }
 
     private func capsuleDisplayText() -> String {
-        hudBuildWaitModalPresentation(
+        if micState == .streaming { return "控制 · 麦克风开启" }
+        return hudBuildWaitModalPresentation(
             state: modalState,
             profileName: config.profileName,
             waitSeconds: currentWaitSeconds(),
@@ -5095,7 +5105,19 @@ final class ViewerHudController: NSObject {
                 self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
             }
 
-            addDividedRows([statsRow, audioRow, muteUnfocusedRow, blockRow], into: stack)
+            var rows: [NSView] = [statsRow, audioRow]
+            if isStream && config.isHostWindows {
+                rows.append(HudUiFactory.makeToggleRow(
+                    title: "麦克风重定向",
+                    subtitle: isViewOnly ? "请先退出仅观看" : micState.hint,
+                    isOn: micState.enabled,
+                    isEnabled: !isViewOnly,
+                    palette: palette
+                ) { [weak self] on in
+                    self?.delegate?.hudDidToggleMicrophone(on)
+                })
+            }
+            addDividedRows(rows + [muteUnfocusedRow, blockRow], into: stack)
         }
     }
 

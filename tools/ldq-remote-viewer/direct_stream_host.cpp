@@ -431,6 +431,7 @@ void DirectStreamHost::startNetworkThreads() {
 }
 
 void DirectStreamHost::stopNetworkThreads(bool sendLockIfConfigured) {
+  setMicrophoneEnabled(false);
   if (sendLockIfConfigured && cfg_.lockOnDisconnect && videoInfoReceived_.load()) {
     SOCKET s = INVALID_SOCKET;
     {
@@ -705,6 +706,12 @@ void DirectStreamHost::sendThreadLoop() {
         const double rttMs = static_cast<double>(latestTunnelRttMs_.load());
         if (moveState_.pollReadyToSend(steadyUsNow(), rttMs, moveX, moveY, waitUs)) {
           hasMove = true;
+          break;
+        }
+        if (mic_.state == stream::MicState::Streaming && !mic_.pending.empty()) {
+          pkt.type = stream::MSG_MIC_FRAME;
+          pkt.payload.swap(mic_.pending);
+          hasQueuedPkt = true;
           break;
         }
         if (waitUs > 0) {
@@ -983,6 +990,12 @@ void DirectStreamHost::recvThreadLoop() {
         break;
       }
 
+      case stream::MSG_MIC_STATUS: {
+        std::lock_guard<std::mutex> lk(sendMu_);
+        mic_.onStatus(body);
+        micCv_.notify_one();
+        break;
+      }
       case stream::MSG_AUDIO_INFO: {
         stream::AudioInfo ainfo{};
         if (stream::parseAudioInfo(body.data(), body.size(), ainfo)) {
@@ -1142,6 +1155,13 @@ void DirectStreamHost::recvThreadLoop() {
       break;
     }
     maybeEmitStatsTick();
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(sendMu_);
+    mic_.state = stream::MicState::Off;
+    mic_.pending.clear();
+    micCv_.notify_one();
   }
 
   // Also check if recv failed on SO_RCVTIMEO (WSAETIMEDOUT) after videoInfoReceived_ — in Windows a blocking recv timeout closes or returns -1 and marks socket! Wait: if SO_RCVTIMEO triggers on idle static desktop with zero frames/cursor/stats!
@@ -2391,7 +2411,76 @@ stream::AspectFitRect DirectStreamHost::currentFitRect() const {
   return renderer_.currentFitRect();
 }
 
+stream::MicState DirectStreamHost::microphoneState() {
+  std::lock_guard<std::mutex> lk(sendMu_);
+  return mic_.state;
+}
+
+void DirectStreamHost::setMicrophoneEnabled(bool enabled) {
+  if (enabled) {
+    if (viewOnly_.load() || !hasVideoInfo() || stopRequested_.load() ||
+        stream::micEnabled(microphoneState())) return;
+    // Join a failed attempt before publishing a new request to the worker.
+    if (micThread_.joinable()) micThread_.join();
+  }
+  std::vector<uint8_t> control;
+  {
+    std::lock_guard<std::mutex> lk(sendMu_);
+    if (enabled || stream::micEnabled(mic_.state)) control = mic_.control(enabled);
+    if (!enabled) mic_.state = stream::MicState::Off;
+  }
+  if (!control.empty()) enqueuePacket(stream::MSG_MIC_CONTROL, std::move(control));
+  if (enabled) {
+    micThread_ = std::thread([this]() { microphoneLoop(); });
+  } else {
+    micCv_.notify_one();
+    if (micThread_.joinable()) micThread_.join();
+  }
+}
+
+void DirectStreamHost::microphoneLoop() {
+  using stream::MicState;
+  // No device access before an explicit request and a matching host reply.
+  {
+    std::unique_lock<std::mutex> lk(sendMu_);
+    micCv_.wait_for(lk, std::chrono::milliseconds(ldq::mic::kTimeoutMs),
+                    [this] { return mic_.state != MicState::Waiting; });
+    mic_.expire(GetTickCount64());
+    if (mic_.state != MicState::Ready) return;
+  }
+
+  HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  {
+    stream::MicrophoneCapture capture;
+    const bool started = SUCCEEDED(hr) && capture.start();
+    {
+      std::lock_guard<std::mutex> lk(sendMu_);
+      if (mic_.state == MicState::Ready) mic_.state = started ? MicState::Streaming : MicState::LocalError;
+    }
+    while (microphoneState() == MicState::Streaming) {
+      bool ok = capture.read([this](const uint8_t* pcm) {
+        std::lock_guard<std::mutex> lk(sendMu_);
+        mic_.queueFrame(pcm);
+        sendCv_.notify_one();
+      });
+      std::lock_guard<std::mutex> lk(sendMu_);
+      mic_.expire(GetTickCount64());
+      if (!ok && mic_.state == MicState::Streaming) mic_.state = MicState::LocalError;
+    }
+  }
+  if (SUCCEEDED(hr)) CoUninitialize();
+  std::vector<uint8_t> stop;
+  {
+    std::lock_guard<std::mutex> lk(sendMu_);
+    if (mic_.state == MicState::LocalError || mic_.state == MicState::Timeout) {
+      stop = mic_.control(false, mic_.state);
+    }
+  }
+  if (!stop.empty()) enqueuePacket(stream::MSG_MIC_CONTROL, std::move(stop));
+}
+
 void DirectStreamHost::setViewOnly(bool viewOnly) {
+  if (viewOnly) setMicrophoneEnabled(false);
   const bool prev = viewOnly_.exchange(viewOnly);
   if (viewOnly) {
     onFocusChanged(false);

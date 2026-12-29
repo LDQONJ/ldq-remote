@@ -5241,6 +5241,18 @@ private class ProfileEditorFormState(
   var usePointerCapture by mutableStateOf(initial.usePointerCapture)
   var interceptSystemKeys by mutableStateOf(initial.interceptSystemKeys)
   var redirectAudio by mutableStateOf(initial.redirectAudio)
+  // Keep consent on the selected computer, even when editing a new profile.
+  private fun microphoneTarget() = if (effectiveTransport() == TransportMode.DIRECT_TCP) {
+    Triple(true, host.trim().lowercase(), portText.toIntOrNull()?.coerceIn(1, 65535)?.toString() ?: "3389")
+  } else {
+    Triple(false, tunnelRoom.trim().ifBlank { "win-pc" }, peerCertFingerprint.trim().lowercase())
+  }
+
+  private var allowedMicrophoneTarget by mutableStateOf(if (initial.redirectMicrophone) microphoneTarget() else null)
+  var redirectMicrophone: Boolean
+    get() = allowedMicrophoneTarget == microphoneTarget()
+    set(value) { allowedMicrophoneTarget = if (value) microphoneTarget() else null }
+
   var muteWhenUnfocused by mutableStateOf(initial.muteWhenUnfocused)
   var blockHostInput by mutableStateOf(initial.blockHostInput)
   var useVirtualDisplay by mutableStateOf(initial.useVirtualDisplay)
@@ -5354,6 +5366,7 @@ private class ProfileEditorFormState(
       usePointerCapture = usePointerCapture,
       interceptSystemKeys = interceptSystemKeys,
       redirectAudio = redirectAudio,
+      redirectMicrophone = redirectMicrophone && effectiveProtocol == SessionProtocol.RDP,
       muteWhenUnfocused = muteWhenUnfocused,
       blockHostInput = blockHostInput,
       useVirtualDisplay = useVirtualDisplay,
@@ -6260,6 +6273,21 @@ private fun ProfileSectionEditorFields(
           checked = form.redirectAudio,
           onCheckedChange = { form.redirectAudio = it },
         )
+        if (form.sessionProtocol == SessionProtocol.RDP && !form.isStreamOnlyHost) {
+          val context = LocalContext.current
+          val requestMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            form.redirectMicrophone = granted
+            if (!granted) Toast.makeText(context, "未授予麦克风权限", Toast.LENGTH_SHORT).show()
+          }
+          MinimalSwitchRow(
+            title = "麦克风重定向",
+            subtitle = "每次 RDP 连接时允许远端应用使用手机麦克风，重新连接后生效",
+            checked = form.redirectMicrophone,
+            onCheckedChange = { enabled ->
+              if (enabled) requestMic.launch(Manifest.permission.RECORD_AUDIO) else form.redirectMicrophone = false
+            },
+          )
+        }
         MinimalSwitchRow(
           title = "失焦时静音",
           subtitle = if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {

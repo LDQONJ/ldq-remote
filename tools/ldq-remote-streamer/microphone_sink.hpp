@@ -1,0 +1,148 @@
+#pragma once
+
+#include "protocol.hpp"
+#include "../microphone_audio.hpp"
+#include <functiondiscoverykeys_devpkey.h>
+
+namespace ldq {
+
+class MicrophoneSink {
+ public:
+  MicrophoneSink() = default;
+  ~MicrophoneSink() { close(); }
+  MicrophoneSink(const MicrophoneSink&) = delete;
+  MicrophoneSink& operator=(const MicrophoneSink&) = delete;
+
+  bool active() const { return client_ != nullptr; }
+
+  void close() {
+    if (client_) client_->Stop();
+    render_.Reset();
+    client_.Reset();
+    if (lease_) CloseHandle(lease_);
+    lease_ = nullptr;
+  }
+
+  void expire(ULONGLONG now) {
+    if (active() && now >= deadline_) close();
+  }
+
+  // Called only on the session's receive thread. No fallback to a speaker.
+  template <typename Reply>
+  void receive(uint8_t type, const std::vector<uint8_t>& body, Reply reply) {
+    if (body.size() < 4) return;
+    const uint32_t request = read_u32be(body.data());
+    const ULONGLONG now = GetTickCount64();
+    expire(now);
+    if (type == MSG_MIC_CONTROL) {
+      if (body.size() != 5 || body[4] > 1) return;
+      if (!body[4]) {
+        if (request == request_) close();
+        return;
+      }
+      if (active() && request == request_) return;
+      close();
+      request_ = request;
+      const auto result = open();
+      if (result != mic::READY) close();
+      last_reply_ = GetTickCount64();
+      deadline_ = last_reply_ + mic::kTimeoutMs;
+      reply(request, result);
+      return;
+    }
+    if (type != MSG_MIC_FRAME || !active() || request != request_ || body.size() != 4 + mic::kFrameBytes) return;
+    if (!write(body.data() + 4)) {
+      close();
+      reply(request, mic::DEVICE_ERROR);
+      return;
+    }
+    deadline_ = now + mic::kTimeoutMs;
+    if (now - last_reply_ >= 500) {
+      last_reply_ = now;
+      reply(request, mic::READY);
+    }
+  }
+
+ private:
+  using Device = Microsoft::WRL::ComPtr<IMMDevice>;
+
+  static bool matches(IPropertyStore* props, const PROPERTYKEY& key, const wchar_t* value) {
+    PROPVARIANT name{};
+    props->GetValue(key, &name);
+    bool match = name.vt == VT_LPWSTR && name.pwszVal && _wcsicmp(name.pwszVal, value) == 0;
+    PropVariantClear(&name);
+    return match;
+  }
+
+  static Device find_cable(IMMDeviceEnumerator* devices, EDataFlow flow) {
+    Microsoft::WRL::ComPtr<IMMDeviceCollection> list;
+    UINT count = 0;
+    if (FAILED(devices->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE, &list)) ||
+        FAILED(list->GetCount(&count))) return {};
+    for (UINT i = 0; i < count; ++i) {
+      Device device;
+      Microsoft::WRL::ComPtr<IPropertyStore> props;
+      if (FAILED(list->Item(i, &device)) || FAILED(device->OpenPropertyStore(STGM_READ, &props))) continue;
+      // Match the driver and its stereo pair, not a renamed speaker or CABLE In 16 Ch.
+      if (matches(props.Get(), PKEY_DeviceInterface_FriendlyName, L"VB-Audio Virtual Cable") &&
+          matches(props.Get(), PKEY_Device_DeviceDesc, flow == eRender ? L"CABLE Input" : L"CABLE Output")) {
+        return device;
+      }
+    }
+    return {};
+  }
+
+  mic::MicrophoneStatus open() {
+    lease_ = CreateMutexW(nullptr, FALSE, L"Local\\LDQRemoteMicrophone");
+    if (!lease_ || GetLastError() == ERROR_ALREADY_EXISTS) return mic::BUSY;
+    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> devices;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(&devices)))) return mic::DEVICE_ERROR;
+    auto device = find_cable(devices.Get(), eRender);
+    if (!device || !find_cable(devices.Get(), eCapture)) return mic::NO_CABLE;
+    // The existing playback path mutes default speakers. A cable used as
+    // the system output would also mix the remote desktop into the mic.
+    for (ERole role : {eConsole, eMultimedia, eCommunications}) {
+      Device speaker;
+      Microsoft::WRL::ComPtr<IPropertyStore> props;
+      if (SUCCEEDED(devices->GetDefaultAudioEndpoint(eRender, role, &speaker)) &&
+          SUCCEEDED(speaker->OpenPropertyStore(STGM_READ, &props)) &&
+          matches(props.Get(), PKEY_DeviceInterface_FriendlyName, L"VB-Audio Virtual Cable")) {
+        return mic::DEFAULT_SPEAKER;
+      }
+    }
+    if (FAILED(mic::openClient(device.Get(), &client_)) ||
+        FAILED(client_->GetService(IID_PPV_ARGS(&render_))) ||
+        FAILED(client_->GetBufferSize(&capacity_)) || capacity_ < mic::kFrameSamples ||
+        FAILED(client_->Start())) return mic::DEVICE_ERROR;
+    return mic::READY;
+  }
+
+  bool write(const uint8_t* pcm) {
+    UINT32 padding = 0;
+    if (FAILED(client_->GetCurrentPadding(&padding))) return false;
+    // Drop excess audio instead of blocking input events on a congested link.
+    if (padding > 2 * mic::kFrameSamples || padding + mic::kFrameSamples > capacity_) return true;
+    // On underrun, leave one frame of headroom for arrival jitter.
+    const bool prime = padding == 0 && capacity_ >= 2 * mic::kFrameSamples;
+    const UINT32 samples = prime ? 2 * mic::kFrameSamples : mic::kFrameSamples;
+    BYTE* dest = nullptr;
+    if (FAILED(render_->GetBuffer(samples, &dest))) return false;
+    if (prime) {
+      std::memset(dest, 0, mic::kFrameBytes);
+      dest += mic::kFrameBytes;
+    }
+    std::memcpy(dest, pcm, mic::kFrameBytes);
+    return SUCCEEDED(render_->ReleaseBuffer(samples, 0));
+  }
+
+  Microsoft::WRL::ComPtr<IAudioClient> client_;
+  Microsoft::WRL::ComPtr<IAudioRenderClient> render_;
+  HANDLE lease_ = nullptr;
+  UINT32 capacity_ = 0;
+  uint32_t request_ = 0;
+  ULONGLONG deadline_ = 0;
+  ULONGLONG last_reply_ = 0;
+};
+
+}  // namespace ldq

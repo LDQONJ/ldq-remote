@@ -2050,7 +2050,7 @@ object RemoteSessionCoordinator {
     val updated = active.profile.copy(
       transportMode = targetMode,
       tunnelServer = active.profile.tunnelServer.ifBlank { active.profile.host },
-    )
+    ).retainRdpMicrophoneFrom(active.profile)
     active.profile = updated
     active.profileFlow.value = updated
     active.scope.launch(Dispatchers.IO) {

@@ -1709,6 +1709,13 @@ void HudOverlay::updateStreamStats(double fps, double rxMbps, const std::string&
   reposition();
 }
 
+void HudOverlay::updateMicrophone(stream::MicState state) {
+  if (micState_ == state) return;
+  micState_ = state;
+  rebuildLayouts(currentDpi());
+  reposition();
+}
+
 void HudOverlay::updateDisplayList(const stream::HostDisplayList& list) {
   displayList_ = list;
   if (!panelHwnd_ || !panelOpen_) return;
@@ -3764,6 +3771,37 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
 
     panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
 
+    if (cfg_.hostOs.empty() || cfg_.hostOs == "windows") {
+      using stream::MicState;
+      const wchar_t* hint = L"本机麦克风传到远端，仅本次会话";
+      if (!isStream) {
+        hint = L"请在设备的更多设置中修改后重新连接";
+      } else if (isViewOnly_ || isFloating_) {
+        hint = L"请先退出仅观看或悬浮小窗";
+      } else {
+        switch (micState_) {
+          case MicState::Waiting: hint = L"正在确认远端设备，可关闭取消"; break;
+          case MicState::Ready: hint = L"正在打开本机麦克风"; break;
+          case MicState::Streaming: hint = L"传输中，远端应用请选择 CABLE Output"; break;
+          case MicState::NoCable: hint = L"远端需安装并启用 VB-CABLE"; break;
+          case MicState::Busy: hint = L"远端虚拟麦克风正被其他会话占用"; break;
+          case MicState::DefaultSpeaker: hint = L"请将远端默认播放设备改为实际扬声器"; break;
+          case MicState::RemoteError: hint = L"请检查远端虚拟音频设备"; break;
+          case MicState::LocalError: hint = L"请检查本机默认麦克风和录音权限"; break;
+          case MicState::Timeout: hint = L"远端未响应，请检查网络和两端版本"; break;
+          default: break;
+        }
+      }
+      HitItem sw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
+          HitItem::Action::TOGGLE_MICROPHONE, L"麦克风重定向", hint,
+          isStream ? stream::micEnabled(micState_) : cfg_.redirectMicrophone,
+          isStream && isConnected_ && !isViewOnly_ && !isFloating_);
+      panelHits_.push_back(sw);
+      innerY = sw.rc.bottom;
+      panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+    }
+
     {
       const bool audioEnabled = !isStream || cfg_.redirectAudio;
       HitItem sw = buildSwitchHitItem(
@@ -4915,6 +4953,7 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
     std::string protoBadge = isStream
         ? (streamCodecTag_.empty() ? (cfg_.preferHevc ? "HEVC" : "H264") : streamCodecTag_)
         : "RDP";
+    if (micState_ == stream::MicState::Streaming) protoBadge += " · 麦克风开启";
     std::wstring wProto = utf8ToWide(protoBadge);
     int badgeW = measureTextPxDWrite(wProto, fTag.Get()) + scalePx(14, dpi);
 
@@ -5734,6 +5773,9 @@ void HudOverlay::handlePanelClick(POINT pt) {
       if (!cfg_.useVirtualDisplay) cfg_.useVirtualDisplay = true;
       cfg_.privacyScreen = !cfg_.privacyScreen;
       applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::TOGGLE_MICROPHONE:
+      if (callbacks_.onToggleMicrophone) callbacks_.onToggleMicrophone(!stream::micEnabled(micState_));
       return;
     case HitItem::Action::TOGGLE_STREAM_AUDIO:
       cfg_.redirectAudio = !cfg_.redirectAudio;

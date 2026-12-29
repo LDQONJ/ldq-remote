@@ -169,6 +169,8 @@ class DirectStreamEngine(
 
   private val connectExecutor = Executors.newCachedThreadPool()
   private val sendExecutor = Executors.newSingleThreadExecutor()
+  private val microphone = StreamMicrophone(sendExecutor)
+  internal val microphoneState = microphone.state
   private val statsScheduler = Executors.newSingleThreadScheduledExecutor()
   private var statsFuture: ScheduledFuture<*>? = null
   private var viewportSyncFuture: ScheduledFuture<*>? = null
@@ -374,7 +376,18 @@ class DirectStreamEngine(
     }
   }
 
+  internal fun setMicrophoneEnabled(enabled: Boolean) {
+    if (!enabled) return microphone.stop()
+    if (!foregroundActive || extendDisplayEnabled || !videoInfoReceived || activeProfile?.isWindowsHost != true) return
+    val output = outStream ?: return
+    microphone.start { type, payload ->
+      // Keep delayed writes bound to this connection across reconnects.
+      if (output === outStream) sendPacketSync(type, payload, output)
+    }
+  }
+
   override fun setForeground(foreground: Boolean) {
+    if (!foreground) microphone.stop()
     foregroundActive = foreground
     updateClipboardListenerRegistration(
       register = foreground && hostFocusActive && socket?.isConnected == true && videoInfoReceived,
@@ -805,6 +818,7 @@ class DirectStreamEngine(
   }
 
   private fun cleanupConnection(stopTunnel: Boolean = true) {
+    microphone.stop()
     updateClipboardListenerRegistration(register = false)
     synchronized(clipboardLock) {
       lastRemoteClipboardKey = null
@@ -1487,8 +1501,8 @@ class DirectStreamEngine(
     }
   }
 
-  private fun sendPacketSync(msgType: Int, payload: ByteArray) {
-    val out = outStream ?: return
+  private fun sendPacketSync(msgType: Int, payload: ByteArray, output: BufferedOutputStream? = outStream) {
+    val out = output ?: return
     try {
       DirectStreamProtocol.writePacket(out, msgType, payload)
       txBytesCounter.addAndGet(5L + payload.size)
@@ -1807,6 +1821,10 @@ class DirectStreamEngine(
             val t0 = System.nanoTime()
             feedDecoder(frame)
             feedTimeNsCounter.addAndGet(System.nanoTime() - t0)
+          }
+
+          DirectStreamProtocol.MSG_MIC_STATUS -> {
+            if (gen == ioGeneration.get()) microphone.onStatus(pkt.payload)
           }
 
           DirectStreamProtocol.MSG_AUDIO_INFO -> {
@@ -2310,6 +2328,7 @@ class DirectStreamEngine(
     statsFuture = statsScheduler.scheduleWithFixedDelay(
       {
         if (gen != ioGeneration.get()) return@scheduleWithFixedDelay
+        microphone.checkTimeout()
         val now = System.currentTimeMillis()
         val dtSec = ((now - lastStatsMs).coerceAtLeast(250L)) / 1000.0
         val rxNow = rxBytesCounter.get()
