@@ -906,7 +906,7 @@ func handleIncomingPushStreamRW(st io.ReadWriter, peerName string) {
 	}
 
 	if hdr.IsDir {
-		if mErr := os.MkdirAll(targetPath, 0755); mErr != nil {
+		if mErr := mkdirAllForLocalWrite(targetPath, 0755); mErr != nil {
 			denied, msg := formatDataStreamPermError(fmt.Sprintf("创建目录失败: %v", mErr), mErr, peerName, targetPath)
 			writeFramedJSON(st, fileDataPushAckMsg, filePushAck{
 				OK:               false,
@@ -935,7 +935,7 @@ func handleIncomingPushStreamRW(st io.ReadWriter, peerName string) {
 	}
 
 	parentDir := filepath.Dir(finalPath)
-	if mErr := os.MkdirAll(parentDir, 0755); mErr != nil {
+	if mErr := mkdirAllForLocalWrite(parentDir, 0755); mErr != nil {
 		denied, msg := formatDataStreamPermError(fmt.Sprintf("创建父目录失败: %v", mErr), mErr, peerName, parentDir)
 		writeFramedJSON(st, fileDataPushAckMsg, filePushAck{
 			OK:               false,
@@ -956,6 +956,7 @@ func handleIncomingPushStreamRW(st io.ReadWriter, peerName string) {
 		})
 		return
 	}
+	chownFileFromParent(tmpFile, parentDir)
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {
@@ -2238,7 +2239,7 @@ func (h *FileHub) executeDownloadTask(ctx context.Context, conn *quic.Conn, rt *
 			return tErr
 		}
 		if item.IsDir {
-			if mErr := os.MkdirAll(targetPath, 0755); mErr != nil {
+			if mErr := mkdirAllForLocalWrite(targetPath, 0755); mErr != nil {
 				return fmt.Errorf("创建本地目录失败: %w", mErr)
 			}
 			rt.mu.Lock()
@@ -2289,7 +2290,7 @@ func pullSingleFileFromPeer(
 	conflictPolicy string,
 	onProgress func(int64),
 ) (string, error) {
-	if err := os.MkdirAll(filepath.Dir(finalPath), 0755); err != nil {
+	if err := mkdirAllForLocalWrite(filepath.Dir(finalPath), 0755); err != nil {
 		return "", fmt.Errorf("创建下载目录失败: %w", err)
 	}
 
@@ -2355,6 +2356,7 @@ func pullSingleFileFromPeer(
 	if err != nil {
 		return "", fmt.Errorf("创建本地临时文件失败: %w", err)
 	}
+	chownFileFromParent(tmpFile, filepath.Dir(finalPath))
 	cleanupTmp := true
 	defer func() {
 		if cleanupTmp {

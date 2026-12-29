@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -42,8 +43,14 @@ func resolvePrimaryStorageRoot() string {
 	if fallback := resolveDarwinFallbackUserHomeDir(); fallback != "" {
 		return fallback
 	}
+	if fallback := resolveLinuxDesktopUserHomeDir(); fallback != "" {
+		return fallback
+	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		return filepath.Clean(home)
+	}
+	if u, err := user.Current(); err == nil && u != nil && strings.TrimSpace(u.HomeDir) != "" {
+		return filepath.Clean(u.HomeDir)
 	}
 	return "/"
 }
@@ -141,26 +148,36 @@ func localFileSystemRoots() FileRootsResponse {
 			FreeBytes:  rootFree,
 		})
 	} else {
-		desktop := filepath.Join(primary, "Desktop")
-		downloads := filepath.Join(primary, "Downloads")
-		documents := filepath.Join(primary, "Documents")
-		if st, err := os.Stat(desktop); err == nil && st.IsDir() {
-			defaultDrop = desktop
-			roots = append(roots, FileRoot{Name: "桌面", Path: desktop, Kind: "shortcut"})
-		}
-		if st, err := os.Stat(downloads); err == nil && st.IsDir() {
-			if defaultDrop == "" {
-				defaultDrop = downloads
+		dirs := resolveUnixDesktopDirs(primary)
+		seenShortcuts := make(map[string]struct{}, 5)
+		addShortcut := func(name, p string) {
+			clean := strings.TrimSpace(p)
+			if clean == "" {
+				return
 			}
-			roots = append(roots, FileRoot{Name: "下载", Path: downloads, Kind: "shortcut"})
+			clean = filepath.Clean(clean)
+			if _, dup := seenShortcuts[clean]; dup {
+				return
+			}
+			seenShortcuts[clean] = struct{}{}
+			roots = append(roots, FileRoot{Name: name, Path: clean, Kind: "shortcut"})
 		}
-		if st, err := os.Stat(documents); err == nil && st.IsDir() {
-			roots = append(roots, FileRoot{Name: "文档", Path: documents, Kind: "shortcut"})
+		if dirs.desktop != "" {
+			defaultDrop = dirs.desktop
+			addShortcut("桌面", dirs.desktop)
 		}
+		if dirs.downloads != "" {
+			if defaultDrop == "" {
+				defaultDrop = dirs.downloads
+			}
+			addShortcut("下载", dirs.downloads)
+		}
+		addShortcut("文档", dirs.documents)
+		addShortcut("图片", dirs.pictures)
 		if defaultDrop == "" {
 			defaultDrop = primary
 		}
-		roots = append(roots, FileRoot{Name: "用户目录", Path: primary, Kind: "shortcut"})
+		addShortcut("用户目录", primary)
 		statPath := "/"
 		if runtime.GOOS == "darwin" && primary != "" {
 			statPath = primary
@@ -357,7 +374,7 @@ func localMkdir(parentOrFullPath string, name string) (FileEntry, error) {
 	if _, err := os.Stat(target); err == nil {
 		return FileEntry{}, errors.New("同名文件或文件夹已存在")
 	}
-	if err := os.MkdirAll(target, 0755); err != nil {
+	if err := mkdirAllForLocalWrite(target, 0755); err != nil {
 		return FileEntry{}, fmt.Errorf("创建文件夹失败: %w", err)
 	}
 	return localStatPath(target)
@@ -404,7 +421,7 @@ func localMovePath(srcPath, dstPath string, overwrite bool) (FileEntry, error) {
 			return FileEntry{}, errors.New("目标路径已存在")
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(cleanDst), 0o755); err != nil {
+	if err := mkdirAllForLocalWrite(filepath.Dir(cleanDst), 0o755); err != nil {
 		return FileEntry{}, fmt.Errorf("创建目标父目录失败: %w", err)
 	}
 	if err := os.Rename(cleanSrc, cleanDst); err != nil {
