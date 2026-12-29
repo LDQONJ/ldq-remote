@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"io"
 	"strings"
@@ -49,15 +50,16 @@ type daemonOutMsg struct {
 }
 
 type daemonSub struct {
-	id          uint64
-	ch          chan daemonOutMsg
-	closed      atomic.Bool
-	vtMode      bool
-	viewCols    uint16
-	viewRows    uint16
-	isFramed    bool
-	framedPrev  *framedScreenState
-	framedDirty bool
+	id               uint64
+	ch               chan daemonOutMsg
+	closed           atomic.Bool
+	vtMode           bool
+	viewCols         uint16
+	viewRows         uint16
+	isFramed         bool
+	framedPrev       *framedScreenState
+	framedDirty      bool
+	needsPrimarySync bool
 }
 
 func (s *daemonSub) trySend(msg daemonOutMsg) bool {
@@ -73,19 +75,21 @@ func (s *daemonSub) trySend(msg daemonOutMsg) bool {
 }
 
 type sessionDaemon struct {
-	id   string
-	goos string
-	proc daemonPTYProc
-	ring *termhostproto.RingBuffer
-	emu     *cvt.Emulator
-	modes   trackedDECModes
-	suggest *inlineSuggestEngine
+	id            string
+	goos          string
+	proc          daemonPTYProc
+	ring          *termhostproto.RingBuffer
+	emu           *cvt.Emulator
+	modes         trackedDECModes
+	suggest       *inlineSuggestEngine
+	queryStripper vtQueryStripper
 
-	mu           sync.Mutex
-	title        string
-	autoTitle    string
-	customTitle  bool
-	pendingTitle string
+	mu                sync.Mutex
+	title             string
+	autoTitle         string
+	customTitle       bool
+	pendingTitle      string
+	pendingCursorHeal bool
 	cols         uint16
 	rows         uint16
 	activeSubID  uint64
@@ -123,6 +127,7 @@ func newSessionDaemon(id, goos string, proc daemonPTYProc, titleFlag, ownerFP, o
 		proc:         proc,
 		ring:         termhostproto.NewRingBuffer(termhostproto.RingBufferBytes),
 		emu:          emu,
+		modes:        newTrackedDECModes(),
 		suggest:      newInlineSuggestEngine(meta),
 		title:        title,
 		autoTitle:    defaultTitle,
@@ -163,6 +168,17 @@ func newSessionDaemon(id, goos string, proc daemonPTYProc, titleFlag, ownerFP, o
 		},
 	})
 	emu.RegisterOscHandler(133, func(data []byte) bool {
+		payload := data
+		if bytes.HasPrefix(payload, []byte("133;")) {
+			payload = payload[4:]
+		}
+		if len(payload) > 0 && (payload[0] == 'A' || payload[0] == 'B') && (len(payload) == 1 || payload[1] == ';') {
+			// Shell is displaying an interactive prompt on the primary screen; if a prior TUI
+			// crashed or exited without emitting DECTCEM ?25h, heal cursor visibility automatically.
+			if !d.emu.IsAltScreen() && !d.modes.cursorVisible {
+				d.pendingCursorHeal = true
+			}
+		}
 		d.suggest.HandleOSC133(d.emu, d.proc, data)
 		return true
 	})
@@ -291,6 +307,7 @@ func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserve
 	}
 
 	seqNow := d.ring.EndSeq()
+	inAlt := d.emu.IsAltScreen()
 	var matchedSnap []byte
 	for _, other := range d.subs {
 		if !other.vtMode {
@@ -312,6 +329,7 @@ func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserve
 		}
 		if !wantFramed {
 			other.framedPrev = nil
+			other.needsPrimarySync = inAlt
 			if matchedSnap == nil {
 				matchedSnap = renderMatchedSnapshot(d.emu, d.modes)
 				if osc := d.suggest.CurrentOSCBytes(); len(osc) > 0 {
@@ -323,7 +341,7 @@ func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserve
 			}
 		} else {
 			other.framedPrev = nil
-			frame, next := renderFramedFrame(d.emu, int(other.viewCols), int(other.viewRows), nil, d.modes.cursorStyleExplicit)
+			frame, next := renderFramedFrame(d.emu, int(other.viewCols), int(other.viewRows), nil, d.modes)
 			other.framedPrev = next
 			if len(frame) > 0 {
 				frame = append(frame, "\x1b]7771;c\x1b\\"...)
@@ -425,7 +443,7 @@ func (d *sessionDaemon) flushFramedSubs() {
 			continue
 		}
 		sub.framedDirty = false
-		frame, next := renderFramedFrame(d.emu, int(sub.viewCols), int(sub.viewRows), sub.framedPrev, d.modes.cursorStyleExplicit)
+		frame, next := renderFramedFrame(d.emu, int(sub.viewCols), int(sub.viewRows), sub.framedPrev, d.modes)
 		sub.framedPrev = next
 		if len(frame) > 0 && !d.enqueueBytesLocked(sub, frame, seqNow) {
 			dropped = append(dropped, sub)
@@ -515,20 +533,39 @@ func (d *sessionDaemon) readLoop() {
 				d.mu.Unlock()
 				continue
 			}
-			seqEnd := d.ring.Write(chunk)
+			wasAlt := d.emu.IsAltScreen()
 			d.lastActiveMs = nowMs
 			d.pendingTitle = ""
+			d.pendingCursorHeal = false
 			_, _ = d.emu.Write(chunk)
+			nowAlt := d.emu.IsAltScreen()
+			healCursor := d.pendingCursorHeal && !nowAlt && !d.modes.cursorVisible
+			d.pendingCursorHeal = false
+			if healCursor {
+				d.modes.cursorVisible = true
+				_, _ = d.emu.Write([]byte("\x1b[?25h"))
+			}
 			newTitle := d.pendingTitle
 			d.pendingTitle = ""
 
-			outChunk := chunk
-			if oscSuggest, changed := d.suggest.Evaluate(d.emu, d.modes, d.proc); changed && len(oscSuggest) > 0 {
-				outChunk = make([]byte, len(chunk)+len(oscSuggest))
-				copy(outChunk, chunk)
-				copy(outChunk[len(chunk):], oscSuggest)
+			fwdChunk := d.queryStripper.Filter(chunk)
+			if healCursor {
+				fwdChunk = append(fwdChunk, "\x1b[?25h"...)
+			}
+			seqEnd := d.ring.EndSeq()
+			if len(fwdChunk) > 0 {
+				seqEnd = d.ring.Write(fwdChunk)
 			}
 
+			outChunk := fwdChunk
+			if oscSuggest, changed := d.suggest.Evaluate(d.emu, d.modes, d.proc); changed && len(oscSuggest) > 0 {
+				outChunk = make([]byte, len(fwdChunk)+len(oscSuggest))
+				copy(outChunk, fwdChunk)
+				copy(outChunk[len(fwdChunk):], oscSuggest)
+			}
+
+			exitedAlt := wasAlt && !nowAlt
+			var primarySyncSnap []byte
 			needFramedFlush := false
 			var dropped []*daemonSub
 			var titleSubs []*daemonSub
@@ -536,7 +573,19 @@ func (d *sessionDaemon) readLoop() {
 				if sub.vtMode && sub.isFramed {
 					sub.framedDirty = true
 					needFramedFlush = true
-				} else {
+				} else if exitedAlt && sub.vtMode && sub.needsPrimarySync {
+					sub.needsPrimarySync = false
+					if primarySyncSnap == nil {
+						primarySyncSnap = renderMatchedSnapshot(d.emu, d.modes)
+						if osc := d.suggest.CurrentOSCBytes(); len(osc) > 0 {
+							primarySyncSnap = append(primarySyncSnap, osc...)
+						}
+					}
+					if !d.enqueueBytesLocked(sub, primarySyncSnap, seqEnd) {
+						dropped = append(dropped, sub)
+						continue
+					}
+				} else if len(outChunk) > 0 {
 					if !sub.trySend(daemonOutMsg{msgType: termhostproto.MsgData, seqEnd: seqEnd, data: outChunk}) {
 						dropped = append(dropped, sub)
 						continue
@@ -732,6 +781,9 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 				}
 			}
 			replay = renderMatchedSnapshot(d.emu, d.modes)
+			if sub != nil && d.emu.IsAltScreen() {
+				sub.needsPrimarySync = true
+			}
 			if osc := d.suggest.CurrentOSCBytes(); len(osc) > 0 {
 				replay = append(replay, osc...)
 			}

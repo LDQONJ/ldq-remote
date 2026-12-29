@@ -91,6 +91,8 @@ public:
   void setNotificationCallback(NotificationFn fn) { onNotification_ = std::move(fn); }
   void setNotificationsSuppressed(bool suppressed) { notificationsSuppressed_ = suppressed; }
   bool notificationsSuppressed() const { return notificationsSuppressed_; }
+  void setSuppressQueryReplies(bool suppress) { suppressQueryReplies_ = suppress; }
+  bool suppressQueryReplies() const { return suppressQueryReplies_; }
 
   // Inline ghost command suggestion (populated via private OSC 7771 from ldq-term-host)
   const TermGhostSuggestion& ghostSuggestion() const { return ghost_; }
@@ -222,6 +224,9 @@ private:
   };
   std::vector<PendingOsc99> osc99Pending_;
   bool notificationsSuppressed_ = false;
+  bool suppressQueryReplies_ = true;
+  bool inWriteBytes_ = false;
+  bool healCursorAfterWrite_ = false;
   TermGhostSuggestion ghost_{};
   int ghostOptimisticCols_ = 0;
 

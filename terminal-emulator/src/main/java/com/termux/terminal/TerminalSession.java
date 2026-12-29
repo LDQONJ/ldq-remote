@@ -47,6 +47,8 @@ public final class TerminalSession extends TerminalOutput {
     private final Integer mTranscriptRows;
 
     private volatile boolean mRunning = true;
+    private boolean mSuppressQueryReplies = true;
+    private boolean mInAppend = false;
     private int mExitStatus;
     public String mSessionName;
 
@@ -103,6 +105,8 @@ public final class TerminalSession extends TerminalOutput {
         if (Looper.myLooper() == Looper.getMainLooper() && mEmulator != null) {
             drainPendingRemoteOutput();
             mEmulator.setNotificationsSuppressed(suppressNotifications);
+            boolean prevInAppend = mInAppend;
+            mInAppend = true;
             try {
                 if (offset == 0) {
                     mEmulator.append(data, count);
@@ -111,6 +115,7 @@ public final class TerminalSession extends TerminalOutput {
                     mEmulator.append(slice, count);
                 }
             } finally {
+                mInAppend = prevInAppend;
                 mEmulator.setNotificationsSuppressed(false);
             }
             notifyScreenUpdate();
@@ -144,6 +149,10 @@ public final class TerminalSession extends TerminalOutput {
     @Override
     public void write(byte[] data, int offset, int count) {
         if (!mRunning || data == null || count <= 0) return;
+        // Suppress TerminalEmulator auto-replies (CPR/DA/DECRQM/OSC 10-12/XTWINOPS) while
+        // feeding remote PTY output: ldq-term-host's server emulator already answers queries
+        // authoritatively, so client replies would arrive late and leak into the shell prompt.
+        if (mInAppend && mSuppressQueryReplies) return;
         RemoteTransport transport = mRemoteTransport;
         if (transport != null) {
             transport.sendToRemote(data, offset, count);
@@ -268,9 +277,12 @@ public final class TerminalSession extends TerminalOutput {
             }
             if (chunk == null) break;
             mEmulator.setNotificationsSuppressed(chunk.suppressNotifications);
+            boolean prevInAppend = mInAppend;
+            mInAppend = true;
             try {
                 mEmulator.append(chunk.data, chunk.data.length);
             } finally {
+                mInAppend = prevInAppend;
                 mEmulator.setNotificationsSuppressed(false);
             }
             updated = true;
@@ -278,7 +290,13 @@ public final class TerminalSession extends TerminalOutput {
         while (true) {
             int bytesRead = mProcessToTerminalIOQueue.read(mDrainBuffer, false);
             if (bytesRead <= 0) break;
-            mEmulator.append(mDrainBuffer, bytesRead);
+            boolean prevInAppend = mInAppend;
+            mInAppend = true;
+            try {
+                mEmulator.append(mDrainBuffer, bytesRead);
+            } finally {
+                mInAppend = prevInAppend;
+            }
             updated = true;
         }
         if (updated) {

@@ -40,7 +40,7 @@ func TestFramedRenderBorderCropAndCJKBoundary(t *testing.T) {
 	_, _ = emu.Write([]byte("你好世界\r\nABCDEFGH\x1b[2;5H"))
 
 	// Larger passive viewport draws tmux-style border and bottom status bar.
-	outLarge, stLarge := renderFramedFrame(emu, 20, 8, nil, false)
+	outLarge, stLarge := renderFramedFrame(emu, 20, 8, nil, newTrackedDECModes())
 	sLarge := string(outLarge)
 	if !strings.Contains(sLarge, "│") || !strings.Contains(sLarge, "─") || !strings.Contains(sLarge, "┘") {
 		t.Fatalf("expected tmux-style border in larger viewport, got %q", sLarge)
@@ -49,14 +49,14 @@ func TestFramedRenderBorderCropAndCJKBoundary(t *testing.T) {
 		t.Fatalf("expected remote size hint in status bar, got %q", sLarge)
 	}
 	// Diff render with no changes emits 0 bytes.
-	diffEmpty, _ := renderFramedFrame(emu, 20, 8, stLarge, false)
+	diffEmpty, _ := renderFramedFrame(emu, 20, 8, stLarge, newTrackedDECModes())
 	if len(diffEmpty) != 0 {
 		t.Fatalf("expected empty diff frame, got %d bytes", len(diffEmpty))
 	}
 
 	// Smaller viewport crops safely and splits wide CJK char cleanly without panic or column shift.
 	_, _ = emu.Write([]byte("\x1b[1;4H")) // cursor inside wide char column
-	outSmall, stSmall := renderFramedFrame(emu, 6, 5, nil, false)
+	outSmall, stSmall := renderFramedFrame(emu, 6, 5, nil, newTrackedDECModes())
 	if len(outSmall) == 0 || stSmall == nil {
 		t.Fatalf("expected non-empty small crop frame")
 	}
@@ -70,7 +70,7 @@ func TestMatchedSnapshotIncludesScrollbackAndModes(t *testing.T) {
 	defer emu.Close()
 	_, _ = emu.Write([]byte("line1\r\nline2\r\nline3\r\nline4\r\nline5"))
 
-	var modes trackedDECModes
+	modes := newTrackedDECModes()
 	modes.set(ansi.ModeMouseNormal, true)
 	modes.set(ansi.ModeMouseExtSgr, true)
 	modes.set(ansi.ModeBracketedPaste, true)
@@ -149,14 +149,14 @@ func TestFramedDiffPreservesRightmostColumn(t *testing.T) {
 	defer emu.Close()
 	_, _ = emu.Write([]byte("123456789012\r\nABCDEFGHIJKL"))
 
-	full, st := renderFramedFrame(emu, 10, 4, nil, false)
+	full, st := renderFramedFrame(emu, 10, 4, nil, newTrackedDECModes())
 	outer := cvt.NewEmulator(10, 4)
 	defer outer.Close()
 	_, _ = outer.Write(full)
 
 	// Update row 0 so all 10 visible columns are occupied (cursor at col 1 keeps crop origin = 0), then diff-render.
 	_, _ = emu.Write([]byte("\x1b[1;1Habcdefghij\x1b[1;1H"))
-	diff, _ := renderFramedFrame(emu, 10, 4, st, false)
+	diff, _ := renderFramedFrame(emu, 10, 4, st, newTrackedDECModes())
 	if bytes.Contains(diff, []byte("abcdefghij\x1b[0m\x1b[K")) {
 		t.Fatalf("framed diff must not emit EL0 after full-width row: %q", string(diff))
 	}
@@ -171,7 +171,8 @@ func TestAltSnapshotShowsCursorBefore1049h(t *testing.T) {
 	defer emu.Close()
 	_, _ = emu.Write([]byte("\x1b[?1049h\x1b[Hnano header"))
 
-	var modes trackedDECModes
+	modes := newTrackedDECModes()
+	modes.set(ansi.ModeTextCursorEnable, false)
 	snap := renderMatchedSnapshot(emu, modes)
 	idxShow := bytes.Index(snap, []byte("\x1b[?25h"))
 	idxAlt := bytes.Index(snap, []byte("\x1b[?1049h"))
@@ -179,6 +180,155 @@ func TestAltSnapshotShowsCursorBefore1049h(t *testing.T) {
 	if idxShow < 0 || idxAlt < 0 || idxHide < 0 || !(idxShow < idxAlt && idxAlt < idxHide) {
 		t.Fatalf("alt snapshot must emit ?25h before ?1049h and ?25l after, got %q", string(snap))
 	}
+}
+
+func TestGlobalCursorVisibilitySurvivesAltScreenExit(t *testing.T) {
+	pty := &mockQueryPTY{
+		readCh:  make(chan []byte, 4),
+		writeCh: make(chan []byte, 16),
+	}
+	d := newSessionDaemon("term-cursor-vis-test", "linux", pty, "", "", "", 80, 24)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.readLoop()
+	}()
+
+	// Reproduces nano/TUI sequence: hide cursor -> enter alt -> show cursor -> leave alt.
+	// cvt stores per-screen Hidden (so scrs[0].cur.Hidden would revert to true), but global
+	// trackedDECModes.cursorVisible must remain true.
+	pty.readCh <- []byte("prompt$ nano\r\n\x1b[?25l\x1b[?1049hALT\x1b[?25h\x1b[?1049l")
+	time.Sleep(40 * time.Millisecond)
+
+	d.mu.Lock()
+	snap := renderMatchedSnapshot(d.emu, d.modes)
+	vis := d.modes.cursorVisible
+	d.mu.Unlock()
+	if !vis {
+		t.Fatalf("expected global modes.cursorVisible to stay true after ?25l ?1049h ?25h ?1049l")
+	}
+	if !bytes.HasSuffix(snap, []byte("\x1b[?25h")) {
+		t.Fatalf("expected matched snapshot to end with ?25h, got tail %q", string(snap[max(0, len(snap)-32):]))
+	}
+
+	close(pty.readCh)
+	<-done
+}
+
+func TestOSC133PromptHealsHiddenCursorAndStripsQueries(t *testing.T) {
+	pty := &mockQueryPTY{
+		readCh:  make(chan []byte, 8),
+		writeCh: make(chan []byte, 64),
+	}
+	d := newSessionDaemon("term-osc133-query-test", "linux", pty, "", "", "", 80, 24)
+	sub := &daemonSub{id: 1, ch: make(chan daemonOutMsg, 64), vtMode: true, viewCols: 80, viewRows: 24}
+	d.mu.Lock()
+	d.subs[1] = sub
+	d.activeSubID = 1
+	d.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.readLoop()
+	}()
+
+	// Send CPR + DA1 queries along with a hidden cursor, then shell OSC 133;A prompt marker.
+	pty.readCh <- []byte("hello\x1b[6n\x1b[c\x1b[?25l")
+	pty.readCh <- []byte("\x1b]133;A\x07root@host# ")
+	time.Sleep(50 * time.Millisecond)
+
+	// 1. Daemon cvt must have replied to the PTY stdin.
+	var ptyReplies bytes.Buffer
+	for {
+		select {
+		case r := <-pty.writeCh:
+			ptyReplies.Write(r)
+		default:
+			goto donePty
+		}
+	}
+donePty:
+	if !bytes.Contains(ptyReplies.Bytes(), []byte("R")) {
+		t.Fatalf("expected cvt CPR reply written to PTY, got %q", ptyReplies.String())
+	}
+
+	// 2. Subscriber stream must NOT contain raw queries, and MUST contain healed ?25h.
+	var subOut bytes.Buffer
+	for {
+		select {
+		case m := <-sub.ch:
+			subOut.Write(m.data)
+		default:
+			goto doneSub
+		}
+	}
+doneSub:
+	if bytes.Contains(subOut.Bytes(), []byte("\x1b[6n")) || bytes.Contains(subOut.Bytes(), []byte("\x1b[c")) {
+		t.Fatalf("subscriber received raw terminal query bytes: %q", subOut.String())
+	}
+	if !bytes.Contains(subOut.Bytes(), []byte("\x1b[?25h")) {
+		t.Fatalf("expected OSC 133;A to heal hidden cursor with ?25h, got %q", subOut.String())
+	}
+
+	d.mu.Lock()
+	if !d.modes.cursorVisible {
+		d.mu.Unlock()
+		t.Fatalf("expected daemon modes.cursorVisible healed to true")
+	}
+	d.mu.Unlock()
+
+	close(pty.readCh)
+	<-done
+}
+
+func TestAltScreenExitSyncsPrimaryForAttachedSub(t *testing.T) {
+	pty := &mockQueryPTY{
+		readCh:  make(chan []byte, 8),
+		writeCh: make(chan []byte, 16),
+	}
+	d := newSessionDaemon("term-altsync-test", "linux", pty, "", "", "", 80, 24)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.readLoop()
+	}()
+
+	// Write several primary lines then enter alt screen before any client attaches.
+	pty.readCh <- []byte("line1\r\nline2\r\nline3\r\nprompt$ nano\r\n\x1b[?1049h\x1b[HGNU nano")
+	time.Sleep(40 * time.Millisecond)
+
+	// Attach a new vtMode client while alt screen is active.
+	sub := &daemonSub{id: 1, ch: make(chan daemonOutMsg, 64), vtMode: true, viewCols: 80, viewRows: 24}
+	d.mu.Lock()
+	d.subs[1] = sub
+	d.activeSubID = 1
+	if d.emu.IsAltScreen() {
+		sub.needsPrimarySync = true
+	}
+	d.mu.Unlock()
+
+	// Exit alt screen -> daemon must push authoritative primary snapshot containing "line1" and "prompt$ nano".
+	pty.readCh <- []byte("\x1b[?1049lnewprompt$ ")
+	time.Sleep(40 * time.Millisecond)
+
+	var subOut bytes.Buffer
+	for {
+		select {
+		case m := <-sub.ch:
+			subOut.Write(m.data)
+		default:
+			goto drained
+		}
+	}
+drained:
+	got := subOut.String()
+	if !strings.Contains(got, "line1") || !strings.Contains(got, "prompt$ nano") || !strings.Contains(got, "newprompt$") || !strings.Contains(got, "\x1b[5;12H") {
+		t.Fatalf("expected authoritative primary snapshot on alt-screen exit, got %q", got)
+	}
+
+	close(pty.readCh)
+	<-done
 }
 
 type mockQueryPTY struct {

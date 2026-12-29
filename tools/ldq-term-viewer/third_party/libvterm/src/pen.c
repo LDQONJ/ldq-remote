@@ -186,11 +186,12 @@ INTERNAL void vterm_state_resetpen(VTermState *state)
 
 INTERNAL void vterm_state_savepen(VTermState *state, int save)
 {
+  int idx = state->mode.alt_screen ? BUFIDX_ALTSCREEN : BUFIDX_PRIMARY;
   if(save) {
-    state->saved.pen = state->pen;
+    state->saved[idx].pen = state->pen;
   }
   else {
-    state->pen = state->saved.pen;
+    state->pen = state->saved[idx].pen;
 
     setpenattr_bool(state, VTERM_ATTR_BOLD,      state->pen.bold);
     setpenattr_int (state, VTERM_ATTR_UNDERLINE, state->pen.underline);
@@ -249,16 +250,18 @@ void vterm_state_set_default_colors(VTermState *state, const VTermColor *default
     state->default_fg = *default_fg;
     state->default_fg.type = (state->default_fg.type & ~VTERM_COLOR_DEFAULT_MASK)
                            | VTERM_COLOR_DEFAULT_FG;
-    if(!state->saved.pen.fg.type || VTERM_COLOR_IS_DEFAULT_FG(&state->saved.pen.fg))
-      state->saved.pen.fg = state->default_fg;
+    for(int i = 0; i < 2; i++)
+      if(!state->saved[i].pen.fg.type || VTERM_COLOR_IS_DEFAULT_FG(&state->saved[i].pen.fg))
+        state->saved[i].pen.fg = state->default_fg;
   }
 
   if(default_bg) {
     state->default_bg = *default_bg;
     state->default_bg.type = (state->default_bg.type & ~VTERM_COLOR_DEFAULT_MASK)
                            | VTERM_COLOR_DEFAULT_BG;
-    if(!state->saved.pen.bg.type || VTERM_COLOR_IS_DEFAULT_BG(&state->saved.pen.bg))
-      state->saved.pen.bg = state->default_bg;
+    for(int i = 0; i < 2; i++)
+      if(!state->saved[i].pen.bg.type || VTERM_COLOR_IS_DEFAULT_BG(&state->saved[i].pen.bg))
+        state->saved[i].pen.bg = state->default_bg;
   }
 }
 

@@ -22,6 +22,11 @@ type trackedDECModes struct {
 	mouse1006           bool
 	bracketedPaste      bool
 	cursorStyleExplicit bool
+	cursorVisible       bool
+}
+
+func newTrackedDECModes() trackedDECModes {
+	return trackedDECModes{cursorVisible: true}
 }
 
 func (m trackedDECModes) hasAnyMouse() bool {
@@ -30,6 +35,8 @@ func (m trackedDECModes) hasAnyMouse() bool {
 
 func (m *trackedDECModes) set(mode ansi.Mode, enabled bool) {
 	switch mode {
+	case ansi.ModeTextCursorEnable:
+		m.cursorVisible = enabled
 	case ansi.ModeCursorKeys:
 		m.cursorKeys = enabled
 	case ansi.ModeMouseNormal:
@@ -198,7 +205,10 @@ func renderMatchedSnapshot(emu *cvt.Emulator, modes trackedDECModes) []byte {
 	w, h := emu.Width(), emu.Height()
 	alt := emu.IsAltScreen()
 	cur := emu.CursorPosition()
-	curHidden := emu.CursorHidden()
+	// Track DECTCEM globally via modes.cursorVisible (matching XTerm/VT100) rather than
+	// cvt's per-screen cur.Hidden, which can stick hidden when a TUI emits ?25l before ?1049h
+	// and ?25h before ?1049l.
+	curHidden := !modes.cursorVisible
 	curStyle, curBlink := emu.CursorStyle()
 
 	// Always reset attributes and disable stale mouse/paste/wrap before painting.
@@ -359,10 +369,10 @@ func buildStatusRow(w int, text string) []uv.Cell {
 // ptyW x ptyH screen, drawing subtle tmux-style borders when larger, cropping around
 // the cursor (safely neutralizing split CJK wide chars) when smaller, and adding a
 // compact bottom status bar whenever pty size differs from viewport size.
-func buildFramedGrid(emu *cvt.Emulator, viewW, viewH int, cursorStyleExplicit bool) *framedScreenState {
+func buildFramedGrid(emu *cvt.Emulator, viewW, viewH int, modes trackedDECModes) *framedScreenState {
 	ptyW, ptyH := emu.Width(), emu.Height()
 	cur := emu.CursorPosition()
-	curHidden := emu.CursorHidden()
+	curHidden := !modes.cursorVisible
 	curStyle, curBlink := emu.CursorStyle()
 
 	showBar := (ptyW != viewW || ptyH != viewH) && viewH >= 4
@@ -436,18 +446,18 @@ func buildFramedGrid(emu *cvt.Emulator, viewW, viewH int, cursorStyleExplicit bo
 		curVisible:          curVis,
 		cursorStyle:         curStyle,
 		cursorBlink:         curBlink,
-		cursorStyleExplicit: cursorStyleExplicit,
+		cursorStyleExplicit: modes.cursorStyleExplicit,
 	}
 }
 
 // renderFramedFrame emits either a full framed alt-screen paint (when prev is nil or resized)
 // or minimal changed-row diffs against prev. Mouse tracking is kept off on passive clients so
 // Windows Terminal QuickEdit selection stays usable while observing another client's layout.
-func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenState, cursorStyleExplicit bool) ([]byte, *framedScreenState) {
+func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenState, modes trackedDECModes) ([]byte, *framedScreenState) {
 	if viewW <= 0 || viewH <= 0 {
 		return nil, prev
 	}
-	next := buildFramedGrid(emu, viewW, viewH, cursorStyleExplicit)
+	next := buildFramedGrid(emu, viewW, viewH, modes)
 	fullPaint := prev == nil || prev.w != viewW || prev.h != viewH
 
 	var changedRows []int
@@ -470,7 +480,7 @@ func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenSt
 
 	var buf bytes.Buffer
 	if fullPaint {
-		buf.WriteString("\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[2J\x1b[H")
+		buf.WriteString("\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[2J\x1b[H")
 		for y := 0; y < viewH; y++ {
 			fmt.Fprintf(&buf, "\x1b[%d;1H", y+1)
 			writeCellSlice(&buf, next.rows[y], true)

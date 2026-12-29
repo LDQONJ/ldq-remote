@@ -532,7 +532,12 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
   int old_row = old_rows - 1;
   int new_row = new_rows - 1;
 
-  VTermPos old_cursor = statefields->pos;
+  bool track_cursor = active || (bufidx == BUFIDX_PRIMARY);
+  VTermPos old_cursor = active ? statefields->pos : statefields->saved_pos;
+  if(old_cursor.row < 0) old_cursor.row = 0;
+  if(old_cursor.row >= old_rows) old_cursor.row = old_rows - 1;
+  if(old_cursor.col < 0) old_cursor.col = 0;
+  if(old_cursor.col >= old_cols) old_cursor.col = old_cols - 1;
   VTermPos new_cursor = { -1, -1 };
 
 #ifdef DEBUG_REFLOW
@@ -577,7 +582,7 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 
     if(new_row_start < 0 && /* we'd fall off the top */
         spare_rows >= 0 && /* we actually have spare rows */
-        (!active || new_cursor.row == -1 || (new_cursor.row - new_row_start) < new_rows))
+        (!track_cursor || new_cursor.row == -1 || (new_cursor.row - new_row_start) < new_rows))
     {
       /* Attempt to scroll content down into the blank rows at the bottom to
        * make it fit
@@ -674,7 +679,7 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
   }
 
   /* Clamp fallback instead of aborting the host UI if reflow leaves cursor unset. */
-  if(active && (new_cursor.row == -1 || new_cursor.col == -1)) {
+  if(track_cursor && (new_cursor.row == -1 || new_cursor.col == -1)) {
     new_cursor.row = old_cursor.row;
     new_cursor.col = old_cursor.col;
     if(new_cursor.row < 0) new_cursor.row = 0;
@@ -757,12 +762,15 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
   vterm_allocator_free(screen->vt, old_lineinfo);
   statefields->lineinfos[bufidx] = new_lineinfo;
 
-  if(active) {
+  if(track_cursor) {
     if(new_cursor.row < 0) new_cursor.row = 0;
     if(new_cursor.row >= new_rows) new_cursor.row = new_rows - 1;
     if(new_cursor.col < 0) new_cursor.col = 0;
     if(new_cursor.col >= new_cols) new_cursor.col = new_cols - 1;
-    statefields->pos = new_cursor;
+    if(active)
+      statefields->pos = new_cursor;
+    else
+      statefields->saved_pos = new_cursor;
   }
 
   return;

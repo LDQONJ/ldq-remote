@@ -135,17 +135,12 @@ struct VTermState
 
   unsigned int protected_cell : 1;
 
-  /* Saved state under DEC mode 1048/1049 */
+  /* Per-screen saved cursor/pen state (BUFIDX_PRIMARY, BUFIDX_ALTSCREEN) under DECSC/1048/1049.
+   * Per XTerm/VT100 spec, DECSC/DECRC does not save or restore DECTCEM cursor visibility/shape. */
   struct {
     VTermPos pos;
     struct VTermPen pen;
-
-    struct {
-      unsigned int cursor_visible:1;
-      unsigned int cursor_blink:1;
-      unsigned int cursor_shape:2;
-    } mode;
-  } saved;
+  } saved[2];
 
   /* Temporary state for DECRQSS parsing */
   union {

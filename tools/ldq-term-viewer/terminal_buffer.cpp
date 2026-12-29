@@ -72,7 +72,20 @@ void TerminalBuffer::applyColorScheme(const ColorScheme& scheme) {
 
 void TerminalBuffer::writeBytes(const void* data, size_t len) {
   if (!vt_ || !data || len == 0) return;
+  struct WriteGuard {
+    bool& flag;
+    bool prev;
+    explicit WriteGuard(bool& f) : flag(f), prev(f) { flag = true; }
+    ~WriteGuard() { flag = prev; }
+  } guard(inWriteBytes_);
   vterm_input_write(vt_, static_cast<const char*>(data), len);
+  if (healCursorAfterWrite_) {
+    healCursorAfterWrite_ = false;
+    if (!altScreen_ && !cursorVisible_) {
+      static constexpr char kShowCursor[] = "\x1b[?25h";
+      vterm_input_write(vt_, kShowCursor, sizeof(kShowCursor) - 1);
+    }
+  }
   vterm_screen_flush_damage(screen_);
   dirty_ = true;
 }
@@ -789,7 +802,12 @@ void TerminalBuffer::syncTitleFromBuffer(const char* data, size_t len, bool init
 
 void TerminalBuffer::cbOutput(const char* s, size_t len, void* user) {
   auto* self = static_cast<TerminalBuffer*>(user);
-  if (self && self->onOutput_ && s && len > 0) self->onOutput_(s, len);
+  if (!self || !self->onOutput_ || !s || len == 0) return;
+  // Suppress libvterm's automatic terminal query replies (CPR/DA/DECRQM/XTVERSION/etc.)
+  // while feeding PTY output: ldq-term-host's server emulator already answers queries
+  // authoritatively, so client replies arrive late and inject stray chars into the shell.
+  if (self->inWriteBytes_ && self->suppressQueryReplies_) return;
+  self->onOutput_(s, len);
 }
 
 int TerminalBuffer::cbDamage(VTermRect, void* user) {
@@ -1397,7 +1415,7 @@ void TerminalBuffer::handleOscNotification(int command, const std::string& paylo
 int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* user) {
   auto* self = static_cast<TerminalBuffer*>(user);
   if (!self) return 0;
-  if (command != 9 && command != 99 && command != 777 && command != 7771) {
+  if (command != 9 && command != 99 && command != 133 && command != 777 && command != 7771) {
     return 0;
   }
   if (frag.initial) {
@@ -1418,7 +1436,15 @@ int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* u
   }
   if (frag.final) {
     if (!self->oscNotifyOverflow_ && !self->oscNotifyAccum_.empty()) {
-      if (command == 7771) {
+      if (command == 133) {
+        // FinalTerm/VSCode shell prompt marker: self-heal cursor visibility if an interrupted
+        // TUI exited on the primary screen without emitting DECTCEM show (?25h).
+        const std::string& p = self->oscNotifyAccum_;
+        if (!self->altScreen_ && !self->cursorVisible_ &&
+            (p == "A" || p == "B" || p.rfind("A;", 0) == 0 || p.rfind("B;", 0) == 0)) {
+          self->healCursorAfterWrite_ = true;
+        }
+      } else if (command == 7771) {
         self->handleOsc7771Suggestion(self->oscNotifyAccum_);
       } else {
         self->handleOscNotification(command, self->oscNotifyAccum_);

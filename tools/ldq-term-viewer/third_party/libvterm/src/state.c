@@ -567,22 +567,25 @@ static int settermprop_string(VTermState *state, VTermProp prop, VTermStringFrag
 
 static void savecursor(VTermState *state, int save)
 {
+  int idx = state->mode.alt_screen ? BUFIDX_ALTSCREEN : BUFIDX_PRIMARY;
   if(save) {
-    state->saved.pos = state->pos;
-    state->saved.mode.cursor_visible = state->mode.cursor_visible;
-    state->saved.mode.cursor_blink   = state->mode.cursor_blink;
-    state->saved.mode.cursor_shape   = state->mode.cursor_shape;
+    state->saved[idx].pos = state->pos;
 
     vterm_state_savepen(state, 1);
   }
   else {
     VTermPos oldpos = state->pos;
 
-    state->pos = state->saved.pos;
-
-    settermprop_bool(state, VTERM_PROP_CURSORVISIBLE, state->saved.mode.cursor_visible);
-    settermprop_bool(state, VTERM_PROP_CURSORBLINK,   state->saved.mode.cursor_blink);
-    settermprop_int (state, VTERM_PROP_CURSORSHAPE,   state->saved.mode.cursor_shape);
+    state->pos = state->saved[idx].pos;
+    if(state->pos.row < 0)
+      state->pos.row = 0;
+    if(state->pos.row >= state->rows)
+      state->pos.row = state->rows - 1;
+    if(state->pos.col < 0)
+      state->pos.col = 0;
+    if(state->pos.col >= state->cols)
+      state->pos.col = state->cols - 1;
+    state->at_phantom = 0;
 
     vterm_state_savepen(state, 0);
 
@@ -842,6 +845,11 @@ static void set_dec_mode(VTermState *state, int num, int val)
       if(!was_alt)
         savecursor(state, 1);
       settermprop_bool(state, VTERM_PROP_ALTSCREEN, 1);
+      if(!was_alt) {
+        state->saved[BUFIDX_ALTSCREEN].pos.row = 0;
+        state->saved[BUFIDX_ALTSCREEN].pos.col = 0;
+        state->saved[BUFIDX_ALTSCREEN].pen = state->pen;
+      }
     }
     else if(was_alt) {
       settermprop_bool(state, VTERM_PROP_ALTSCREEN, 0);
@@ -2006,12 +2014,14 @@ static int on_resize(int rows, int cols, void *user)
 
   VTermStateFields fields = {
     .pos       = state->pos,
+    .saved_pos = state->saved[BUFIDX_PRIMARY].pos,
     .lineinfos = { [0] = state->lineinfos[0], [1] = state->lineinfos[1] },
   };
 
   if(state->callbacks && state->callbacks->resize) {
     (*state->callbacks->resize)(rows, cols, &fields, state->cbdata);
     state->pos = fields.pos;
+    state->saved[BUFIDX_PRIMARY].pos = fields.saved_pos;
 
     state->lineinfos[0] = fields.lineinfos[0];
     state->lineinfos[1] = fields.lineinfos[1];
@@ -2057,6 +2067,17 @@ static int on_resize(int rows, int cols, void *user)
     state->pos.col = 0;
   if(state->pos.col >= cols)
     state->pos.col = cols - 1;
+
+  for(int i = 0; i < 2; i++) {
+    if(state->saved[i].pos.row < 0)
+      state->saved[i].pos.row = 0;
+    if(state->saved[i].pos.row >= rows)
+      state->saved[i].pos.row = rows - 1;
+    if(state->saved[i].pos.col < 0)
+      state->saved[i].pos.col = 0;
+    if(state->saved[i].pos.col >= cols)
+      state->saved[i].pos.col = cols - 1;
+  }
 
   updatecursor(state, &oldpos, 1);
 
@@ -2148,6 +2169,12 @@ void vterm_state_reset(VTermState *state, int hard)
   settermprop_bool(state, VTERM_PROP_CURSORBLINK,   1);
   settermprop_int (state, VTERM_PROP_CURSORSHAPE,   VTERM_PROP_CURSORSHAPE_BLOCK);
 
+  for(int i = 0; i < 2; i++) {
+    state->saved[i].pos.row = 0;
+    state->saved[i].pos.col = 0;
+    state->saved[i].pen = state->pen;
+  }
+
   if(hard) {
     state->pos.row = 0;
     state->pos.col = 0;
@@ -2228,6 +2255,12 @@ int vterm_state_set_termprop(VTermState *state, VTermProp prop, VTermValue *val)
   case VTERM_PROP_ALTSCREEN:
     state->mode.alt_screen = val->boolean;
     state->lineinfo = state->lineinfos[state->mode.alt_screen ? BUFIDX_ALTSCREEN : BUFIDX_PRIMARY];
+    state->scrollregion_top = 0;
+    state->scrollregion_bottom = -1;
+    state->scrollregion_left = 0;
+    state->scrollregion_right = -1;
+    state->mode.origin = 0;
+    state->at_phantom = 0;
     if(state->mode.alt_screen) {
       VTermRect rect = {
         .start_row = 0,

@@ -310,6 +310,7 @@ typedef struct {
  */
 typedef struct {
   VTermPos pos;                /* current cursor position */
+  VTermPos saved_pos;          /* primary-screen saved cursor position (DECSC/1049) */
   VTermLineInfo *lineinfos[2]; /* [1] may be NULL */
 } VTermStateFields;
 

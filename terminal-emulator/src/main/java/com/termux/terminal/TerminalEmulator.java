@@ -1916,6 +1916,11 @@ public final class TerminalEmulator {
                             mCursorRow = row;
                         }
                     }
+                    // Reset scroll margins on alternate screen switch so TUI DECSTBM cannot leak to primary screen.
+                    mTopMargin = 0;
+                    mBottomMargin = mRows;
+                    mLeftMargin = 0;
+                    mRightMargin = mColumns;
                     // Check if buffer size needs to be updated:
                     if (resized) resizeScreen();
                     // Clear new screen if alt buffer:
@@ -2886,6 +2891,14 @@ public final class TerminalEmulator {
                     } else {
                         emitTerminalNotification(rest.substring(0, semi), rest.substring(semi + 1));
                     }
+                }
+                break;
+            case 133: // FinalTerm / VS Code shell integration prompt markers (OSC 133;A / 133;B).
+                if (!isAlternateBufferActive() && !isCursorEnabled() &&
+                    ("A".equals(textParameter) || "B".equals(textParameter) ||
+                        textParameter.startsWith("A;") || textParameter.startsWith("B;"))) {
+                    setDecsetinternalBit(DECSET_BIT_CURSOR_ENABLED, true);
+                    if (mClient != null) mClient.onTerminalCursorStateChange(true);
                 }
                 break;
             case 7771: // ldq-remote private inline command ghost suggestion
