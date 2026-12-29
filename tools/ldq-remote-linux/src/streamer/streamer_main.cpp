@@ -1266,6 +1266,7 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
   const auto session_start = std::chrono::steady_clock::now();
   auto next_encode_at = session_start;
   auto last_encoded_at = session_start - std::chrono::seconds(1);
+  auto last_real_dirty_at = session_start;
   auto last_idr_sent_at = session_start - std::chrono::seconds(5);
   auto last_bitrate_reconfig_at = session_start - std::chrono::seconds(5);
   auto last_meta_check = session_start;
@@ -1389,14 +1390,25 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
     bool idr_req_ready = shared.idr_requested.load() &&
                          (now - last_idr_sent_at) >= std::chrono::milliseconds(450);
     bool want_idr = shared.force_idr.load() || idr_req_ready;
-    // Emit static-desktop keepalive frames at ~2.5fps (tiny skipped P-frames, ~1 KB/s) so older
-    // clients that truncate integer FPS over >=1.0s stats windows never misclassify idle as a stall.
-    bool keepalive = (now - last_encoded_at) >= std::chrono::milliseconds(400);
+    // Aligned with Windows streamer: right after motion stops (within 1.2s of the last dirty frame),
+    // emit fast refinement P-frames every 150ms (hardware) / 300ms (CPU) so compressed motion
+    // blur immediately snaps back to crisp desktop text; on steady idle screens drop to ~2.5fps
+    // keepalive (tiny skipped P-frames, <1 KB/s) so older clients never misclassify idle as a stall.
+    const bool recently_dirty = (now - last_real_dirty_at) < std::chrono::milliseconds(1200);
+    const auto keepalive_interval = enc.is_hardware()
+                                        ? (recently_dirty ? std::chrono::milliseconds(150)
+                                                          : std::chrono::milliseconds(400))
+                                        : (recently_dirty ? std::chrono::milliseconds(300)
+                                                          : std::chrono::milliseconds(400));
+    bool keepalive = (now - last_encoded_at) >= keepalive_interval;
     bool slot_due = (now >= next_encode_at);
 
     if (want_idr || warmup_frames > 0 || keepalive || slot_due) {
       CapturedFrame frame{};
       if (backend->capture_frame(frame) && frame.data) {
+        if (frame.dirty) {
+          last_real_dirty_at = now;
+        }
         if (want_idr || warmup_frames > 0 || keepalive || frame.dirty || !backend->has_damage()) {
           bool do_idr = shared.force_idr.exchange(false);
           if (idr_req_ready) {

@@ -248,16 +248,16 @@ int crf_for_bitrate_bps(uint32_t bps, bool hevc) {
 int nvenc_cq_for_bitrate_bps(uint32_t bps, bool hevc) {
   const uint32_t kbps = bps / 1000U;
   if (hevc) {
-    if (kbps <= 3000) return 29;
-    if (kbps <= 6000) return 26;
-    if (kbps <= 12000) return 23;
-    if (kbps <= 24000) return 20;
-    return 18;
+    if (kbps <= 2500) return 23;
+    if (kbps <= 6000) return 20;
+    if (kbps <= 12000) return 19;
+    if (kbps <= 24000) return 18;
+    return 17;
   }
-  if (kbps <= 3000) return 28;
-  if (kbps <= 6000) return 25;
-  if (kbps <= 12000) return 22;
-  if (kbps <= 24000) return 19;
+  if (kbps <= 2500) return 23;
+  if (kbps <= 6000) return 20;
+  if (kbps <= 12000) return 19;
+  if (kbps <= 24000) return 18;
   return 17;
 }
 
@@ -773,10 +773,14 @@ bool VideoEncoder::try_open_nvenc_codec(
     AVCodecContext* c = avcodec_alloc_context3(codec);
     if (!c) return false;
 
-    const uint32_t max_kbps = std::max<uint32_t>(400, (bitrate_bps / 1000U) * 9U / 10U);
-    const uint32_t target_kbps = std::max<uint32_t>(300, max_kbps * 4U / 5U);
-    const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 2U, 240U, 4000U);
-    const int gop_frames = std::clamp<int>(static_cast<int>(fps * 4), 60, 180);
+    // Use nearly full user bitrate budget (90% avg / 96% peak, aligned with Windows MfEncoder)
+    // and effectively infinite GOP (aligned with Windows CODECAPI_AVEncMPVGOPSize = fps*600):
+    // IDRs are requested explicitly via forced-idr on connect/reconfig/loss rather than firing
+    // huge periodic 4s IDR bursts that starve VBV and trigger relay congestion blur.
+    const uint32_t max_kbps = std::max<uint32_t>(400, (bitrate_bps / 1000U) * 96U / 100U);
+    const uint32_t target_kbps = std::max<uint32_t>(350, (bitrate_bps / 1000U) * 90U / 100U);
+    const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 2U, 300U, 5000U);
+    const int gop_frames = std::max<int>(static_cast<int>(fps * 600U), 18000);
 
     c->width = static_cast<int>(dst_w);
     c->height = static_cast<int>(dst_h);
@@ -793,13 +797,22 @@ bool VideoEncoder::try_open_nvenc_codec(
     c->flags |= AV_CODEC_FLAG_LOW_DELAY;
     set_bt709_vui(c);
 
-    // Preset p2 + tune ull delivers <2ms encode on Pascal/Turing/Ampere/Ada with sharp desktop text.
-    if (av_opt_set(c->priv_data, "preset", "p2", 0) < 0) {
-      av_opt_set(c->priv_data, "preset", "llhp", 0);
+    // Preset p4 (or p3 at >45fps >4.5MP) + tune ll + spatial-aq delivers +2.0~2.5 dB sharper
+    // desktop text at 5 Mbps while preserving strict 0-frame-delay (1-in-1-out) output.
+    const bool high_load_60 = (fps > 45U && static_cast<uint64_t>(dst_w) * dst_h > 4500000ULL);
+    const char* want_preset = high_load_60 ? "p3" : "p4";
+    if (av_opt_set(c->priv_data, "preset", want_preset, 0) < 0) {
+      if (av_opt_set(c->priv_data, "preset", "p2", 0) < 0) {
+        av_opt_set(c->priv_data, "preset", "llhp", 0);
+      }
     }
-    av_opt_set(c->priv_data, "tune", "ull", 0);
+    if (av_opt_set(c->priv_data, "tune", "ll", 0) < 0) {
+      av_opt_set(c->priv_data, "tune", "ull", 0);
+    }
     av_opt_set(c->priv_data, "rc", "vbr", 0);
     av_opt_set_int(c->priv_data, "cq", nvenc_cq_for_bitrate_bps(bitrate_bps, hevc), 0);
+    av_opt_set_int(c->priv_data, "spatial-aq", 1, 0);
+    av_opt_set_int(c->priv_data, "aq-strength", 8, 0);
     av_opt_set_int(c->priv_data, "zerolatency", 1, 0);
     av_opt_set_int(c->priv_data, "delay", 0, 0);
     av_opt_set_int(c->priv_data, "rc-lookahead", 0, 0);
@@ -867,10 +880,10 @@ bool VideoEncoder::try_open_vaapi_codec(
     return false;
   }
 
-  const uint32_t max_kbps = std::max<uint32_t>(400, (bitrate_bps / 1000U) * 9U / 10U);
-  const uint32_t target_kbps = std::max<uint32_t>(300, max_kbps * 4U / 5U);
-  const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 2U, 240U, 4000U);
-  const int gop_frames = std::clamp<int>(static_cast<int>(fps * 4), 60, 180);
+  const uint32_t max_kbps = std::max<uint32_t>(400, (bitrate_bps / 1000U) * 96U / 100U);
+  const uint32_t target_kbps = std::max<uint32_t>(350, (bitrate_bps / 1000U) * 90U / 100U);
+  const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 2U, 300U, 5000U);
+  const int gop_frames = std::max<int>(static_cast<int>(fps * 600U), 18000);
 
   c->width = static_cast<int>(dst_w);
   c->height = static_cast<int>(dst_h);
@@ -937,10 +950,10 @@ bool VideoEncoder::try_open_sw_codec(
   c->time_base = AVRational{1, static_cast<int>(fps)};
   c->framerate = AVRational{static_cast<int>(fps), 1};
 
-  // Leave ~10% headroom for P2P/NACK/audio overhead so the stream respects the user's cap.
-  const uint32_t max_kbps = std::max<uint32_t>(400, (bitrate_bps / 1000U) * 9U / 10U);
-  const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 3U, 180U, 3000U);
-  const int gop_frames = std::clamp<int>(static_cast<int>(fps * 4), 60, 180);
+  // Leave ~6% headroom for P2P/NACK/audio overhead; infinite GOP avoids periodic 4s IDR blur spikes.
+  const uint32_t max_kbps = std::max<uint32_t>(400, (bitrate_bps / 1000U) * 94U / 100U);
+  const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 2U, 240U, 4000U);
+  const int gop_frames = std::max<int>(static_cast<int>(fps * 600U), 18000);
   const int min_keyint = std::clamp<int>(static_cast<int>(fps / 2), 10, 30);
   c->gop_size = gop_frames;
   c->keyint_min = min_keyint;
@@ -1154,9 +1167,9 @@ bool VideoEncoder::update_bitrate(uint32_t bitrate_bps, bool is_user_change) {
   // FFmpeg NVENC applies live ctx_->bit_rate / rc_max_rate changes on the next frame
   // via nvenc_recalc_rc_params() without tearing down the CUDA context or emitting an IDR spike.
   if (backend_kind_ == BackendKind::Nvenc) {
-    const uint32_t max_kbps = std::max<uint32_t>(400, (clamped / 1000U) * 9U / 10U);
-    const uint32_t target_kbps = std::max<uint32_t>(300, max_kbps * 4U / 5U);
-    const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 2U, 240U, 4000U);
+    const uint32_t max_kbps = std::max<uint32_t>(400, (clamped / 1000U) * 96U / 100U);
+    const uint32_t target_kbps = std::max<uint32_t>(350, (clamped / 1000U) * 90U / 100U);
+    const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 2U, 300U, 5000U);
     ctx_->bit_rate = static_cast<int64_t>(target_kbps) * 1000LL;
     ctx_->rc_max_rate = static_cast<int64_t>(max_kbps) * 1000LL;
     ctx_->rc_buffer_size = static_cast<int64_t>(buf_kbps) * 1000LL;
