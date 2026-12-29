@@ -170,6 +170,7 @@ struct ViewerConfig {
   int hostScreenWidth = 0;
   int hostScreenHeight = 0;
   std::string androidResolutionMode = "auto";
+  std::string linuxScaleMode = "proportional";
   int scalePercent = 0;  // 0 = default (100%)
   bool fullscreen = true;
   bool redirectAudio = true;
@@ -863,6 +864,7 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "hostScreenWidth") cfg.hostScreenWidth = std::atoi(v.c_str());
     else if (k == "hostScreenHeight") cfg.hostScreenHeight = std::atoi(v.c_str());
     else if (k == "androidResolutionMode" && !v.empty()) cfg.androidResolutionMode = v;
+    else if (k == "linuxScaleMode" && !v.empty()) cfg.linuxScaleMode = v;
     else if (k == "scalePercent") cfg.scalePercent = std::atoi(v.c_str());
     else if (k == "fullscreen") cfg.fullscreen = (v == "true");
     else if (k == "redirectAudio") cfg.redirectAudio = (v == "true");
@@ -957,6 +959,7 @@ struct ControlMessage {
   int hostScreenWidth = 0;
   int hostScreenHeight = 0;
   std::string androidResolutionMode;
+  std::string linuxScaleMode;
   int scalePercent = 0;
   int streamFps = 60;
   int targetBitrateMbps = 0;
@@ -1072,6 +1075,7 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     else if (k == "hostScreenWidth") msg.hostScreenWidth = std::atoi(v.c_str());
     else if (k == "hostScreenHeight") msg.hostScreenHeight = std::atoi(v.c_str());
     else if (k == "androidResolutionMode") msg.androidResolutionMode = v;
+    else if (k == "linuxScaleMode") msg.linuxScaleMode = v;
     else if (k == "scalePercent") msg.scalePercent = std::atoi(v.c_str());
     else if (k == "streamFps") msg.streamFps = std::atoi(v.c_str());
     else if (k == "targetBitrateMbps") msg.targetBitrateMbps = std::atoi(v.c_str());
@@ -1294,6 +1298,7 @@ class DesktopControlClient {
 
   void sendSaveStreamDisplay(const ViewerConfig& cfg, bool fullscreen) {
     const std::string androidMode = cfg.isAndroidHost() ? cfg.androidResolutionMode : "";
+    const std::string linuxScaleMode = cfg.isLinuxHost() ? cfg.linuxScaleMode : "";
     const bool keepUnlocked = cfg.isAndroidHost() && cfg.androidKeepUnlocked;
     const bool dimScreen = cfg.isAndroidHost() && cfg.androidDimScreen;
     const bool bottomNav = cfg.isAndroidHost() && cfg.androidBottomNav;
@@ -1303,6 +1308,7 @@ class DesktopControlClient {
     line += ",\"hostScreenWidth\":" + std::to_string(cfg.hostScreenWidth);
     line += ",\"hostScreenHeight\":" + std::to_string(cfg.hostScreenHeight);
     line += ",\"androidResolutionMode\":" + json_lite::escapeString(androidMode);
+    line += ",\"linuxScaleMode\":" + json_lite::escapeString(linuxScaleMode);
     line += ",\"scalePercent\":" + std::to_string(cfg.scalePercent);
     line += ",\"fullscreen\":" + std::string(fullscreen ? "true" : "false");
     line += ",\"interceptSystemKeys\":" + std::string(cfg.interceptSystemKeys ? "true" : "false");

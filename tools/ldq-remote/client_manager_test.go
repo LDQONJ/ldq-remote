@@ -2377,6 +2377,72 @@ func TestAndroid5TierResolutionPolicyAndViewerIPCRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLinuxScaleModeNormalizeInitAndSaveDisplay(t *testing.T) {
+	if got := NormalizeLinuxScaleMode(""); got != LinuxScaleModeProportional {
+		t.Fatalf("expected proportional default, got %q", got)
+	}
+	if got := NormalizeLinuxScaleMode("FRACTIONAL"); got != LinuxScaleModeFractional {
+		t.Fatalf("expected fractional, got %q", got)
+	}
+	if got := NormalizeLinuxScaleMode("unknown"); got != LinuxScaleModeProportional {
+		t.Fatalf("expected proportional fallback, got %q", got)
+	}
+
+	tmpDir := t.TempDir()
+	app := &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: tmpDir,
+	}
+	prof := RemoteHostProfile{
+		ID:                "p-linux-scale",
+		Name:              "Ubuntu",
+		HostOS:            "linux",
+		SessionProtocol:   "DIRECT_STREAM",
+		TransportMode:     "P2P_FIRST",
+		TunnelServer:      "127.0.0.1:1234",
+		TunnelToken:       "tok",
+		UseVirtualDisplay: true,
+		ScalePercent:      150,
+	}
+	if _, err := app.SaveRemoteProfile(prof); err != nil {
+		t.Fatalf("SaveRemoteProfile init: %v", err)
+	}
+	norm := normalizeRemoteProfile(prof)
+	if norm.LinuxScaleMode != LinuxScaleModeProportional {
+		t.Fatalf("expected default proportional, got %q", norm.LinuxScaleMode)
+	}
+	initP := buildViewerInitPayload(norm, "127.0.0.1", 34890, "127.0.0.1:5000", "tok")
+	if initP.LinuxScaleMode != LinuxScaleModeProportional {
+		t.Fatalf("expected init payload linuxScaleMode=proportional, got %q", initP.LinuxScaleMode)
+	}
+
+	bridge, err := startViewerControlBridge(app)
+	if err != nil {
+		t.Fatalf("startViewerControlBridge: %v", err)
+	}
+	defer bridge.Close()
+	active := &activeClientSession{profile: norm, viewerBridge: bridge, usingBuiltIn: true}
+	app.setActiveSessionForTest(active)
+	bridge.bindSession(active)
+
+	conn, err := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial viewer bridge: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+	_, _ = conn.Write([]byte(`{"cmd":"save_display","width":2800,"height":1752,"scalePercent":150,"linuxScaleMode":"fractional","fullscreen":true,"useVirtualDisplay":true}` + "\n"))
+	time.Sleep(120 * time.Millisecond)
+
+	saved, err := loadRemoteProfilesFromPath(app.clientProfilesFilePath())
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("loadRemoteProfiles: len=%d err=%v", len(saved), err)
+	}
+	if saved[0].LinuxScaleMode != LinuxScaleModeFractional {
+		t.Fatalf("expected save_display to persist linuxScaleMode=fractional, got %+v", saved[0])
+	}
+}
+
 func TestViewerSaveDisplayPersistsHostVideoEncoders(t *testing.T) {
 	tmpDir := t.TempDir()
 	app := &App{

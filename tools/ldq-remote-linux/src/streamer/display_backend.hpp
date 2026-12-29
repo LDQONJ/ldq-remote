@@ -149,6 +149,9 @@ class IDisplayBackend {
   // Privacy screen mode (paired with virtual display). Backends attempt hardware
   // display-off when mode=off and fall back to black/screensaver curtain overlays.
   virtual void set_privacy_screen(bool enabled) { (void)enabled; }
+  // Linux virtual display scaling strategy: false = proportional logical resolution (default),
+  // true = HiDPI / fractional supersampling.
+  virtual void set_prefer_fractional_scale(bool enabled) { (void)enabled; }
   virtual void tick_privacy() {}
 
   // Optional persistent-keeper lifecycle hooks (aligned with Windows ldq-vdd-keeper).

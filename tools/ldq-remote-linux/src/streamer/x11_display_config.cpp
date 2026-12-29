@@ -290,14 +290,15 @@ bool X11MutterDisplayClient::find_mode_for_size(
     uint32_t width,
     uint32_t height,
     std::string& out_mode_id,
-    const X11MutterMode** out_mode) {
+    const X11MutterMode** out_mode,
+    double target_hz) {
   out_mode_id.clear();
   if (out_mode) *out_mode = nullptr;
+  const double want_hz = (target_hz >= 15.0 && target_hz <= 240.0) ? target_hz : 60.0;
   double best_diff = 1e9;
   for (const auto& md : mon.modes) {
     if (md.width == width && md.height == height) {
-      // Prefer ~60Hz if multiple refresh rates exist for the same virtual size.
-      double diff = std::fabs(md.refresh - 60.0);
+      double diff = std::fabs(md.refresh - want_hz);
       if (out_mode_id.empty() || diff < best_diff) {
         out_mode_id = md.id;
         if (out_mode) *out_mode = &md;

@@ -68,7 +68,8 @@ class DirectStreamClient {
       bool lockOnDisconnect,
       int scalePercent,
       bool blockHostInput,
-      int androidResMode = stream::ANDROID_RES_MODE_NONE);
+      int androidResMode = stream::ANDROID_RES_MODE_NONE,
+      int linuxScaleMode = stream::LINUX_SCALE_MODE_NONE);
   void sendRequestIdr();
   void sendKeyEvent(uint16_t scancode, bool isDown, bool extended, bool hasNumLock = false, bool numLockOn = false);
   void queueMouseMove(uint16_t x, uint16_t y);

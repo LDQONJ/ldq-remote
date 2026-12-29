@@ -1424,6 +1424,7 @@ void HudOverlay::closePanel() {
   cancelHeroTileReorder(true);
   expandResPicker_ = false;
   expandScalePicker_ = false;
+  expandLinuxScaleModePicker_ = false;
   if (panelHwnd_) ShowWindow(panelHwnd_, SW_HIDE);
   syncVisibility();
   rebuildLayouts(currentDpi());
@@ -1444,6 +1445,7 @@ void HudOverlay::closePanelAnimated() {
   cancelHeroTileReorder(true);
   expandResPicker_ = false;
   expandScalePicker_ = false;
+  expandLinuxScaleModePicker_ = false;
 
   LONG_PTR ex = GetWindowLongPtrW(panelHwnd_, GWL_EXSTYLE);
   if ((ex & WS_EX_TRANSPARENT) == 0) {
@@ -1477,6 +1479,7 @@ void HudOverlay::openPanel() {
   activeTab_ = 0;
   expandResPicker_ = false;
   expandScalePicker_ = false;
+  expandLinuxScaleModePicker_ = false;
   draggingSlider_ = false;
   dragSliderIdx_ = -1;
   draggingHeroRow_ = false;
@@ -2294,6 +2297,56 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         cx += cw + chipGap;
       }
       innerY += chipH + scalePx(8, dpi);
+    }
+
+    if (isStream && cfg_.isLinuxHost() && cfg_.useVirtualDisplay) {
+      panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+      const std::string normLinuxMode = stream::normalizeLinuxScaleMode(cfg_.linuxScaleMode);
+      const wchar_t* modeVal = (normLinuxMode == "fractional") ? L"分数缩放" : L"等比放大";
+      {
+        HitItem row{};
+        row.rc = {pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + navH};
+        row.action = HitItem::Action::TOGGLE_LINUX_SCALE_MODE_PICKER;
+        row.style = HitItem::Style::NAV_ROW;
+        row.label = L"缩放模式";
+        row.subLabel = modeVal;
+        row.selected = expandLinuxScaleModePicker_;
+        panelHits_.push_back(row);
+        innerY += navH;
+      }
+
+      if (expandLinuxScaleModePicker_) {
+        innerY += scalePx(4, dpi);
+        const struct { const char* value; const wchar_t* label; } opts[] = {
+            {"proportional", L"等比放大"},
+            {"fractional", L"分数缩放"},
+        };
+        int cx = pad + cardPadX;
+        for (const auto& opt : opts) {
+          int cw = measureTextPxDWrite(opt.label, fmtChip.Get()) + scalePx(20, dpi);
+          if (cx + cw > panelW_ - pad - cardPadX && cx > pad + cardPadX) {
+            cx = pad + cardPadX;
+            innerY += chipH + chipGap;
+          }
+          HitItem item{};
+          item.rc = {cx, innerY, cx + cw, innerY + chipH};
+          item.action = HitItem::Action::SET_LINUX_SCALE_MODE;
+          item.style = HitItem::Style::CHIP;
+          item.str1 = opt.value;
+          item.label = opt.label;
+          item.selected = (normLinuxMode == opt.value);
+          panelHits_.push_back(std::move(item));
+          cx += cw + chipGap;
+        }
+        innerY += chipH + scalePx(6, dpi);
+        const wchar_t* hintText = (normLinuxMode == "fractional")
+            ? L"保持完整目标分辨率并启用桌面高分屏缩放：适合 200% 原生高分或需要完整物理像素（非整数倍 GPU 占用较高）"
+            : L"等比降低虚拟屏渲染分辨率并放大显示：兼容所有应用、GPU 占用更低、文字不模糊";
+        const int hintH = scalePx(44, dpi);
+        panelTexts_.push_back({{pad + cardPadX, innerY, panelW_ - pad - cardPadX, innerY + hintH},
+                               hintText, 1, 1, false, true});
+        innerY += hintH + scalePx(4, dpi);
+      }
     }
   };
 
@@ -5544,6 +5597,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
         cancelHeroTileReorder(true);
         expandResPicker_ = false;
         expandScalePicker_ = false;
+        expandLinuxScaleModePicker_ = false;
         expandProtocolConfig_ = false;
         rebuildPanelLayout(currentDpi());
         repositionPanel();
@@ -5551,14 +5605,30 @@ void HudOverlay::handlePanelClick(POINT pt) {
       return;
     case HitItem::Action::TOGGLE_RES_PICKER:
       expandResPicker_ = !expandResPicker_;
-      if (expandResPicker_) expandScalePicker_ = false;
+      if (expandResPicker_) {
+        expandScalePicker_ = false;
+        expandLinuxScaleModePicker_ = false;
+      }
       hoverPanelIdx_ = -1;
       rebuildPanelLayout(currentDpi());
       repositionPanel();
       return;
     case HitItem::Action::TOGGLE_SCALE_PICKER:
       expandScalePicker_ = !expandScalePicker_;
-      if (expandScalePicker_) expandResPicker_ = false;
+      if (expandScalePicker_) {
+        expandResPicker_ = false;
+        expandLinuxScaleModePicker_ = false;
+      }
+      hoverPanelIdx_ = -1;
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      return;
+    case HitItem::Action::TOGGLE_LINUX_SCALE_MODE_PICKER:
+      expandLinuxScaleModePicker_ = !expandLinuxScaleModePicker_;
+      if (expandLinuxScaleModePicker_) {
+        expandResPicker_ = false;
+        expandScalePicker_ = false;
+      }
       hoverPanelIdx_ = -1;
       rebuildPanelLayout(currentDpi());
       repositionPanel();
@@ -5661,12 +5731,20 @@ void HudOverlay::handlePanelClick(POINT pt) {
       rebuildLayouts(currentDpi());
       reposition();
       return;
+    case HitItem::Action::SET_LINUX_SCALE_MODE:
+      cfg_.linuxScaleMode = stream::normalizeLinuxScaleMode(item.str1);
+      expandLinuxScaleModePicker_ = false;
+      if (callbacks_.onApplyLinuxScaleMode) callbacks_.onApplyLinuxScaleMode(cfg_.linuxScaleMode);
+      rebuildLayouts(currentDpi());
+      reposition();
+      return;
     case HitItem::Action::SELECT_DISPLAY:
       if (!item.str1.empty()) {
         cfg_.selectedDisplayId = item.str1;
         displayList_.activeDisplayId = item.str1;
         expandResPicker_ = false;
         expandScalePicker_ = false;
+        expandLinuxScaleModePicker_ = false;
         if (callbacks_.onSelectDisplay) callbacks_.onSelectDisplay(item.str1);
         rebuildLayouts(currentDpi());
         reposition();
@@ -6603,6 +6681,7 @@ LRESULT CALLBACK HudOverlay::panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
           self->hoverPanelIdx_ = -1;
           self->expandResPicker_ = false;
           self->expandScalePicker_ = false;
+          self->expandLinuxScaleModePicker_ = false;
           self->rebuildPanelLayout(self->currentDpi());
           self->repositionPanel();
         } else {

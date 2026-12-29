@@ -1424,6 +1424,9 @@ final class DirectStreamClient {
         let androidModeWire = config.isHostAndroid
             ? wireCodeForAndroidResolutionMode(config.androidResolutionMode)
             : AndroidResolutionWireMode.none
+        let linuxScaleWire = config.isHostLinux
+            ? wireCodeForLinuxScaleMode(config.linuxScaleMode)
+            : LinuxScaleWireMode.none
         return ViewerWireCodec.encodeVideoConfig(
             width: width,
             height: height,
@@ -1437,7 +1440,8 @@ final class DirectStreamClient {
             lockOnDisconnect: config.lockOnDisconnect,
             streamScalePercent: config.scalePercent,
             blockHostInput: config.blockHostInput,
-            androidResolutionMode: androidModeWire
+            androidResolutionMode: androidModeWire,
+            linuxScaleMode: linuxScaleWire
         )
     }
 

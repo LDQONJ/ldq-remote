@@ -361,6 +361,7 @@ class ProfileRepository(
               hostScreenWidth = hostScreenW,
               hostScreenHeight = hostScreenH,
               androidResolutionMode = androidResMode,
+              linuxScaleMode = com.ldq.rdp.model.normalizeLinuxScaleMode(obj.optString("linuxScaleMode", "")),
               sessionProtocol = effectiveProtocol,
               width = resolvedProfileW,
               height = resolvedProfileH,
@@ -507,6 +508,7 @@ class ProfileRepository(
             put("hostScreenHeight", profile.hostScreenHeight)
           }
           put("androidResolutionMode", AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode))
+          put("linuxScaleMode", com.ldq.rdp.model.normalizeLinuxScaleMode(profile.linuxScaleMode))
           put("sessionProtocol", profile.sessionProtocol.name)
           put("width", profile.width)
           put("height", profile.height)

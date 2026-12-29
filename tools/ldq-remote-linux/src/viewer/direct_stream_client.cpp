@@ -192,11 +192,12 @@ void DirectStreamClient::sendVideoConfig(
     bool lockOnDisconnect,
     int scalePercent,
     bool blockHostInput,
-    int androidResMode) {
+    int androidResMode,
+    int linuxScaleMode) {
   auto body = stream::encodeVideoConfig(
       width, height, fps, stream::effectiveBitrateMbps(bitrateMbps),
       preferHevc, useVirtualDisplay, privacyScreen, true /* enableCursorCache */,
-      redirectAudio, lockOnDisconnect, scalePercent, blockHostInput, androidResMode);
+      redirectAudio, lockOnDisconnect, scalePercent, blockHostInput, androidResMode, linuxScaleMode);
   sendPacket(stream::MSG_SET_VIDEO_CONFIG, body.data(), body.size());
 }
 
@@ -324,6 +325,9 @@ void DirectStreamClient::ioLoop(ViewerConfig cfg, uint32_t initialW, uint32_t in
   const int androidResCode = cfg.isAndroidHost()
                                  ? stream::wireCodeForAndroidResolutionMode(cfg.androidResolutionMode)
                                  : stream::ANDROID_RES_MODE_NONE;
+  const int linuxScaleCode = cfg.isLinuxHost()
+                                 ? stream::wireCodeForLinuxScaleMode(cfg.linuxScaleMode)
+                                 : stream::LINUX_SCALE_MODE_NONE;
   uint32_t helloW = initialW;
   uint32_t helloH = initialH;
   if (cfg.isAndroidHost()) {
@@ -337,7 +341,7 @@ void DirectStreamClient::ioLoop(ViewerConfig cfg, uint32_t initialW, uint32_t in
   auto helloBody = stream::encodeVideoConfig(
       helloW, helloH, cfg.streamFps, stream::effectiveBitrateMbps(cfg.targetBitrateMbps),
       cfg.preferHevc, cfg.useVirtualDisplay, cfg.privacyScreen, true /* cursorCache */,
-      cfg.redirectAudio, cfg.lockOnDisconnect, cfg.scalePercent, cfg.blockHostInput, androidResCode);
+      cfg.redirectAudio, cfg.lockOnDisconnect, cfg.scalePercent, cfg.blockHostInput, androidResCode, linuxScaleCode);
   if (!sendPacket(stream::MSG_HELLO, helloBody.data(), helloBody.size())) {
     if (!stop_.load() && cb_.onDisconnected) cb_.onDisconnected("发送握手消息失败");
     return;

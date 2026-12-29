@@ -1923,6 +1923,41 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(sc.androidResolutionMode, "1920")
         XCTAssertEqual(sc.muteWhenUnfocused, true)
 
+        XCTAssertEqual(normalizeLinuxScaleMode(nil), "proportional")
+        XCTAssertEqual(normalizeLinuxScaleMode("FRACTIONAL"), "fractional")
+        XCTAssertEqual(wireCodeForLinuxScaleMode("proportional"), LinuxScaleWireMode.proportional)
+        XCTAssertEqual(wireCodeForLinuxScaleMode("fractional"), LinuxScaleWireMode.fractional)
+        let linuxFracWire = ViewerWireCodec.encodeVideoConfig(
+            width: 2800,
+            height: 1752,
+            fps: 30,
+            bitrateMbps: 5,
+            preferHevc: true,
+            useVirtualDisplay: true,
+            privacyScreen: false,
+            enableCursorCache: true,
+            redirectAudio: true,
+            lockOnDisconnect: false,
+            streamScalePercent: 150,
+            blockHostInput: false,
+            androidResolutionMode: AndroidResolutionWireMode.none,
+            linuxScaleMode: LinuxScaleWireMode.fractional
+        )
+        XCTAssertEqual(linuxFracWire.count, 10)
+        XCTAssertEqual(linuxFracWire[9], UInt8(LinuxScaleWireMode.fractional))
+
+        let linuxCfgData = Data(#"{"hostOs":"linux","linuxScaleMode":"fractional"}"#.utf8)
+        let linuxCfg = try JSONDecoder().decode(ViewerConfig.self, from: linuxCfgData)
+        XCTAssertTrue(linuxCfg.isHostLinux)
+        XCTAssertEqual(linuxCfg.linuxScaleMode, "fractional")
+
+        let linuxInbound = ViewerControlCodec.parseInboundJSONLine(#"{"cmd":"stream_config","width":2800,"height":1752,"scalePercent":150,"linuxScaleMode":"fractional"}"#)
+        guard case let .streamConfig(lsc)? = linuxInbound else {
+            XCTFail("expected linux streamConfig message")
+            return
+        }
+        XCTAssertEqual(lsc.linuxScaleMode, "fractional")
+
         let androidAuto = resolveInitialWindowedContentSize(
             configWidth: 0,
             configHeight: 0,

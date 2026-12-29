@@ -1388,12 +1388,16 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 let oldH = self.config.height
                 let prevUseVdd = self.config.useVirtualDisplay
                 let oldAndroidMode = normalizeAndroidResolutionMode(self.config.androidResolutionMode)
+                let oldLinuxScaleMode = normalizeLinuxScaleMode(self.config.linuxScaleMode)
                 if let w = sc.width { self.config.width = w }
                 if let h = sc.height { self.config.height = h }
                 if let sw = sc.hostScreenWidth, sw > 0 { self.config.hostScreenWidth = sw }
                 if let sh = sc.hostScreenHeight, sh > 0 { self.config.hostScreenHeight = sh }
                 if let am = sc.androidResolutionMode, !am.isEmpty {
                     self.config.androidResolutionMode = normalizeAndroidResolutionMode(am)
+                }
+                if let lm = sc.linuxScaleMode, !lm.isEmpty {
+                    self.config.linuxScaleMode = normalizeLinuxScaleMode(lm)
                 }
                 self.config.dynamicResolution = (self.config.width <= 0 || self.config.height <= 0)
                 if let s = sc.scalePercent { self.config.scalePercent = s }
@@ -1460,8 +1464,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 }
                 let androidModeChanged = self.config.isHostAndroid
                     && normalizeAndroidResolutionMode(self.config.androidResolutionMode) != oldAndroidMode
+                let linuxScaleModeChanged = self.config.isHostLinux
+                    && normalizeLinuxScaleMode(self.config.linuxScaleMode) != oldLinuxScaleMode
                 if (self.config.width > 0 && self.config.height > 0 && (self.config.width != oldW || self.config.height != oldH))
-                    || androidModeChanged {
+                    || androidModeChanged
+                    || linuxScaleModeChanged {
                     self.hudController.setAdaptingResolution(true)
                 }
                 self.streamClient.applyConfig(self.config)

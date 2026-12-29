@@ -78,6 +78,7 @@ struct HudCallbacks {
   std::function<void(const std::string&)> onSelectDisplay;
   std::function<void(int, int)> onSetResolution;
   std::function<void(const std::string&)> onSetAndroidResolutionMode;
+  std::function<void(const std::string&)> onSetLinuxScaleMode;
   std::function<void(int)> onSetScalePercent;
   std::function<void(int)> onSetStreamFps;
   std::function<void(int)> onSetTargetBitrateMbps;
@@ -293,6 +294,7 @@ class HudPanel {
   // Accordion & draft states
   bool resSectionOpen_ = false;
   bool scaleSectionOpen_ = false;
+  bool linuxScaleModeOpen_ = false;
   bool netChannelOpen_ = false;
   bool portForwardOpen_ = false;
 

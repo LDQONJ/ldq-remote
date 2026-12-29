@@ -2377,6 +2377,45 @@ void HudPanel::rebuildDisplayPage(GtkBox* content) {
       gtk_widget_set_margin_bottom(wrap, 8);
       resRows.push_back(wrap);
     }
+
+    if (snap_.cfg.isLinuxHost() && snap_.cfg.useVirtualDisplay && !isPhysical) {
+      const std::string normLinuxMode = stream::normalizeLinuxScaleMode(snap_.cfg.linuxScaleMode);
+      const std::string modeSummary = (normLinuxMode == "fractional") ? "分数缩放" : "等比放大";
+      resRows.push_back(makeSplitExpandRow("缩放模式", modeSummary, linuxScaleModeOpen_, [this]() {
+        linuxScaleModeOpen_ = !linuxScaleModeOpen_;
+        rebuildCurrentPage(true);
+      }));
+
+      if (linuxScaleModeOpen_) {
+        GtkWidget* modeBox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_set_margin_top(modeBox, 6);
+        gtk_widget_set_margin_bottom(modeBox, 8);
+        std::vector<ChipItem> modeChips;
+        const struct { const char* value; const char* label; } opts[] = {
+            {"proportional", "等比放大"},
+            {"fractional", "分数缩放"},
+        };
+        for (const auto& o : opts) {
+          std::string val = o.value;
+          modeChips.push_back({makeChip(o.label, normLinuxMode == val, true, [this, val]() {
+                                 linuxScaleModeOpen_ = false;
+                                 if (cb_.onSetLinuxScaleMode) cb_.onSetLinuxScaleMode(val);
+                               }),
+                               estimateUtf8ChipTextWidthPx(o.label) + 22});
+        }
+        gtk_box_pack_start(GTK_BOX(modeBox), makeWrapChips(modeChips, currentPanelInnerWidth(10), 6), FALSE, FALSE, 0);
+        const char* hintText = (normLinuxMode == "fractional")
+                                   ? "保持完整目标分辨率并启用桌面高分屏缩放：适合 200% 原生高分或需要完整物理像素（非整数倍 GPU 占用较高）"
+                                   : "等比降低虚拟屏渲染分辨率并放大显示：兼容所有应用、GPU 占用更低、文字不模糊";
+        GtkWidget* hintLbl = gtk_label_new(hintText);
+        gtk_label_set_xalign(GTK_LABEL(hintLbl), 0.0f);
+        gtk_label_set_line_wrap(GTK_LABEL(hintLbl), TRUE);
+        gtk_label_set_max_width_chars(GTK_LABEL(hintLbl), 36);
+        gtk_style_context_add_class(gtk_widget_get_style_context(hintLbl), "ldq-label-sec");
+        gtk_box_pack_start(GTK_BOX(modeBox), hintLbl, FALSE, FALSE, 0);
+        resRows.push_back(modeBox);
+      }
+    }
   }
   addDividedRows(GTK_BOX(resCard), resRows);
   gtk_box_pack_start(content, resCard, FALSE, FALSE, 0);

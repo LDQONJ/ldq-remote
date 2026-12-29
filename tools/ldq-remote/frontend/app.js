@@ -196,6 +196,7 @@ let editorState = {
   hostScreenWidth: 0,
   hostScreenHeight: 0,
   androidResolutionMode: "auto",
+  linuxScaleMode: "proportional",
   sessionProtocol: "RDP",
   transportMode: "P2P_FIRST",
   fullscreen: true,
@@ -220,6 +221,10 @@ function bitrateMbpsToSliderStep(mbps) {
 function sliderStepToBitrateMbps(step) {
   const f = Math.max(0, Math.min(1, (Number(step) || 0) / 1000));
   return Math.max(1, Math.min(MAX_STREAM_BITRATE_MBPS, Math.round(1 + (MAX_STREAM_BITRATE_MBPS - 1) * f * f)));
+}
+
+function normalizeLinuxScaleModeJS(raw) {
+  return String(raw || "").trim().toLowerCase() === "fractional" ? "fractional" : "proportional";
 }
 
 function syncStreamBitrateControls(mbps) {
@@ -5881,6 +5886,7 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     width: 0,
     height: 0,
     scalePercent: 0,
+    linuxScaleMode: "proportional",
     redirectAudio: true,
     redirectClipboard: true,
     dynamicResolution: true,
@@ -5937,6 +5943,7 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     hostScreenWidth: liveScreenW,
     hostScreenHeight: liveScreenH,
     androidResolutionMode: normalizeAndroidResModeJS(p.androidResolutionMode),
+    linuxScaleMode: normalizeLinuxScaleModeJS(p.linuxScaleMode),
     androidKeepUnlocked: resolvedHostOS === "android" && Boolean(p.androidKeepUnlocked),
     androidDimScreen: resolvedHostOS === "android" && Boolean(p.androidDimScreen),
     androidBottomNav: resolvedHostOS === "android" && Boolean(p.androidBottomNav),
@@ -6054,6 +6061,7 @@ function applyRemoteEditorSectionScope(sectionKey, isStream, isHeadless = false)
     allow(document.getElementById("reDisplayModeChips")?.closest(".field"));
     allow(document.getElementById("reResolutionChips")?.closest(".field"));
     allow(document.getElementById("reScaleChips")?.closest(".field"));
+    allow(document.getElementById("reLinuxScaleModeField"));
     allow(document.getElementById("reStreamQualitySection"));
     allow(document.getElementById("reDynResRow"));
   } else if (sectionKey === "INPUT") {
@@ -6289,6 +6297,21 @@ function syncRemoteEditorUI() {
   const privChk = document.getElementById("rePrivacyScreenCheck");
   privChk.disabled = !vddOn;
   if (!vddOn) privChk.checked = false;
+  const linuxScaleField = document.getElementById("reLinuxScaleModeField");
+  if (linuxScaleField) {
+    linuxScaleField.classList.toggle("hidden", isHeadless || !isLinuxTarget || !isStream || !vddOn);
+  }
+  const normLinuxScaleMode = normalizeLinuxScaleModeJS(editorState.linuxScaleMode);
+  editorState.linuxScaleMode = normLinuxScaleMode;
+  document.querySelectorAll("#reLinuxScaleModeChips .chip").forEach((c) => {
+    c.classList.toggle("selected", c.dataset.val === normLinuxScaleMode);
+  });
+  const linuxScaleHint = document.getElementById("reLinuxScaleModeHint");
+  if (linuxScaleHint) {
+    linuxScaleHint.textContent = normLinuxScaleMode === "fractional"
+      ? "保持完整目标分辨率并启用桌面高分屏缩放：适合 200% 原生高分或需要完整物理像素（非整数倍 GPU 占用较高）"
+      : "等比降低虚拟屏渲染分辨率并放大显示：兼容所有应用、GPU 占用更低、文字不模糊";
+  }
 
   const hasPinnedFP = Boolean(document.getElementById("rePeerFpInput").value.trim());
   document.getElementById("reTunnelSummaryTitle").textContent = hasPinnedFP
@@ -6635,6 +6658,12 @@ function wireRemoteClientEvents() {
   document.querySelectorAll("#reScaleChips .chip").forEach((c) => {
     c.onclick = () => {
       editorState.scalePercent = Number(c.dataset.val) || 0;
+      syncRemoteEditorUI();
+    };
+  });
+  document.querySelectorAll("#reLinuxScaleModeChips .chip").forEach((c) => {
+    c.onclick = () => {
+      editorState.linuxScaleMode = normalizeLinuxScaleModeJS(c.dataset.val);
       syncRemoteEditorUI();
     };
   });
@@ -7084,6 +7113,7 @@ function wireRemoteClientEvents() {
       hostScreenWidth: editorState.hostScreenWidth || 0,
       hostScreenHeight: editorState.hostScreenHeight || 0,
       androidResolutionMode: editorState.hostOS === "android" ? editorState.androidResolutionMode : "",
+      linuxScaleMode: editorState.hostOS === "linux" ? normalizeLinuxScaleModeJS(editorState.linuxScaleMode) : "",
       fullscreen: editorState.fullscreen,
       width: editorState.width,
       height: editorState.height,

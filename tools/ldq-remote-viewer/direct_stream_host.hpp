@@ -65,6 +65,7 @@ class DirectStreamHost {
 
   void updateDisplaySettings(int width, int height, int scalePercent);
   void updateAndroidResolutionMode(const std::string& mode);
+  void updateLinuxScaleMode(const std::string& mode);
   void selectDisplay(const std::string& displayId, int width = 0, int height = 0, int scalePercent = 0, bool followWindow = false);
   void setVideoEncoder(const std::string& encoderPref);
   bool isActiveDisplayPhysical() const;

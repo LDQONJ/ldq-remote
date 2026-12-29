@@ -797,8 +797,11 @@ bool VideoEncoder::try_open_nvenc_codec(
     c->flags |= AV_CODEC_FLAG_LOW_DELAY;
     set_bt709_vui(c);
 
-    // Preset p4 (or p3 at >45fps >4.5MP) + tune ll + spatial-aq delivers +2.0~2.5 dB sharper
-    // desktop text at 5 Mbps while preserving strict 0-frame-delay (1-in-1-out) output.
+    // Preset p4 (or p3 at >45fps >4.5MP) + tune ll + VBR/CQ delivers crisp desktop text
+    // while keeping strict 0-frame-delay (1-in-1-out) output. Keep spatial-aq disabled
+    // (aligned with Windows MfEncoder): on NVIDIA Linux drivers, spatial-aq runs heavy
+    // per-frame CUDA SM analysis shaders even on nearly static desktops (~5% extra SM
+    // utilization and larger idle packets) with negligible visual benefit at 1:1 text scale.
     const bool high_load_60 = (fps > 45U && static_cast<uint64_t>(dst_w) * dst_h > 4500000ULL);
     const char* want_preset = high_load_60 ? "p3" : "p4";
     if (av_opt_set(c->priv_data, "preset", want_preset, 0) < 0) {
@@ -811,8 +814,7 @@ bool VideoEncoder::try_open_nvenc_codec(
     }
     av_opt_set(c->priv_data, "rc", "vbr", 0);
     av_opt_set_int(c->priv_data, "cq", nvenc_cq_for_bitrate_bps(bitrate_bps, hevc), 0);
-    av_opt_set_int(c->priv_data, "spatial-aq", 1, 0);
-    av_opt_set_int(c->priv_data, "aq-strength", 8, 0);
+    av_opt_set_int(c->priv_data, "spatial-aq", 0, 0);
     av_opt_set_int(c->priv_data, "zerolatency", 1, 0);
     av_opt_set_int(c->priv_data, "delay", 0, 0);
     av_opt_set_int(c->priv_data, "rc-lookahead", 0, 0);

@@ -67,6 +67,16 @@ void testStreamConfigAndPackets() {
   assert(readU16BE(&cfgAndroidNative[0]) == 1440 && readU16BE(&cfgAndroidNative[2]) == 3088);
   assert(cfgAndroidNative[9] == ANDROID_RES_MODE_NATIVE);
 
+  assert(normalizeLinuxScaleMode("") == "proportional");
+  assert(normalizeLinuxScaleMode("FRACTIONAL") == "fractional");
+  assert(wireCodeForLinuxScaleMode("proportional") == LINUX_SCALE_MODE_PROPORTIONAL);
+  assert(wireCodeForLinuxScaleMode("fractional") == LINUX_SCALE_MODE_FRACTIONAL);
+  auto cfgLinuxFrac = encodeVideoConfig(
+      2800, 1752, 30, 5, true, true, false, true, true, false, 150, false,
+      ANDROID_RES_MODE_NONE, LINUX_SCALE_MODE_FRACTIONAL);
+  assert(cfgLinuxFrac.size() == 10);
+  assert(cfgLinuxFrac[9] == LINUX_SCALE_MODE_FRACTIONAL);
+
   assert(normalizeAndroidResolutionMode("2K") == "2560");
   assert(normalizeAndroidResolutionMode("1080p") == "1920");
   assert(computeAndroidTierDimensions(1440, 3088, "1280") == std::make_pair(596, 1280));

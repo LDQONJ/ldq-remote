@@ -201,6 +201,12 @@ public enum AndroidResolutionWireMode {
     public static let native = 5
 }
 
+public enum LinuxScaleWireMode {
+    public static let none = 0x00
+    public static let proportional = 0x10
+    public static let fractional = 0x11
+}
+
 public struct AndroidResolutionOption: Equatable, Sendable {
     public let mode: String
     public let width: Int
@@ -254,6 +260,17 @@ public func wireCodeForAndroidResolutionMode(_ raw: String?) -> Int {
     default:
         return AndroidResolutionWireMode.auto
     }
+}
+
+public func normalizeLinuxScaleMode(_ raw: String?) -> String {
+    let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return s == "fractional" ? "fractional" : "proportional"
+}
+
+public func wireCodeForLinuxScaleMode(_ raw: String?) -> Int {
+    normalizeLinuxScaleMode(raw) == "fractional"
+        ? LinuxScaleWireMode.fractional
+        : LinuxScaleWireMode.proportional
 }
 
 public struct HostVideoEncoderCapabilities: Codable, Equatable, Sendable {
@@ -536,6 +553,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var hostScreenWidth: Int = 0
     public var hostScreenHeight: Int = 0
     public var androidResolutionMode: String?
+    public var linuxScaleMode: String?
     public var scalePercent: Int = 0
     public var fullscreen: Bool = false
     public var redirectAudio: Bool = true
@@ -618,12 +636,14 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         videoEncoder = normalizeViewerVideoEncoder(videoEncoder)
         if isHostAndroid {
             androidResolutionMode = normalizeAndroidResolutionMode(androidResolutionMode)
+            linuxScaleMode = nil
             selectedDisplayId = ""
             displayOverrides = [:]
         } else {
             androidKeepUnlocked = false
             androidDimScreen = false
             androidBottomNav = false
+            linuxScaleMode = isHostLinux ? normalizeLinuxScaleMode(linuxScaleMode) : nil
             selectedDisplayId = String(selectedDisplayId.trimmingCharacters(in: .whitespacesAndNewlines).prefix(256))
             var cleaned: [String: ViewerDisplayOverrideConfig] = [:]
             for (rawK, rawV) in displayOverrides {
@@ -678,7 +698,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case ctrlAddr, ctrlToken, profileId, profileName, hostOs, sessionProtocol
         case host, port, username, domain, password, unlockPassword, authToken
-        case transportMode, width, height, hostScreenWidth, hostScreenHeight, androidResolutionMode
+        case transportMode, width, height, hostScreenWidth, hostScreenHeight, androidResolutionMode, linuxScaleMode
         case scalePercent, fullscreen
         case redirectAudio, muteWhenUnfocused, redirectClipboard, dynamicResolution, interceptSystemKeys
         case streamFps, targetBitrateMbps, preferHevc, videoEncoder, hostVideoEncoders, useVirtualDisplay, privacyScreen
@@ -710,6 +730,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         hostScreenWidth = (try? c.decodeIfPresent(Int.self, forKey: .hostScreenWidth)) ?? 0
         hostScreenHeight = (try? c.decodeIfPresent(Int.self, forKey: .hostScreenHeight)) ?? 0
         androidResolutionMode = try? c.decodeIfPresent(String.self, forKey: .androidResolutionMode)
+        linuxScaleMode = try? c.decodeIfPresent(String.self, forKey: .linuxScaleMode)
         scalePercent = (try? c.decodeIfPresent(Int.self, forKey: .scalePercent)) ?? 0
         fullscreen = (try? c.decodeIfPresent(Bool.self, forKey: .fullscreen)) ?? false
         redirectAudio = (try? c.decodeIfPresent(Bool.self, forKey: .redirectAudio)) ?? true
@@ -819,6 +840,7 @@ public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var hostScreenWidth: Int?
     public var hostScreenHeight: Int?
     public var androidResolutionMode: String?
+    public var linuxScaleMode: String?
     public var scalePercent: Int?
     public var streamFps: Int?
     public var targetBitrateMbps: Int?
@@ -910,6 +932,7 @@ private struct RawControlEnvelope: Decodable {
     var hostScreenWidth: Int?
     var hostScreenHeight: Int?
     var androidResolutionMode: String?
+    var linuxScaleMode: String?
     var scalePercent: Int?
     var streamFps: Int?
     var targetBitrateMbps: Int?
@@ -1005,6 +1028,7 @@ public enum ViewerControlCodec {
                 hostScreenWidth: raw.hostScreenWidth,
                 hostScreenHeight: raw.hostScreenHeight,
                 androidResolutionMode: raw.androidResolutionMode,
+                linuxScaleMode: raw.linuxScaleMode,
                 scalePercent: raw.scalePercent,
                 streamFps: raw.streamFps,
                 targetBitrateMbps: raw.targetBitrateMbps,
@@ -1185,9 +1209,11 @@ public enum ViewerWireCodec {
         lockOnDisconnect: Bool,
         streamScalePercent: Int,
         blockHostInput: Bool = false,
-        androidResolutionMode: Int = AndroidResolutionWireMode.none
+        androidResolutionMode: Int = AndroidResolutionWireMode.none,
+        linuxScaleMode: Int = LinuxScaleWireMode.none
     ) -> Data {
         let isAndroidWire = (androidResolutionMode != AndroidResolutionWireMode.none)
+        let isLinuxScaleWire = (!isAndroidWire && linuxScaleMode != LinuxScaleWireMode.none)
         let clamped: (width: Int, height: Int)
         if isAndroidWire {
             let cw = width == 0 ? 0 : min(max(width & ~1, 256), 3840)
@@ -1210,7 +1236,7 @@ public enum ViewerWireCodec {
         if lockOnDisconnect { flags |= ConfigFlags.lockOnDisconnect }
         if blockHostInput { flags |= ConfigFlags.blockHostInput }
 
-        var out = Data(capacity: isAndroidWire ? 10 : 9)
+        var out = Data(capacity: (isAndroidWire || isLinuxScaleWire) ? 10 : 9)
         writeUInt16BE(UInt16(clamped.width), into: &out)
         writeUInt16BE(UInt16(clamped.height), into: &out)
         out.append(cfps)
@@ -1219,6 +1245,8 @@ public enum ViewerWireCodec {
         writeUInt16BE(cscale, into: &out)
         if isAndroidWire {
             out.append(UInt8(min(max(androidResolutionMode, 0), 255)))
+        } else if isLinuxScaleWire {
+            out.append(UInt8(min(max(linuxScaleMode, 0), 255)))
         }
         return out
     }

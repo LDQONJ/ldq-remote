@@ -68,6 +68,15 @@ object DirectStreamProtocol {
   const val CFG_FLAG_EXTEND_DISPLAY = 0x40
   const val CFG_FLAG_BLOCK_HOST_INPUT = 0x80
 
+  const val LINUX_SCALE_MODE_WIRE_NONE = 0x00
+  const val LINUX_SCALE_MODE_WIRE_PROPORTIONAL = 0x10
+  const val LINUX_SCALE_MODE_WIRE_FRACTIONAL = 0x11
+
+  fun wireCodeForLinuxScaleMode(mode: String?): Int = when (com.ldq.rdp.model.normalizeLinuxScaleMode(mode)) {
+    com.ldq.rdp.model.LINUX_SCALE_MODE_FRACTIONAL -> LINUX_SCALE_MODE_WIRE_FRACTIONAL
+    else -> LINUX_SCALE_MODE_WIRE_PROPORTIONAL
+  }
+
   const val AUDIO_CODEC_AAC = 1
   const val AUDIO_CODEC_PCM_S16 = 2
   const val AUDIO_FLAG_DISCONTINUITY = 0x01
@@ -285,9 +294,12 @@ object DirectStreamProtocol {
     extendPlacement: Int = EXTEND_PLACEMENT_RIGHT,
     blockHostInput: Boolean = false,
     androidResolutionMode: Int = AndroidResolutionPolicy.WIRE_NONE,
+    linuxScaleMode: Int = LINUX_SCALE_MODE_WIRE_NONE,
   ): ByteArray {
     val sanitizedScale = if (streamScalePercent <= 0) 0 else streamScalePercent.coerceIn(100, 300)
     val isAndroidWire = androidResolutionMode != AndroidResolutionPolicy.WIRE_NONE && !extendDisplay
+    val isLinuxScaleWire = !extendDisplay && !isAndroidWire &&
+      (linuxScaleMode == LINUX_SCALE_MODE_WIRE_PROPORTIONAL || linuxScaleMode == LINUX_SCALE_MODE_WIRE_FRACTIONAL)
     val (sanitizedW, sanitizedH) = if (isAndroidWire) {
       val sw = if (width <= 0) 0 else ((width.coerceIn(256, 3840)) and 1.inv()).coerceAtLeast(256)
       val sh = if (height <= 0) 0 else ((height.coerceIn(256, 3840)) and 1.inv()).coerceAtLeast(256)
@@ -300,7 +312,7 @@ object DirectStreamProtocol {
       )
     }
 
-    val payloadLen = if (extendDisplay || isAndroidWire) 10 else 9
+    val payloadLen = if (extendDisplay || isAndroidWire || isLinuxScaleWire) 10 else 9
     val buf = ByteBuffer.allocate(payloadLen).order(ByteOrder.BIG_ENDIAN)
     buf.putShort(sanitizedW.toShort())
     buf.putShort(sanitizedH.toShort())
@@ -335,6 +347,8 @@ object DirectStreamProtocol {
       buf.put(extendPlacement.coerceIn(EXTEND_PLACEMENT_RIGHT, EXTEND_PLACEMENT_BOTTOM).toByte())
     } else if (isAndroidWire) {
       buf.put(androidResolutionMode.coerceIn(1, 255).toByte())
+    } else if (isLinuxScaleWire) {
+      buf.put(linuxScaleMode.toByte())
     }
     return buf.array()
   }

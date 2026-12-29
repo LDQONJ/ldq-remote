@@ -1076,6 +1076,7 @@ object RemoteSessionCoordinator {
                   hostScreenHeight = persisted.hostScreenHeight,
                   hostVideoEncoders = if (persisted.hostVideoEncoders.detected) persisted.hostVideoEncoders else latest.hostVideoEncoders,
                   androidResolutionMode = persisted.androidResolutionMode,
+                  linuxScaleMode = persisted.linuxScaleMode,
                   sessionProtocol = persisted.sessionProtocol,
                   width = persisted.width,
                   height = persisted.height,
@@ -2125,16 +2126,24 @@ object RemoteSessionCoordinator {
       sessionState = curSession,
       targetWidth = mergedUpdated.width,
       targetHeight = mergedUpdated.height,
+      isLinuxProportionalScale = mergedUpdated.isLinuxHost &&
+        mergedUpdated.useVirtualDisplay &&
+        com.ldq.rdp.model.normalizeLinuxScaleMode(mergedUpdated.linuxScaleMode) == com.ldq.rdp.model.LINUX_SCALE_MODE_PROPORTIONAL,
+      scalePercent = mergedUpdated.streamScalePercent,
     )
     val androidResChanged = mergedUpdated.isAndroidHost &&
       (mergedUpdated.androidResolutionMode != prevProfile.androidResolutionMode ||
         mergedUpdated.width != prevProfile.width ||
         mergedUpdated.height != prevProfile.height)
+    val linuxScaleModeChanged = mergedUpdated.isLinuxHost &&
+      com.ldq.rdp.model.normalizeLinuxScaleMode(mergedUpdated.linuxScaleMode) !=
+      com.ldq.rdp.model.normalizeLinuxScaleMode(prevProfile.linuxScaleMode)
     val displaySelectionChanged = !mergedUpdated.isAndroidHost &&
       (mergedUpdated.selectedDisplayId != prevProfile.selectedDisplayId ||
         mergedUpdated.displayOverrides != prevProfile.displayOverrides)
     val streamParamsChanged =
       androidResChanged ||
+        linuxScaleModeChanged ||
         (!mergedUpdated.isAndroidHost && (mergedUpdated.width != prevProfile.width || mergedUpdated.height != prevProfile.height)) ||
         streamResolutionMismatch ||
         mergedUpdated.streamFps != prevProfile.streamFps ||
@@ -2177,6 +2186,7 @@ object RemoteSessionCoordinator {
             streamScalePercent = mergedUpdated.streamScalePercent,
             blockHostInput = mergedUpdated.blockHostInput,
             androidResolutionMode = mergedUpdated.androidResolutionMode,
+            linuxScaleMode = mergedUpdated.linuxScaleMode,
             hostScreenWidth = mergedUpdated.hostScreenWidth,
             hostScreenHeight = mergedUpdated.hostScreenHeight,
             preferHevc = mergedUpdated.preferHevc,

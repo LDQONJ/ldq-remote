@@ -1276,6 +1276,17 @@ void applyRequestedAndroidResolution(ViewerApp* app, const std::string& modeRaw)
   refreshHudState(app);
 }
 
+void applyRequestedLinuxScaleMode(ViewerApp* app, const std::string& modeRaw) {
+  if (!app) return;
+  const std::string mode = stream::normalizeLinuxScaleMode(modeRaw);
+  app->cfg.linuxScaleMode = mode;
+  if (app->isDirectStream) {
+    app->directStream.updateLinuxScaleMode(mode);
+  }
+  persistViewerConfigToDesktop(app);
+  refreshHudState(app);
+}
+
 void applyToggleOrientation(ViewerApp* app) {
   if (!app || !app->mainHwnd) return;
   if (app->cfg.isAndroidHost()) {
@@ -2217,6 +2228,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!m.androidResolutionMode.empty()) {
               app->cfg.androidResolutionMode = stream::normalizeAndroidResolutionMode(m.androidResolutionMode);
             }
+            if (!m.linuxScaleMode.empty()) {
+              app->cfg.linuxScaleMode = stream::normalizeLinuxScaleMode(m.linuxScaleMode);
+            }
             app->cfg.streamFps = m.streamFps;
             app->cfg.targetBitrateMbps = m.targetBitrateMbps;
             app->cfg.preferHevc = m.preferHevc;
@@ -2731,6 +2745,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   };
   hudCb.onApplyAndroidResolution = [&](const std::string& mode) {
     applyRequestedAndroidResolution(app.get(), mode);
+  };
+  hudCb.onApplyLinuxScaleMode = [&](const std::string& mode) {
+    applyRequestedLinuxScaleMode(app.get(), mode);
   };
   hudCb.onSelectDisplay = [&](const std::string& displayId) {
     if (!app->isDirectStream || app->cfg.isAndroidHost()) return;

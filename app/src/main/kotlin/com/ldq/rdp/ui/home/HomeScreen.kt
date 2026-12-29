@@ -5231,6 +5231,7 @@ private class ProfileEditorFormState(
   var hostScreenWidth by mutableIntStateOf(initial.hostScreenWidth)
   var hostScreenHeight by mutableIntStateOf(initial.hostScreenHeight)
   var androidResolutionMode by mutableStateOf(AndroidResolutionPolicy.normalizeMode(initial.androidResolutionMode))
+  var linuxScaleMode by mutableStateOf(com.ldq.rdp.model.normalizeLinuxScaleMode(initial.linuxScaleMode))
   var streamFps by mutableIntStateOf(initial.streamFps)
   var preferHevc by mutableStateOf(initial.preferHevc)
   var unifiedScalePercent by mutableIntStateOf(initial.resolvedUnifiedScale())
@@ -5331,6 +5332,7 @@ private class ProfileEditorFormState(
       hostScreenWidth = hostScreenWidth,
       hostScreenHeight = hostScreenHeight,
       androidResolutionMode = if (isAndroidHost) AndroidResolutionPolicy.normalizeMode(androidResolutionMode) else initial.androidResolutionMode,
+      linuxScaleMode = if (isLinuxHost) com.ldq.rdp.model.normalizeLinuxScaleMode(linuxScaleMode) else initial.linuxScaleMode,
       streamFps = streamFps,
       preferHevc = preferHevc,
       codecMode = codecMode,
@@ -5535,6 +5537,34 @@ private fun ProfileSectionEditorFields(
               onClick = { form.unifiedScalePercent = preset },
             )
           }
+        }
+        if (form.isLinuxHost) {
+          Text(
+            text = "缩放模式：${com.ldq.rdp.model.linuxScaleModeLabel(form.linuxScaleMode)}",
+            style = MaterialTheme.typography.labelMedium,
+            color = TextSecondary,
+          )
+          FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            listOf(
+              com.ldq.rdp.model.LINUX_SCALE_MODE_PROPORTIONAL to "等比放大",
+              com.ldq.rdp.model.LINUX_SCALE_MODE_FRACTIONAL to "分数缩放",
+            ).forEach { (modeVal, modeLabel) ->
+              MinimalChip(
+                label = modeLabel,
+                selected = form.linuxScaleMode == modeVal,
+                onClick = { form.linuxScaleMode = modeVal },
+              )
+            }
+          }
+          Text(
+            text = com.ldq.rdp.model.linuxScaleModeSubtitle(form.linuxScaleMode),
+            style = MaterialTheme.typography.bodySmall,
+            color = TextMuted,
+          )
         }
       }
       Text(

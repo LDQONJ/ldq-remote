@@ -811,6 +811,7 @@ data class ConnectionProfile(
   val hostScreenWidth: Int = 0,
   val hostScreenHeight: Int = 0,
   val androidResolutionMode: String = AndroidResolutionPolicy.MODE_AUTO,
+  val linuxScaleMode: String = LINUX_SCALE_MODE_PROPORTIONAL,
   val sessionProtocol: SessionProtocol = SessionProtocol.RDP,
   val width: Int = DeviceDisplayResolver.FALLBACK_WIDTH,
   val height: Int = DeviceDisplayResolver.FALLBACK_HEIGHT,
@@ -1285,4 +1286,22 @@ fun resolveVideoEncoderSubtitle(
     return "指定 $gpuName 硬件编码，跨卡自动高速直传"
   }
   return "优先使用屏幕所在显卡硬件编码，不可用时自动回退 CPU"
+}
+
+const val LINUX_SCALE_MODE_PROPORTIONAL = "proportional"
+const val LINUX_SCALE_MODE_FRACTIONAL = "fractional"
+
+fun normalizeLinuxScaleMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+  LINUX_SCALE_MODE_FRACTIONAL, "hidpi", "supersample" -> LINUX_SCALE_MODE_FRACTIONAL
+  else -> LINUX_SCALE_MODE_PROPORTIONAL
+}
+
+fun linuxScaleModeLabel(raw: String?): String = when (normalizeLinuxScaleMode(raw)) {
+  LINUX_SCALE_MODE_FRACTIONAL -> "分数缩放"
+  else -> "等比放大"
+}
+
+fun linuxScaleModeSubtitle(raw: String?): String = when (normalizeLinuxScaleMode(raw)) {
+  LINUX_SCALE_MODE_FRACTIONAL -> "启用桌面高分缩放，文字更锐利；X11 下部分应用可能缩放异常且显卡占用较高"
+  else -> "按逻辑分辨率等比放大，兼容全部应用且显卡占用更低（推荐）"
 }

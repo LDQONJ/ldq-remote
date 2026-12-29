@@ -84,6 +84,7 @@ class X11Backend final : public IDisplayBackend {
   bool has_damage() const override { return damage_ != 0; }
   bool poll_topology_changed(const std::string& preferred_display_id) override;
   void set_privacy_screen(bool enabled) override;
+  void set_prefer_fractional_scale(bool enabled) override { prefer_fractional_scale_ = enabled; }
   void tick_privacy() override;
 
  private:
@@ -112,11 +113,12 @@ class X11Backend final : public IDisplayBackend {
       const std::string& drm_conn,
       const std::set<RROutput>& prev_connected,
       std::string& out_name);
-  RRMode ensure_vdd_mode_on_output(RROutput output, uint32_t w, uint32_t h);
+  RRMode ensure_vdd_mode_on_output(RROutput output, uint32_t w, uint32_t h, int target_hz);
   void snapshot_physical_topology_once();
   bool apply_vdd_layout(
       uint32_t vw,
       uint32_t vh,
+      int target_hz,
       int target_ui_scale,
       bool want_blackout,
       bool want_curtain,
@@ -131,6 +133,7 @@ class X11Backend final : public IDisplayBackend {
       uint32_t vh,
       RRMode vmode,
       bool want_blackout,
+      bool want_curtain,
       std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs);
   bool restore_saved_xrandr_topology();
   bool activate_or_update_virtual_display(uint32_t req_w, uint32_t req_h, uint32_t fps, int target_scale_percent);
@@ -253,9 +256,12 @@ class X11Backend final : public IDisplayBackend {
   uint32_t vdd_req_w_ = 0;
   uint32_t vdd_req_h_ = 0;
   int vdd_req_scale_pct_ = 0;
+  bool vdd_req_fractional_scale_ = false;
   int vdd_mutter_ui_scale_ = 1;
   int vdd_effective_scale_pct_ = 100;
   uint32_t vdd_active_fps_ = 60;
+  int vdd_req_mode_hz_ = 60;
+  int vdd_applied_mode_hz_ = 60;
   bool vdd_blackout_active_ = false;
   bool vdd_curtain_active_ = false;
   bool vdd_used_mutter_ = false;
@@ -270,6 +276,7 @@ class X11Backend final : public IDisplayBackend {
   std::vector<DisplayDescriptor> saved_physical_displays_;
 
   bool privacy_screen_enabled_ = false;
+  bool prefer_fractional_scale_ = false;
   bool privacy_last_screensaver_ = false;
   bool privacy_screensaver_warned_ = false;
   bool privacy_greeter_warned_ = false;
@@ -289,6 +296,7 @@ class X11Backend final : public IDisplayBackend {
   uint32_t prev_frame_w_ = 0;
   uint32_t prev_frame_h_ = 0;
   bool has_prev_frame_ = false;
+  int64_t last_shm_capture_ms_ = 0;
 
   mutable std::mutex inp_mu_;
   mutable uint32_t cached_repeat_delay_ms_ = 500;
