@@ -38,6 +38,8 @@ TerminalBuffer::TerminalBuffer(int cols, int rows, const ColorScheme& scheme)
   cbs_.sb_clear = &TerminalBuffer::cbSbClear;
 
   vterm_screen_set_callbacks(screen_, &cbs_, this);
+  fbCbs_.osc = &TerminalBuffer::cbOscFallback;
+  vterm_state_set_unrecognised_fallbacks(state_, &fbCbs_, this);
   selCbs_.set = &TerminalBuffer::cbSelectionSet;
   selCbs_.query = nullptr; // Write-only OSC 52 so remote programs cannot silently read host clipboard.
   vterm_state_set_selection_callbacks(state_, &selCbs_, this, selDecodeBuf_, sizeof(selDecodeBuf_));
@@ -77,7 +79,10 @@ void TerminalBuffer::writeBytes(const void* data, size_t len) {
 
 void TerminalBuffer::appendLocalText(const char* utf8) {
   if (!utf8 || !*utf8) return;
+  bool prevSuppressed = notificationsSuppressed_;
+  notificationsSuppressed_ = true;
   writeBytes(utf8, std::strlen(utf8));
+  notificationsSuppressed_ = prevSuppressed;
 }
 
 void TerminalBuffer::resize(int cols, int rows) {
@@ -839,8 +844,12 @@ int TerminalBuffer::cbSetTermProp(VTermProp prop, VTermValue* val, void* user) {
   return 1;
 }
 
-int TerminalBuffer::cbBell(void*) {
-  return 0;
+int TerminalBuffer::cbBell(void* user) {
+  auto* self = static_cast<TerminalBuffer*>(user);
+  if (self) {
+    self->emitNotification(TermNotificationKind::Bell, {}, {});
+  }
+  return 1;
 }
 
 int TerminalBuffer::cbResize(int rows, int cols, void* user) {
@@ -927,6 +936,245 @@ int TerminalBuffer::cbSelectionSet(VTermSelectionMask mask, VTermStringFragment 
     }
     self->selAccum_.clear();
     self->selOverflow_ = false;
+  }
+  return 1;
+}
+
+namespace {
+
+std::string sanitizeNotifyText(const std::string& raw, size_t maxBytes) {
+  std::string out;
+  out.reserve(std::min(raw.size(), maxBytes));
+  bool prevSpace = true;
+  for (size_t i = 0; i < raw.size() && out.size() < maxBytes; ++i) {
+    unsigned char ch = static_cast<unsigned char>(raw[i]);
+    if (ch == '\r' || ch == '\n' || ch == '\t') {
+      if (!prevSpace && out.size() < maxBytes) {
+        out.push_back(' ');
+        prevSpace = true;
+      }
+      continue;
+    }
+    if (ch < 0x20u || ch == 0x7Fu) {
+      continue;
+    }
+    if (ch == ' ') {
+      if (!prevSpace && out.size() < maxBytes) {
+        out.push_back(' ');
+        prevSpace = true;
+      }
+      continue;
+    }
+    out.push_back(static_cast<char>(ch));
+    prevSpace = false;
+  }
+  while (!out.empty() && out.back() == ' ') out.pop_back();
+  // Trim any truncated trailing multi-byte UTF-8 continuation sequence cleanly.
+  if (out.size() == maxBytes && !out.empty()) {
+    size_t back = out.size();
+    while (back > 0 && (static_cast<unsigned char>(out[back - 1]) & 0xC0u) == 0x80u) {
+      --back;
+    }
+    if (back > 0) {
+      unsigned char lead = static_cast<unsigned char>(out[back - 1]);
+      size_t need = 1;
+      if ((lead & 0xE0u) == 0xC0u) need = 2;
+      else if ((lead & 0xF0u) == 0xE0u) need = 3;
+      else if ((lead & 0xF8u) == 0xF0u) need = 4;
+      if (out.size() - (back - 1) < need) {
+        out.resize(back - 1);
+      }
+    }
+  }
+  return out;
+}
+
+std::string decodeNotifyBase64(const std::string& in) {
+  static constexpr int8_t kDec[128] = {
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+      -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,62,-1,63,
+      52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+      -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,
+      15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
+      -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+      41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+  };
+  std::string out;
+  out.reserve((in.size() * 3) / 4);
+  uint32_t acc = 0;
+  int bits = 0;
+  for (unsigned char c : in) {
+    if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+    if (c >= 128) continue;
+    int8_t v = kDec[c];
+    if (v < 0) continue;
+    acc = (acc << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<char>((acc >> bits) & 0xFFu));
+    }
+  }
+  return out;
+}
+
+bool asciiStartsWithIgnoreCase(const std::string& s, const char* prefix) {
+  size_t n = std::strlen(prefix);
+  if (s.size() < n) return false;
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char a = static_cast<unsigned char>(s[i]);
+    unsigned char b = static_cast<unsigned char>(prefix[i]);
+    if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+    if (a != b) return false;
+  }
+  return true;
+}
+
+} // namespace
+
+void TerminalBuffer::emitNotification(TermNotificationKind kind, const std::string& title, const std::string& body) {
+  if (notificationsSuppressed_ || !onNotification_) return;
+  TermNotification n;
+  n.kind = kind;
+  n.title = sanitizeNotifyText(title, 120);
+  n.body = sanitizeNotifyText(body, 320);
+  if (kind != TermNotificationKind::Bell && n.title.empty() && n.body.empty()) {
+    return;
+  }
+  onNotification_(n);
+}
+
+void TerminalBuffer::handleOsc99Notification(const std::string& payload) {
+  size_t semi = payload.find(';');
+  if (semi == std::string::npos) return;
+  std::string meta = payload.substr(0, semi);
+  std::string data = payload.substr(semi + 1);
+
+  std::string id;
+  std::string part = "title";
+  bool done = true;
+  bool base64 = false;
+
+  size_t pos = 0;
+  while (pos < meta.size()) {
+    size_t next = meta.find(':', pos);
+    std::string kv = (next == std::string::npos) ? meta.substr(pos) : meta.substr(pos, next - pos);
+    pos = (next == std::string::npos) ? meta.size() : next + 1;
+    size_t eq = kv.find('=');
+    if (eq == std::string::npos || eq == 0) continue;
+    std::string k = kv.substr(0, eq);
+    std::string v = kv.substr(eq + 1);
+    if (k == "i") id = v;
+    else if (k == "p") part = v;
+    else if (k == "d") done = (v != "0");
+    else if (k == "e") base64 = (v == "1");
+  }
+
+  // Ignore non-text Kitty OSC 99 sub-parts (e.g. capability query p=?, close, alive, icon).
+  if (part != "title" && part != "body") {
+    return;
+  }
+  if (base64) {
+    data = decodeNotifyBase64(data);
+  }
+
+  if (done && id.empty()) {
+    if (part == "title") {
+      emitNotification(TermNotificationKind::Osc99, {}, data);
+    } else {
+      emitNotification(TermNotificationKind::Osc99, {}, data);
+    }
+    return;
+  }
+
+  auto it = std::find_if(osc99Pending_.begin(), osc99Pending_.end(),
+                         [&](const PendingOsc99& p) { return p.id == id; });
+  if (it == osc99Pending_.end()) {
+    if (osc99Pending_.size() >= 16) {
+      osc99Pending_.erase(osc99Pending_.begin());
+    }
+    osc99Pending_.push_back(PendingOsc99{id, {}, {}});
+    it = osc99Pending_.end() - 1;
+  }
+  if (part == "title") {
+    if (it->title.size() + data.size() <= 512) it->title += data;
+  } else if (part == "body") {
+    if (it->body.size() + data.size() <= 2048) it->body += data;
+  }
+
+  if (done) {
+    std::string finalTitle = it->title;
+    std::string finalBody = it->body;
+    osc99Pending_.erase(it);
+    // Single-chunk OSC 99 with only title (no body part) treats title as the notification text.
+    if (finalBody.empty() && !finalTitle.empty()) {
+      emitNotification(TermNotificationKind::Osc99, {}, finalTitle);
+    } else {
+      emitNotification(TermNotificationKind::Osc99, finalTitle, finalBody);
+    }
+  }
+}
+
+void TerminalBuffer::handleOscNotification(int command, const std::string& payload) {
+  if (payload.empty()) return;
+  if (command == 9) {
+    // Exclude ConEmu / Windows Terminal non-notification subcommands:
+    //   OSC 9;4;<state>[;<progress>] (taskbar progress indicator)
+    //   OSC 9;9;<cwd>                (current working directory report)
+    if (payload == "4" || payload.rfind("4;", 0) == 0 || payload.rfind("9;", 0) == 0) {
+      return;
+    }
+    emitNotification(TermNotificationKind::Osc9, {}, payload);
+    return;
+  }
+  if (command == 777) {
+    // VTE / rxvt-unicode: OSC 777;notify;<title>;<body>
+    if (!asciiStartsWithIgnoreCase(payload, "notify;")) return;
+    std::string rest = payload.substr(7);
+    size_t semi = rest.find(';');
+    if (semi == std::string::npos) {
+      emitNotification(TermNotificationKind::Osc777, {}, rest);
+    } else {
+      emitNotification(TermNotificationKind::Osc777, rest.substr(0, semi), rest.substr(semi + 1));
+    }
+    return;
+  }
+  if (command == 99) {
+    handleOsc99Notification(payload);
+  }
+}
+
+int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* user) {
+  auto* self = static_cast<TerminalBuffer*>(user);
+  if (!self) return 0;
+  if (command != 9 && command != 99 && command != 777) {
+    return 0;
+  }
+  if (frag.initial) {
+    self->oscNotifyCmd_ = command;
+    self->oscNotifyAccum_.clear();
+    self->oscNotifyOverflow_ = false;
+  }
+  if (self->oscNotifyCmd_ != command) {
+    return 1;
+  }
+  if (frag.str && frag.len > 0 && !self->oscNotifyOverflow_) {
+    if (self->oscNotifyAccum_.size() + frag.len > kMaxOscNotifyBytes) {
+      self->oscNotifyAccum_.clear();
+      self->oscNotifyOverflow_ = true;
+    } else {
+      self->oscNotifyAccum_.append(frag.str, frag.len);
+    }
+  }
+  if (frag.final) {
+    if (!self->oscNotifyOverflow_ && !self->oscNotifyAccum_.empty()) {
+      self->handleOscNotification(command, self->oscNotifyAccum_);
+    }
+    self->oscNotifyCmd_ = -1;
+    self->oscNotifyAccum_.clear();
+    self->oscNotifyOverflow_ = false;
   }
   return 1;
 }

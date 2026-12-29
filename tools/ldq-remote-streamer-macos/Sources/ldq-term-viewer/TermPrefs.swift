@@ -75,6 +75,12 @@ struct TermPrefs: Codable {
     var termFontLatin: String = ""       // "" = auto (JetBrains Mono / SF Mono / Menlo / Monaco)
     var termFontCjk: String = ""         // "" = auto (system fallback)
     var autoCopySelection: Bool = false
+    var notifyEnabled: Bool = true
+    var notifyAttention: Bool = true
+    var notifyDesktop: Bool = true
+    var notifyTabBadge: Bool = true
+    var notifySound: Bool = false
+    var notifyOnBell: Bool = true
     var floatOnLeft: Bool = false
     var floatYFraction: Double = 0.38
     var winWidthDip: Int = 980
@@ -84,7 +90,8 @@ struct TermPrefs: Codable {
     private enum CodingKeys: String, CodingKey {
         case themeOverride, colorSchemeId, contrastBoost, cursorStyle
         case fontSizePt, fontSize, lineHeight, cellWidth, termFontLatin, termFontCjk
-        case autoCopySelection, floatOnLeft, floatYFraction
+        case autoCopySelection, notifyEnabled, notifyAttention, notifyDesktop, notifyTabBadge, notifySound, notifyOnBell
+        case floatOnLeft, floatYFraction
         case winWidthDip, winHeightDip, winMaximized
     }
 
@@ -106,6 +113,12 @@ struct TermPrefs: Codable {
         termFontLatin = try c.decodeIfPresent(String.self, forKey: .termFontLatin) ?? termFontLatin
         termFontCjk = try c.decodeIfPresent(String.self, forKey: .termFontCjk) ?? termFontCjk
         autoCopySelection = try c.decodeIfPresent(Bool.self, forKey: .autoCopySelection) ?? autoCopySelection
+        notifyEnabled = try c.decodeIfPresent(Bool.self, forKey: .notifyEnabled) ?? notifyEnabled
+        notifyAttention = try c.decodeIfPresent(Bool.self, forKey: .notifyAttention) ?? notifyAttention
+        notifyDesktop = try c.decodeIfPresent(Bool.self, forKey: .notifyDesktop) ?? notifyDesktop
+        notifyTabBadge = try c.decodeIfPresent(Bool.self, forKey: .notifyTabBadge) ?? notifyTabBadge
+        notifySound = try c.decodeIfPresent(Bool.self, forKey: .notifySound) ?? notifySound
+        notifyOnBell = try c.decodeIfPresent(Bool.self, forKey: .notifyOnBell) ?? notifyOnBell
         floatOnLeft = try c.decodeIfPresent(Bool.self, forKey: .floatOnLeft) ?? floatOnLeft
         floatYFraction = try c.decodeIfPresent(Double.self, forKey: .floatYFraction) ?? floatYFraction
         winWidthDip = try c.decodeIfPresent(Int.self, forKey: .winWidthDip) ?? winWidthDip
@@ -126,6 +139,12 @@ struct TermPrefs: Codable {
         try c.encode(termFontLatin, forKey: .termFontLatin)
         try c.encode(termFontCjk, forKey: .termFontCjk)
         try c.encode(autoCopySelection, forKey: .autoCopySelection)
+        try c.encode(notifyEnabled, forKey: .notifyEnabled)
+        try c.encode(notifyAttention, forKey: .notifyAttention)
+        try c.encode(notifyDesktop, forKey: .notifyDesktop)
+        try c.encode(notifyTabBadge, forKey: .notifyTabBadge)
+        try c.encode(notifySound, forKey: .notifySound)
+        try c.encode(notifyOnBell, forKey: .notifyOnBell)
         try c.encode(floatOnLeft, forKey: .floatOnLeft)
         try c.encode(floatYFraction, forKey: .floatYFraction)
         try c.encode(winWidthDip, forKey: .winWidthDip)

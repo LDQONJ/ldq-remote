@@ -26,6 +26,12 @@ struct TermPrefs {
   std::string termFontLatin = "";       // "" = auto (JetBrains Mono / Cascadia Mono / Consolas)
   std::string termFontCjk = "";         // "" = auto (system fallback)
   bool autoCopySelection = false;
+  bool notifyEnabled = true;
+  bool notifyAttention = true;
+  bool notifyDesktop = true;
+  bool notifyTabBadge = true;
+  bool notifySound = false;
+  bool notifyOnBell = true;
   bool floatOnLeft = false;
   float floatYFraction = 0.38f;
   int winWidthDip = 980;
@@ -126,6 +132,12 @@ inline TermPrefs loadPrefs() {
   p.termFontLatin = v.getString("termFontLatin", p.termFontLatin);
   p.termFontCjk = v.getString("termFontCjk", p.termFontCjk);
   p.autoCopySelection = v.getBool("autoCopySelection", p.autoCopySelection);
+  p.notifyEnabled = v.getBool("notifyEnabled", p.notifyEnabled);
+  p.notifyAttention = v.getBool("notifyAttention", p.notifyAttention);
+  p.notifyDesktop = v.getBool("notifyDesktop", p.notifyDesktop);
+  p.notifyTabBadge = v.getBool("notifyTabBadge", p.notifyTabBadge);
+  p.notifySound = v.getBool("notifySound", p.notifySound);
+  p.notifyOnBell = v.getBool("notifyOnBell", p.notifyOnBell);
   p.floatOnLeft = v.getBool("floatOnLeft", p.floatOnLeft);
   double yf = v.getNumber("floatYFraction", p.floatYFraction);
   if (std::isfinite(yf)) p.floatYFraction = std::clamp(static_cast<float>(yf), 0.0f, 1.0f);
@@ -148,6 +160,12 @@ inline void savePrefs(const TermPrefs& p) {
   obj.objVal["termFontLatin"] = ldq::json::Value::string(p.termFontLatin);
   obj.objVal["termFontCjk"] = ldq::json::Value::string(p.termFontCjk);
   obj.objVal["autoCopySelection"] = ldq::json::Value::boolean(p.autoCopySelection);
+  obj.objVal["notifyEnabled"] = ldq::json::Value::boolean(p.notifyEnabled);
+  obj.objVal["notifyAttention"] = ldq::json::Value::boolean(p.notifyAttention);
+  obj.objVal["notifyDesktop"] = ldq::json::Value::boolean(p.notifyDesktop);
+  obj.objVal["notifyTabBadge"] = ldq::json::Value::boolean(p.notifyTabBadge);
+  obj.objVal["notifySound"] = ldq::json::Value::boolean(p.notifySound);
+  obj.objVal["notifyOnBell"] = ldq::json::Value::boolean(p.notifyOnBell);
   obj.objVal["floatOnLeft"] = ldq::json::Value::boolean(p.floatOnLeft);
   obj.objVal["floatYFraction"] = ldq::json::Value::number(p.floatYFraction);
   obj.objVal["winWidthDip"] = ldq::json::Value::number(p.winWidthDip);

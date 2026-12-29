@@ -68,8 +68,10 @@ struct LdqTermBuffer {
     LdqTermOutputCallback onOutput = nullptr;
     LdqTermTitleCallback onTitle = nullptr;
     LdqTermClipboardCallback onClipboard = nullptr;
+    LdqTermNotificationCallback onNotification = nullptr;
     void* userData = nullptr;
     void* clipboardUserData = nullptr;
+    void* notificationUserData = nullptr;
 };
 
 extern "C" {
@@ -130,6 +132,11 @@ LdqTermBuffer* ldq_term_buffer_create(int32_t cols, int32_t rows, const char* sc
             wrap->onClipboard(static_cast<int32_t>(mask), utf8.data(), utf8.size(), wrap->clipboardUserData);
         }
     });
+    wrap->impl->setNotificationCallback([wrap](const ldq::termui::TermNotification& n) {
+        if (wrap->onNotification) {
+            wrap->onNotification(static_cast<int32_t>(n.kind), n.title.c_str(), n.body.c_str(), wrap->notificationUserData);
+        }
+    });
     return wrap;
 }
 
@@ -153,6 +160,19 @@ void ldq_term_buffer_set_clipboard_callback(LdqTermBuffer* buf,
     if (!buf) return;
     buf->onClipboard = on_clipboard;
     buf->clipboardUserData = user_data;
+}
+
+void ldq_term_buffer_set_notification_callback(LdqTermBuffer* buf,
+                                               LdqTermNotificationCallback on_notification,
+                                               void* user_data) {
+    if (!buf) return;
+    buf->onNotification = on_notification;
+    buf->notificationUserData = user_data;
+}
+
+void ldq_term_buffer_set_notifications_suppressed(LdqTermBuffer* buf, bool suppressed) {
+    if (!buf || !buf->impl) return;
+    buf->impl->setNotificationsSuppressed(suppressed);
 }
 
 void ldq_term_buffer_apply_scheme(LdqTermBuffer* buf, const LdqTermColorScheme* scheme) {

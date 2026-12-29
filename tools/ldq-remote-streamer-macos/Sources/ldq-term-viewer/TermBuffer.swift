@@ -29,6 +29,13 @@ struct TermBufferState {
     var hasSelection: Bool
 }
 
+enum TermNotificationKind: Int32 {
+    case bell = 0
+    case osc9 = 1
+    case osc99 = 2
+    case osc777 = 3
+}
+
 /// Safe Swift wrapper around the vendored `CLdqTermCore` (`TerminalBuffer` + patched `libvterm`).
 final class TermBuffer {
     private var handle: OpaquePointer?
@@ -38,6 +45,7 @@ final class TermBuffer {
     var onOutput: ((Data) -> Void)?
     var onTitle: ((String) -> Void)?
     var onClipboard: ((Int32, String) -> Void)?
+    var onNotification: ((TermNotificationKind, String, String) -> Void)?
 
     init(cols: Int, rows: Int, scheme: TermColorScheme) {
         self.rowScratch = Array(repeating: LdqTermCell(), count: max(120, cols))
@@ -75,6 +83,18 @@ final class TermBuffer {
                 },
                 box
             )
+            ldq_term_buffer_set_notification_callback(
+                handle,
+                { kindRaw, titlePtr, bodyPtr, ctx in
+                    guard let ctx else { return }
+                    let me = Unmanaged<TermBuffer>.fromOpaque(ctx).takeUnretainedValue()
+                    let kind = TermNotificationKind(rawValue: kindRaw) ?? .bell
+                    let title = titlePtr.map { String(cString: $0) } ?? ""
+                    let body = bodyPtr.map { String(cString: $0) } ?? ""
+                    me.onNotification?(kind, title, body)
+                },
+                box
+            )
         }
     }
 
@@ -82,10 +102,16 @@ final class TermBuffer {
         if let handle {
             ldq_term_buffer_set_callbacks(handle, nil, nil, nil)
             ldq_term_buffer_set_clipboard_callback(handle, nil, nil)
+            ldq_term_buffer_set_notification_callback(handle, nil, nil)
             ldq_term_buffer_destroy(handle)
         }
         handle = nil
         callbackBox = nil
+    }
+
+    func setNotificationsSuppressed(_ suppressed: Bool) {
+        guard let handle else { return }
+        ldq_term_buffer_set_notifications_suppressed(handle, suppressed)
     }
 
     func applyScheme(_ scheme: TermColorScheme) {

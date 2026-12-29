@@ -28,7 +28,17 @@ public final class TerminalSession extends TerminalOutput {
     /**
      * Buffered remote PTY output awaiting main-thread consumption by {@link #mEmulator}.
      */
+    private static final class PendingChunk {
+        final byte[] data;
+        final boolean suppressNotifications;
+        PendingChunk(byte[] data, boolean suppressNotifications) {
+            this.data = data;
+            this.suppressNotifications = suppressNotifications;
+        }
+    }
+
     final ByteQueue mProcessToTerminalIOQueue = new ByteQueue(256 * 1024);
+    private final java.util.ArrayDeque<PendingChunk> mPendingChunks = new java.util.ArrayDeque<>();
     private final AtomicBoolean mNewInputMessagePending = new AtomicBoolean();
     private final byte[] mUtf8InputBuffer = new byte[5];
 
@@ -84,19 +94,32 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Enqueue raw PTY bytes received from the remote host for rendering on the main thread. */
     public void appendRemoteOutput(byte[] data, int offset, int count) {
+        appendRemoteOutput(data, offset, count, false);
+    }
+
+    /** Enqueue raw PTY bytes with optional notification suppression (for historical replay chunks). */
+    public void appendRemoteOutput(byte[] data, int offset, int count, boolean suppressNotifications) {
         if (data == null || count <= 0) return;
         if (Looper.myLooper() == Looper.getMainLooper() && mEmulator != null) {
             drainPendingRemoteOutput();
-            if (offset == 0) {
-                mEmulator.append(data, count);
-            } else {
-                byte[] slice = java.util.Arrays.copyOfRange(data, offset, offset + count);
-                mEmulator.append(slice, count);
+            mEmulator.setNotificationsSuppressed(suppressNotifications);
+            try {
+                if (offset == 0) {
+                    mEmulator.append(data, count);
+                } else {
+                    byte[] slice = java.util.Arrays.copyOfRange(data, offset, offset + count);
+                    mEmulator.append(slice, count);
+                }
+            } finally {
+                mEmulator.setNotificationsSuppressed(false);
             }
             notifyScreenUpdate();
             return;
         }
-        mProcessToTerminalIOQueue.write(data, offset, count);
+        byte[] copy = java.util.Arrays.copyOfRange(data, offset, offset + count);
+        synchronized (mPendingChunks) {
+            mPendingChunks.addLast(new PendingChunk(copy, suppressNotifications));
+        }
         if (mNewInputMessagePending.compareAndSet(false, true) &&
             !mMainThreadHandler.sendEmptyMessage(MSG_NEW_INPUT)) {
             mNewInputMessagePending.set(false);
@@ -106,7 +129,14 @@ public final class TerminalSession extends TerminalOutput {
     /** Convenience overload for main/IO threads receiving full byte arrays. */
     public void appendRemoteOutput(byte[] data) {
         if (data != null && data.length > 0) {
-            appendRemoteOutput(data, 0, data.length);
+            appendRemoteOutput(data, 0, data.length, false);
+        }
+    }
+
+    /** Convenience overload with explicit notification suppression flag. */
+    public void appendRemoteOutput(byte[] data, boolean suppressNotifications) {
+        if (data != null && data.length > 0) {
+            appendRemoteOutput(data, 0, data.length, suppressNotifications);
         }
     }
 
@@ -169,12 +199,7 @@ public final class TerminalSession extends TerminalOutput {
         mExitStatus = exitCode;
         if (message != null && !message.isEmpty()) {
             byte[] bytes = message.getBytes(StandardCharsets.UTF_8);
-            if (mEmulator != null && Looper.myLooper() == Looper.getMainLooper()) {
-                mEmulator.append(bytes, bytes.length);
-                notifyScreenUpdate();
-            } else {
-                appendRemoteOutput(bytes, 0, bytes.length);
-            }
+            appendRemoteOutput(bytes, 0, bytes.length, true);
         }
         if (mClient != null) {
             mClient.onSessionFinished(this);
@@ -185,6 +210,9 @@ public final class TerminalSession extends TerminalOutput {
         if (mRunning) {
             mRunning = false;
             mProcessToTerminalIOQueue.close();
+            synchronized (mPendingChunks) {
+                mPendingChunks.clear();
+            }
         }
     }
 
@@ -217,6 +245,13 @@ public final class TerminalSession extends TerminalOutput {
     }
 
     @Override
+    public void onTerminalNotification(String title, String body) {
+        if (mClient != null) {
+            mClient.onTerminalNotification(this, title == null ? "" : title, body == null ? "" : body);
+        }
+    }
+
+    @Override
     public void onColorsChanged() {
         if (mClient != null) mClient.onColorsChanged(this);
     }
@@ -225,10 +260,28 @@ public final class TerminalSession extends TerminalOutput {
 
     private void drainPendingRemoteOutput() {
         if (mEmulator == null) return;
+        boolean updated = false;
+        while (true) {
+            PendingChunk chunk;
+            synchronized (mPendingChunks) {
+                chunk = mPendingChunks.pollFirst();
+            }
+            if (chunk == null) break;
+            mEmulator.setNotificationsSuppressed(chunk.suppressNotifications);
+            try {
+                mEmulator.append(chunk.data, chunk.data.length);
+            } finally {
+                mEmulator.setNotificationsSuppressed(false);
+            }
+            updated = true;
+        }
         while (true) {
             int bytesRead = mProcessToTerminalIOQueue.read(mDrainBuffer, false);
             if (bytesRead <= 0) break;
             mEmulator.append(mDrainBuffer, bytesRead);
+            updated = true;
+        }
+        if (updated) {
             notifyScreenUpdate();
         }
     }

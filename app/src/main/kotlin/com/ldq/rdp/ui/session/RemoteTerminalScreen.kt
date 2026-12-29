@@ -101,6 +101,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -169,6 +170,7 @@ import com.ldq.rdp.input.rime.RimeAssetManager
 import com.ldq.rdp.input.rime.RimeKeyResult
 import com.ldq.rdp.input.rime.RimeKeysym
 import com.ldq.rdp.input.rime.TerminalRimeInputController
+import com.ldq.rdp.input.rime.TerminalRimeUiState
 import com.ldq.rdp.model.AndroidDeviceNameResolver
 import com.ldq.rdp.model.ConnectionProfile
 import com.ldq.rdp.model.TouchInputMode
@@ -263,6 +265,553 @@ private fun saveTerminalCustomTitle(
   prefs.edit().putString(key, obj.toString()).apply()
 }
 
+private fun normalizeTerminalAutoTitle(raw: String): String {
+  val s = raw.trim()
+  if (s.isEmpty()) return ""
+  var prefix = ""
+  var rest = s
+  when {
+    rest.startsWith("管理员:") -> {
+      prefix = "管理员:"
+      rest = rest.removePrefix("管理员:").trimStart(' ', '\t')
+    }
+    rest.startsWith("管理员：") -> {
+      prefix = "管理员:"
+      rest = rest.removePrefix("管理员：").trimStart(' ', '\t')
+    }
+    rest.startsWith("Administrator:") -> {
+      prefix = "Administrator:"
+      rest = rest.removePrefix("Administrator:").trimStart(' ', '\t')
+    }
+  }
+  val dashIdx = rest.indexOf(" - ")
+  var exePart = if (dashIdx >= 0) rest.substring(0, dashIdx).trim() else rest
+  val suffix = if (dashIdx >= 0) rest.substring(dashIdx) else ""
+  if (exePart.length >= 2 && exePart.startsWith('"') && exePart.endsWith('"')) {
+    exePart = exePart.substring(1, exePart.length - 1).trim()
+  }
+  val isDrivePath = exePart.length >= 7 &&
+    ((exePart[0] in 'A'..'Z') || (exePart[0] in 'a'..'z')) &&
+    exePart[1] == ':' && (exePart[2] == '\\' || exePart[2] == '/')
+  val isUncPath = exePart.length >= 7 && exePart.startsWith("\\\\")
+  if ((!isDrivePath && !isUncPath) || !exePart.endsWith(".exe", ignoreCase = true)) {
+    return s
+  }
+  val sepIdx = maxOf(exePart.lastIndexOf('\\'), exePart.lastIndexOf('/'))
+  if (sepIdx < 0 || sepIdx + 1 >= exePart.length) return s
+  val base = exePart.substring(sepIdx + 1)
+  if (base.length <= 4) return s
+  val shortName = when (base.lowercase()) {
+    "pwsh.exe", "pwsh-preview.exe" -> "PowerShell"
+    "powershell.exe" -> "Windows PowerShell"
+    "cmd.exe" -> "命令提示符"
+    else -> base.dropLast(4)
+  }
+  return prefix + shortName + suffix
+}
+
+@Composable
+private fun SystemImeTabRenameField(
+  tabLocalId: String,
+  editingTabId: String?,
+  titleText: String,
+  clearNonce: Int,
+  textPrimaryArgb: Int,
+  highlightArgb: Int,
+  onTitleChange: (String) -> Unit,
+  onFinishEdit: (Boolean) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val latestTabLocalId by rememberUpdatedState(tabLocalId)
+  val latestEditingTabId by rememberUpdatedState(editingTabId)
+  val latestFinishEdit by rememberUpdatedState(onFinishEdit)
+  val latestTitleChange by rememberUpdatedState(onTitleChange)
+  AndroidView(
+    modifier = modifier.fillMaxHeight(),
+    factory = { ctx ->
+      EditText(ctx).apply {
+        layoutParams = ViewGroup.LayoutParams(
+          ViewGroup.LayoutParams.MATCH_PARENT,
+          ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        background = null
+        isSingleLine = true
+        maxLines = 1
+        gravity = Gravity.CENTER_VERTICAL
+        includeFontPadding = false
+        setPadding(0, 0, 0, 0)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        setTextColor(textPrimaryArgb)
+        highlightColor = highlightArgb
+        imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
+        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        showSoftInputOnFocus = true
+        tag = 0
+        setText(titleText)
+
+        var hadFocus = false
+        setOnFocusChangeListener { _, hasFocus ->
+          if (hasFocus) {
+            hadFocus = true
+          } else if (hadFocus && latestEditingTabId == latestTabLocalId) {
+            latestFinishEdit(true)
+          }
+        }
+        addTextChangedListener(object : TextWatcher {
+          override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+          override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+          override fun afterTextChanged(s: Editable?) {
+            val str = s?.toString().orEmpty()
+            if (str.contains('\n') || str.contains('\r')) {
+              val cleaned = str.replace("\r", "").replace("\n", "")
+              setText(cleaned)
+              setSelection(cleaned.length)
+              latestTitleChange(cleaned)
+            } else {
+              latestTitleChange(str)
+            }
+          }
+        })
+        setOnEditorActionListener { _, actionId, _ ->
+          if (actionId == EditorInfo.IME_ACTION_DONE) {
+            latestFinishEdit(true)
+            true
+          } else {
+            false
+          }
+        }
+        setOnKeyListener { _, keyCode, event ->
+          when (keyCode) {
+            KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+              if (event.action == KeyEvent.ACTION_DOWN) latestFinishEdit(true)
+              true
+            }
+            KeyEvent.KEYCODE_ESCAPE -> {
+              if (event.action == KeyEvent.ACTION_DOWN) latestFinishEdit(false)
+              true
+            }
+            else -> false
+          }
+        }
+        post {
+          if (latestEditingTabId == latestTabLocalId) {
+            requestFocus()
+            selectAll()
+            val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
+          }
+        }
+      }
+    },
+    update = { et ->
+      et.setTextColor(textPrimaryArgb)
+      et.highlightColor = highlightArgb
+      et.showSoftInputOnFocus = true
+      if (et.tag != clearNonce) {
+        et.tag = clearNonce
+        et.setText("")
+        et.requestFocus()
+      }
+    },
+  )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TerminalTopTabStrip(
+  tabs: SnapshotStateList<AndroidTerminalTab>,
+  activeTabId: String?,
+  editingTabId: String?,
+  editingTabTitleText: String,
+  editingTabClearNonce: Int,
+  inlineTitleCursor: Int,
+  inlineTitleAnchor: Int,
+  useSystemImeForTabRename: Boolean,
+  isCompactTabBar: Boolean,
+  isLightTheme: Boolean,
+  paneBg: Color,
+  dividerCol: Color,
+  textPrimaryCol: Color,
+  textMutedCol: Color,
+  accentArgb: Int,
+  settings: TerminalUiSettings,
+  rimeUiState: TerminalRimeUiState,
+  onActivateTab: (String) -> Unit,
+  onBeginEditTab: (AndroidTerminalTab) -> Unit,
+  onEditingTitleChange: (String) -> Unit,
+  onFinishEditTab: (Boolean) -> Unit,
+  onSetInlineCursor: (Int, Boolean) -> Unit,
+  onSelectInlineWordAt: (Int) -> Unit,
+  onSelectInlineAll: () -> Unit,
+  onCancelRimeComposition: () -> Unit,
+  onClearInlineTitle: () -> Unit,
+  onCursorWindowAnchorChanged: (Int, Int, Int) -> Unit,
+  onCloseTab: (String) -> Unit,
+  onTabsReordered: () -> Unit,
+  onDraggingTabChange: (Boolean) -> Unit,
+  newTabButton: @Composable () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val scope = rememberCoroutineScope()
+  val haptic = LocalHapticFeedback.current
+  val tabScroll = rememberScrollState()
+  val tabWidthsPx = remember { mutableStateMapOf<String, Int>() }
+  var draggingTabId by remember { mutableStateOf<String?>(null) }
+  var dragTabOffsetX by remember { mutableFloatStateOf(0f) }
+  var dragTabReordered by remember { mutableStateOf(false) }
+  val tabOverflow = !isCompactTabBar && tabScroll.maxValue > 0
+  val tabScrollStepPx = with(LocalDensity.current) { 220.dp.toPx() }
+  LaunchedEffect(tabs.size, activeTabId) {
+    val activeIdx = tabs.indexOfFirst { it.localId == activeTabId }
+    if (activeIdx == tabs.lastIndex && tabs.size > 1) {
+      tabScroll.animateScrollTo(tabScroll.maxValue)
+    }
+  }
+  Row(
+    modifier = modifier
+      .fillMaxHeight()
+      .pointerInput(Unit) {
+        awaitPointerEventScope {
+          while (true) {
+            val event = awaitPointerEvent()
+            if (event.type == PointerEventType.Scroll && tabScroll.maxValue > 0) {
+              val sd = event.changes.firstOrNull()?.scrollDelta ?: continue
+              val raw = if (kotlin.math.abs(sd.x) > kotlin.math.abs(sd.y)) sd.x else sd.y
+              if (raw != 0f) {
+                tabScroll.dispatchRawDelta(raw * 64f)
+                event.changes.forEach { it.consume() }
+              }
+            }
+          }
+        }
+      },
+    verticalAlignment = Alignment.Bottom,
+  ) {
+    if (tabOverflow) {
+      Box(
+        modifier = Modifier
+          .width(24.dp)
+          .fillMaxHeight()
+          .padding(bottom = 4.dp)
+          .clickable(enabled = tabScroll.canScrollBackward) {
+            scope.launch {
+              val target = (tabScroll.value - tabScrollStepPx).toInt().coerceAtLeast(0)
+              tabScroll.animateScrollTo(target)
+            }
+          },
+        contentAlignment = Alignment.Center,
+      ) {
+        Text(
+          text = "◀",
+          color = textPrimaryCol.copy(alpha = if (tabScroll.canScrollBackward) 0.86f else 0.28f),
+          fontSize = 10.sp,
+        )
+      }
+    }
+    Box(
+      modifier = Modifier
+        .weight(1f, fill = false)
+        .fillMaxHeight(),
+      contentAlignment = Alignment.BottomStart,
+    ) {
+      Row(
+        modifier = Modifier
+          .fillMaxHeight()
+          .horizontalScroll(tabScroll),
+        verticalAlignment = Alignment.Bottom,
+      ) {
+        tabs.forEachIndexed { idx, tab ->
+          key(tab.localId) {
+            val isActive = tab.localId == activeTabId
+            val isEditing = tab.localId == editingTabId
+            val isDragged = tab.localId == draggingTabId
+            val prevActive = idx > 0 && tabs[idx - 1].localId == activeTabId
+            if (idx > 0 && !isActive && !prevActive && !isDragged && tabs[idx - 1].localId != draggingTabId) {
+              Box(
+                modifier = Modifier
+                  .padding(vertical = 10.dp)
+                  .width(1.dp)
+                  .fillMaxHeight()
+                  .background(dividerCol),
+              )
+            }
+            Row(
+              modifier = Modifier
+                .zIndex(if (isDragged) 10f else 0f)
+                .graphicsLayer {
+                  if (isDragged) {
+                    translationX = dragTabOffsetX
+                    alpha = 0.94f
+                    scaleX = 1.02f
+                    scaleY = 1.02f
+                  }
+                }
+                .onSizeChanged { tabWidthsPx[tab.localId] = it.width }
+                .fillMaxHeight()
+                .widthIn(
+                  min = when {
+                    isEditing && isCompactTabBar -> 136.dp
+                    isEditing -> 148.dp
+                    isCompactTabBar -> 72.dp
+                    else -> 106.dp
+                  },
+                  max = when {
+                    isEditing && isCompactTabBar -> 188.dp
+                    isEditing -> 236.dp
+                    isCompactTabBar -> 132.dp
+                    else -> 188.dp
+                  },
+                )
+                .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
+                .background(if (isActive || isDragged) paneBg else Color.Transparent)
+                .pointerInput(tab.localId, isEditing) {
+                  if (!isEditing) {
+                    detectDragGesturesAfterLongPress(
+                      onDragStart = {
+                        if (tabs.size > 1) {
+                          draggingTabId = tab.localId
+                          onDraggingTabChange(true)
+                          dragTabOffsetX = 0f
+                          dragTabReordered = false
+                          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                      },
+                      onDrag = { change, dragAmount ->
+                        if (draggingTabId == tab.localId) {
+                          change.consume()
+                          dragTabOffsetX += dragAmount.x
+                          val curIdx = tabs.indexOfFirst { it.localId == tab.localId }
+                          if (curIdx >= 0) {
+                            val myW = (tabWidthsPx[tab.localId] ?: 120).toFloat()
+                            if (curIdx > 0) {
+                              val prevW = (tabWidthsPx[tabs[curIdx - 1].localId] ?: myW.toInt()).toFloat()
+                              if (dragTabOffsetX < -prevW * 0.5f) {
+                                val moved = tabs.removeAt(curIdx)
+                                tabs.add(curIdx - 1, moved)
+                                dragTabOffsetX += prevW
+                                dragTabReordered = true
+                              }
+                            }
+                            val afterLeftIdx = tabs.indexOfFirst { it.localId == tab.localId }
+                            if (afterLeftIdx >= 0 && afterLeftIdx + 1 < tabs.size) {
+                              val nextW = (tabWidthsPx[tabs[afterLeftIdx + 1].localId] ?: myW.toInt()).toFloat()
+                              if (dragTabOffsetX > nextW * 0.5f) {
+                                val moved = tabs.removeAt(afterLeftIdx)
+                                tabs.add(afterLeftIdx + 1, moved)
+                                dragTabOffsetX -= nextW
+                                dragTabReordered = true
+                              }
+                            }
+                          }
+                        }
+                      },
+                      onDragEnd = {
+                        if (draggingTabId == tab.localId) {
+                          val didReorder = dragTabReordered
+                          draggingTabId = null
+                          onDraggingTabChange(false)
+                          dragTabOffsetX = 0f
+                          dragTabReordered = false
+                          if (didReorder) onTabsReordered()
+                        }
+                      },
+                      onDragCancel = {
+                        if (draggingTabId == tab.localId) {
+                          draggingTabId = null
+                          onDraggingTabChange(false)
+                          dragTabOffsetX = 0f
+                          dragTabReordered = false
+                        }
+                      },
+                    )
+                  }
+                }
+                .combinedClickable(
+                  enabled = !isEditing,
+                  onClick = { onActivateTab(tab.localId) },
+                  onDoubleClick = { onBeginEditTab(tab) },
+                )
+                .padding(
+                  start = 10.dp,
+                  end = if (isCompactTabBar && !isActive) 10.dp else 6.dp,
+                ),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              if (!isCompactTabBar) {
+                Icon(
+                  painter = painterResource(R.drawable.ic_nav_terminal),
+                  contentDescription = null,
+                  tint = if (isActive) textPrimaryCol else textMutedCol,
+                  modifier = Modifier.size(14.dp),
+                )
+              }
+              if (isEditing) {
+                val accentColor = Color(accentArgb)
+                val editorBg = if (isLightTheme) Color(0xFFFFFFFF) else Color(0xFF1F1F1F)
+                val editorBorder = if (isLightTheme) Color(0x24000000) else Color(0x2EFFFFFF)
+                Box(
+                  modifier = Modifier
+                    .weight(1f)
+                    .height(26.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(editorBg),
+                ) {
+                  Box(
+                    modifier = Modifier
+                      .matchParentSize()
+                      .pointerInput(Unit) { detectTapGestures(onTap = {}) },
+                  )
+                  Surface(
+                    modifier = Modifier.matchParentSize(),
+                    shape = RoundedCornerShape(4.dp),
+                    color = Color.Transparent,
+                    border = BorderStroke(0.5.dp, editorBorder),
+                  ) {}
+                  Row(
+                    modifier = Modifier
+                      .matchParentSize()
+                      .padding(start = 6.dp, end = 2.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    if (useSystemImeForTabRename) {
+                      SystemImeTabRenameField(
+                        tabLocalId = tab.localId,
+                        editingTabId = editingTabId,
+                        titleText = editingTabTitleText,
+                        clearNonce = editingTabClearNonce,
+                        textPrimaryArgb = textPrimaryCol.toArgb(),
+                        highlightArgb = accentColor.copy(alpha = 0.35f).toArgb(),
+                        onTitleChange = onEditingTitleChange,
+                        onFinishEdit = onFinishEditTab,
+                        modifier = Modifier.weight(1f),
+                      )
+                    } else {
+                      val preeditDisplay = if (settings.builtinChineseImeEnabled && rimeUiState.isComposing) {
+                        formatInlinePreedit(rimeUiState.preedit, rimeUiState.rawInput)
+                      } else {
+                        ""
+                      }
+                      InlineTabTitleEditor(
+                        text = editingTabTitleText,
+                        cursor = inlineTitleCursor,
+                        anchor = inlineTitleAnchor,
+                        preeditDisplay = preeditDisplay,
+                        preeditCursorUtf8Bytes = rimeUiState.cursorPos,
+                        textColor = textPrimaryCol,
+                        selectionColor = accentColor.copy(alpha = 0.35f),
+                        caretColor = textPrimaryCol,
+                        onSetCursor = onSetInlineCursor,
+                        onSelectWordAt = onSelectInlineWordAt,
+                        onSelectAll = onSelectInlineAll,
+                        onCancelCompositionIfActive = onCancelRimeComposition,
+                        onCursorWindowAnchorChanged = onCursorWindowAnchorChanged,
+                        modifier = Modifier.weight(1f),
+                      )
+                    }
+                    if (editingTabTitleText.isNotEmpty() || (!useSystemImeForTabRename && rimeUiState.isComposing)) {
+                      Box(
+                        modifier = Modifier
+                          .size(18.dp)
+                          .clip(RoundedCornerShape(3.dp))
+                          .clickable { onClearInlineTitle() },
+                        contentAlignment = Alignment.Center,
+                      ) {
+                        Text(
+                          text = "×",
+                          color = textMutedCol,
+                          fontSize = 12.sp,
+                          lineHeight = 12.sp,
+                        )
+                      }
+                    }
+                  }
+                  Box(
+                    modifier = Modifier
+                      .align(Alignment.BottomCenter)
+                      .fillMaxWidth()
+                      .height(2.dp)
+                      .background(accentColor),
+                  )
+                }
+              } else {
+                Text(
+                  text = tab.title,
+                  color = if (isActive) textPrimaryCol else textMutedCol,
+                  fontSize = 12.sp,
+                  fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                  modifier = Modifier.weight(1f, fill = false),
+                )
+              }
+              if (tab.status == "reconnecting" || tab.status == "exited" || tab.status == "detached") {
+                Box(
+                  modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(
+                      when (tab.status) {
+                        "reconnecting" -> Color(0xFFF59E0B)
+                        "detached" -> Color(0xFF22C55E).copy(alpha = 0.75f)
+                        else -> textMutedCol
+                      },
+                    ),
+                )
+              } else if (!isActive && tab.hasNotification && settings.notifyEnabled && settings.notifyTabBadge) {
+                Box(
+                  modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFF59E0B).copy(alpha = 0.96f)),
+                )
+              }
+              if (!isCompactTabBar || isActive) {
+                Box(
+                  modifier = Modifier
+                    .size(22.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable { onCloseTab(tab.localId) },
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Text(
+                    text = "×",
+                    color = if (isActive) textPrimaryCol.copy(alpha = 0.8f) else textMutedCol,
+                    fontSize = 15.sp,
+                    lineHeight = 15.sp,
+                  )
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    if (tabOverflow) {
+      Box(
+        modifier = Modifier
+          .width(24.dp)
+          .fillMaxHeight()
+          .padding(bottom = 4.dp)
+          .clickable(enabled = tabScroll.canScrollForward) {
+            scope.launch {
+              val target = (tabScroll.value + tabScrollStepPx).toInt().coerceAtMost(tabScroll.maxValue)
+              tabScroll.animateScrollTo(target)
+            }
+          },
+        contentAlignment = Alignment.Center,
+      ) {
+        Text(
+          text = "▶",
+          color = textPrimaryCol.copy(alpha = if (tabScroll.canScrollForward) 0.86f else 0.28f),
+          fontSize = 10.sp,
+        )
+      }
+    }
+    newTabButton()
+  }
+}
+
 private data class AndroidTerminalTab(
   val localId: String,
   val sessionId: String = "",
@@ -273,6 +822,8 @@ private data class AndroidTerminalTab(
   val elevated: Boolean = true,
   val status: String = "connecting", // connecting | connected | reconnecting | exited | error
   val lastSeq: Long = 0L,
+  val replayEndSeq: Long = 0L,
+  val hasNotification: Boolean = false,
   val termHandle: Long = 0L,
   val exitCode: Int = 0,
 )
@@ -806,11 +1357,11 @@ internal fun RemoteTerminalScreen(
   }
 
   val tabs = remember { mutableStateListOf<AndroidTerminalTab>() }
-  val tabWidthsPx = remember { mutableStateMapOf<String, Int>() }
-  var draggingTabId by remember { mutableStateOf<String?>(null) }
-  var dragTabOffsetX by remember { mutableFloatStateOf(0f) }
-  var dragTabReordered by remember { mutableStateOf(false) }
-  val haptic = LocalHapticFeedback.current
+  val notifyDispatcher = remember(context) { TerminalNotificationDispatcher(context) }
+  DisposableEffect(notifyDispatcher) {
+    onDispose { notifyDispatcher.cancelAll() }
+  }
+  var isDraggingTab by remember { mutableStateOf(false) }
   var activeTabId by remember { mutableStateOf<String?>(null) }
   var availableShells by remember { mutableStateOf<List<RemoteTerminalShellOption>>(emptyList()) }
   var remoteHostOs by remember(profile.id) { mutableStateOf(profile.hostOs.trim().lowercase()) }
@@ -834,50 +1385,7 @@ internal fun RemoteTerminalScreen(
     } else {
       if (elevated) "管理员:$label" else label
     }
-  fun normalizeAutoTitle(raw: String): String {
-    val s = raw.trim()
-    if (s.isEmpty()) return ""
-    var prefix = ""
-    var rest = s
-    when {
-      rest.startsWith("管理员:") -> {
-        prefix = "管理员:"
-        rest = rest.removePrefix("管理员:").trimStart(' ', '\t')
-      }
-      rest.startsWith("管理员：") -> {
-        prefix = "管理员:"
-        rest = rest.removePrefix("管理员：").trimStart(' ', '\t')
-      }
-      rest.startsWith("Administrator:") -> {
-        prefix = "Administrator:"
-        rest = rest.removePrefix("Administrator:").trimStart(' ', '\t')
-      }
-    }
-    val dashIdx = rest.indexOf(" - ")
-    var exePart = if (dashIdx >= 0) rest.substring(0, dashIdx).trim() else rest
-    val suffix = if (dashIdx >= 0) rest.substring(dashIdx) else ""
-    if (exePart.length >= 2 && exePart.startsWith('"') && exePart.endsWith('"')) {
-      exePart = exePart.substring(1, exePart.length - 1).trim()
-    }
-    val isDrivePath = exePart.length >= 7 &&
-      ((exePart[0] in 'A'..'Z') || (exePart[0] in 'a'..'z')) &&
-      exePart[1] == ':' && (exePart[2] == '\\' || exePart[2] == '/')
-    val isUncPath = exePart.length >= 7 && exePart.startsWith("\\\\")
-    if ((!isDrivePath && !isUncPath) || !exePart.endsWith(".exe", ignoreCase = true)) {
-      return s
-    }
-    val sepIdx = maxOf(exePart.lastIndexOf('\\'), exePart.lastIndexOf('/'))
-    if (sepIdx < 0 || sepIdx + 1 >= exePart.length) return s
-    val base = exePart.substring(sepIdx + 1)
-    if (base.length <= 4) return s
-    val shortName = when (base.lowercase()) {
-      "pwsh.exe", "pwsh-preview.exe" -> "PowerShell"
-      "powershell.exe" -> "Windows PowerShell"
-      "cmd.exe" -> "命令提示符"
-      else -> base.dropLast(4)
-    }
-    return prefix + shortName + suffix
-  }
+  fun normalizeAutoTitle(raw: String): String = normalizeTerminalAutoTitle(raw)
   var initSyncDone by remember { mutableStateOf(false) }
   var fatalError by remember { mutableStateOf<String?>(null) }
   var termViewReady by remember { mutableStateOf(false) }
@@ -1906,6 +2414,24 @@ internal fun RemoteTerminalScreen(
     }
   }
 
+  fun handleTabAlert(localId: String, isBell: Boolean, title: String, body: String) {
+    val tab = tabs.firstOrNull { it.localId == localId }
+    val markUnread = notifyDispatcher.dispatch(
+      tabLocalId = localId,
+      tabTitle = tab?.title.orEmpty(),
+      hostName = latestProfile.name,
+      isBell = isBell,
+      title = title,
+      body = body,
+      isActiveTab = latestActiveTabId == localId,
+      isAppForeground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED),
+      settings = latestSettings,
+    )
+    if (markUnread) {
+      updateTab(localId) { cur -> if (cur.hasNotification) cur else cur.copy(hasNotification = true) }
+    }
+  }
+
   fun finishEditTabTitle(commit: Boolean) {
     val targetId = editingTabId ?: return
     val rawText = if (latestUseSystemImeForTabRename) editingTabTitleText else inlineTitleEditor.text
@@ -2006,7 +2532,11 @@ internal fun RemoteTerminalScreen(
           pasteClipboardToActive()
         }
 
-        override fun onBell(session: TerminalSession) = Unit
+        override fun onBell(session: TerminalSession) =
+          handleTabAlert(localId, isBell = true, title = "", body = "")
+
+        override fun onTerminalNotification(session: TerminalSession, title: String, body: String) =
+          handleTabAlert(localId, isBell = false, title = title, body = body)
 
         override fun onColorsChanged(session: TerminalSession) {
           if (latestActiveTabId == localId) {
@@ -2106,6 +2636,8 @@ internal fun RemoteTerminalScreen(
     }
     rimeController.cancelComposition()
     activeTabId = localId
+    updateTab(localId) { cur -> if (cur.hasNotification) cur.copy(hasNotification = false) else cur }
+    notifyDispatcher.cancelForTab(localId)
     selectionText = ""
     showQuickActionPill = false
     termViewRef?.clearSelection()
@@ -2153,6 +2685,7 @@ internal fun RemoteTerminalScreen(
     closeTerminalWriteQueue(localId)
     sessionMap.remove(localId)?.finishIfRunning()
     paneDims.remove(localId)
+    notifyDispatcher.cancelForTab(localId)
     val idx = tabs.indexOfFirst { it.localId == localId }
     if (idx < 0) return
     tabs.removeAt(idx)
@@ -2367,6 +2900,12 @@ internal fun RemoteTerminalScreen(
               status = "connected",
               termHandle = th,
               lastSeq = maxOf(cur.lastSeq, openRes.resp.replayBaseSeq),
+              replayEndSeq = maxOf(
+                cur.replayEndSeq,
+                openRes.resp.currentSeq,
+                info?.seq ?: 0L,
+                openRes.resp.replayBaseSeq,
+              ),
             )
           }
           if (resolvedSid.isNotBlank() && pendingLocalRename != null && latestTunnelHandle > 0L) {
@@ -2390,7 +2929,9 @@ internal fun RemoteTerminalScreen(
                 if (ev.dataBase64.isNotEmpty()) {
                   val decoded = runCatching { Base64.getDecoder().decode(ev.dataBase64) }.getOrNull()
                   if (decoded != null && decoded.isNotEmpty()) {
-                    getOrCreateSession(localId).appendRemoteOutput(decoded)
+                    val curReplayEnd = tabs.firstOrNull { it.localId == localId }?.replayEndSeq ?: 0L
+                    val isReplay = curReplayEnd > 0L && ev.seq <= curReplayEnd
+                    getOrCreateSession(localId).appendRemoteOutput(decoded, isReplay)
                   }
                 }
               }
@@ -2651,7 +3192,7 @@ internal fun RemoteTerminalScreen(
   }
 
   fun applyRemoteSessionOrder(remoteSessions: List<RemoteTerminalSessionInfo>) {
-    if (draggingTabId != null || remoteSessions.size < 2 || tabs.size < 2) return
+    if (isDraggingTab || remoteSessions.size < 2 || tabs.size < 2) return
     val rank = HashMap<String, Int>(remoteSessions.size)
     remoteSessions.forEachIndexed { idx, info ->
       if (info.sessionId.isNotBlank()) rank[info.sessionId] = idx
@@ -2928,6 +3469,10 @@ internal fun RemoteTerminalScreen(
         Lifecycle.Event.ON_RESUME -> {
           terminalHostResumed = true
           attachTerminalInputBridge(forceAttach = true)
+          latestActiveTabId?.let { activeId ->
+            updateTab(activeId) { cur -> if (cur.hasNotification) cur.copy(hasNotification = false) else cur }
+            notifyDispatcher.cancelForTab(activeId)
+          }
         }
         Lifecycle.Event.ON_PAUSE -> {
           terminalHostResumed = false
@@ -2967,11 +3512,17 @@ internal fun RemoteTerminalScreen(
         }
       }
     }
+    TerminalActivityInputBridge.onSelectNotificationTab = { targetLocalId ->
+      if (tabs.any { it.localId == targetLocalId }) {
+        activateTab(targetLocalId)
+      }
+    }
     onDispose {
       lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
       TerminalActivityInputBridge.onGenericMotionEvent = null
       TerminalActivityInputBridge.onKeyEvent = null
       TerminalActivityInputBridge.onWindowFocusChanged = null
+      TerminalActivityInputBridge.onSelectNotificationTab = null
       RdpInputSessionBridge.detachSink(terminalInputSink)
     }
   }
@@ -3121,480 +3672,84 @@ internal fun RemoteTerminalScreen(
           )
         }
 
-        val tabScroll = rememberScrollState()
         val isCompactTabBar = curConfig.screenWidthDp < 600
-        val tabOverflow = !isCompactTabBar && tabScroll.maxValue > 0
-        val tabScrollStepPx = with(LocalDensity.current) { 220.dp.toPx() }
-        LaunchedEffect(tabs.size, activeTabId) {
-          val activeIdx = tabs.indexOfFirst { it.localId == activeTabId }
-          if (activeIdx == tabs.lastIndex && tabs.size > 1) {
-            tabScroll.animateScrollTo(tabScroll.maxValue)
-          }
-        }
-        Row(
-          modifier = Modifier
-            .weight(1f)
-            .fillMaxHeight()
-            .pointerInput(Unit) {
-              awaitPointerEventScope {
-                while (true) {
-                  val event = awaitPointerEvent()
-                  if (event.type == PointerEventType.Scroll && tabScroll.maxValue > 0) {
-                    val sd = event.changes.firstOrNull()?.scrollDelta ?: continue
-                    val raw = if (kotlin.math.abs(sd.x) > kotlin.math.abs(sd.y)) sd.x else sd.y
-                    if (raw != 0f) {
-                      tabScroll.dispatchRawDelta(raw * 64f)
-                      event.changes.forEach { it.consume() }
-                    }
-                  }
-                }
-              }
-            },
-          verticalAlignment = Alignment.Bottom,
-        ) {
-          if (tabOverflow) {
-            Box(
-              modifier = Modifier
-                .width(24.dp)
-                .fillMaxHeight()
-                .padding(bottom = 4.dp)
-                .clickable(enabled = tabScroll.canScrollBackward) {
-                  scope.launch {
-                    val target = (tabScroll.value - tabScrollStepPx).toInt().coerceAtLeast(0)
-                    tabScroll.animateScrollTo(target)
-                  }
-                },
-              contentAlignment = Alignment.Center,
-            ) {
-              Text(
-                text = "◀",
-                color = textPrimaryCol.copy(alpha = if (tabScroll.canScrollBackward) 0.86f else 0.28f),
-                fontSize = 10.sp,
-              )
-            }
-          }
-          Box(
-            modifier = Modifier
-              .weight(1f, fill = false)
-              .fillMaxHeight(),
-            contentAlignment = Alignment.BottomStart,
-          ) {
-            Row(
-              modifier = Modifier
-                .fillMaxHeight()
-                .horizontalScroll(tabScroll),
-              verticalAlignment = Alignment.Bottom,
-            ) {
-          tabs.forEachIndexed { idx, tab ->
-            key(tab.localId) {
-            val isActive = tab.localId == activeTabId
-            val isEditing = tab.localId == editingTabId
-            val isDragged = tab.localId == draggingTabId
-            val prevActive = idx > 0 && tabs[idx - 1].localId == activeTabId
-            if (idx > 0 && !isActive && !prevActive && !isDragged && tabs[idx - 1].localId != draggingTabId) {
-              Box(
-                modifier = Modifier
-                  .padding(vertical = 10.dp)
-                  .width(1.dp)
-                  .fillMaxHeight()
-                  .background(dividerCol),
-              )
-            }
-            Row(
-              modifier = Modifier
-                .zIndex(if (isDragged) 10f else 0f)
-                .graphicsLayer {
-                  if (isDragged) {
-                    translationX = dragTabOffsetX
-                    alpha = 0.94f
-                    scaleX = 1.02f
-                    scaleY = 1.02f
-                  }
-                }
-                .onSizeChanged { tabWidthsPx[tab.localId] = it.width }
-                .fillMaxHeight()
-                .widthIn(
-                  min = when {
-                    isEditing && isCompactTabBar -> 136.dp
-                    isEditing -> 148.dp
-                    isCompactTabBar -> 72.dp
-                    else -> 106.dp
-                  },
-                  max = when {
-                    isEditing && isCompactTabBar -> 188.dp
-                    isEditing -> 236.dp
-                    isCompactTabBar -> 132.dp
-                    else -> 188.dp
-                  },
+        TerminalTopTabStrip(
+          tabs = tabs,
+          activeTabId = activeTabId,
+          editingTabId = editingTabId,
+          editingTabTitleText = editingTabTitleText,
+          editingTabClearNonce = editingTabClearNonce,
+          inlineTitleCursor = inlineTitleCursor,
+          inlineTitleAnchor = inlineTitleAnchor,
+          useSystemImeForTabRename = useSystemImeForTabRename,
+          isCompactTabBar = isCompactTabBar,
+          isLightTheme = isLightTheme,
+          paneBg = paneBg,
+          dividerCol = dividerCol,
+          textPrimaryCol = textPrimaryCol,
+          textMutedCol = textMutedCol,
+          accentArgb = activeColorScheme.accentArgb,
+          settings = settings,
+          rimeUiState = rimeUiState,
+          onActivateTab = ::activateTab,
+          onBeginEditTab = ::beginEditTabTitle,
+          onEditingTitleChange = { editingTabTitleText = it },
+          onFinishEditTab = ::finishEditTabTitle,
+          onSetInlineCursor = { idx, extend ->
+            inlineTitleEditor.setCursor(idx, extendSelection = extend)
+            syncInlineEditorToCompose()
+          },
+          onSelectInlineWordAt = { idx ->
+            inlineTitleEditor.selectWordAt(idx)
+            syncInlineEditorToCompose()
+          },
+          onSelectInlineAll = {
+            inlineTitleEditor.selectAll()
+            syncInlineEditorToCompose()
+          },
+          onCancelRimeComposition = { rimeController.cancelComposition() },
+          onClearInlineTitle = {
+            rimeController.cancelComposition()
+            inlineTitleEditor.clear()
+            syncInlineEditorToCompose()
+            editingTabClearNonce++
+          },
+          onCursorWindowAnchorChanged = { l, t, b ->
+            titleEditorCursorLeftWinPx = l
+            titleEditorCursorTopWinPx = t
+            titleEditorCursorBottomWinPx = b
+          },
+          onCloseTab = ::closeAndKillTab,
+          onTabsReordered = ::sendTabReorderToHost,
+          onDraggingTabChange = { isDraggingTab = it },
+          newTabButton = {
+            TerminalNewTabSplitButton(
+              enabled = tunnelHandle > 0L,
+              menuExpanded = menuExpanded,
+              onMenuExpandedChange = { menuExpanded = it },
+              availableShells = availableShells,
+              isDarwinHost = isDarwinHost,
+              isLinuxHost = isLinuxHost,
+              isUnixHost = isUnixHost,
+              hostOsLabel = hostOsLabel,
+              textPrimaryCol = textPrimaryCol,
+              textMutedCol = textMutedCol,
+              dividerCol = dividerCol,
+              defaultElevated = defaultElevated,
+              onCreateTab = { shell, elevated -> createNewTab(shell = shell, elevated = elevated) },
+              onOpenForceLogon = { elevated ->
+                openCredPrompt(
+                  title = "使用指定 $hostOsLabel 账号启动终端",
+                  hint = if (isUnixHost) "将在目标 $hostOsLabel 主机上以该本地账号启动终端会话。" else "将在目标主机后台登录该 Windows 账号（保持锁屏状态）。",
+                  defaultUser = profile.terminalUsername.ifBlank { profile.username },
+                  elevated = elevated,
+                  pendingCreate = PendingTerminalCreate(elevated = elevated, forceLogon = true),
                 )
-                .clip(RoundedCornerShape(topStart = 8.dp, topEnd = 8.dp))
-                .background(if (isActive || isDragged) paneBg else Color.Transparent)
-                .pointerInput(tab.localId, isEditing) {
-                  if (!isEditing) {
-                    detectDragGesturesAfterLongPress(
-                      onDragStart = {
-                        if (tabs.size > 1) {
-                          draggingTabId = tab.localId
-                          dragTabOffsetX = 0f
-                          dragTabReordered = false
-                          haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        }
-                      },
-                      onDrag = { change, dragAmount ->
-                        if (draggingTabId == tab.localId) {
-                          change.consume()
-                          dragTabOffsetX += dragAmount.x
-                          val curIdx = tabs.indexOfFirst { it.localId == tab.localId }
-                          if (curIdx >= 0) {
-                            val myW = (tabWidthsPx[tab.localId] ?: 120).toFloat()
-                            if (curIdx > 0) {
-                              val prevW = (tabWidthsPx[tabs[curIdx - 1].localId] ?: myW.toInt()).toFloat()
-                              if (dragTabOffsetX < -prevW * 0.5f) {
-                                val moved = tabs.removeAt(curIdx)
-                                tabs.add(curIdx - 1, moved)
-                                dragTabOffsetX += prevW
-                                dragTabReordered = true
-                              }
-                            }
-                            val afterLeftIdx = tabs.indexOfFirst { it.localId == tab.localId }
-                            if (afterLeftIdx >= 0 && afterLeftIdx + 1 < tabs.size) {
-                              val nextW = (tabWidthsPx[tabs[afterLeftIdx + 1].localId] ?: myW.toInt()).toFloat()
-                              if (dragTabOffsetX > nextW * 0.5f) {
-                                val moved = tabs.removeAt(afterLeftIdx)
-                                tabs.add(afterLeftIdx + 1, moved)
-                                dragTabOffsetX -= nextW
-                                dragTabReordered = true
-                              }
-                            }
-                          }
-                        }
-                      },
-                      onDragEnd = {
-                        if (draggingTabId == tab.localId) {
-                          val didReorder = dragTabReordered
-                          draggingTabId = null
-                          dragTabOffsetX = 0f
-                          dragTabReordered = false
-                          if (didReorder) sendTabReorderToHost()
-                        }
-                      },
-                      onDragCancel = {
-                        if (draggingTabId == tab.localId) {
-                          draggingTabId = null
-                          dragTabOffsetX = 0f
-                          dragTabReordered = false
-                        }
-                      },
-                    )
-                  }
-                }
-                .combinedClickable(
-                  enabled = !isEditing,
-                  onClick = { activateTab(tab.localId) },
-                  onDoubleClick = { beginEditTabTitle(tab) },
-                )
-                .padding(
-                  start = 10.dp,
-                  end = if (isCompactTabBar && !isActive) 10.dp else 6.dp,
-                ),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              if (!isCompactTabBar) {
-                Icon(
-                  painter = painterResource(R.drawable.ic_nav_terminal),
-                  contentDescription = null,
-                  tint = if (isActive) textPrimaryCol else textMutedCol,
-                  modifier = Modifier.size(14.dp),
-                )
-              }
-              if (isEditing) {
-                val accentColor = Color(activeColorScheme.accentArgb)
-                val editorBg = if (isLightTheme) Color(0xFFFFFFFF) else Color(0xFF1F1F1F)
-                val editorBorder = if (isLightTheme) Color(0x24000000) else Color(0x2EFFFFFF)
-                Box(
-                  modifier = Modifier
-                    .weight(1f)
-                    .height(26.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .background(editorBg),
-                ) {
-                  Box(
-                    modifier = Modifier
-                      .matchParentSize()
-                      .pointerInput(Unit) {
-                        detectTapGestures(onTap = {})
-                      },
-                  )
-                  Surface(
-                    modifier = Modifier.matchParentSize(),
-                    shape = RoundedCornerShape(4.dp),
-                    color = Color.Transparent,
-                    border = BorderStroke(0.5.dp, editorBorder),
-                  ) {}
-                  Row(
-                    modifier = Modifier
-                      .matchParentSize()
-                      .padding(start = 6.dp, end = 2.dp, bottom = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                  ) {
-                    val latestTabLocalId by rememberUpdatedState(tab.localId)
-                    val latestEditingTabId by rememberUpdatedState(editingTabId)
-                    val latestFinishEdit by rememberUpdatedState(::finishEditTabTitle)
-                    if (useSystemImeForTabRename) {
-                      val textPrimaryArgb = textPrimaryCol.toArgb()
-                      val highlightArgb = accentColor.copy(alpha = 0.35f).toArgb()
-                      AndroidView(
-                        modifier = Modifier
-                          .weight(1f)
-                          .fillMaxHeight(),
-                        factory = { ctx ->
-                          EditText(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                              ViewGroup.LayoutParams.MATCH_PARENT,
-                              ViewGroup.LayoutParams.MATCH_PARENT,
-                            )
-                            background = null
-                            isSingleLine = true
-                            maxLines = 1
-                            gravity = Gravity.CENTER_VERTICAL
-                            includeFontPadding = false
-                            setPadding(0, 0, 0, 0)
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                            setTextColor(textPrimaryArgb)
-                            highlightColor = highlightArgb
-                            imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_EXTRACT_UI
-                            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-                            showSoftInputOnFocus = true
-                            tag = 0
-                            setText(editingTabTitleText)
-
-                            var hadFocus = false
-                            setOnFocusChangeListener { _, hasFocus ->
-                              if (hasFocus) {
-                                hadFocus = true
-                              } else if (hadFocus && latestEditingTabId == latestTabLocalId) {
-                                latestFinishEdit(true)
-                              }
-                            }
-                            addTextChangedListener(object : TextWatcher {
-                              override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                              override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                              override fun afterTextChanged(s: Editable?) {
-                                val str = s?.toString().orEmpty()
-                                if (str.contains('\n') || str.contains('\r')) {
-                                  val cleaned = str.replace("\r", "").replace("\n", "")
-                                  setText(cleaned)
-                                  setSelection(cleaned.length)
-                                  editingTabTitleText = cleaned
-                                } else {
-                                  editingTabTitleText = str
-                                }
-                              }
-                            })
-                            setOnEditorActionListener { _, actionId, _ ->
-                              if (actionId == EditorInfo.IME_ACTION_DONE) {
-                                latestFinishEdit(true)
-                                true
-                              } else {
-                                false
-                              }
-                            }
-                            setOnKeyListener { _, keyCode, event ->
-                              when (keyCode) {
-                                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                                  if (event.action == KeyEvent.ACTION_DOWN) latestFinishEdit(true)
-                                  true
-                                }
-                                KeyEvent.KEYCODE_ESCAPE -> {
-                                  if (event.action == KeyEvent.ACTION_DOWN) latestFinishEdit(false)
-                                  true
-                                }
-                                else -> false
-                              }
-                            }
-                            post {
-                              if (latestEditingTabId == latestTabLocalId) {
-                                requestFocus()
-                                selectAll()
-                                val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                                imm?.showSoftInput(this, InputMethodManager.SHOW_IMPLICIT)
-                              }
-                            }
-                          }
-                        },
-                        update = { et ->
-                          et.setTextColor(textPrimaryArgb)
-                          et.highlightColor = highlightArgb
-                          et.showSoftInputOnFocus = true
-                          if (et.tag != editingTabClearNonce) {
-                            et.tag = editingTabClearNonce
-                            et.setText("")
-                            et.requestFocus()
-                          }
-                        },
-                      )
-                    } else {
-                      val preeditDisplay = if (settings.builtinChineseImeEnabled && rimeUiState.isComposing) {
-                        formatInlinePreedit(rimeUiState.preedit, rimeUiState.rawInput)
-                      } else {
-                        ""
-                      }
-                      InlineTabTitleEditor(
-                        text = editingTabTitleText,
-                        cursor = inlineTitleCursor,
-                        anchor = inlineTitleAnchor,
-                        preeditDisplay = preeditDisplay,
-                        preeditCursorUtf8Bytes = rimeUiState.cursorPos,
-                        textColor = textPrimaryCol,
-                        selectionColor = accentColor.copy(alpha = 0.35f),
-                        caretColor = textPrimaryCol,
-                        onSetCursor = { idx, extend ->
-                          inlineTitleEditor.setCursor(idx, extendSelection = extend)
-                          syncInlineEditorToCompose()
-                        },
-                        onSelectWordAt = { idx ->
-                          inlineTitleEditor.selectWordAt(idx)
-                          syncInlineEditorToCompose()
-                        },
-                        onSelectAll = {
-                          inlineTitleEditor.selectAll()
-                          syncInlineEditorToCompose()
-                        },
-                        onCancelCompositionIfActive = {
-                          rimeController.cancelComposition()
-                        },
-                        onCursorWindowAnchorChanged = { l, t, b ->
-                          titleEditorCursorLeftWinPx = l
-                          titleEditorCursorTopWinPx = t
-                          titleEditorCursorBottomWinPx = b
-                        },
-                        modifier = Modifier.weight(1f),
-                      )
-                    }
-                    if (editingTabTitleText.isNotEmpty() || (!useSystemImeForTabRename && rimeUiState.isComposing)) {
-                      Box(
-                        modifier = Modifier
-                          .size(18.dp)
-                          .clip(RoundedCornerShape(3.dp))
-                          .clickable {
-                            rimeController.cancelComposition()
-                            inlineTitleEditor.clear()
-                            syncInlineEditorToCompose()
-                            editingTabClearNonce++
-                          },
-                        contentAlignment = Alignment.Center,
-                      ) {
-                        Text(
-                          text = "×",
-                          color = textMutedCol,
-                          fontSize = 12.sp,
-                          lineHeight = 12.sp,
-                        )
-                      }
-                    }
-                  }
-                  Box(
-                    modifier = Modifier
-                      .align(Alignment.BottomCenter)
-                      .fillMaxWidth()
-                      .height(2.dp)
-                      .background(accentColor),
-                  )
-                }
-              } else {
-                Text(
-                  text = tab.title,
-                  color = if (isActive) textPrimaryCol else textMutedCol,
-                  fontSize = 12.sp,
-                  fontWeight = if (isActive) FontWeight.Medium else FontWeight.Normal,
-                  maxLines = 1,
-                  overflow = TextOverflow.Ellipsis,
-                  modifier = Modifier.weight(1f, fill = false),
-                )
-              }
-              if (tab.status == "reconnecting" || tab.status == "exited" || tab.status == "detached") {
-                Box(
-                  modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(
-                      when (tab.status) {
-                        "reconnecting" -> Color(0xFFF59E0B)
-                        "detached" -> Color(0xFF22C55E).copy(alpha = 0.75f)
-                        else -> textMutedCol
-                      },
-                    ),
-                )
-              }
-              if (!isCompactTabBar || isActive) {
-                Box(
-                  modifier = Modifier
-                    .size(22.dp)
-                    .clip(RoundedCornerShape(4.dp))
-                    .clickable { closeAndKillTab(tab.localId) },
-                  contentAlignment = Alignment.Center,
-                ) {
-                  Text(
-                    text = "×",
-                    color = if (isActive) textPrimaryCol.copy(alpha = 0.8f) else textMutedCol,
-                    fontSize = 15.sp,
-                    lineHeight = 15.sp,
-                  )
-                }
-              }
-            }
-            }
-          }
-          }
-          }
-          if (tabOverflow) {
-            Box(
-              modifier = Modifier
-                .width(24.dp)
-                .fillMaxHeight()
-                .padding(bottom = 4.dp)
-                .clickable(enabled = tabScroll.canScrollForward) {
-                  scope.launch {
-                    val target = (tabScroll.value + tabScrollStepPx).toInt().coerceAtMost(tabScroll.maxValue)
-                    tabScroll.animateScrollTo(target)
-                  }
-                },
-              contentAlignment = Alignment.Center,
-            ) {
-              Text(
-                text = "▶",
-                color = textPrimaryCol.copy(alpha = if (tabScroll.canScrollForward) 0.86f else 0.28f),
-                fontSize = 10.sp,
-              )
-            }
-          }
-
-          TerminalNewTabSplitButton(
-            enabled = tunnelHandle > 0L,
-            menuExpanded = menuExpanded,
-            onMenuExpandedChange = { menuExpanded = it },
-            availableShells = availableShells,
-            isDarwinHost = isDarwinHost,
-            isLinuxHost = isLinuxHost,
-            isUnixHost = isUnixHost,
-            hostOsLabel = hostOsLabel,
-            textPrimaryCol = textPrimaryCol,
-            textMutedCol = textMutedCol,
-            dividerCol = dividerCol,
-            defaultElevated = defaultElevated,
-            onCreateTab = { shell, elevated -> createNewTab(shell = shell, elevated = elevated) },
-            onOpenForceLogon = { elevated ->
-              openCredPrompt(
-                title = "使用指定 $hostOsLabel 账号启动终端",
-                hint = if (isUnixHost) "将在目标 $hostOsLabel 主机上以该本地账号启动终端会话。" else "将在目标主机后台登录该 Windows 账号（保持锁屏状态）。",
-                defaultUser = profile.terminalUsername.ifBlank { profile.username },
-                elevated = elevated,
-                pendingCreate = PendingTerminalCreate(elevated = elevated, forceLogon = true),
-              )
-            },
-          )
-        }
+              },
+            )
+          },
+          modifier = Modifier.weight(1f),
+        )
 
         if (!isCompactTabBar) {
           TerminalTabBarStatusPills(

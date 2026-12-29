@@ -185,6 +185,7 @@ target_include_directories(ldq-term-viewer PRIVATE
     ${PANGOCAIRO_INCLUDE_DIRS}
     ${PANGOFT2_INCLUDE_DIRS}
     ${FONTCONFIG_INCLUDE_DIRS}
+    ${GIO_INCLUDE_DIRS}
 )
 
 target_compile_options(ldq-term-viewer PRIVATE
@@ -193,6 +194,7 @@ target_compile_options(ldq-term-viewer PRIVATE
     ${PANGOCAIRO_CFLAGS_OTHER}
     ${PANGOFT2_CFLAGS_OTHER}
     ${FONTCONFIG_CFLAGS_OTHER}
+    ${GIO_CFLAGS_OTHER}
 )
 
 target_link_libraries(ldq-term-viewer PRIVATE
@@ -202,6 +204,7 @@ target_link_libraries(ldq-term-viewer PRIVATE
     ${PANGOCAIRO_LIBRARIES}
     ${PANGOFT2_LIBRARIES}
     ${FONTCONFIG_LIBRARIES}
+    ${GIO_LIBRARIES}
 )
 
 target_link_directories(ldq-term-viewer PRIVATE
@@ -209,6 +212,7 @@ target_link_directories(ldq-term-viewer PRIVATE
     ${PANGOCAIRO_LIBRARY_DIRS}
     ${PANGOFT2_LIBRARY_DIRS}
     ${FONTCONFIG_LIBRARY_DIRS}
+    ${GIO_LIBRARY_DIRS}
 )
 
 # Built-in Linux DirectStream remote viewer aligned with Windows/macOS ldq-remote-viewer.

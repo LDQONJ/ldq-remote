@@ -217,6 +217,17 @@ public final class TerminalEmulator {
     private String mTitle;
     private final Stack<String> mTitleStack = new Stack<>();
 
+    private boolean mNotificationsSuppressed = false;
+    private static final class Osc99Pending {
+        final StringBuilder title = new StringBuilder();
+        final StringBuilder body = new StringBuilder();
+    }
+    private final java.util.LinkedHashMap<String, Osc99Pending> mOsc99Pending = new java.util.LinkedHashMap<>();
+
+    public void setNotificationsSuppressed(boolean suppressed) {
+        mNotificationsSuppressed = suppressed;
+    }
+
     /** The cursor position. Between (0,0) and (mRows-1, mColumns-1). */
     private int mCursorRow, mCursorCol;
 
@@ -823,7 +834,7 @@ public final class TerminalEmulator {
             case 7: // Bell (BEL, ^G, \a). If in an OSC sequence, BEL may terminate a string; otherwise signal bell.
                 if (mEscapeState == ESC_OSC)
                     receiveOsc(b);
-                else
+                else if (!mNotificationsSuppressed)
                     mSession.onBell();
                 break;
             case 8: // Backspace (BS, ^H).
@@ -2853,6 +2864,29 @@ public final class TerminalEmulator {
                     if (endOfInput) break;
                 }
                 break;
+            case 9: // iTerm2 / ConEmu notification: OSC 9;<message> (excluding ConEmu 9;4 progress and WT 9;9 CWD).
+                if (!textParameter.isEmpty() &&
+                    !textParameter.equals("4") &&
+                    !textParameter.startsWith("4;") &&
+                    !textParameter.startsWith("9;")) {
+                    emitTerminalNotification("", textParameter);
+                }
+                break;
+            case 99: // Kitty desktop notification protocol: OSC 99;<metadata>;<payload>
+                handleOsc99Notification(textParameter);
+                break;
+            case 777: // VTE / rxvt-unicode notification: OSC 777;notify;<title>;<body>
+                if (textParameter.length() >= 7 &&
+                    textParameter.regionMatches(true, 0, "notify;", 0, 7)) {
+                    String rest = textParameter.substring(7);
+                    int semi = rest.indexOf(';');
+                    if (semi < 0) {
+                        emitTerminalNotification("", rest);
+                    } else {
+                        emitTerminalNotification(rest.substring(0, semi), rest.substring(semi + 1));
+                    }
+                }
+                break;
             case 10: // Set foreground color.
             case 11: // Set background color.
             case 12: // Set cursor color.
@@ -3554,7 +3588,136 @@ public final class TerminalEmulator {
 
         clearTerminalControlArgs();
         clearOscTypeVariables();
+        mOsc99Pending.clear();
         mITermImage = null;
+    }
+
+    private void emitTerminalNotification(String rawTitle, String rawBody) {
+        if (mNotificationsSuppressed) return;
+        String title = sanitizeNotifyText(rawTitle, 120);
+        String body = sanitizeNotifyText(rawBody, 320);
+        if (title.isEmpty() && body.isEmpty()) return;
+        mSession.onTerminalNotification(title, body);
+    }
+
+    private void handleOsc99Notification(String payload) {
+        if (payload == null || payload.isEmpty()) return;
+        int semi = payload.indexOf(';');
+        if (semi < 0) return;
+        String meta = payload.substring(0, semi);
+        String data = payload.substring(semi + 1);
+
+        String id = "";
+        String part = "title";
+        boolean done = true;
+        boolean base64 = false;
+
+        int pos = 0;
+        while (pos < meta.length()) {
+            int next = meta.indexOf(':', pos);
+            String kv = (next < 0) ? meta.substring(pos) : meta.substring(pos, next);
+            pos = (next < 0) ? meta.length() : next + 1;
+            int eq = kv.indexOf('=');
+            if (eq <= 0) continue;
+            String k = kv.substring(0, eq);
+            String v = kv.substring(eq + 1);
+            if ("i".equals(k)) id = v;
+            else if ("p".equals(k)) part = v;
+            else if ("d".equals(k)) done = !"0".equals(v);
+            else if ("e".equals(k)) base64 = "1".equals(v);
+        }
+
+        if (!"title".equals(part) && !"body".equals(part)) return;
+        if (base64) {
+            data = decodeNotifyBase64Utf8(data);
+        }
+
+        if (done && id.isEmpty()) {
+            emitTerminalNotification("", data);
+            return;
+        }
+
+        Osc99Pending pending = mOsc99Pending.get(id);
+        if (pending == null) {
+            if (mOsc99Pending.size() >= 16) {
+                java.util.Iterator<String> it = mOsc99Pending.keySet().iterator();
+                if (it.hasNext()) {
+                    it.next();
+                    it.remove();
+                }
+            }
+            pending = new Osc99Pending();
+            mOsc99Pending.put(id, pending);
+        }
+        if ("title".equals(part)) {
+            if (pending.title.length() + data.length() <= 512) pending.title.append(data);
+        } else {
+            if (pending.body.length() + data.length() <= 2048) pending.body.append(data);
+        }
+
+        if (done) {
+            mOsc99Pending.remove(id);
+            String finalTitle = pending.title.toString();
+            String finalBody = pending.body.toString();
+            if (finalBody.isEmpty() && !finalTitle.isEmpty()) {
+                emitTerminalNotification("", finalTitle);
+            } else {
+                emitTerminalNotification(finalTitle, finalBody);
+            }
+        }
+    }
+
+    private static String sanitizeNotifyText(String raw, int maxChars) {
+        if (raw == null || raw.isEmpty()) return "";
+        StringBuilder out = new StringBuilder(Math.min(raw.length(), maxChars));
+        boolean prevSpace = true;
+        for (int i = 0; i < raw.length() && out.length() < maxChars; i++) {
+            char ch = raw.charAt(i);
+            if (ch == '\r' || ch == '\n' || ch == '\t') {
+                ch = ' ';
+            } else if (ch < 0x20 || ch == 0x7F) {
+                continue;
+            }
+            if (ch == ' ') {
+                if (!prevSpace) {
+                    out.append(' ');
+                    prevSpace = true;
+                }
+            } else {
+                out.append(ch);
+                prevSpace = false;
+            }
+        }
+        int len = out.length();
+        while (len > 0 && out.charAt(len - 1) == ' ') len--;
+        out.setLength(len);
+        return out.toString();
+    }
+
+    private static String decodeNotifyBase64Utf8(String in) {
+        if (in == null || in.isEmpty()) return "";
+        byte[] buf = new byte[(in.length() * 3) / 4 + 3];
+        int outLen = 0;
+        int acc = 0;
+        int bits = 0;
+        for (int i = 0; i < in.length(); i++) {
+            char c = in.charAt(i);
+            if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+            int v;
+            if (c >= 'A' && c <= 'Z') v = c - 'A';
+            else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+            else if (c >= '0' && c <= '9') v = c - '0' + 52;
+            else if (c == '+' || c == '-') v = 62;
+            else if (c == '/' || c == '_') v = 63;
+            else continue;
+            acc = (acc << 6) | v;
+            bits += 6;
+            if (bits >= 8) {
+                bits -= 8;
+                buf[outLen++] = (byte) ((acc >> bits) & 0xFF);
+            }
+        }
+        return new String(buf, 0, outLen, java.nio.charset.StandardCharsets.UTF_8);
     }
 
     public String getSelectedText(int x1, int y1, int x2, int y2) {

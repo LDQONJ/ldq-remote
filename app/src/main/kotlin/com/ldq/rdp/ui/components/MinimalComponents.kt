@@ -616,6 +616,7 @@ enum class MinimalGlyph {
   CHEVRON_DOWN,
   CHEVRON_LEFT,
   NAV_DISPLAY,
+  NAV_NOTIFY,
   NAV_INPUT,
   NAV_SECURITY,
   NAV_NETWORK,
@@ -653,6 +654,7 @@ fun MinimalVectorIcon(
     MinimalGlyph.REFRESH -> R.drawable.ic_ctrl_refresh
     MinimalGlyph.CONTROL_PANEL -> R.drawable.ic_ctrl_panel
     MinimalGlyph.NAV_DISPLAY -> R.drawable.ic_nav_display
+    MinimalGlyph.NAV_NOTIFY -> R.drawable.ic_nav_notification
     MinimalGlyph.NAV_INPUT -> R.drawable.ic_nav_input
     MinimalGlyph.NAV_SECURITY -> R.drawable.ic_nav_security
     MinimalGlyph.NAV_NETWORK -> R.drawable.ic_nav_network

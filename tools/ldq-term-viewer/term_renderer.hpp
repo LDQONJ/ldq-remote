@@ -53,9 +53,10 @@ struct TabViewItem {
   TabStatus status = TabStatus::Connecting;
   bool active = false;
   bool editing = false;
+  bool hasNotification = false;
 };
 
-enum class PanelPage { Home, Display, Network, Session, FontLatin, FontCjk };
+enum class PanelPage { Home, Display, Notify, Network, Session, FontLatin, FontCjk };
 
 struct TermNetRoute {
   std::string kind;
@@ -135,8 +136,15 @@ enum class HitKind {
   ChipPaste,
   ChipSelectAll,
   NavDisplay,
+  NavNotify,
   NavNetwork,
   NavSession,
+  NotifyEnabled,
+  NotifyAttention,
+  NotifyDesktop,
+  NotifyTabBadge,
+  NotifySound,
+  NotifyOnBell,
   NetQuickSwitch,
   NetReconnect,
   NetRouteRow,
@@ -373,9 +381,9 @@ private:
   ComRef<ID2D1SolidColorBrush> brush_;
   ComRef<ID2D1StrokeStyle> dashedStyle_;
   ComRef<ID2D1StrokeStyle> roundStyle_;
-  ComRef<ID2D1PathGeometry> svgStrokeIcons_[6];
-  ComRef<ID2D1PathGeometry> svgFillIcons_[6];
-  float svgStrokeWidths_[6]{};
+  ComRef<ID2D1PathGeometry> svgStrokeIcons_[7];
+  ComRef<ID2D1PathGeometry> svgFillIcons_[7];
+  float svgStrokeWidths_[7]{};
 
   ComRef<IDWriteTextFormat> termFmt_;
   ComRef<IDWriteTextFormat> termBoldFmt_;

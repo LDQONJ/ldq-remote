@@ -625,6 +625,7 @@ func (b *localUIBridge) handleOpenTab(c *uiFrameConn, localID uint32, action, se
 		"session":         resp.Info,
 		"availableShells": listLocalShellOptions(),
 		"replayBaseSeq":   resp.ReplayBaseSeq,
+		"currentSeq":      resp.CurrentSeq,
 		"connected":       true,
 		"routeLabel":      "本机",
 		"rttMs":           0,

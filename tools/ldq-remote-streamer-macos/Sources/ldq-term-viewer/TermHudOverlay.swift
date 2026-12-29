@@ -6,6 +6,7 @@ import LdqStreamerCore
 enum TermPanelPage {
     case home
     case display
+    case notify
     case network
     case session
     case fontLatin
@@ -130,7 +131,8 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         case none, orb, backdrop, surface, scrollbar, collapse, back
         case tileExit, tileNewTab, tileSync
         case chipCtrlC, chipCopy, chipPaste, chipSelectAll
-        case navDisplay, navNetwork, navSession
+        case navDisplay, navNotify, navNetwork, navSession
+        case notifyEnabled, notifyAttention, notifyDesktop, notifyTabBadge, notifySound, notifyOnBell
         case netQuickSwitch(String), netReconnect, netRouteRow(String, String)
         case netToggleProto, netModeP2P, netModeRelay, netToggleAutoSwitch
         case netRelayChip(String), netApply, netCancel
@@ -375,8 +377,9 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         let panelW = min(352.0, max(276.0, bounds.width - 68.0))
         let wantH: CGFloat
         switch panelPage {
-        case .home: wantH = localMode ? 306.0 : 350.0
+        case .home: wantH = localMode ? 351.0 : 395.0
         case .display: wantH = 615.0
+        case .notify: wantH = 470.0
         case .network: wantH = 540.0
         case .session: wantH = 290.0
         case .fontLatin, .fontCjk: wantH = 440.0
@@ -576,6 +579,20 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             delegate?.hudDidRequestSelectAll()
         case .navDisplay:
             setPanelPage(.display)
+        case .navNotify:
+            setPanelPage(.notify)
+        case .notifyEnabled:
+            updatePrefs { $0.notifyEnabled.toggle() }
+        case .notifyAttention:
+            updatePrefs { $0.notifyAttention.toggle() }
+        case .notifyDesktop:
+            updatePrefs { $0.notifyDesktop.toggle() }
+        case .notifyTabBadge:
+            updatePrefs { $0.notifyTabBadge.toggle() }
+        case .notifySound:
+            updatePrefs { $0.notifySound.toggle() }
+        case .notifyOnBell:
+            updatePrefs { $0.notifyOnBell.toggle() }
         case .navNetwork:
             netDraftDirty = false
             netDraftMode = netState.transportMode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST"
@@ -1003,6 +1020,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             let title: String
             switch panelPage {
             case .display: title = "显示与外观"
+            case .notify: title = "通知提醒"
             case .network: title = "网络与线路"
             case .session: title = "账户与会话"
             case .fontLatin: title = "选择英文字体"
@@ -1101,10 +1119,12 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             }
             panelMaxScrollY = max(0.0, h - bodyH)
             scrollY = min(panelMaxScrollY, max(0.0, panelScrollY))
-        } else if panelPage == .display || isFontPage {
+        } else if panelPage == .display || panelPage == .notify || isFontPage {
             let contentH: CGFloat
             if panelPage == .display {
                 contentH = 678.0
+            } else if panelPage == .notify {
+                contentH = 420.0
             } else if filteredFonts.isEmpty {
                 contentH = 68.0
             } else {
@@ -1207,18 +1227,36 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             }
             cy += 62.0
 
-            let rNav = NSRect(x: ix0, y: cy, width: iw, height: localMode ? 92.0 : 136.0)
+            let rNav = NSRect(x: ix0, y: cy, width: iw, height: localMode ? 137.0 : 181.0)
             drawRoundRect(ctx: ctx, rect: rNav, radius: 12.0, fill: pal.surfaceSubtle, stroke: pal.hairlineBorder)
             let netVal = routeBadge.isEmpty ? (tunnelConnected ? "已连接" : "未连接") : routeBadge
+            let notifyVal: String
+            if !prefs.notifyEnabled {
+                notifyVal = "已关闭"
+            } else if prefs.notifyAttention && prefs.notifyDesktop {
+                notifyVal = "已开启"
+            } else if prefs.notifyDesktop {
+                notifyVal = "桌面通知"
+            } else if prefs.notifyAttention {
+                notifyVal = "Dock 提醒"
+            } else if prefs.notifyTabBadge {
+                notifyVal = "标签标记"
+            } else if prefs.notifySound {
+                notifyVal = "提示音"
+            } else {
+                notifyVal = "已开启"
+            }
             let rows: [(CGFloat, CGFloat, HudIconId, String, String, HitKind)] = localMode
                 ? [
                     (cy + 2.0, 44.0, .navDisplay, "显示与外观", "\(formatFontSizePt(prefs.fontSizePt)) · \(scheme.name)", .navDisplay),
-                    (cy + 47.0, 43.0, .navSecurity, "账户与会话", credLabel, .navSession),
+                    (cy + 47.0, 44.0, .navNotify, "通知提醒", notifyVal, .navNotify),
+                    (cy + 92.0, 43.0, .navSecurity, "账户与会话", credLabel, .navSession),
                 ]
                 : [
                     (cy + 2.0, 44.0, .navDisplay, "显示与外观", "\(formatFontSizePt(prefs.fontSizePt)) · \(scheme.name)", .navDisplay),
-                    (cy + 47.0, 44.0, .navNetwork, "网络与线路", netVal, .navNetwork),
-                    (cy + 92.0, 42.0, .navSecurity, "账户与会话", credLabel, .navSession),
+                    (cy + 47.0, 44.0, .navNotify, "通知提醒", notifyVal, .navNotify),
+                    (cy + 92.0, 44.0, .navNetwork, "网络与线路", netVal, .navNetwork),
+                    (cy + 137.0, 42.0, .navSecurity, "账户与会话", credLabel, .navSession),
                 ]
             for (idx, row) in rows.enumerated() {
                 let rr = NSRect(x: ix0 + 4.0, y: row.0, width: iw - 8.0, height: row.1)
@@ -1238,6 +1276,71 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
                 }
                 pushClippedHit(rr, row.5)
             }
+
+        case .notify:
+            let drawToggleRow: (CGFloat, CGFloat, String, String, Bool, Bool, HitKind) -> Void = { ry, rh, title, sub, val, enabled, hk in
+                let rr = NSRect(x: ix0 + 4.0, y: ry, width: iw - 8.0, height: rh)
+                let hov = enabled && (self.hoveredKind == hk)
+                if hov { self.drawRoundRect(ctx: ctx, rect: rr, radius: 8.0, fill: pal.rowHoverBg) }
+                let alpha: CGFloat = enabled ? 1.0 : 0.45
+                self.drawText(title, in: NSRect(x: ix0 + 12.0, y: ry + 5.0, width: iw - 72.0, height: 19.0),
+                              size: 12.5, color: pal.textPrimary.withAlphaComponent(alpha))
+                self.drawText(sub, in: NSRect(x: ix0 + 12.0, y: ry + 24.0, width: iw - 72.0, height: rh - 28.0),
+                              size: 10.5, color: pal.textMuted.withAlphaComponent(alpha))
+                let rSw = NSRect(x: ix0 + iw - 52.0, y: rr.midY - 11.0, width: 40.0, height: 22.0)
+                self.drawRoundRect(ctx: ctx, rect: rSw, radius: 11.0,
+                                   fill: (val ? pal.accentPrimary : pal.appBg).withAlphaComponent(alpha),
+                                   stroke: (val ? pal.accentPrimary : pal.borderStrong).withAlphaComponent(alpha))
+                let knobX = val ? (rSw.maxX - 18.0) : (rSw.minX + 4.0)
+                ctx.saveGState()
+                ctx.setFillColor((val ? pal.accentOnPrimary : pal.textSecondary).withAlphaComponent(alpha).cgColor)
+                ctx.fillEllipse(in: CGRect(x: knobX, y: rSw.midY - 7.0, width: 14.0, height: 14.0))
+                ctx.restoreGState()
+                if enabled { pushClippedHit(rr, hk) }
+            }
+
+            let rN1 = NSRect(x: ix0, y: cy, width: iw, height: 54.0)
+            drawRoundRect(ctx: ctx, rect: rN1, radius: 12.0, fill: pal.surfaceSubtle, stroke: pal.hairlineBorder)
+            drawToggleRow(cy + 4.0, 46.0, "终端通知提醒", "接收终端程序的进度与完成提醒", prefs.notifyEnabled, true, .notifyEnabled)
+            cy += 66.0
+
+            let rN2 = NSRect(x: ix0, y: cy, width: iw, height: 294.0)
+            drawRoundRect(ctx: ctx, rect: rN2, radius: 12.0, fill: pal.surfaceSubtle, stroke: pal.hairlineBorder)
+            let en = prefs.notifyEnabled
+            let secAlpha: CGFloat = en ? 1.0 : 0.45
+            drawText("提醒方式", in: NSRect(x: ix0 + 12.0, y: cy + 8.0, width: iw - 24.0, height: 16.0),
+                     size: 11.5, color: pal.textSecondary.withAlphaComponent(secAlpha))
+            var ry = cy + 26.0
+            drawToggleRow(ry, 44.0, "Dock 图标弹跳", "窗口未聚焦时弹跳 Dock 图标提醒", prefs.notifyAttention, en, .notifyAttention)
+            ry += 45.0
+            pal.hairlineBorder.setFill()
+            NSRect(x: ix0 + 12.0, y: ry, width: iw - 24.0, height: 1.0).fill()
+            ry += 2.0
+            drawToggleRow(ry, 44.0, "系统桌面通知", "后台通知弹窗，点击直达对应标签", prefs.notifyDesktop, en, .notifyDesktop)
+            ry += 45.0
+            pal.hairlineBorder.setFill()
+            NSRect(x: ix0 + 12.0, y: ry, width: iw - 24.0, height: 1.0).fill()
+            ry += 2.0
+            drawToggleRow(ry, 44.0, "标签页未读标记", "在非当前标签页显示未读提醒圆点", prefs.notifyTabBadge, en, .notifyTabBadge)
+            ry += 45.0
+            pal.hairlineBorder.setFill()
+            NSRect(x: ix0 + 12.0, y: ry, width: iw - 24.0, height: 1.0).fill()
+            ry += 2.0
+            drawToggleRow(ry, 44.0, "通知提示音", "后台收到提醒时播放系统提示音", prefs.notifySound, en, .notifySound)
+            ry += 46.0
+            pal.hairlineBorder.setFill()
+            NSRect(x: ix0 + 12.0, y: ry, width: iw - 24.0, height: 1.0).fill()
+            ry += 4.0
+            drawText("触发来源", in: NSRect(x: ix0 + 12.0, y: ry, width: iw - 24.0, height: 16.0),
+                     size: 11.5, color: pal.textSecondary.withAlphaComponent(secAlpha))
+            ry += 18.0
+            drawToggleRow(ry, 44.0, "响应 BEL 响铃", "兼容 \\a 响铃提醒（仅 Dock 与标签）", prefs.notifyOnBell, en, .notifyOnBell)
+            cy += 304.0
+
+            drawText("支持 BEL、OSC 9、OSC 99、OSC 777 终端通知协议",
+                     in: NSRect(x: ix0 + 4.0, y: cy, width: iw - 8.0, height: 16.0), size: 10.5, color: pal.textMuted)
+            drawText("重连回放历史输出不会误触提醒",
+                     in: NSRect(x: ix0 + 4.0, y: cy + 15.0, width: iw - 8.0, height: 16.0), size: 10.5, color: pal.textMuted)
 
         case .network:
             let fmtBytes: (UInt64) -> String = { b in

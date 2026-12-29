@@ -33,6 +33,12 @@ struct TermPrefs {
   std::string termFontLatin;              // "" = auto (JetBrains Mono)
   std::string termFontCjk;                // "" = auto (system fallback)
   bool autoCopySelection = false;
+  bool notifyEnabled = true;
+  bool notifyAttention = true;
+  bool notifyDesktop = true;
+  bool notifyTabBadge = true;
+  bool notifySound = false;
+  bool notifyOnBell = true;
   bool floatOnLeft = false;
   double floatYFraction = 0.38;
   int winWidth = 980;
@@ -215,6 +221,12 @@ inline TermPrefs loadTermPrefs() {
   p.termFontLatin = v.getString("termFontLatin", "");
   p.termFontCjk = v.getString("termFontCjk", "");
   p.autoCopySelection = v.getBool("autoCopySelection", false);
+  p.notifyEnabled = v.getBool("notifyEnabled", true);
+  p.notifyAttention = v.getBool("notifyAttention", true);
+  p.notifyDesktop = v.getBool("notifyDesktop", true);
+  p.notifyTabBadge = v.getBool("notifyTabBadge", true);
+  p.notifySound = v.getBool("notifySound", false);
+  p.notifyOnBell = v.getBool("notifyOnBell", true);
   p.floatOnLeft = v.getBool("floatOnLeft", false);
   p.floatYFraction = std::clamp(v.getNumber("floatYFraction", 0.46), 0.08, 0.90);
   p.winWidth = std::clamp(static_cast<int>(v.getNumber("winWidth", 980)), 520, 3840);
@@ -238,6 +250,12 @@ inline void saveTermPrefs(const TermPrefs& p) {
       << "  \"termFontLatin\": \"" << jsonEscape(p.termFontLatin) << "\",\n"
       << "  \"termFontCjk\": \"" << jsonEscape(p.termFontCjk) << "\",\n"
       << "  \"autoCopySelection\": " << (p.autoCopySelection ? "true" : "false") << ",\n"
+      << "  \"notifyEnabled\": " << (p.notifyEnabled ? "true" : "false") << ",\n"
+      << "  \"notifyAttention\": " << (p.notifyAttention ? "true" : "false") << ",\n"
+      << "  \"notifyDesktop\": " << (p.notifyDesktop ? "true" : "false") << ",\n"
+      << "  \"notifyTabBadge\": " << (p.notifyTabBadge ? "true" : "false") << ",\n"
+      << "  \"notifySound\": " << (p.notifySound ? "true" : "false") << ",\n"
+      << "  \"notifyOnBell\": " << (p.notifyOnBell ? "true" : "false") << ",\n"
       << "  \"floatOnLeft\": " << (p.floatOnLeft ? "true" : "false") << ",\n"
       << "  \"floatYFraction\": " << p.floatYFraction << ",\n"
       << "  \"winWidth\": " << p.winWidth << ",\n"

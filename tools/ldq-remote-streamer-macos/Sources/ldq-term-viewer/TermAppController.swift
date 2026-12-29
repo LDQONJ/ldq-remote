@@ -2,6 +2,7 @@ import AppKit
 import CLdqTermCore
 import Darwin
 import Foundation
+import UserNotifications
 
 private struct TermShellOption {
     let id: String
@@ -18,11 +19,18 @@ private final class TermTabState {
     var elevated: Bool = true
     var status: TermTabStatus = .connecting
     var lastSeq: UInt64 = 0
+    var replayEndSeq: UInt64 = 0
+    var hasNotification: Bool = false
+    var lastAttentionAt: TimeInterval = 0
+    var lastSoundAt: TimeInterval = 0
+    var lastDesktopNotifyAt: TimeInterval = 0
     var reconnectAttempt: Int = 0
     var nextRetryAt: Date? = nil
     var lastError: String = ""
     var editing: Bool = false
     var buffer: TermBuffer
+
+    var notifIdentifier: String { "ldq-term-tab-\(localId)" }
 
     init(localId: UInt32, cols: Int, rows: Int, scheme: TermColorScheme, contrastBoost: String) {
         self.localId = localId
@@ -158,7 +166,7 @@ private final class TermWindow: NSWindow {
 
 /// Main controller for the native macOS remote terminal window (`ldq-term-viewer`).
 final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate,
-    TermTabBarDelegate, TermCanvasDelegate, TermHudOverlayDelegate {
+    UNUserNotificationCenterDelegate, TermTabBarDelegate, TermCanvasDelegate, TermHudOverlayDelegate {
 
     private static let attachBackoffSec: [TimeInterval] = [0.5, 1.0, 2.0, 4.0, 5.0]
 
@@ -278,6 +286,10 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var animTimer: Timer?
     private var bgSyncTimer: Timer?
     private var reconnectTimer: Timer?
+    private var attentionRequestId: Int = 0
+    private var unCenterConfigured = false
+    private var unAuthRequested = false
+    private var isBundledApp: Bool { !(Bundle.main.bundleIdentifier ?? "").isEmpty }
 
     private static var localControlPath: String {
         "/tmp/ldq-tv-local-\(getuid()).sock"
@@ -470,6 +482,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         NSApp.setActivationPolicy(.regular)
         loadAppIcon()
         buildMainMenu()
+        configureUserNotificationsIfBundled()
         buildWindow()
 
         socket.onFramesAvailable = { [weak self] in
@@ -528,6 +541,8 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationWillTerminate(_ notification: Notification) {
         _ = notification
+        cancelUserAttention()
+        removeAllDeliveredNotifications()
         saveWindowGeometry()
         blinkTimer?.invalidate()
         animTimer?.invalidate()
@@ -678,6 +693,15 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         _ = notification
         updateTrafficLightInset()
         canvas.setWindowFocused(true)
+        cancelUserAttention()
+        if let tab = activeTab() {
+            let had = tab.hasNotification
+            tab.hasNotification = false
+            removeDeliveredNotification(for: tab)
+            if had {
+                refreshTabBar()
+            }
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -748,9 +772,11 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func refreshTabBar() {
+        let showBadge = prefs.notifyEnabled && prefs.notifyTabBadge
         let items = tabs.map { t in
             TermTabDisplayItem(localId: t.localId, title: t.title, status: t.status,
-                               active: t.localId == activeLocalId, editing: t.editing)
+                               active: t.localId == activeLocalId, editing: t.editing,
+                               hasNotification: showBadge && t.hasNotification)
         }
         tabBar.update(
             tabs: items,
@@ -1049,7 +1075,178 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
                 DispatchQueue.main.async(execute: write)
             }
         }
+        tab.buffer.onNotification = { [weak self] kind, title, body in
+            let dispatch = {
+                self?.handleTabNotification(localId: lid, kind: kind, title: title, body: body)
+            }
+            if Thread.isMainThread {
+                dispatch()
+            } else {
+                DispatchQueue.main.async(execute: dispatch)
+            }
+        }
         return tab
+    }
+
+    // MARK: - Notifications (Dock Bounce, Tab Badge, UNUserNotificationCenter, Sound)
+
+    private func configureUserNotificationsIfBundled() {
+        guard isBundledApp, !unCenterConfigured else { return }
+        unCenterConfigured = true
+        UNUserNotificationCenter.current().delegate = self
+    }
+
+    private func cancelUserAttention() {
+        if attentionRequestId != 0 {
+            NSApp.cancelUserAttentionRequest(attentionRequestId)
+            attentionRequestId = 0
+        }
+    }
+
+    private func removeDeliveredNotification(for tab: TermTabState) {
+        guard isBundledApp else { return }
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [tab.notifIdentifier])
+    }
+
+    private func removeAllDeliveredNotifications() {
+        guard isBundledApp else { return }
+        let ids = tabs.map(\.notifIdentifier)
+        if !ids.isEmpty {
+            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+        }
+    }
+
+    private func postDesktopNotification(tab: TermTabState, title: String, body: String, playSound: Bool) {
+        guard isBundledApp else { return }
+        configureUserNotificationsIfBundled()
+        let center = UNUserNotificationCenter.current()
+        let notifId = tab.notifIdentifier
+        let tabLocalId = Int(tab.localId)
+
+        let enqueue = {
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            if playSound {
+                content.sound = .default
+            }
+            content.userInfo = ["localId": tabLocalId]
+            let req = UNNotificationRequest(identifier: notifId, content: content, trigger: nil)
+            center.add(req, withCompletionHandler: nil)
+        }
+
+        if !unAuthRequested {
+            unAuthRequested = true
+            center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                if granted {
+                    enqueue()
+                }
+            }
+        } else {
+            center.getNotificationSettings { settings in
+                if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
+                    enqueue()
+                }
+            }
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        _ = center
+        _ = notification
+        var opts: UNNotificationPresentationOptions = [.banner, .list]
+        if prefs.notifySound {
+            opts.insert(.sound)
+        }
+        completionHandler(opts)
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        _ = center
+        let targetId = (response.notification.request.content.userInfo["localId"] as? Int).map { UInt32($0) } ?? 0
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            self.window?.makeKeyAndOrderFront(nil)
+            self.cancelUserAttention()
+            if targetId != 0, self.tabs.contains(where: { $0.localId == targetId }) {
+                self.selectTab(localId: targetId)
+            }
+        }
+        completionHandler()
+    }
+
+    private func handleTabNotification(localId: UInt32, kind: TermNotificationKind, title: String, body: String) {
+        guard prefs.notifyEnabled else { return }
+        if kind == .bell && !prefs.notifyOnBell { return }
+        guard let tab = tabs.first(where: { $0.localId == localId }) else { return }
+
+        let isActiveTab = (localId == activeLocalId)
+        let isWindowFocused = (window?.isKeyWindow ?? false) && NSApp.isActive
+        let now = Date().timeIntervalSinceReferenceDate
+
+        // 1. Inactive tab unread indicator
+        if !isActiveTab && prefs.notifyTabBadge {
+            if !tab.hasNotification {
+                tab.hasNotification = true
+                refreshTabBar()
+            }
+        }
+
+        // 2. Dock icon bounce when window is not focused
+        if !isWindowFocused && prefs.notifyAttention {
+            if now - tab.lastAttentionAt >= 1.5 {
+                tab.lastAttentionAt = now
+                attentionRequestId = NSApp.requestUserAttention(.informationalRequest)
+            }
+        }
+
+        // 3. System desktop notification for rich OSC 9/99/777 events
+        var postedDesktopWithSound = false
+        if kind != .bell && prefs.notifyDesktop && (!isWindowFocused || !isActiveTab) {
+            if now - tab.lastDesktopNotifyAt >= 3.0 {
+                tab.lastDesktopNotifyAt = now
+                var tabLabel = tab.title.isEmpty ? (localMode ? "本机终端" : deviceName) : tab.title
+                if !localMode && !deviceName.isEmpty && !tabLabel.contains(deviceName) {
+                    tabLabel += " · \(deviceName)"
+                }
+                let summary: String
+                let msgBody: String
+                if !title.isEmpty && !body.isEmpty {
+                    summary = title
+                    msgBody = body
+                } else if !body.isEmpty {
+                    summary = tabLabel
+                    msgBody = body
+                } else if !title.isEmpty {
+                    summary = tabLabel
+                    msgBody = title
+                } else {
+                    summary = tabLabel
+                    msgBody = "终端有新通知"
+                }
+                postDesktopNotification(tab: tab, title: summary, body: msgBody, playSound: prefs.notifySound)
+                if prefs.notifySound && isBundledApp {
+                    postedDesktopWithSound = true
+                }
+            }
+        }
+
+        // 4. Optional sound (avoid double-beep when UNNotification already plays sound)
+        if prefs.notifySound && !postedDesktopWithSound && (!isWindowFocused || !isActiveTab) {
+            if now - tab.lastSoundAt >= 1.2 {
+                tab.lastSoundAt = now
+                NSSound.beep()
+            }
+        }
     }
 
     private func openNewTab(shell: String, elevated: Bool, username: String = "", password: String = "",
@@ -1109,6 +1306,9 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func selectTab(localId: UInt32) {
         guard let tab = tabs.first(where: { $0.localId == localId }) else { return }
+        let hadNotif = tab.hasNotification
+        tab.hasNotification = false
+        removeDeliveredNotification(for: tab)
         let changed = (activeLocalId != localId)
         activeLocalId = localId
         if tab.status == .detached && !tab.sessionId.isEmpty {
@@ -1118,6 +1318,8 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         if changed {
             refreshUI()
+        } else if hadNotif {
+            refreshTabBar()
         }
         if !tab.editing && window?.firstResponder !== canvas {
             window?.makeFirstResponder(canvas)
@@ -1131,10 +1333,14 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         tab.reconnectAttempt = 0
         tab.nextRetryAt = nil
         tab.lastError = ""
-        if let seq = (v["replayBaseSeq"] as? NSNumber)?.uint64Value {
-            tab.lastSeq = max(tab.lastSeq, seq)
+        let currentSeq = (v["currentSeq"] as? NSNumber)?.uint64Value ?? 0
+        let baseSeq = (v["replayBaseSeq"] as? NSNumber)?.uint64Value ?? 0
+        var sessSeq: UInt64 = 0
+        if baseSeq > tab.lastSeq {
+            tab.lastSeq = baseSeq
         }
         if let sess = v["session"] as? [String: Any] {
+            sessSeq = (sess["seq"] as? NSNumber)?.uint64Value ?? 0
             tab.sessionId = (sess["sessionId"] as? String) ?? tab.sessionId
             tab.shell = (sess["shell"] as? String) ?? tab.shell
             tab.shellLabel = (sess["shellLabel"] as? String) ?? tab.shellLabel
@@ -1145,6 +1351,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
                 tab.title = isCustom ? t : Self.normalizeAutoTitle(t)
             }
         }
+        tab.replayEndSeq = max(tab.replayEndSeq, max(currentSeq, max(sessSeq, baseSeq)))
         tunnelConnected = (v["connected"] as? Bool) ?? true
         routeBadge = formatRouteBadge(label: (v["routeLabel"] as? String) ?? "",
                                       rttMs: (v["rttMs"] as? Double) ?? 0)
@@ -1168,7 +1375,10 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard let tab = tabs.first(where: { $0.localId == lid }) else { return false }
         if seq > tab.lastSeq { tab.lastSeq = seq }
         let bytes = payload.subdata(in: 12..<payload.count)
+        let isReplay = (tab.replayEndSeq > 0 && seq <= tab.replayEndSeq)
+        tab.buffer.setNotificationsSuppressed(isReplay)
         tab.buffer.write(bytes)
+        tab.buffer.setNotificationsSuppressed(false)
         return lid == activeLocalId
     }
 
@@ -1301,6 +1511,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     func tabBarDidClose(localId: UInt32) {
         guard let idx = tabs.firstIndex(where: { $0.localId == localId }) else { return }
         let tab = tabs.remove(at: idx)
+        removeDeliveredNotification(for: tab)
         socket.sendJSON(TermUIMsg.tabKill, object: [
             "localId": tab.localId,
             "sessionId": tab.sessionId,
@@ -1526,6 +1737,12 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     func hudDidUpdatePrefs(_ prefs: TermPrefs) {
         self.prefs = prefs
         self.prefs.save()
+        if !prefs.notifyEnabled || !prefs.notifyAttention {
+            cancelUserAttention()
+        }
+        if !prefs.notifyEnabled || !prefs.notifyDesktop {
+            removeAllDeliveredNotifications()
+        }
         refreshUI()
     }
 

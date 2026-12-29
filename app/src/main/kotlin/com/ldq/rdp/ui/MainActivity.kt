@@ -44,8 +44,13 @@ internal object TerminalActivityInputBridge {
   var onWindowFocusChanged: ((Boolean) -> Unit)? = null
 
   @Volatile
+  var onSelectNotificationTab: ((String) -> Unit)? = null
+
+  @Volatile
   var systemBarsLightOverride: Boolean? = null
 }
+
+internal const val EXTRA_SELECT_TERMINAL_TAB = "extra_select_terminal_tab"
 
 class MainActivity : FragmentActivity() {
   private var openAndroidHostSignal by mutableStateOf(false)
@@ -102,6 +107,9 @@ class MainActivity : FragmentActivity() {
     if (intent.getBooleanExtra(EXTRA_OPEN_ANDROID_HOST, false)) {
       openAndroidHostSignal = true
     }
+    intent.getStringExtra(EXTRA_SELECT_TERMINAL_TAB)
+      ?.takeIf { it.isNotBlank() }
+      ?.let { tabLocalId -> TerminalActivityInputBridge.onSelectNotificationTab?.invoke(tabLocalId) }
     restoreSystemBars()
   }
 

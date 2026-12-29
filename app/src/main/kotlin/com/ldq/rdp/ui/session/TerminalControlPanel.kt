@@ -181,6 +181,12 @@ internal data class TerminalUiSettings(
   val cursorScalePercent: Int = 150,
   val tapOpensKeyboard: Boolean = false,
   val autoCopySelection: Boolean = false,
+  val notifyEnabled: Boolean = true,
+  val notifyAttention: Boolean = true,
+  val notifyDesktop: Boolean = true,
+  val notifyTabBadge: Boolean = true,
+  val notifySound: Boolean = false,
+  val notifyOnBell: Boolean = true,
   val fontSizePt: Float = 10.0f,
   val lineHeight: Float = 0f,
   val cellWidth: Float = 0f,
@@ -209,6 +215,12 @@ internal object TerminalUiSettingsPrefs {
   private const val KEY_CURSOR_SCALE_PERCENT = "terminal_cursor_scale_percent"
   private const val KEY_TAP_OPENS_KEYBOARD = "terminal_tap_opens_keyboard_v2"
   private const val KEY_AUTO_COPY_SELECTION = "terminal_auto_copy_selection"
+  private const val KEY_NOTIFY_ENABLED = "terminal_notify_enabled"
+  private const val KEY_NOTIFY_ATTENTION = "terminal_notify_attention"
+  private const val KEY_NOTIFY_DESKTOP = "terminal_notify_desktop"
+  private const val KEY_NOTIFY_TAB_BADGE = "terminal_notify_tab_badge"
+  private const val KEY_NOTIFY_SOUND = "terminal_notify_sound"
+  private const val KEY_NOTIFY_ON_BELL = "terminal_notify_on_bell"
   private const val KEY_FONT_SIZE = "terminal_font_size_px"
   private const val KEY_FONT_SIZE_PT = "terminal_font_size_pt"
   private const val KEY_LINE_HEIGHT = "terminal_line_height"
@@ -253,6 +265,12 @@ internal object TerminalUiSettingsPrefs {
       cursorScalePercent = prefs.getInt(KEY_CURSOR_SCALE_PERCENT, 150).coerceIn(100, 300),
       tapOpensKeyboard = prefs.getBoolean(KEY_TAP_OPENS_KEYBOARD, false),
       autoCopySelection = prefs.getBoolean(KEY_AUTO_COPY_SELECTION, false),
+      notifyEnabled = prefs.getBoolean(KEY_NOTIFY_ENABLED, true),
+      notifyAttention = prefs.getBoolean(KEY_NOTIFY_ATTENTION, true),
+      notifyDesktop = prefs.getBoolean(KEY_NOTIFY_DESKTOP, true),
+      notifyTabBadge = prefs.getBoolean(KEY_NOTIFY_TAB_BADGE, true),
+      notifySound = prefs.getBoolean(KEY_NOTIFY_SOUND, false),
+      notifyOnBell = prefs.getBoolean(KEY_NOTIFY_ON_BELL, true),
       fontSizePt = if (prefs.contains(KEY_FONT_SIZE_PT)) {
         sanitizeTerminalFontSizePt(prefs.getFloat(KEY_FONT_SIZE_PT, 10.0f))
       } else {
@@ -288,6 +306,12 @@ internal object TerminalUiSettingsPrefs {
       .putInt(KEY_CURSOR_SCALE_PERCENT, s.cursorScalePercent.coerceIn(100, 300))
       .putBoolean(KEY_TAP_OPENS_KEYBOARD, s.tapOpensKeyboard)
       .putBoolean(KEY_AUTO_COPY_SELECTION, s.autoCopySelection)
+      .putBoolean(KEY_NOTIFY_ENABLED, s.notifyEnabled)
+      .putBoolean(KEY_NOTIFY_ATTENTION, s.notifyAttention)
+      .putBoolean(KEY_NOTIFY_DESKTOP, s.notifyDesktop)
+      .putBoolean(KEY_NOTIFY_TAB_BADGE, s.notifyTabBadge)
+      .putBoolean(KEY_NOTIFY_SOUND, s.notifySound)
+      .putBoolean(KEY_NOTIFY_ON_BELL, s.notifyOnBell)
       .putFloat(KEY_FONT_SIZE_PT, sanitizeTerminalFontSizePt(s.fontSizePt))
       .putInt(KEY_FONT_SIZE, fontSizePtToDp(s.fontSizePt).roundToInt().coerceIn(9, 24))
       .putFloat(KEY_LINE_HEIGHT, sanitizeTerminalLineHeight(s.lineHeight))
@@ -407,6 +431,7 @@ internal fun terminalTouchGestureGuideGroups(
 private enum class TerminalControlPanelPage {
   HOME,
   DISPLAY,
+  NOTIFY,
   FONT_LATIN,
   FONT_CJK,
   INPUT,
@@ -608,6 +633,7 @@ internal fun TerminalControlPanelCard(
           val pageTitle = when (panelPage) {
             TerminalControlPanelPage.HOME -> ""
             TerminalControlPanelPage.DISPLAY -> "显示与外观"
+            TerminalControlPanelPage.NOTIFY -> "通知提醒"
             TerminalControlPanelPage.FONT_LATIN -> "英文字体"
             TerminalControlPanelPage.FONT_CJK -> "中文字体"
             TerminalControlPanelPage.INPUT -> "键鼠与触控"
@@ -971,6 +997,13 @@ internal fun TerminalControlPanelCard(
                     value = "${formatTerminalFontSizePt(settings.fontSizePt)} · ${activeColorScheme.name}",
                     leadingGlyph = MinimalGlyph.NAV_DISPLAY,
                     onClick = { panelPage = TerminalControlPanelPage.DISPLAY },
+                  )
+                  HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                  PanelNavRow(
+                    title = "通知提醒",
+                    value = formatTerminalNotifySummary(settings),
+                    leadingGlyph = MinimalGlyph.NAV_NOTIFY,
+                    onClick = { panelPage = TerminalControlPanelPage.NOTIFY },
                   )
                   HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                   PanelNavRow(
@@ -1354,6 +1387,105 @@ internal fun TerminalControlPanelCard(
                   )
                 }
               }
+            }
+
+            TerminalControlPanelPage.NOTIFY -> {
+              Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = SurfaceSubtle,
+                border = BorderStroke(1.dp, HairlineBorder),
+              ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                  MinimalSwitchRow(
+                    title = "终端通知提醒",
+                    subtitle = "接收终端程序发送的进度与完成提醒",
+                    checked = settings.notifyEnabled,
+                    onCheckedChange = { onUpdateSettings(settings.copy(notifyEnabled = it)) },
+                  )
+                }
+              }
+
+              PanelSectionCard(title = "提醒方式") {
+                MinimalSwitchRow(
+                  title = "震动提醒",
+                  subtitle = "收到终端通知时触发轻量震动反馈",
+                  checked = settings.notifyAttention,
+                  enabled = settings.notifyEnabled,
+                  onCheckedChange = { onUpdateSettings(settings.copy(notifyAttention = it)) },
+                )
+                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                MinimalSwitchRow(
+                  title = "后台系统通知",
+                  subtitle = "应用切至后台时推送系统通知，点击直达标签",
+                  checked = settings.notifyDesktop,
+                  enabled = settings.notifyEnabled,
+                  onCheckedChange = { onUpdateSettings(settings.copy(notifyDesktop = it)) },
+                )
+                if (settings.notifyEnabled && settings.notifyDesktop &&
+                  !areAndroidSystemNotificationsAvailable(panelContext)
+                ) {
+                  Row(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .clip(RoundedCornerShape(8.dp))
+                      .background(StatusWarning.copy(alpha = 0.12f))
+                      .border(1.dp, StatusWarning.copy(alpha = 0.35f), RoundedCornerShape(8.dp))
+                      .padding(horizontal = 10.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                    Text(
+                      text = "未开启系统通知权限",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = StatusWarning,
+                      modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                      onClick = { openAppNotificationSettings(panelContext) },
+                      contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                      Text("前往开启", style = MaterialTheme.typography.labelSmall, color = StatusWarning)
+                    }
+                  }
+                }
+                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                MinimalSwitchRow(
+                  title = "标签页未读标记",
+                  subtitle = "在非当前标签页显示未读提醒圆点",
+                  checked = settings.notifyTabBadge,
+                  enabled = settings.notifyEnabled,
+                  onCheckedChange = { onUpdateSettings(settings.copy(notifyTabBadge = it)) },
+                )
+                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                MinimalSwitchRow(
+                  title = "通知提示音",
+                  subtitle = "后台收到提醒时播放系统提示音",
+                  checked = settings.notifySound,
+                  enabled = settings.notifyEnabled,
+                  onCheckedChange = { onUpdateSettings(settings.copy(notifySound = it)) },
+                )
+                HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                Text(
+                  text = "触发来源",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = TextSecondary,
+                )
+                MinimalSwitchRow(
+                  title = "响应 BEL 响铃",
+                  subtitle = "兼容传统 \\a 响铃提醒",
+                  checked = settings.notifyOnBell,
+                  enabled = settings.notifyEnabled,
+                  onCheckedChange = { onUpdateSettings(settings.copy(notifyOnBell = it)) },
+                )
+              }
+
+              Text(
+                text = "支持 BEL、OSC 9、OSC 99、OSC 777 终端通知协议；重连回放历史输出不会误触提醒。",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextMuted,
+                modifier = Modifier.padding(horizontal = 2.dp),
+              )
             }
 
             TerminalControlPanelPage.INPUT -> {

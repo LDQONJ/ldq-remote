@@ -22,6 +22,8 @@ public interface TerminalSessionClient {
 
     void onBell(@NonNull TerminalSession session);
 
+    default void onTerminalNotification(@NonNull TerminalSession session, @NonNull String title, @NonNull String body) {}
+
     void onColorsChanged(@NonNull TerminalSession session);
 
     void onTerminalCursorStateChange(boolean state);

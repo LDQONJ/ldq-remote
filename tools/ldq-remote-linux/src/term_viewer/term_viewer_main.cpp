@@ -7,6 +7,7 @@
 #include "unix_socket_client.hpp"
 
 #include <cairo.h>
+#include <gio/gio.h>
 #include <gtk/gtk.h>
 #include <pango/pangocairo.h>
 #include <pango/pangofc-fontmap.h>
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -124,6 +126,12 @@ std::string randomHex8() {
   char buf[16]{};
   std::snprintf(buf, sizeof(buf), "%08x", rd());
   return std::string(buf);
+}
+
+int64_t nowMonotonicMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
 int gdkKeyToVtermKey(guint keyval) {
@@ -590,6 +598,52 @@ void drawIconNetwork(cairo_t* cr, double w, double h, uint32_t fg) {
   cairo_stroke(cr);
 }
 
+void drawIconBell(cairo_t* cr, double w, double h, uint32_t fg) {
+  const double sz = std::min(w, h);
+  if (sz <= 2.0) return;
+  const double s = sz / 1024.0;
+  const double ox = (w - sz) * 0.5;
+  const double oy = (h - sz) * 0.5;
+  const double min_grid_stroke = (1.28 / sz) * 1024.0;
+  cairo_save(cr);
+  cairo_translate(cr, ox, oy);
+  cairo_scale(cr, s, s);
+  cairo_set_line_width(cr, std::max(71.68, min_grid_stroke));
+  cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+  cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+  cairoSetRgb(cr, fg);
+  // Top stem
+  cairo_new_path(cr);
+  cairo_move_to(cr, 512.0, 110.9);
+  cairo_line_to(cr, 512.0, 187.7);
+  cairo_stroke(cr);
+  // Bell dome + flared skirt + rounded bottom bar (harmonized from 通知.svg)
+  cairo_new_path(cr);
+  cairo_arc(cr, 512.0, 435.2, 247.5, M_PI, 2.0 * M_PI);
+  cairo_line_to(cr, 759.5, 546.1);
+  cairo_curve_to(cr, 759.5, 627.2, 793.6, 691.2, 844.8, 733.9);
+  cairo_curve_to(cr, 874.7, 759.5, 857.6, 802.1, 819.2, 802.1);
+  cairo_line_to(cr, 204.8, 802.1);
+  cairo_curve_to(cr, 166.4, 802.1, 149.3, 759.5, 179.2, 733.9);
+  cairo_curve_to(cr, 230.4, 691.2, 264.5, 627.2, 264.5, 546.1);
+  cairo_close_path(cr);
+  cairo_stroke(cr);
+  // Bottom clapper arc
+  cairo_new_path(cr);
+  cairo_arc_negative(cr, 512.0, 802.1, 102.4, M_PI, 0.0);
+  cairo_stroke(cr);
+  cairo_restore(cr);
+}
+
+void drawIconTabNotifyDot(cairo_t* cr, double w, double h, uint32_t fg) {
+  double cx = w * 0.5;
+  double cy = h * 0.5;
+  double r = std::min(w, h) * 0.36;
+  cairoSetRgb(cr, fg, 0.96);
+  cairo_arc(cr, cx, cy, r, 0.0, M_PI * 2.0);
+  cairo_fill(cr);
+}
+
 void drawIconChevronDown(cairo_t* cr, double w, double h, uint32_t fg) {
   double cx = w * 0.5;
   double cy = h * 0.5;
@@ -877,6 +931,12 @@ struct TabState {
   bool elevated = false;
   TabStatus status = TabStatus::Connecting;
   uint64_t last_seq = 0;
+  uint64_t replay_end_seq = 0;
+  bool has_notification = false;
+  int64_t last_attention_ms = 0;
+  int64_t last_sound_ms = 0;
+  int64_t last_desktop_notify_ms = 0;
+  uint32_t dbus_notif_id = 0;
   int reconnect_attempt = 0;
   std::string last_error;
   std::unique_ptr<TerminalBuffer> buffer;
@@ -989,6 +1049,8 @@ class TermViewerApp {
     }
     if (im_ctx_) { g_object_unref(im_ctx_); im_ctx_ = nullptr; }
     if (css_provider_) { g_object_unref(css_provider_); css_provider_ = nullptr; }
+    if (alive_flag_) *alive_flag_ = false;
+    teardownDbusNotifications();
   }
 
  private:
@@ -1104,7 +1166,14 @@ class TermViewerApp {
   std::vector<int> drag_widths_;
 
   bool canvas_focused_ = true;
+  bool window_active_ = true;
   bool cursor_blink_on_ = true;
+  std::shared_ptr<bool> alive_flag_ = std::make_shared<bool>(true);
+  GDBusConnection* dbus_conn_ = nullptr;
+  GCancellable* dbus_cancellable_ = nullptr;
+  guint dbus_action_sub_id_ = 0;
+  guint dbus_closed_sub_id_ = 0;
+  std::map<uint32_t, uint32_t> dbus_notif_to_tab_;
   bool mouse_dragging_sel_ = false;
   bool right_button_forwarded_ = false;
   bool updating_scroll_adj_ = false;
@@ -1874,6 +1943,22 @@ class TermViewerApp {
       }
       return FALSE;
     };
+    g_signal_connect(window_, "notify::is-active", G_CALLBACK(+[](GObject* obj, GParamSpec*, gpointer data) {
+      auto* self = static_cast<TermViewerApp*>(data);
+      bool active = gtk_window_is_active(GTK_WINDOW(obj)) != FALSE;
+      self->window_active_ = active;
+      if (active) {
+        self->clearWindowUrgency();
+        if (auto* t = self->activeTab()) {
+          bool had = t->has_notification;
+          t->has_notification = false;
+          self->closeDbusNotificationForTab(t);
+          if (had && self->editing_tab_id_ == 0 && !self->drag_active_) {
+            self->rebuildTabBar();
+          }
+        }
+      }
+    }), this);
     g_signal_connect(window_, "configure-event", G_CALLBACK(winCfgCb), this);
     g_signal_connect(window_, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
       static_cast<TermViewerApp*>(data)->shutdown();
@@ -2376,6 +2461,8 @@ class TermViewerApp {
 
     if (hud_page_ == "display") {
       buildHudDisplayPage();
+    } else if (hud_page_ == "notify") {
+      buildHudNotifyPage();
     } else if (hud_page_ == "network") {
       buildHudNetworkPage();
     } else if (hud_page_ == "account") {
@@ -2644,6 +2731,16 @@ class TermViewerApp {
     gtk_box_pack_start(GTK_BOX(nav), makeNavRow("显示与外观", disp_summary, drawIconMonitor, +[](GtkWidget*, gpointer d) {
       auto* s = static_cast<TermViewerApp*>(d);
       s->hud_page_ = "display";
+      s->rebuildHudPanel();
+    }), FALSE, FALSE, 0);
+    GtkWidget* div_notify = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(div_notify), "hud-divider");
+    gtk_widget_set_margin_start(div_notify, 10);
+    gtk_widget_set_margin_end(div_notify, 10);
+    gtk_box_pack_start(GTK_BOX(nav), div_notify, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(nav), makeNavRow("通知提醒", formatNotifySummary(), drawIconBell, +[](GtkWidget*, gpointer d) {
+      auto* s = static_cast<TermViewerApp*>(d);
+      s->hud_page_ = "notify";
       s->rebuildHudPanel();
     }), FALSE, FALSE, 0);
     if (!local_mode) {
@@ -3421,6 +3518,418 @@ class TermViewerApp {
     gtk_box_pack_start(GTK_BOX(outer), card2, FALSE, FALSE, 0);
   }
 
+  std::string formatNotifySummary() const {
+    if (!prefs_.notifyEnabled) return "已关闭";
+    if (prefs_.notifyAttention && prefs_.notifyDesktop) return "已开启";
+    if (prefs_.notifyDesktop) return "桌面通知";
+    if (prefs_.notifyAttention) return "任务栏提醒";
+    if (prefs_.notifyTabBadge) return "标签标记";
+    if (prefs_.notifySound) return "提示音";
+    return "已开启";
+  }
+
+  void buildHudNotifyPage() {
+    gtk_box_pack_start(GTK_BOX(hud_body_), makeHudHeader("通知提醒", true), FALSE, FALSE, 0);
+
+    GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
+    gtk_widget_set_name(scroll, "ldq-hud-scroll");
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    gtk_scrolled_window_set_shadow_type(GTK_SCROLLED_WINDOW(scroll), GTK_SHADOW_NONE);
+    int ov_h = overlay_ ? gtk_widget_get_allocated_height(overlay_) : 600;
+    int max_scroll_h = std::max(180, ov_h - 86);
+    gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scroll), max_scroll_h);
+    gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(scroll), TRUE);
+    hookHudScroll(scroll);
+    gtk_box_pack_start(GTK_BOX(hud_body_), scroll, TRUE, TRUE, 0);
+
+    GtkWidget* outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_container_set_border_width(GTK_CONTAINER(outer), 10);
+    gtk_container_add(GTK_CONTAINER(scroll), outer);
+
+    auto addHairline = [&](GtkWidget* parent) {
+      GtkWidget* div = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+      gtk_style_context_add_class(gtk_widget_get_style_context(div), "hud-divider");
+      gtk_box_pack_start(GTK_BOX(parent), div, FALSE, FALSE, 0);
+    };
+
+    auto addSwitchRow = [&](GtkWidget* parent, const char* title, const char* subtitle,
+                            bool value, void (*onToggle)(TermViewerApp*, bool)) {
+      GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+      GtkWidget* col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+      gtk_widget_set_hexpand(col, TRUE);
+      GtkWidget* tl = gtk_label_new(title);
+      gtk_style_context_add_class(gtk_widget_get_style_context(tl), "hud-row-title");
+      gtk_label_set_xalign(GTK_LABEL(tl), 0.0f);
+      gtk_box_pack_start(GTK_BOX(col), tl, FALSE, FALSE, 0);
+      if (subtitle && subtitle[0]) {
+        GtkWidget* sl = gtk_label_new(subtitle);
+        gtk_style_context_add_class(gtk_widget_get_style_context(sl), "hud-hint-lbl");
+        gtk_label_set_xalign(GTK_LABEL(sl), 0.0f);
+        gtk_label_set_line_wrap(GTK_LABEL(sl), TRUE);
+        gtk_box_pack_start(GTK_BOX(col), sl, FALSE, FALSE, 0);
+      }
+      gtk_box_pack_start(GTK_BOX(row), col, TRUE, TRUE, 0);
+
+      GtkWidget* sw = gtk_switch_new();
+      gtk_widget_set_name(sw, "ldq-hud-switch");
+      gtk_widget_set_valign(sw, GTK_ALIGN_CENTER);
+      gtk_switch_set_active(GTK_SWITCH(sw), value ? TRUE : FALSE);
+      struct SwCtx {
+        TermViewerApp* app;
+        void (*fn)(TermViewerApp*, bool);
+      };
+      g_signal_connect_data(sw, "notify::active", G_CALLBACK(+[](GtkSwitch* w, GParamSpec*, gpointer d) {
+        auto* c = static_cast<SwCtx*>(d);
+        if (c && c->app && c->fn) c->fn(c->app, gtk_switch_get_active(w) != FALSE);
+      }), new SwCtx{this, onToggle}, +[](gpointer p, GClosure*) { delete static_cast<SwCtx*>(p); }, static_cast<GConnectFlags>(0));
+      gtk_box_pack_end(GTK_BOX(row), sw, FALSE, FALSE, 0);
+      gtk_box_pack_start(GTK_BOX(parent), row, FALSE, FALSE, 0);
+    };
+
+    // Card 1: Master switch
+    GtkWidget* card1 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_style_context_add_class(gtk_widget_get_style_context(card1), "hud-group");
+    gtk_style_context_add_class(gtk_widget_get_style_context(card1), "hud-group-pad");
+    addSwitchRow(card1, "终端通知提醒", "接收终端程序发送的进度与完成提醒", prefs_.notifyEnabled,
+                 +[](TermViewerApp* s, bool v) {
+                   if (s->prefs_.notifyEnabled == v) return;
+                   s->prefs_.notifyEnabled = v;
+                   saveTermPrefs(s->prefs_);
+                   if (!v) s->clearWindowUrgency();
+                   s->rebuildTabBar();
+                   s->rebuildHudPanel();
+                 });
+    gtk_box_pack_start(GTK_BOX(outer), card1, FALSE, FALSE, 0);
+
+    // Card 2: Reaction channels & triggers
+    GtkWidget* card2 = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
+    gtk_style_context_add_class(gtk_widget_get_style_context(card2), "hud-group");
+    gtk_style_context_add_class(gtk_widget_get_style_context(card2), "hud-group-pad");
+    GtkWidget* sec1 = gtk_label_new("提醒方式");
+    gtk_style_context_add_class(gtk_widget_get_style_context(sec1), "hud-section-lbl");
+    gtk_label_set_xalign(GTK_LABEL(sec1), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card2), sec1, FALSE, FALSE, 0);
+
+    addSwitchRow(card2, "任务栏高亮提醒", "窗口未聚焦时高亮任务栏图标", prefs_.notifyAttention,
+                 +[](TermViewerApp* s, bool v) {
+                   s->prefs_.notifyAttention = v;
+                   if (!v) s->clearWindowUrgency();
+                   saveTermPrefs(s->prefs_);
+                 });
+    addHairline(card2);
+    addSwitchRow(card2, "系统桌面通知", "后台收到通知时弹出系统横幅，点击可直达标签", prefs_.notifyDesktop,
+                 +[](TermViewerApp* s, bool v) {
+                   s->prefs_.notifyDesktop = v;
+                   saveTermPrefs(s->prefs_);
+                 });
+    addHairline(card2);
+    addSwitchRow(card2, "标签页未读标记", "在非当前标签页显示未读提醒圆点", prefs_.notifyTabBadge,
+                 +[](TermViewerApp* s, bool v) {
+                   s->prefs_.notifyTabBadge = v;
+                   saveTermPrefs(s->prefs_);
+                   s->rebuildTabBar();
+                 });
+    addHairline(card2);
+    addSwitchRow(card2, "通知提示音", "后台收到提醒时播放系统提示音", prefs_.notifySound,
+                 +[](TermViewerApp* s, bool v) {
+                   s->prefs_.notifySound = v;
+                   saveTermPrefs(s->prefs_);
+                 });
+    addHairline(card2);
+
+    GtkWidget* sec2 = gtk_label_new("触发来源");
+    gtk_style_context_add_class(gtk_widget_get_style_context(sec2), "hud-section-lbl");
+    gtk_label_set_xalign(GTK_LABEL(sec2), 0.0f);
+    gtk_box_pack_start(GTK_BOX(card2), sec2, FALSE, FALSE, 0);
+
+    addSwitchRow(card2, "响应 BEL 响铃", "兼容传统 \\a 响铃提醒（仅触发任务栏与标签标记）", prefs_.notifyOnBell,
+                 +[](TermViewerApp* s, bool v) {
+                   s->prefs_.notifyOnBell = v;
+                   saveTermPrefs(s->prefs_);
+                 });
+
+    gtk_widget_set_sensitive(card2, prefs_.notifyEnabled ? TRUE : FALSE);
+    gtk_box_pack_start(GTK_BOX(outer), card2, FALSE, FALSE, 0);
+
+    GtkWidget* foot = gtk_label_new("支持 BEL、OSC 9、OSC 99、OSC 777 终端通知协议；重连回放历史输出不会误触提醒。");
+    gtk_style_context_add_class(gtk_widget_get_style_context(foot), "hud-hint-lbl");
+    gtk_label_set_xalign(GTK_LABEL(foot), 0.0f);
+    gtk_label_set_line_wrap(GTK_LABEL(foot), TRUE);
+    gtk_widget_set_margin_start(foot, 2);
+    gtk_widget_set_margin_end(foot, 2);
+    gtk_box_pack_start(GTK_BOX(outer), foot, FALSE, FALSE, 0);
+  }
+
+  void clearWindowUrgency() {
+    if (window_) gtk_window_set_urgency_hint(GTK_WINDOW(window_), FALSE);
+  }
+
+  static void onDbusNotifySignal(GDBusConnection*,
+                                 const gchar*,
+                                 const gchar*,
+                                 const gchar*,
+                                 const gchar* signal_name,
+                                 GVariant* parameters,
+                                 gpointer user_data) {
+    auto* self = static_cast<TermViewerApp*>(user_data);
+    if (!self || self->shutting_down_ || !signal_name || !parameters) return;
+    if (std::strcmp(signal_name, "ActionInvoked") == 0) {
+      guint32 nid = 0;
+      const gchar* action_key = nullptr;
+      g_variant_get(parameters, "(u&s)", &nid, &action_key);
+      auto it = self->dbus_notif_to_tab_.find(nid);
+      if (it != self->dbus_notif_to_tab_.end()) {
+        uint32_t lid = it->second;
+        self->dbus_notif_to_tab_.erase(it);
+        if (auto* t = self->findTab(lid)) {
+          if (t->dbus_notif_id == nid) t->dbus_notif_id = 0;
+          t->has_notification = false;
+          self->switchToTab(lid);
+        }
+        self->clearWindowUrgency();
+        if (self->window_) {
+          gtk_window_present_with_time(GTK_WINDOW(self->window_), GDK_CURRENT_TIME);
+        }
+      }
+    } else if (std::strcmp(signal_name, "NotificationClosed") == 0) {
+      guint32 nid = 0;
+      guint32 reason = 0;
+      g_variant_get(parameters, "(uu)", &nid, &reason);
+      auto it = self->dbus_notif_to_tab_.find(nid);
+      if (it != self->dbus_notif_to_tab_.end()) {
+        if (auto* t = self->findTab(it->second); t && t->dbus_notif_id == nid) {
+          t->dbus_notif_id = 0;
+        }
+        self->dbus_notif_to_tab_.erase(it);
+      }
+    }
+  }
+
+  bool ensureDbusNotifications() {
+    if (dbus_conn_) return true;
+    GError* err = nullptr;
+    dbus_conn_ = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    if (err) {
+      g_error_free(err);
+    }
+    if (!dbus_conn_) return false;
+    dbus_cancellable_ = g_cancellable_new();
+    dbus_action_sub_id_ = g_dbus_connection_signal_subscribe(
+        dbus_conn_,
+        "org.freedesktop.Notifications",
+        "org.freedesktop.Notifications",
+        "ActionInvoked",
+        "/org/freedesktop/Notifications",
+        nullptr,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        &TermViewerApp::onDbusNotifySignal,
+        this,
+        nullptr);
+    dbus_closed_sub_id_ = g_dbus_connection_signal_subscribe(
+        dbus_conn_,
+        "org.freedesktop.Notifications",
+        "org.freedesktop.Notifications",
+        "NotificationClosed",
+        "/org/freedesktop/Notifications",
+        nullptr,
+        G_DBUS_SIGNAL_FLAGS_NONE,
+        &TermViewerApp::onDbusNotifySignal,
+        this,
+        nullptr);
+    return true;
+  }
+
+  void closeDbusNotificationForTab(TabState* t) {
+    if (!t || t->dbus_notif_id == 0) return;
+    uint32_t nid = t->dbus_notif_id;
+    t->dbus_notif_id = 0;
+    dbus_notif_to_tab_.erase(nid);
+    if (dbus_conn_) {
+      g_dbus_connection_call(
+          dbus_conn_,
+          "org.freedesktop.Notifications",
+          "/org/freedesktop/Notifications",
+          "org.freedesktop.Notifications",
+          "CloseNotification",
+          g_variant_new("(u)", nid),
+          nullptr,
+          G_DBUS_CALL_FLAGS_NONE,
+          1000,
+          nullptr,
+          nullptr,
+          nullptr);
+    }
+  }
+
+  void teardownDbusNotifications() {
+    if (dbus_cancellable_) {
+      g_cancellable_cancel(dbus_cancellable_);
+      g_object_unref(dbus_cancellable_);
+      dbus_cancellable_ = nullptr;
+    }
+    if (dbus_conn_) {
+      if (dbus_action_sub_id_ != 0) {
+        g_dbus_connection_signal_unsubscribe(dbus_conn_, dbus_action_sub_id_);
+        dbus_action_sub_id_ = 0;
+      }
+      if (dbus_closed_sub_id_ != 0) {
+        g_dbus_connection_signal_unsubscribe(dbus_conn_, dbus_closed_sub_id_);
+        dbus_closed_sub_id_ = 0;
+      }
+      for (const auto& kv : dbus_notif_to_tab_) {
+        g_dbus_connection_call(
+            dbus_conn_,
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "CloseNotification",
+            g_variant_new("(u)", kv.first),
+            nullptr,
+            G_DBUS_CALL_FLAGS_NONE,
+            500,
+            nullptr,
+            nullptr,
+            nullptr);
+      }
+      dbus_notif_to_tab_.clear();
+      g_object_unref(dbus_conn_);
+      dbus_conn_ = nullptr;
+    } else {
+      dbus_notif_to_tab_.clear();
+    }
+  }
+
+  void sendDbusDesktopNotification(TabState* t, const std::string& summary, const std::string& body) {
+    if (!t || !ensureDbusNotifications()) return;
+    GVariantBuilder actions_b;
+    g_variant_builder_init(&actions_b, G_VARIANT_TYPE("as"));
+    g_variant_builder_add(&actions_b, "s", "default");
+    g_variant_builder_add(&actions_b, "s", "查看终端");
+
+    GVariantBuilder hints_b;
+    g_variant_builder_init(&hints_b, G_VARIANT_TYPE("a{sv}"));
+    g_variant_builder_add(&hints_b, "{sv}", "desktop-entry", g_variant_new_string("ldq-remote"));
+    g_variant_builder_add(&hints_b, "{sv}", "urgency", g_variant_new_byte(1));
+
+    GVariant* params = g_variant_new(
+        "(susssasa{sv}i)",
+        "LDQ 终端",
+        static_cast<guint32>(t->dbus_notif_id),
+        "ldq-remote",
+        summary.c_str(),
+        body.c_str(),
+        &actions_b,
+        &hints_b,
+        static_cast<gint32>(-1));
+
+    struct NotifyReplyCtx {
+      std::weak_ptr<bool> alive;
+      TermViewerApp* app;
+      uint32_t local_id;
+    };
+    auto* rctx = new NotifyReplyCtx{alive_flag_, this, t->local_id};
+    g_dbus_connection_call(
+        dbus_conn_,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        params,
+        G_VARIANT_TYPE("(u)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        3000,
+        dbus_cancellable_,
+        +[](GObject* source, GAsyncResult* res, gpointer data) {
+          std::unique_ptr<NotifyReplyCtx> ctx(static_cast<NotifyReplyCtx*>(data));
+          GError* err = nullptr;
+          GVariant* ret = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), res, &err);
+          if (err) g_error_free(err);
+          if (!ret) return;
+          guint32 nid = 0;
+          g_variant_get(ret, "(u)", &nid);
+          g_variant_unref(ret);
+          auto alive = ctx->alive.lock();
+          if (!alive || !*alive || !ctx->app || ctx->app->shutting_down_ || nid == 0) return;
+          if (auto* tab = ctx->app->findTab(ctx->local_id)) {
+            if (tab->dbus_notif_id != 0 && tab->dbus_notif_id != nid) {
+              ctx->app->dbus_notif_to_tab_.erase(tab->dbus_notif_id);
+            }
+            tab->dbus_notif_id = nid;
+            ctx->app->dbus_notif_to_tab_[nid] = ctx->local_id;
+          }
+        },
+        rctx);
+  }
+
+  void handleTabNotification(uint32_t lid, const TermNotification& n) {
+    if (shutting_down_ || !prefs_.notifyEnabled) return;
+    if (n.kind == TermNotificationKind::Bell && !prefs_.notifyOnBell) return;
+    auto* t = findTab(lid);
+    if (!t) return;
+
+    const bool is_active_tab = (lid == active_local_id_);
+    const bool is_window_focused = window_ ? (gtk_window_is_active(GTK_WINDOW(window_)) != FALSE) : window_active_;
+    const int64_t now = nowMonotonicMs();
+
+    // 1. Inactive tab unread indicator
+    if (!is_active_tab && prefs_.notifyTabBadge) {
+      if (!t->has_notification) {
+        t->has_notification = true;
+        if (editing_tab_id_ == 0 && !drag_active_) {
+          rebuildTabBar();
+        }
+      }
+    }
+
+    // 2. Taskbar / window attention when unfocused
+    if (!is_window_focused && prefs_.notifyAttention) {
+      if (now - t->last_attention_ms >= 1500) {
+        t->last_attention_ms = now;
+        if (window_) gtk_window_set_urgency_hint(GTK_WINDOW(window_), TRUE);
+      }
+    }
+
+    // 3. System desktop notification popup for rich OSC 9/99/777 events
+    if (n.kind != TermNotificationKind::Bell && prefs_.notifyDesktop && (!is_window_focused || !is_active_tab)) {
+      if (now - t->last_desktop_notify_ms >= 3000) {
+        t->last_desktop_notify_ms = now;
+        std::string tab_label = t->title.empty() ? (local_mode ? "本机终端" : device_name_) : t->title;
+        if (!local_mode && !device_name_.empty() && tab_label.find(device_name_) == std::string::npos) {
+          tab_label += " · " + device_name_;
+        }
+        std::string summary;
+        std::string body;
+        if (!n.title.empty() && !n.body.empty()) {
+          summary = n.title;
+          body = n.body;
+        } else if (!n.body.empty()) {
+          summary = tab_label;
+          body = n.body;
+        } else if (!n.title.empty()) {
+          summary = tab_label;
+          body = n.title;
+        } else {
+          summary = tab_label;
+          body = "终端有新通知";
+        }
+        sendDbusDesktopNotification(t, summary, body);
+      }
+    }
+
+    // 4. Optional sound
+    if (prefs_.notifySound && (!is_window_focused || !is_active_tab)) {
+      if (now - t->last_sound_ms >= 1200) {
+        t->last_sound_ms = now;
+        if (window_) {
+          if (GdkWindow* gw = gtk_widget_get_window(window_)) {
+            gdk_window_beep(gw);
+          }
+        }
+      }
+    }
+  }
+
   void buildHudAccountPage() {
     gtk_box_pack_start(GTK_BOX(hud_body_), makeHudHeader("账户与会话", true), FALSE, FALSE, 0);
     GtkWidget* scroll = gtk_scrolled_window_new(nullptr, nullptr);
@@ -4096,6 +4605,9 @@ class TermViewerApp {
         gtk_clipboard_store(cb);
       }
     });
+    tab->buffer->setNotificationCallback([this, lid](const TermNotification& n) {
+      handleTabNotification(lid, n);
+    });
     TabState* raw = tab.get();
     tabs_.push_back(std::move(tab));
     if (active_local_id_ == 0) active_local_id_ = raw->local_id;
@@ -4144,14 +4656,22 @@ class TermViewerApp {
   }
 
   void switchToTab(uint32_t local_id) {
-    if (!findTab(local_id)) return;
+    auto* t = findTab(local_id);
+    if (!t) return;
     if (editing_tab_id_ != 0 && editing_tab_id_ != local_id) {
       commitInlineRenameTab(true);
     }
+    bool had_notif = t->has_notification;
+    t->has_notification = false;
+    closeDbusNotificationForTab(t);
     bool changed = (active_local_id_ != local_id);
     active_local_id_ = local_id;
-    if (changed) {
+    if (had_notif && editing_tab_id_ == 0 && !drag_active_) {
+      rebuildTabBar();
+    } else if (changed) {
       updateTabBarActiveStyles();
+    }
+    if (changed) {
       updateWindowTitle();
       updateBanner();
       syncScrollbar();
@@ -4175,6 +4695,7 @@ class TermViewerApp {
       if (tabs_[i]->local_id == local_id) { idx = i; break; }
     }
     if (idx >= tabs_.size()) return;
+    closeDbusNotificationForTab(tabs_[idx].get());
     sendTabDetach(local_id);
     tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(idx));
     if (tabs_.empty()) {
@@ -4466,6 +4987,10 @@ class TermViewerApp {
         gtk_widget_set_margin_end(inner, 2);
         gtk_box_pack_start(GTK_BOX(inner), icon, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(inner), lbl, TRUE, TRUE, 0);
+        if (!is_active && t->has_notification && prefs_.notifyEnabled && prefs_.notifyTabBadge) {
+          uint32_t dot_col = 0xF59E0Bu;
+          gtk_box_pack_start(GTK_BOX(inner), makeIconWidget(8, 8, drawIconTabNotifyDot, &dot_col), FALSE, FALSE, 0);
+        }
 
         GtkWidget* tab_ev = gtk_event_box_new();
         gtk_style_context_add_class(gtk_widget_get_style_context(tab_ev), "ldq-tab-ev");
@@ -4741,7 +5266,10 @@ class TermViewerApp {
       auto* t = findTab(lid);
       if (!t || !t->buffer) return;
       if (seq > t->last_seq) t->last_seq = seq;
+      bool is_replay = (t->replay_end_seq > 0 && seq <= t->replay_end_seq);
+      t->buffer->setNotificationsSuppressed(is_replay);
       t->buffer->writeBytes(payload.data() + 12, payload.size() - 12);
+      t->buffer->setNotificationsSuppressed(false);
       if (lid == active_local_id_) {
         syncScrollbar();
         cursor_blink_on_ = true;
@@ -4896,13 +5424,18 @@ class TermViewerApp {
         auto* t = findTab(lid);
         if (!t) break;
         parseShellsArray(root.get("availableShells"));
+        uint64_t current_seq = static_cast<uint64_t>(std::max(0.0, root.getNumber("currentSeq", 0.0)));
+        uint64_t replay_base = static_cast<uint64_t>(std::max(0.0, root.getNumber("replayBaseSeq", 0.0)));
+        uint64_t sess_seq = 0;
         if (const auto* s = root.get("session"); s && s->isObject()) {
           t->session_id = s->getString("sessionId", t->session_id);
           t->shell_label = s->getString("shellLabel", t->shell_label);
           t->elevated = s->getBool("elevated", t->elevated);
           t->custom_title = s->getBool("customTitle", t->custom_title);
           t->title = s->getString("title", t->title);
+          sess_seq = static_cast<uint64_t>(std::max(0.0, s->getNumber("seq", 0.0)));
         }
+        t->replay_end_seq = std::max({t->replay_end_seq, current_seq, sess_seq, replay_base});
         t->status = TabStatus::Connected;
         t->reconnect_attempt = 0;
         t->last_error.clear();

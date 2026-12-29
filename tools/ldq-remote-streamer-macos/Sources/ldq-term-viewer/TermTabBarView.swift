@@ -16,6 +16,7 @@ struct TermTabDisplayItem {
     let status: TermTabStatus
     let active: Bool
     let editing: Bool
+    let hasNotification: Bool
 }
 
 protocol TermTabBarDelegate: AnyObject {
@@ -749,6 +750,12 @@ final class TermTabBarView: NSView, NSTextFieldDelegate {
                 ctx.saveGState()
                 ctx.setFillColor(nsColor(rgb: dotRgb, alpha: dotAlpha).cgColor)
                 ctx.fillEllipse(in: CGRect(x: closeBtnLeft - 7.0 - 3.0, y: 18.0 - 3.0, width: 6.0, height: 6.0))
+                ctx.restoreGState()
+                rightTextEdge -= 14.0
+            } else if !item.active && item.hasNotification {
+                ctx.saveGState()
+                ctx.setFillColor(nsColor(rgb: 0xF59E0B, alpha: 0.96).cgColor)
+                ctx.fillEllipse(in: CGRect(x: closeBtnLeft - 7.0 - 3.2, y: 18.0 - 3.2, width: 6.4, height: 6.4))
                 ctx.restoreGState()
                 rightTextEdge -= 14.0
             }

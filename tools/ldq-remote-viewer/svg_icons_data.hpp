@@ -114,6 +114,13 @@ inline constexpr const char* kSvgStrokePathsNavSecurity[] = {
 };
 inline constexpr SvgStrokeIconSpec kSvgIconNavSecurity{kSvgStrokePathsNavSecurity, 2, nullptr, 0, 73.39f};
 
+inline constexpr const char* kSvgStrokePathsNavNotify[] = {
+    "M 512 110.9 V 187.7",
+    "M 264.5 435.2 A 247.5 247.5 0 0 1 759.5 435.2 V 546.1 C 759.5 627.2 793.6 691.2 844.8 733.9 C 874.7 759.5 857.6 802.1 819.2 802.1 H 204.8 C 166.4 802.1 149.3 759.5 179.2 733.9 C 230.4 691.2 264.5 627.2 264.5 546.1 Z",
+    "M 409.6 802.1 A 102.4 102.4 0 0 0 614.4 802.1",
+};
+inline constexpr SvgStrokeIconSpec kSvgIconNavNotify{kSvgStrokePathsNavNotify, 3, nullptr, 0, 71.68f};
+
 inline constexpr const char* kSvgStrokePathsNavNetwork[] = {
     "M 136.5 512 A 375.5 375.5 0 1 0 887.5 512 A 375.5 375.5 0 1 0 136.5 512 Z",
     "M 136.5 512 H 887.5",

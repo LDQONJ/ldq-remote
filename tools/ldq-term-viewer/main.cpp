@@ -29,6 +29,10 @@ static constexpr UINT_PTR kTimerBgSync    = 3;
 static constexpr UINT_PTR kTimerReconnect = 4;
 static constexpr UINT_PTR kTimerToast      = 5;
 static constexpr UINT_PTR kTimerTermTileHold = 6;
+static constexpr UINT_PTR kTimerTrayCleanup = 7;
+
+static constexpr UINT WM_TERM_TRAY_NOTIFY = WM_APP + 42;
+static constexpr UINT kTrayNotifyIconId = 1;
 
 static constexpr DWORD kAttachBackoffMs[] = {500, 1000, 2000, 4000, 5000};
 
@@ -265,6 +269,13 @@ static uint64_t nowMs() {
           .count());
 }
 
+static void copyWideTrunc(wchar_t* dst, size_t cap, const std::wstring& src) {
+  if (!dst || cap == 0) return;
+  size_t n = std::min(src.size(), cap - 1);
+  if (n > 0) std::memcpy(dst, src.data(), n * sizeof(wchar_t));
+  dst[n] = L'\0';
+}
+
 struct ShellOption {
   std::string id;
   std::string label;
@@ -281,6 +292,11 @@ struct TabState {
   bool elevated = true;
   TabStatus status = TabStatus::Connecting;
   uint64_t lastSeq = 0;
+  uint64_t replayEndSeq = 0;
+  bool hasNotification = false;
+  uint64_t lastAttentionMs = 0;
+  uint64_t lastSoundMs = 0;
+  uint64_t lastDesktopNotifyMs = 0;
   std::string lastError;
   uint64_t connectedAtMs = 0;
   uint64_t retryAtMs = 0;
@@ -695,7 +711,143 @@ private:
         setClipboardUtf8(hwnd_, utf8);
       }
     });
+    buf->setNotificationCallback([this, localId](const TermNotification& n) {
+      handleTabNotification(localId, n);
+    });
     return buf;
+  }
+
+  void stopWindowFlash() {
+    if (!hwnd_) return;
+    FLASHWINFO fwi{};
+    fwi.cbSize = sizeof(fwi);
+    fwi.hwnd = hwnd_;
+    fwi.dwFlags = FLASHW_STOP;
+    FlashWindowEx(&fwi);
+  }
+
+  void removeTrayNotifyIcon() {
+    if (hwnd_) KillTimer(hwnd_, kTimerTrayCleanup);
+    if (!trayNotifyAdded_ || !hwnd_) {
+      trayNotifyAdded_ = false;
+      trayNotifyTabId_ = 0;
+      return;
+    }
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd_;
+    nid.uID = kTrayNotifyIconId;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    trayNotifyAdded_ = false;
+    trayNotifyTabId_ = 0;
+  }
+
+  void showDesktopBalloonNotification(TabState* tab, const std::wstring& title, const std::wstring& body) {
+    if (!hwnd_ || !tab) return;
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = hwnd_;
+    nid.uID = kTrayNotifyIconId;
+    nid.uCallbackMessage = WM_TERM_TRAY_NOTIFY;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_INFO;
+    HICON icon = reinterpret_cast<HICON>(SendMessageW(hwnd_, WM_GETICON, ICON_SMALL, 0));
+    if (!icon) icon = reinterpret_cast<HICON>(GetClassLongPtrW(hwnd_, GCLP_HICONSM));
+    if (!icon) icon = LoadIconW(nullptr, IDI_APPLICATION);
+    nid.hIcon = icon;
+    copyWideTrunc(nid.szTip, sizeof(nid.szTip) / sizeof(nid.szTip[0]), L"LDQ 终端");
+    copyWideTrunc(nid.szInfoTitle, sizeof(nid.szInfoTitle) / sizeof(nid.szInfoTitle[0]), title);
+    copyWideTrunc(nid.szInfo, sizeof(nid.szInfo) / sizeof(nid.szInfo[0]), body);
+    nid.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME | (prefs_.notifySound ? 0u : NIIF_NOSOUND);
+
+    if (!trayNotifyAdded_) {
+      if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+        trayNotifyAdded_ = true;
+        nid.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &nid);
+      }
+    } else {
+      if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
+        if (Shell_NotifyIconW(NIM_ADD, &nid)) {
+          nid.uVersion = NOTIFYICON_VERSION_4;
+          Shell_NotifyIconW(NIM_SETVERSION, &nid);
+        }
+      }
+    }
+    trayNotifyTabId_ = tab->localId;
+    SetTimer(hwnd_, kTimerTrayCleanup, 20000, nullptr);
+  }
+
+  void handleTabNotification(uint32_t localId, const TermNotification& n) {
+    if (!hwnd_ || !prefs_.notifyEnabled) return;
+    if (n.kind == TermNotificationKind::Bell && !prefs_.notifyOnBell) return;
+    auto* t = getTab(localId);
+    if (!t) return;
+
+    const bool isActiveTab = (localId == activeTabId_);
+    const bool isWindowFocused = focused_ && (GetForegroundWindow() == hwnd_) && !IsIconic(hwnd_);
+    const uint64_t now = nowMs();
+
+    // 1. Inactive tab unread indicator
+    if (!isActiveTab && prefs_.notifyTabBadge) {
+      if (!t->hasNotification) {
+        t->hasNotification = true;
+        repaint();
+      }
+    }
+
+    // 2. Taskbar icon flash when window is unfocused
+    if (!isWindowFocused && prefs_.notifyAttention) {
+      if (now - t->lastAttentionMs >= 1500) {
+        t->lastAttentionMs = now;
+        FLASHWINFO fwi{};
+        fwi.cbSize = sizeof(fwi);
+        fwi.hwnd = hwnd_;
+        fwi.dwFlags = FLASHW_TRAY | FLASHW_TIMERNOFG;
+        fwi.uCount = 0;
+        fwi.dwTimeout = 0;
+        FlashWindowEx(&fwi);
+      }
+    }
+
+    // 3. System desktop notification (Action Center / balloon) for OSC 9/99/777
+    bool sentBalloonWithSound = false;
+    if (n.kind != TermNotificationKind::Bell && prefs_.notifyDesktop && (!isWindowFocused || !isActiveTab)) {
+      if (now - t->lastDesktopNotifyMs >= 3000) {
+        t->lastDesktopNotifyMs = now;
+        std::wstring tabLabel = utf8ToWideStr(t->title);
+        if (tabLabel.empty()) tabLabel = localMode_ ? L"本机终端" : deviceName_;
+        if (!localMode_ && !deviceName_.empty() && tabLabel.find(deviceName_) == std::wstring::npos) {
+          tabLabel += L" · " + deviceName_;
+        }
+        std::wstring nTitle = utf8ToWideStr(n.title);
+        std::wstring nBody = utf8ToWideStr(n.body);
+        std::wstring summary;
+        std::wstring body;
+        if (!nTitle.empty() && !nBody.empty()) {
+          summary = nTitle;
+          body = nBody;
+        } else if (!nBody.empty()) {
+          summary = tabLabel;
+          body = nBody;
+        } else if (!nTitle.empty()) {
+          summary = tabLabel;
+          body = nTitle;
+        } else {
+          summary = tabLabel;
+          body = L"终端有新通知";
+        }
+        showDesktopBalloonNotification(t, summary, body);
+        if (prefs_.notifySound) sentBalloonWithSound = true;
+      }
+    }
+
+    // 4. Optional sound (avoid double-beep if balloon already played sound)
+    if (prefs_.notifySound && !sentBalloonWithSound && (!isWindowFocused || !isActiveTab)) {
+      if (now - t->lastSoundMs >= 1200) {
+        t->lastSoundMs = now;
+        MessageBeep(MB_OK);
+      }
+    }
   }
 
   bool defaultNewTabElevated() const {
@@ -866,6 +1018,8 @@ private:
   void activateTab(uint32_t localId) {
     auto* t = getTab(localId);
     if (!t) return;
+    t->hasNotification = false;
+    if (trayNotifyTabId_ == localId) removeTrayNotifyIcon();
     activeTabId_ = localId;
     showEmptyCard_ = false;
     if (t->status == TabStatus::Detached && !t->sessionId.empty()) {
@@ -899,6 +1053,7 @@ private:
     }
     if (idx >= tabs_.size()) return;
     if (editingTabId_ == localId) closeRenameEdit(false);
+    if (trayNotifyTabId_ == localId) removeTrayNotifyIcon();
     tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(idx));
     if (tabs_.empty()) {
       activeTabId_ = 0;
@@ -1303,7 +1458,10 @@ private:
           shells_.clear();
           for (const auto& s : shArr->arrVal) shells_.push_back({s.getString("id"), s.getString("label")});
         }
+        uint64_t currentSeq = static_cast<uint64_t>(std::max<int64_t>(0, v.getInt("currentSeq")));
+        uint64_t sessSeq = 0;
         if (auto* sess = v.get("session"); sess && sess->isObject()) {
+          sessSeq = static_cast<uint64_t>(std::max<int64_t>(0, sess->getInt("seq")));
           std::string sid = sess->getString("sessionId");
           if (!sid.empty()) t->sessionId = sid;
           t->shell = sess->getString("shell", t->shell);
@@ -1320,6 +1478,7 @@ private:
         }
         uint64_t baseSeq = static_cast<uint64_t>(std::max<int64_t>(0, v.getInt("replayBaseSeq")));
         if (baseSeq > t->lastSeq) t->lastSeq = baseSeq;
+        t->replayEndSeq = std::max({t->replayEndSeq, currentSeq, sessSeq, baseSeq});
         t->status = TabStatus::Connected;
         t->lastError.clear();
         t->connectedAtMs = nowMs();
@@ -1339,7 +1498,10 @@ private:
         auto* t = getTab(lid);
         if (!t || !t->buf) break;
         if (seq > t->lastSeq) t->lastSeq = seq;
+        bool isReplay = (t->replayEndSeq > 0 && seq <= t->replayEndSeq);
+        t->buf->setNotificationsSuppressed(isReplay);
         t->buf->writeBytes(payload.data() + 12, payload.size() - 12);
+        t->buf->setNotificationsSuppressed(false);
         if (lid == activeTabId_) {
           updateImePosition();
           repaint();
@@ -2058,6 +2220,46 @@ private:
         setPanelPage(PanelPage::Display);
         repaint();
         break;
+      case HitKind::NavNotify:
+        setPanelPage(PanelPage::Notify);
+        repaint();
+        break;
+      case HitKind::NotifyEnabled:
+        prefs_.notifyEnabled = !prefs_.notifyEnabled;
+        if (!prefs_.notifyEnabled) {
+          stopWindowFlash();
+          removeTrayNotifyIcon();
+        }
+        savePrefs(prefs_);
+        repaint();
+        break;
+      case HitKind::NotifyAttention:
+        prefs_.notifyAttention = !prefs_.notifyAttention;
+        if (!prefs_.notifyAttention) stopWindowFlash();
+        savePrefs(prefs_);
+        repaint();
+        break;
+      case HitKind::NotifyDesktop:
+        prefs_.notifyDesktop = !prefs_.notifyDesktop;
+        if (!prefs_.notifyDesktop) removeTrayNotifyIcon();
+        savePrefs(prefs_);
+        repaint();
+        break;
+      case HitKind::NotifyTabBadge:
+        prefs_.notifyTabBadge = !prefs_.notifyTabBadge;
+        savePrefs(prefs_);
+        repaint();
+        break;
+      case HitKind::NotifySound:
+        prefs_.notifySound = !prefs_.notifySound;
+        savePrefs(prefs_);
+        repaint();
+        break;
+      case HitKind::NotifyOnBell:
+        prefs_.notifyOnBell = !prefs_.notifyOnBell;
+        savePrefs(prefs_);
+        repaint();
+        break;
       case HitKind::NavNetwork:
         netDraftDirty_ = false;
         netDraftMode_ = netState_.transportMode == "RELAY_ONLY" ? "RELAY_ONLY" : "P2P_FIRST";
@@ -2585,10 +2787,26 @@ private:
         return 0;
       }
 
+      case WM_ACTIVATE:
+        if (LOWORD(wp) != WA_INACTIVE) {
+          stopWindowFlash();
+          if (auto* t = getActiveTab()) {
+            t->hasNotification = false;
+            if (trayNotifyTabId_ == t->localId) removeTrayNotifyIcon();
+          }
+          repaint();
+        }
+        break;
+
       case WM_SETFOCUS:
         focused_ = true;
         cursorBlinkOn_ = true;
-        if (auto* t = getActiveTab(); t && t->buf) t->buf->setFocus(true);
+        stopWindowFlash();
+        if (auto* t = getActiveTab()) {
+          t->hasNotification = false;
+          if (trayNotifyTabId_ == t->localId) removeTrayNotifyIcon();
+          if (t->buf) t->buf->setFocus(true);
+        }
         updateImePosition();
         repaint();
         return 0;
@@ -2656,7 +2874,8 @@ private:
         st.tabs.reserve(tabs_.size());
         for (const auto& t : tabs_) {
           st.tabs.push_back({t->localId, utf8ToWideStr(t->title), t->status,
-                             t->localId == activeTabId_, t->localId == editingTabId_});
+                             t->localId == activeTabId_, t->localId == editingTabId_,
+                             t->hasNotification});
         }
         auto* act = getActiveTab();
         st.activeBuffer = act ? act->buf.get() : nullptr;
@@ -2762,6 +2981,8 @@ private:
           KillTimer(hwnd, kTimerToast);
           toastText_.clear();
           repaint();
+        } else if (wp == kTimerTrayCleanup) {
+          removeTrayNotifyIcon();
         } else if (wp == kTimerTermTileHold) {
           KillTimer(hwnd, kTimerTermTileHold);
           if (!termTilePressedKey_.empty() && panelOpen_ && panelPage_ == PanelPage::Home &&
@@ -2774,6 +2995,24 @@ private:
           }
         }
         return 0;
+
+      case WM_TERM_TRAY_NOTIFY: {
+        UINT ev = LOWORD(lp);
+        if (ev == NIN_BALLOONUSERCLICK || ev == WM_LBUTTONUP) {
+          uint32_t targetTab = trayNotifyTabId_;
+          removeTrayNotifyIcon();
+          if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+          ShowWindow(hwnd, SW_SHOW);
+          SetForegroundWindow(hwnd);
+          stopWindowFlash();
+          if (targetTab != 0 && getTab(targetTab)) {
+            activateTab(targetTab);
+          }
+        } else if (ev == NIN_BALLOONTIMEOUT || ev == NIN_BALLOONHIDE) {
+          removeTrayNotifyIcon();
+        }
+        return 0;
+      }
 
       case WM_TERM_PIPE_MSG: {
         auto frames = pipe_.takePendingFrames();
@@ -3568,6 +3807,9 @@ private:
         KillTimer(hwnd, kTimerReconnect);
         KillTimer(hwnd, kTimerToast);
         KillTimer(hwnd, kTimerTermTileHold);
+        KillTimer(hwnd, kTimerTrayCleanup);
+        stopWindowFlash();
+        removeTrayNotifyIcon();
         for (const auto& t : tabs_) {
           if (t->status == TabStatus::Connected) pipe_.sendTabDetach(t->localId);
         }
@@ -3639,6 +3881,8 @@ private:
   bool suppressNextChar_ = false;
 
   bool focused_ = true;
+  bool trayNotifyAdded_ = false;
+  uint32_t trayNotifyTabId_ = 0;
   bool windowReady_ = false;
   bool inSizeMove_ = false;
   bool cursorBlinkOn_ = true;

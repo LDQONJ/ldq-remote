@@ -757,6 +757,7 @@ func (n *nativeTermUIProc) handleOpenTab(p termUIConn, localID uint32, req tunne
 		"session":         resp.Session,
 		"availableShells": resp.AvailableShells,
 		"replayBaseSeq":   resp.ReplayBaseSeq,
+		"currentSeq":      resp.CurrentSeq,
 		"connected":       connected,
 		"routeLabel":      routeLabel,
 		"rttMs":           rttMs,

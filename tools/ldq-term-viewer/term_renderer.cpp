@@ -27,6 +27,7 @@ enum TermSvgIcon {
   kSvgNavDisplay = 3,
   kSvgNavSecurity = 4,
   kSvgNavNetwork = 5,
+  kSvgNavNotify = 6,
 };
 
 std::wstring trimLowerWide(const std::wstring& src) {
@@ -1450,6 +1451,10 @@ void TermRenderer::drawTitlebar(const RenderFrameState& st) {
       brush_->SetColor(rgb(dCol, tab.status == TabStatus::Detached ? 0.82f : 1.0f));
       rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(closeBtnLeft - 7.0f, 18.0f), 3.0f, 3.0f), brush_.get());
       rightTextEdge -= 14.0f;
+    } else if (!tab.active && tab.hasNotification && st.prefs.notifyEnabled && st.prefs.notifyTabBadge) {
+      brush_->SetColor(rgb(0xF59E0Bu, 0.96f));
+      rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(closeBtnLeft - 7.0f, 18.0f), 3.2f, 3.2f), brush_.get());
+      rightTextEdge -= 14.0f;
     }
 
     D2D1_RECT_F rTitle = D2D1::RectF(tx + 30.0f, 6.0f, rightTextEdge, 30.0f);
@@ -1818,7 +1823,7 @@ void TermRenderer::drawScrollbar(const RenderFrameState& st) {
 }
 
 void TermRenderer::drawSvgIcon(int iconIdx, float cx, float cy, float size, uint32_t color, float alpha) {
-  if (!d2dFactory_ || !rt_ || !brush_ || iconIdx < 0 || iconIdx >= 6 || size <= 1.0f) return;
+  if (!d2dFactory_ || !rt_ || !brush_ || iconIdx < 0 || iconIdx >= 7 || size <= 1.0f) return;
   auto& cachedStroke = svgStrokeIcons_[iconIdx];
   auto& cachedFill = svgFillIcons_[iconIdx];
   if (!cachedStroke) {
@@ -1830,6 +1835,7 @@ void TermRenderer::drawSvgIcon(int iconIdx, float cx, float cy, float size, uint
       case kSvgNavDisplay: spec = &ldq_viewer::kSvgIconNavDisplay; break;
       case kSvgNavSecurity: spec = &ldq_viewer::kSvgIconNavSecurity; break;
       case kSvgNavNetwork: spec = &ldq_viewer::kSvgIconNavNetwork; break;
+      case kSvgNavNotify: spec = &ldq_viewer::kSvgIconNavNotify; break;
       default: return;
     }
     cachedStroke = buildSvgGeom(d2dFactory_.get(), spec->strokePaths, spec->strokeCount);
@@ -1977,9 +1983,10 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
 
   float panelW = std::min(352.0f, std::max(276.0f, viewW_ - 68.0f));
   // Exact 12px uniform padding on left/right/top-below-divider/bottom:
-  float homeH = st.localMode ? 306.0f : 350.0f;
+  float homeH = st.localMode ? 351.0f : 395.0f;
   float wantH = st.panelPage == PanelPage::Home ? homeH
               : st.panelPage == PanelPage::Display ? 615.0f
+              : st.panelPage == PanelPage::Notify ? 470.0f
               : st.panelPage == PanelPage::Network ? 540.0f
               : st.panelPage == PanelPage::Session ? 290.0f : 440.0f;
   float maxH = std::max(200.0f, viewH_ - kTitlebarDip - 20.0f);
@@ -2068,6 +2075,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     hits_.push_back({rBack, HitKind::PanelBack, 0, {}});
 
     const wchar_t* title = st.panelPage == PanelPage::Display ? L"显示与外观"
+                         : st.panelPage == PanelPage::Notify ? L"通知提醒"
                          : st.panelPage == PanelPage::Network ? L"网络与线路"
                          : st.panelPage == PanelPage::Session ? L"账户与会话"
                          : st.panelPage == PanelPage::FontLatin ? L"选择英文字体"
@@ -2190,10 +2198,12 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     netContentH = h;
     panelMaxScrollY_ = std::max(0.0f, netContentH - bodyH);
     scrollY = std::clamp(st.panelScrollY, 0.0f, panelMaxScrollY_);
-  } else if (st.panelPage == PanelPage::Display || isFontPage) {
+  } else if (st.panelPage == PanelPage::Display || st.panelPage == PanelPage::Notify || isFontPage) {
     float contentH = 0.0f;
     if (st.panelPage == PanelPage::Display) {
       contentH = 678.0f; // 12 + 312 + 12 + 330 + 12
+    } else if (st.panelPage == PanelPage::Notify) {
+      contentH = 420.0f; // 12 + 54 + 12 + 294 + 10 + 30 + 8
     } else if (filteredFonts.empty()) {
       contentH = 68.0f;
     } else {
@@ -2280,7 +2290,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
     }
     cy += 62.0f;
 
-    float navH = st.localMode ? 92.0f : 136.0f;
+    float navH = st.localMode ? 137.0f : 181.0f;
     D2D1_RECT_F rNav = D2D1::RectF(ix0, cy, ix1, cy + navH);
     fillRoundRect(rNav, 12.0f, th.surfaceSubtle);
     drawRoundRect(rNav, 12.0f, th.hairlineBorder, 1.0f);
@@ -2298,18 +2308,94 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
       pushClippedHit(rRow, hk);
     };
     std::wstring dispVal = formatFontSizePtWide(st.prefs.fontSizePt) + L" · " + utf8ToWide(st.scheme.name);
+    std::wstring notifyVal = !st.prefs.notifyEnabled ? L"已关闭"
+                           : (st.prefs.notifyAttention && st.prefs.notifyDesktop) ? L"已开启"
+                           : st.prefs.notifyDesktop ? L"桌面通知"
+                           : st.prefs.notifyAttention ? L"任务栏提醒"
+                           : st.prefs.notifyTabBadge ? L"标签标记"
+                           : st.prefs.notifySound ? L"提示音" : L"已开启";
     drawNavRow(cy + 2.0f, 44.0f, kSvgNavDisplay, L"显示与外观", dispVal, HitKind::NavDisplay);
     fillRect(D2D1::RectF(ix0 + 12.0f, cy + 46.0f, ix1 - 12.0f, cy + 47.0f), th.hairlineBorder);
+    drawNavRow(cy + 47.0f, 44.0f, kSvgNavNotify, L"通知提醒", notifyVal, HitKind::NavNotify);
+    fillRect(D2D1::RectF(ix0 + 12.0f, cy + 91.0f, ix1 - 12.0f, cy + 92.0f), th.hairlineBorder);
     if (!st.localMode) {
       std::wstring netVal = st.routeBadge.empty()
                                 ? (st.tunnelConnected ? L"已连接" : L"未连接")
                                 : st.routeBadge;
-      drawNavRow(cy + 47.0f, 44.0f, kSvgNavNetwork, L"网络与线路", netVal, HitKind::NavNetwork);
-      fillRect(D2D1::RectF(ix0 + 12.0f, cy + 91.0f, ix1 - 12.0f, cy + 92.0f), th.hairlineBorder);
-      drawNavRow(cy + 92.0f, 42.0f, kSvgNavSecurity, L"账户与会话", st.credLabel, HitKind::NavSession);
+      drawNavRow(cy + 92.0f, 44.0f, kSvgNavNetwork, L"网络与线路", netVal, HitKind::NavNetwork);
+      fillRect(D2D1::RectF(ix0 + 12.0f, cy + 136.0f, ix1 - 12.0f, cy + 137.0f), th.hairlineBorder);
+      drawNavRow(cy + 137.0f, 42.0f, kSvgNavSecurity, L"账户与会话", st.credLabel, HitKind::NavSession);
     } else {
-      drawNavRow(cy + 47.0f, 43.0f, kSvgNavSecurity, L"账户与会话", st.credLabel, HitKind::NavSession);
+      drawNavRow(cy + 92.0f, 43.0f, kSvgNavSecurity, L"账户与会话", st.credLabel, HitKind::NavSession);
     }
+  } else if (st.panelPage == PanelPage::Notify) {
+    auto drawToggleRow = [&](float ry, float rh, const wchar_t* title, const wchar_t* sub,
+                             bool value, bool enabled, HitKind hk) {
+      D2D1_RECT_F rRow = D2D1::RectF(ix0 + 4.0f, ry, ix1 - 4.0f, ry + rh);
+      bool hover = enabled && (st.hoveredKind == hk);
+      if (hover) fillRoundRect(rRow, 8.0f, th.rowHoverBg, th.rowHoverAlpha);
+      float alpha = enabled ? 1.0f : 0.45f;
+      drawText(title, D2D1::RectF(ix0 + 12.0f, ry + 5.0f, ix1 - 60.0f, ry + 24.0f), uiFmt_.get(), th.textPrimary, alpha);
+      drawText(sub, D2D1::RectF(ix0 + 12.0f, ry + 24.0f, ix1 - 60.0f, ry + rh - 4.0f), uiTinyFmt_.get(), th.textMuted, alpha);
+      float swW = 40.0f, swH = 22.0f;
+      D2D1_RECT_F rSw = D2D1::RectF(ix1 - 12.0f - swW, (rRow.top + rRow.bottom - swH) * 0.5f,
+                                    ix1 - 12.0f, (rRow.top + rRow.bottom + swH) * 0.5f);
+      fillRoundRect(rSw, swH * 0.5f, value ? th.accentPrimary : th.appBg, alpha);
+      drawRoundRect(rSw, swH * 0.5f, value ? th.accentPrimary : th.borderStrong, 1.0f, alpha);
+      float swX = value ? (rSw.right - 11.0f) : (rSw.left + 11.0f);
+      brush_->SetColor(rgb(value ? th.accentOnPrimary : th.textSecondary, alpha));
+      rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(swX, rSw.top + swH * 0.5f), 7.0f, 7.0f), brush_.get());
+      if (enabled) pushClippedHit(rRow, hk);
+    };
+
+    // Card 1: Master switch
+    D2D1_RECT_F rN1 = D2D1::RectF(ix0, cy, ix1, cy + 54.0f);
+    fillRoundRect(rN1, 12.0f, th.surfaceSubtle);
+    drawRoundRect(rN1, 12.0f, th.hairlineBorder, 1.0f);
+    drawToggleRow(cy + 4.0f, 46.0f, L"终端通知提醒", L"接收终端程序的进度与完成提醒",
+                  st.prefs.notifyEnabled, true, HitKind::NotifyEnabled);
+    cy += 66.0f;
+
+    // Card 2: Reaction channels & triggers
+    D2D1_RECT_F rN2 = D2D1::RectF(ix0, cy, ix1, cy + 294.0f);
+    fillRoundRect(rN2, 12.0f, th.surfaceSubtle);
+    drawRoundRect(rN2, 12.0f, th.hairlineBorder, 1.0f);
+    bool en = st.prefs.notifyEnabled;
+    float secAlpha = en ? 1.0f : 0.45f;
+    drawText(L"提醒方式", D2D1::RectF(ix0 + 12.0f, cy + 8.0f, ix1 - 12.0f, cy + 24.0f),
+             uiSmallFmt_.get(), th.textSecondary, secAlpha);
+    float ry = cy + 26.0f;
+    drawToggleRow(ry, 44.0f, L"任务栏图标闪烁", L"窗口未聚焦时闪烁任务栏图标",
+                  st.prefs.notifyAttention, en, HitKind::NotifyAttention);
+    ry += 45.0f;
+    fillRect(D2D1::RectF(ix0 + 12.0f, ry, ix1 - 12.0f, ry + 1.0f), th.hairlineBorder);
+    ry += 2.0f;
+    drawToggleRow(ry, 44.0f, L"系统桌面通知", L"后台通知弹窗，点击直达对应标签",
+                  st.prefs.notifyDesktop, en, HitKind::NotifyDesktop);
+    ry += 45.0f;
+    fillRect(D2D1::RectF(ix0 + 12.0f, ry, ix1 - 12.0f, ry + 1.0f), th.hairlineBorder);
+    ry += 2.0f;
+    drawToggleRow(ry, 44.0f, L"标签页未读标记", L"在非当前标签页显示未读提醒圆点",
+                  st.prefs.notifyTabBadge, en, HitKind::NotifyTabBadge);
+    ry += 45.0f;
+    fillRect(D2D1::RectF(ix0 + 12.0f, ry, ix1 - 12.0f, ry + 1.0f), th.hairlineBorder);
+    ry += 2.0f;
+    drawToggleRow(ry, 44.0f, L"通知提示音", L"后台收到提醒时播放系统提示音",
+                  st.prefs.notifySound, en, HitKind::NotifySound);
+    ry += 46.0f;
+    fillRect(D2D1::RectF(ix0 + 12.0f, ry, ix1 - 12.0f, ry + 1.0f), th.hairlineBorder);
+    ry += 4.0f;
+    drawText(L"触发来源", D2D1::RectF(ix0 + 12.0f, ry, ix1 - 12.0f, ry + 16.0f),
+             uiSmallFmt_.get(), th.textSecondary, secAlpha);
+    ry += 18.0f;
+    drawToggleRow(ry, 44.0f, L"响应 BEL 响铃", L"兼容 \\a 响铃提醒（仅任务栏与标签）",
+                  st.prefs.notifyOnBell, en, HitKind::NotifyOnBell);
+    cy += 304.0f;
+
+    drawText(L"支持 BEL、OSC 9、OSC 99、OSC 777 终端通知协议",
+             D2D1::RectF(ix0 + 4.0f, cy, ix1 - 4.0f, cy + 16.0f), uiTinyFmt_.get(), th.textMuted);
+    drawText(L"重连回放历史输出不会误触提醒",
+             D2D1::RectF(ix0 + 4.0f, cy + 15.0f, ix1 - 4.0f, cy + 31.0f), uiTinyFmt_.get(), th.textMuted);
   } else if (st.panelPage == PanelPage::Network) {
     auto fmtBytes = [](uint64_t b) -> std::string {
       char buf[48];

@@ -27,6 +27,9 @@ public abstract class TerminalOutput {
     /** Notify the terminal client that a bell character (ASCII 7, bell, BEL, \a, ^G)) has been received. */
     public abstract void onBell();
 
+    /** Notify the terminal client of a rich terminal notification (OSC 9 / OSC 99 / OSC 777). */
+    public void onTerminalNotification(String title, String body) {}
+
     public abstract void onColorsChanged();
 
 }

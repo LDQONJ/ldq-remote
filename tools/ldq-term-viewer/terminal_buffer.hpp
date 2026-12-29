@@ -23,6 +23,19 @@ extern "C" {
 
 namespace ldq::termui {
 
+enum class TermNotificationKind : uint8_t {
+  Bell = 0,
+  Osc9 = 1,
+  Osc99 = 2,
+  Osc777 = 3,
+};
+
+struct TermNotification {
+  TermNotificationKind kind = TermNotificationKind::Bell;
+  std::string title;
+  std::string body;
+};
+
 struct RenderCell {
   uint32_t chars[VTERM_MAX_CHARS_PER_CELL] = {};
   uint8_t charCount = 0;
@@ -56,6 +69,7 @@ public:
   using OutputFn = std::function<void(const char*, size_t)>;
   using TitleFn = std::function<void(const std::string&)>;
   using ClipboardFn = std::function<void(int selectionMask, const std::string& utf8)>;
+  using NotificationFn = std::function<void(const TermNotification&)>;
 
   TerminalBuffer(int cols, int rows, const ColorScheme& scheme);
   ~TerminalBuffer();
@@ -66,6 +80,9 @@ public:
   void setOutputCallback(OutputFn fn) { onOutput_ = std::move(fn); }
   void setTitleCallback(TitleFn fn) { onTitle_ = std::move(fn); }
   void setClipboardCallback(ClipboardFn fn) { onClipboard_ = std::move(fn); }
+  void setNotificationCallback(NotificationFn fn) { onNotification_ = std::move(fn); }
+  void setNotificationsSuppressed(bool suppressed) { notificationsSuppressed_ = suppressed; }
+  bool notificationsSuppressed() const { return notificationsSuppressed_; }
 
   void applyColorScheme(const ColorScheme& scheme);
   void writeBytes(const void* data, size_t len);
@@ -160,16 +177,33 @@ private:
   static int cbSbPopLine(int cols, VTermScreenCell* cells, void* user);
   static int cbSbClear(void* user);
   static int cbSelectionSet(VTermSelectionMask mask, VTermStringFragment frag, void* user);
+  static int cbOscFallback(int command, VTermStringFragment frag, void* user);
+
+  void emitNotification(TermNotificationKind kind, const std::string& title, const std::string& body);
+  void handleOscNotification(int command, const std::string& payload);
+  void handleOsc99Notification(const std::string& payload);
 
   VTerm* vt_ = nullptr;
   VTermState* state_ = nullptr;
   VTermScreen* screen_ = nullptr;
   VTermScreenCallbacks cbs_{};
+  VTermStateFallbacks fbCbs_{};
   VTermSelectionCallbacks selCbs_{};
   static constexpr size_t kMaxOsc52Bytes = 1024 * 1024;
+  static constexpr size_t kMaxOscNotifyBytes = 8192;
   char selDecodeBuf_[4096]{};
   std::string selAccum_;
   bool selOverflow_ = false;
+  int oscNotifyCmd_ = -1;
+  std::string oscNotifyAccum_;
+  bool oscNotifyOverflow_ = false;
+  struct PendingOsc99 {
+    std::string id;
+    std::string title;
+    std::string body;
+  };
+  std::vector<PendingOsc99> osc99Pending_;
+  bool notificationsSuppressed_ = false;
 
   int cols_ = 80;
   int rows_ = 24;
@@ -201,6 +235,7 @@ private:
   OutputFn onOutput_;
   TitleFn onTitle_;
   ClipboardFn onClipboard_;
+  NotificationFn onNotification_;
 };
 
 } // namespace ldq::termui
