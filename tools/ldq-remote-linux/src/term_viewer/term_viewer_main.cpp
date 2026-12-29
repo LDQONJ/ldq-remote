@@ -35,6 +35,7 @@
 #include <thread>
 #include <tuple>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 namespace ldq::termui {
@@ -1035,11 +1036,69 @@ class TermViewerApp {
     }
     if (im_ctx_) { g_object_unref(im_ctx_); im_ctx_ = nullptr; }
     if (css_provider_) { g_object_unref(css_provider_); css_provider_ = nullptr; }
+    clearGlyphCache();
     if (alive_flag_) *alive_flag_ = false;
     teardownDbusNotifications();
   }
 
+  ~TermViewerApp() {
+    clearGlyphCache();
+  }
+
  private:
+  struct CachedGlyph {
+    bool fast_ok = false;
+    cairo_scaled_font_t* sf = nullptr;
+    unsigned long glyph_id = 0;
+    double x_off = 0.0;
+    double y_off = 0.0;
+  };
+  struct GlyphCacheSig {
+    std::string families;
+    double font_size_pt = 0.0;
+    double draw_dpi = 0.0;
+    double cell_w = 0.0;
+    double cell_h = 0.0;
+    double baseline = 0.0;
+    double dev_sx = 0.0;
+    double dev_sy = 0.0;
+    double ctm_xx = 0.0;
+    double ctm_yy = 0.0;
+    bool operator==(const GlyphCacheSig& o) const {
+      return families == o.families &&
+             std::abs(font_size_pt - o.font_size_pt) < 1e-4 &&
+             std::abs(draw_dpi - o.draw_dpi) < 0.25 &&
+             std::abs(cell_w - o.cell_w) < 1e-4 &&
+             std::abs(cell_h - o.cell_h) < 1e-4 &&
+             std::abs(baseline - o.baseline) < 1e-4 &&
+             std::abs(dev_sx - o.dev_sx) < 1e-4 &&
+             std::abs(dev_sy - o.dev_sy) < 1e-4 &&
+             std::abs(ctm_xx - o.ctm_xx) < 1e-4 &&
+             std::abs(ctm_yy - o.ctm_yy) < 1e-4;
+    }
+  };
+  struct DecoLine {
+    double x0 = 0.0;
+    double x1 = 0.0;
+    double y = 0.0;
+    uint32_t fg = 0;
+  };
+  void clearGlyphCache() {
+    for (auto& kv : glyph_cache_) {
+      if (kv.second.sf) {
+        cairo_scaled_font_destroy(kv.second.sf);
+        kv.second.sf = nullptr;
+      }
+    }
+    glyph_cache_.clear();
+    glyph_cache_valid_ = false;
+  }
+
+  std::unordered_map<uint64_t, CachedGlyph> glyph_cache_;
+  GlyphCacheSig glyph_cache_sig_{};
+  bool glyph_cache_valid_ = false;
+  std::vector<cairo_glyph_t> glyph_batch_;
+  std::vector<DecoLine> row_decos_;
   static constexpr double kPadX = 10.0;
   static constexpr double kPadY = 6.0;
   static constexpr int kFabSize = 40;
@@ -4485,6 +4544,7 @@ class TermViewerApp {
     if (primary_font) g_object_unref(primary_font);
     pango_font_description_free(latin_desc);
     g_object_unref(layout);
+    clearGlyphCache();
     recomputeGridSize(true);
     if (canvas_) gtk_widget_queue_draw(canvas_);
   }
@@ -5736,9 +5796,7 @@ class TermViewerApp {
     int rows = buf.rows();
     int cols = buf.cols();
 
-    PangoLayout* layout = gtk_widget_create_pango_layout(canvas_, nullptr);
-    pango_cairo_update_layout(cr, layout);
-    double draw_dpi = resolveCanvasDpi(pango_layout_get_context(layout));
+    double draw_dpi = resolveCanvasDpi();
     bool dpi_mismatch = (last_font_dpi_ > 0.0 && draw_dpi > 0.0 && std::abs(draw_dpi - last_font_dpi_) > 0.5);
     if (dpi_mismatch && dpi_recheck_id_ == 0 && !shutting_down_) {
       dpi_recheck_id_ = g_idle_add(+[](gpointer data) -> gboolean {
@@ -5748,21 +5806,60 @@ class TermViewerApp {
         return G_SOURCE_REMOVE;
       }, this);
     }
-    PangoFontDescription* desc_norm = createFontDesc(false, false);
-    PangoFontDescription* desc_bold = createFontDesc(true, false);
-    PangoFontDescription* desc_ital = createFontDesc(false, true);
-    PangoFontDescription* desc_bi = createFontDesc(true, true);
-    if (dpi_mismatch) {
-      // Keep this single transitional frame locked to last_font_dpi_ so glyphs never overlap cells
-      // before the idle callback recomputes cell_w_/cell_h_ and grid dimensions for draw_dpi.
-      int abs_sz = static_cast<int>(std::llround(prefs_.fontSizePt * (last_font_dpi_ / 72.0) * PANGO_SCALE));
-      pango_font_description_set_absolute_size(desc_norm, abs_sz);
-      pango_font_description_set_absolute_size(desc_bold, abs_sz);
-      pango_font_description_set_absolute_size(desc_ital, abs_sz);
-      pango_font_description_set_absolute_size(desc_bi, abs_sz);
+
+    GlyphCacheSig cache_sig{};
+    if (!dpi_mismatch) {
+      double dev_sx = 1.0, dev_sy = 1.0;
+      if (cairo_surface_t* target = cairo_get_target(cr)) {
+        cairo_surface_get_device_scale(target, &dev_sx, &dev_sy);
+      }
+      cairo_matrix_t ctm{};
+      cairo_get_matrix(cr, &ctm);
+      cache_sig.families = combinedFontFamilies();
+      cache_sig.font_size_pt = prefs_.fontSizePt;
+      cache_sig.draw_dpi = draw_dpi;
+      cache_sig.cell_w = cell_w_;
+      cache_sig.cell_h = cell_h_;
+      cache_sig.baseline = baseline_;
+      cache_sig.dev_sx = dev_sx;
+      cache_sig.dev_sy = dev_sy;
+      cache_sig.ctm_xx = ctm.xx;
+      cache_sig.ctm_yy = ctm.yy;
+      if (!glyph_cache_valid_ || !(cache_sig == glyph_cache_sig_)) {
+        clearGlyphCache();
+        glyph_cache_sig_ = cache_sig;
+        glyph_cache_valid_ = true;
+      }
     }
 
+    PangoLayout* layout = nullptr;
+    PangoFontDescription* descs[4] = {nullptr, nullptr, nullptr, nullptr};
+    int last_desc_idx = -1;
+    auto ensurePango = [&]() {
+      if (layout) return;
+      layout = gtk_widget_create_pango_layout(canvas_, nullptr);
+      pango_cairo_update_layout(cr, layout);
+      descs[0] = createFontDesc(false, false);
+      descs[1] = createFontDesc(true, false);
+      descs[2] = createFontDesc(false, true);
+      descs[3] = createFontDesc(true, true);
+      if (dpi_mismatch) {
+        // Keep this single transitional frame locked to last_font_dpi_ so glyphs never overlap cells
+        // before the idle callback recomputes cell_w_/cell_h_ and grid dimensions for draw_dpi.
+        int abs_sz = static_cast<int>(std::llround(prefs_.fontSizePt * (last_font_dpi_ / 72.0) * PANGO_SCALE));
+        for (auto* fd : descs) pango_font_description_set_absolute_size(fd, abs_sz);
+      }
+    };
+    auto setLayoutDesc = [&](int style_idx) {
+      ensurePango();
+      if (last_desc_idx != style_idx) {
+        pango_layout_set_font_description(layout, descs[style_idx]);
+        last_desc_idx = style_idx;
+      }
+    };
+
     std::vector<RenderCell> row_cells(static_cast<size_t>(cols));
+    glyph_batch_.reserve(static_cast<size_t>(cols));
     for (int r = 0; r < rows; ++r) {
       double y = kPadY + r * cell_h_;
       double y0 = std::round(y);
@@ -5795,8 +5892,21 @@ class TermViewerApp {
         c = end;
       }
 
+      glyph_batch_.clear();
+      row_decos_.clear();
+      cairo_scaled_font_t* batch_sf = nullptr;
+      uint32_t batch_fg = 0;
+      bool batch_has_fg = false;
+      auto flushGlyphBatch = [&]() {
+        if (!glyph_batch_.empty() && batch_sf) {
+          cairoSetRgb(cr, batch_fg);
+          cairo_set_scaled_font(cr, batch_sf);
+          cairo_show_glyphs(cr, glyph_batch_.data(), static_cast<int>(glyph_batch_.size()));
+          glyph_batch_.clear();
+        }
+      };
+
       c = 0;
-      PangoFontDescription* last_desc = nullptr;
       while (c < cols) {
         const auto& cell = row_cells[static_cast<size_t>(c)];
         if (cell.width == 0 || cell.charCount == 0 || cell.chars[0] == 0 || cell.chars[0] == ' ' || cell.conceal) {
@@ -5809,6 +5919,7 @@ class TermViewerApp {
         if (cell.charCount == 1 &&
             ((cell.chars[0] >= 0x2500u && cell.chars[0] <= 0x259Fu) ||
              (cell.chars[0] >= 0x2800u && cell.chars[0] <= 0x28FFu))) {
+          flushGlyphBatch();
           double gx0 = std::round(kPadX + c * cell_w_);
           double gx1 = std::round(kPadX + (c + cell_span) * cell_w_);
           if (drawBoxOrBlockGlyph(cr, cell.chars[0], gx0, y0, gx1, y1, fg) ||
@@ -5817,10 +5928,98 @@ class TermViewerApp {
             continue;
           }
         }
-        bool is_narrow_ascii = (cell.width == 1 && cell.charCount == 1 && cell.chars[0] >= 0x21 && cell.chars[0] <= 0x7E);
+        const bool is_narrow_ascii =
+            (cell.width == 1 && cell.charCount == 1 && cell.chars[0] >= 0x21 && cell.chars[0] <= 0x7E);
+        const int style_idx = (cell.bold ? 1 : 0) | (cell.italic ? 2 : 0);
+        const double x = kPadX + c * cell_w_;
+        const double run_w = cell_span * cell_w_;
 
-        // Render strictly per cell so glyphs always stay locked to the cell grid (cursor/selection)
-        // even when custom cellWidth differs from Pango's integer-hinted glyph advance width.
+        // Fast cached cairo_scaled_font_t + batched cairo_show_glyphs path (pixel-exact to Pango,
+        // avoiding per-cell HarfBuzz shaping & Fontconfig fallback lookups on every scroll frame).
+        if (!dpi_mismatch && cell.charCount == 1 && (cell_span == 1 || cell_span == 2) &&
+            cell.chars[0] < 0x1F000u) {
+          const uint64_t gkey =
+              (static_cast<uint64_t>(style_idx | ((cell_span == 2 ? 1 : 0) << 2)) << 32) |
+              static_cast<uint64_t>(cell.chars[0]);
+          auto it = glyph_cache_.find(gkey);
+          if (it == glyph_cache_.end()) {
+            if (glyph_cache_.size() >= 4096) {
+              flushGlyphBatch();
+              batch_sf = nullptr;
+              batch_has_fg = false;
+              clearGlyphCache();
+              glyph_cache_sig_ = cache_sig;
+              glyph_cache_valid_ = true;
+            }
+            std::string gtxt;
+            if (is_narrow_ascii) gtxt.push_back(static_cast<char>(cell.chars[0]));
+            else gtxt = codepointToUtf8(cell.chars[0]);
+            setLayoutDesc(style_idx);
+            pango_layout_set_text(layout, gtxt.data(), static_cast<gint>(gtxt.size()));
+            double x_off = 0.0;
+            double g_scale = 1.0;
+            if (is_narrow_ascii) {
+              PangoRectangle logical{};
+              pango_layout_get_extents(layout, nullptr, &logical);
+              double adv = static_cast<double>(logical.width) / PANGO_SCALE;
+              if (adv > 0.0) x_off = (cell_w_ - adv) * 0.5;
+            } else if (!cell.italic) {
+              PangoRectangle ink{};
+              pango_layout_get_extents(layout, &ink, nullptr);
+              double ink_x = static_cast<double>(ink.x) / PANGO_SCALE;
+              double ink_w = static_cast<double>(ink.width) / PANGO_SCALE;
+              if (ink_w > 0.0 && (ink_x < -0.5 || ink_x + ink_w > run_w + 0.5)) {
+                g_scale = std::min(1.0, run_w / ink_w);
+              }
+            }
+            CachedGlyph cg{};
+            if (g_scale >= 0.999) {
+              PangoLayoutLine* line = pango_layout_get_line_readonly(layout, 0);
+              if (line && line->runs && !line->runs->next) {
+                auto* run = static_cast<PangoGlyphItem*>(line->runs->data);
+                if (run && run->glyphs && run->glyphs->num_glyphs == 1 &&
+                    run->item && run->item->analysis.font) {
+                  const PangoGlyphInfo& gi = run->glyphs->glyphs[0];
+                  if ((gi.glyph & PANGO_GLYPH_UNKNOWN_FLAG) == 0) {
+                    cairo_scaled_font_t* sf =
+                        pango_cairo_font_get_scaled_font(PANGO_CAIRO_FONT(run->item->analysis.font));
+                    if (sf) {
+                      cg.fast_ok = true;
+                      cg.sf = cairo_scaled_font_reference(sf);
+                      cg.glyph_id = gi.glyph;
+                      cg.x_off = x_off + static_cast<double>(gi.geometry.x_offset) / PANGO_SCALE;
+                      cg.y_off = baseline_ + static_cast<double>(gi.geometry.y_offset) / PANGO_SCALE;
+                    }
+                  }
+                }
+              }
+            }
+            it = glyph_cache_.emplace(gkey, cg).first;
+          }
+          if (it->second.fast_ok) {
+            if (!batch_has_fg || fg != batch_fg || it->second.sf != batch_sf) {
+              flushGlyphBatch();
+              batch_sf = it->second.sf;
+              batch_fg = fg;
+              batch_has_fg = true;
+            }
+            glyph_batch_.push_back(cairo_glyph_t{
+                it->second.glyph_id, x + it->second.x_off, y + it->second.y_off});
+            if (cell.underline > 0) {
+              row_decos_.push_back(DecoLine{x, x + run_w, y + std::min(cell_h_ - 1.5, baseline_ + 2.0), fg});
+            }
+            if (cell.strike) {
+              row_decos_.push_back(DecoLine{x, x + run_w, y + cell_h_ * 0.52, fg});
+            }
+            c += cell_span;
+            continue;
+          }
+        }
+
+        flushGlyphBatch();
+
+        // Fallback Pango path for multi-codepoint clusters, color emoji, overflowing scaled glyphs,
+        // unknown glyph hexboxes, or transitional DPI-mismatch frames.
         std::string text;
         if (is_narrow_ascii) {
           text.push_back(static_cast<char>(cell.chars[0]));
@@ -5828,15 +6027,7 @@ class TermViewerApp {
           for (uint8_t k = 0; k < cell.charCount; ++k) text += codepointToUtf8(cell.chars[k]);
         }
 
-        double x = kPadX + c * cell_w_;
-        double run_w = cell_span * cell_w_;
-        PangoFontDescription* d = (cell.bold && cell.italic) ? desc_bi
-                                : cell.bold ? desc_bold
-                                : cell.italic ? desc_ital : desc_norm;
-        if (d != last_desc) {
-          pango_layout_set_font_description(layout, d);
-          last_desc = d;
-        }
+        setLayoutDesc(style_idx);
         pango_layout_set_text(layout, text.data(), static_cast<gint>(text.size()));
 
         double x_off = 0.0;
@@ -5887,13 +6078,24 @@ class TermViewerApp {
         }
         c += cell_span;
       }
+
+      flushGlyphBatch();
+      if (!row_decos_.empty()) {
+        cairo_set_line_width(cr, 1.0);
+        for (const auto& dl : row_decos_) {
+          cairoSetRgb(cr, dl.fg);
+          cairo_move_to(cr, dl.x0, dl.y);
+          cairo_line_to(cr, dl.x1, dl.y);
+          cairo_stroke(cr);
+        }
+      }
     }
 
     // Inline ghost command suggestion overlay (pure visual layer, never mutates TerminalBuffer)
     if (prefs_.inlineSuggestEnabled && preedit_text_.empty() && buf.canRenderGhost()) {
       const auto& ghost = buf.ghostSuggestion();
       if (ghost.active && !ghost.suffix.empty() && ghost.row >= 0 && ghost.row < rows && ghost.col >= 0 && ghost.col < cols) {
-        pango_layout_set_font_description(layout, desc_ital);
+        setLayoutDesc(2);
         cairoSetRgb(cr, scheme_->fg, is_light_ ? 0.44 : 0.42);
         int gr = ghost.row;
         int gc = ghost.col;
@@ -5991,7 +6193,7 @@ class TermViewerApp {
                 bool narrow = (under.width == 1 && under.charCount == 1 && under.chars[0] >= 0x21 && under.chars[0] <= 0x7E);
                 if (narrow) gtxt.push_back(static_cast<char>(under.chars[0]));
                 else for (uint8_t k = 0; k < under.charCount; ++k) gtxt += codepointToUtf8(under.chars[k]);
-                pango_layout_set_font_description(layout, desc_norm);
+                setLayoutDesc(0);
                 pango_layout_set_text(layout, gtxt.data(), static_cast<gint>(gtxt.size()));
                 double x_off = 0.0;
                 if (narrow) {
@@ -6025,7 +6227,7 @@ class TermViewerApp {
           gtk_im_context_set_cursor_location(im_ctx_, &rect);
         }
         if (!preedit_text_.empty()) {
-          pango_layout_set_font_description(layout, desc_norm);
+          setLayoutDesc(0);
           pango_layout_set_text(layout, preedit_text_.data(), static_cast<gint>(preedit_text_.size()));
           int pw = 0, ph = 0;
           pango_layout_get_pixel_size(layout, &pw, &ph);
@@ -6044,11 +6246,12 @@ class TermViewerApp {
       }
     }
 
-    pango_font_description_free(desc_norm);
-    pango_font_description_free(desc_bold);
-    pango_font_description_free(desc_ital);
-    pango_font_description_free(desc_bi);
-    g_object_unref(layout);
+    if (layout) {
+      for (auto* fd : descs) {
+        if (fd) pango_font_description_free(fd);
+      }
+      g_object_unref(layout);
+    }
     cairo_restore(cr);
   }
 

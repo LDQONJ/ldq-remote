@@ -1426,11 +1426,8 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
             do_idr = true;
           }
           if (warmup_frames > 0) --warmup_frames;
-          int delay_ms = shared.pace_delay_ms.load();
-          if (delay_ms > 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(80, delay_ms)));
-          }
-          int64_t pts_us = std::chrono::duration_cast<std::chrono::microseconds>(now - session_start).count();
+          auto enc_t0 = std::chrono::steady_clock::now();
+          int64_t pts_us = std::chrono::duration_cast<std::chrono::microseconds>(enc_t0 - session_start).count();
           pkts.clear();
           const bool prev_hevc = enc.is_hevc();
           const std::string prev_enc_id = enc.active_encoder_id();
@@ -1463,17 +1460,21 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
               }
             }
           }
-          // Advance from the scheduled slot rather than post-encode time so encode latency
-          // does not cut 30fps down to ~21fps.
+          // Aligned with Windows streamer: advance from the scheduled slot (adding pace_delay_ms
+          // to the interval rather than sleeping before encoding) so encode latency never halves
+          // 30fps, while clamping after idle so frames never burst back-to-back.
           auto frame_interval = std::chrono::microseconds(1000000 / std::max<uint32_t>(15, enc.fps()));
-          next_encode_at += frame_interval;
-          auto after_encode = std::chrono::steady_clock::now();
-          if (next_encode_at < after_encode - frame_interval) {
-            next_encode_at = after_encode;
+          auto paced_interval = frame_interval +
+                                std::chrono::milliseconds(std::clamp(shared.pace_delay_ms.load(), 0, 80));
+          next_encode_at += paced_interval;
+          if (next_encode_at < enc_t0) {
+            next_encode_at = enc_t0 + paced_interval;
           }
-        } else {
-          // Pace idle diff checks at the configured frame rate instead of spinning at 250Hz
-          // when a compositor emits continuous no-op XDamage events.
+        } else if (std::strcmp(backend->backend_name(), "x11") == 0) {
+          // On X11, pace idle diff checks at the configured frame rate instead of spinning at 250Hz
+          // when a compositor emits continuous no-op XDamage events. On Wayland backends, dirty checks
+          // are a cheap atomic counter read, so leave the slot due and encode immediately when a new
+          // compositor frame arrives (avoids 30fps -> 15fps phase-slip halving).
           auto frame_interval = std::chrono::microseconds(1000000 / std::max<uint32_t>(15, enc.fps()));
           next_encode_at += frame_interval;
           auto after_check = std::chrono::steady_clock::now();

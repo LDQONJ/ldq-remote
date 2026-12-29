@@ -3457,6 +3457,8 @@ void WaylandMutterBackend::disconnect_pipewire() {
     out_frame_.clear();
     frame_w_ = frame_h_ = 0;
     frame_stride_ = 0;
+    out_frame_w_ = out_frame_h_ = 0;
+    out_frame_stride_ = 0;
     frame_dirty_ = false;
   }
 }
@@ -4193,18 +4195,28 @@ CursorMetrics WaylandMutterBackend::query_cursor_metrics() const {
 bool WaylandMutterBackend::capture_frame(CapturedFrame& out) {
   out = CapturedFrame{};
   std::lock_guard<std::mutex> lk(frame_mu_);
-  if (latest_frame_.empty() || frame_w_ == 0 || frame_h_ == 0) {
-    return false;
-  }
-  const bool dirty = frame_dirty_;
-  if (dirty || out_frame_.size() != latest_frame_.size()) {
-    out_frame_ = latest_frame_;
+  bool dirty = frame_dirty_;
+  if (dirty && !latest_frame_.empty() && frame_w_ > 0 && frame_h_ > 0) {
+    latest_frame_.swap(out_frame_);
+    out_frame_w_ = frame_w_;
+    out_frame_h_ = frame_h_;
+    out_frame_stride_ = frame_stride_;
     frame_dirty_ = false;
+  } else if (out_frame_.empty() || out_frame_w_ == 0 || out_frame_h_ == 0) {
+    if (latest_frame_.empty() || frame_w_ == 0 || frame_h_ == 0) {
+      return false;
+    }
+    latest_frame_.swap(out_frame_);
+    out_frame_w_ = frame_w_;
+    out_frame_h_ = frame_h_;
+    out_frame_stride_ = frame_stride_;
+    frame_dirty_ = false;
+    dirty = true;
   }
   out.data = out_frame_.data();
-  out.stride = frame_stride_;
-  out.width = frame_w_;
-  out.height = frame_h_;
+  out.stride = out_frame_stride_;
+  out.width = out_frame_w_;
+  out.height = out_frame_h_;
   out.dirty = dirty;
   return true;
 }
