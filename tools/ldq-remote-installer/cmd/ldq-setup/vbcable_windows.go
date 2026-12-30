@@ -22,9 +22,12 @@ import (
 const vbCableArchiveSHA256 = "BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90"
 
 type vbCableStatusOutput struct {
-	Installed bool   `json:"installed"`
-	Active    bool   `json:"active"`
-	Error     string `json:"error,omitempty"`
+	Installed   bool   `json:"installed"`
+	Active      bool   `json:"active"`
+	Disabled    bool   `json:"disabled"`
+	InputState  string `json:"inputState,omitempty"`
+	OutputState string `json:"outputState,omitempty"`
+	Error       string `json:"error,omitempty"`
 }
 
 func vbCableStatusJSON() string {
@@ -32,11 +35,19 @@ func vbCableStatusJSON() string {
 	out := vbCableStatusOutput{Installed: installed}
 	if err != nil {
 		out.Error = err.Error()
-	} else if installed {
-		active, epErr := vbCableEndpointsReady()
-		out.Active = active
+	} else {
+		inState, outState, epErr := inspectVBCableEndpoints()
+		out.InputState = inState
+		out.OutputState = outState
 		if epErr != nil {
 			out.Error = epErr.Error()
+		} else {
+			if !out.Installed && (inState == "active" || outState == "active" || inState == "disabled" || outState == "disabled") {
+				out.Installed = true
+			}
+			out.Active = inState == "active" && outState == "active"
+			isDis := func(s string) bool { return s == "disabled" || s == "not_present" || s == "unplugged" }
+			out.Disabled = out.Installed && !out.Active && (isDis(inState) || isDis(outState))
 		}
 	}
 	b, _ := json.Marshal(out)

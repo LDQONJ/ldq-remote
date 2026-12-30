@@ -319,18 +319,75 @@ let vbCableStatus = null;
 let vbCableStatusLoaded = false;
 let vbCableLoading = false;
 
+function resolveVbCableState(st) {
+  if (!st) return "checking";
+  if (st.state) return st.state;
+  if (!st.installed) return "not_installed";
+  if (st.active) return "ready";
+  if (st.disabled) return "disabled";
+  return "needs_restart";
+}
+
+function resolveVbCableSoundAction(st) {
+  const inState = st?.inputState || "";
+  const outState = st?.outputState || "";
+  if (inState === "disabled") {
+    return { target: "playback", label: "打开声音设置" };
+  }
+  if (outState === "disabled") {
+    return { target: "recording", label: "打开声音设置" };
+  }
+  if (inState === "not_present" || outState === "not_present") {
+    return { target: "devmgmt", label: "打开设备管理器" };
+  }
+  return { target: "playback", label: "打开声音设置" };
+}
+
 function renderVbCableStatus(st) {
   const detailEl = document.getElementById("vbCableSettingsDetail");
+  const stateTagEl = document.getElementById("vbCableStateTag");
+  const openSoundBtn = document.getElementById("openSoundSettingsBtn");
   const installBtn = document.getElementById("installVbCableBtn");
   const refreshBtn = document.getElementById("refreshVbCableBtn");
   if (!detailEl || !installBtn) return;
   if (!st) {
+    if (stateTagEl) {
+      stateTagEl.textContent = "检测中";
+      stateTagEl.className = "tag";
+    }
     detailEl.textContent = "检测中...";
+    openSoundBtn?.classList.add("hidden");
     installBtn.classList.add("hidden");
     if (refreshBtn) refreshBtn.disabled = false;
     return;
   }
+  const state = resolveVbCableState(st);
+  if (stateTagEl) {
+    if (state === "ready") {
+      stateTagEl.textContent = "已就绪";
+      stateTagEl.className = "tag tag-success";
+    } else if (state === "disabled") {
+      stateTagEl.textContent = "已禁用";
+      stateTagEl.className = "tag tag-warn";
+    } else if (state === "needs_restart") {
+      stateTagEl.textContent = "待重启";
+      stateTagEl.className = "tag tag-warn";
+    } else {
+      stateTagEl.textContent = "未安装";
+      stateTagEl.className = "tag";
+    }
+  }
   detailEl.textContent = st.detail || (st.installed ? "已检测到 VB-CABLE 驱动" : "未安装 VB-CABLE（www.vb-cable.com）");
+  if (openSoundBtn) {
+    if (state === "disabled") {
+      const action = resolveVbCableSoundAction(st);
+      openSoundBtn.textContent = action.label;
+      openSoundBtn.dataset.target = action.target;
+      openSoundBtn.classList.remove("hidden");
+    } else {
+      openSoundBtn.classList.add("hidden");
+    }
+  }
   if (st.installed) {
     installBtn.classList.add("hidden");
   } else {
@@ -353,7 +410,16 @@ async function refreshVbCableStatus(showToastOnDone = false) {
     vbCableStatusLoaded = true;
     renderVbCableStatus(st);
     if (showToastOnDone) {
-      showToast(st.installed ? (st.active ? "VB-CABLE 已就绪" : "已检测到 VB-CABLE 驱动") : "尚未安装 VB-CABLE");
+      const state = resolveVbCableState(st);
+      if (state === "ready") {
+        showToast("VB-CABLE 已就绪");
+      } else if (state === "disabled") {
+        showToast("VB-CABLE 已安装但被禁用，请先启用设备", true);
+      } else if (state === "needs_restart") {
+        showToast("VB-CABLE 已安装，请重启电脑后重试");
+      } else {
+        showToast("尚未安装 VB-CABLE");
+      }
     }
     return st;
   } catch (err) {
@@ -364,6 +430,17 @@ async function refreshVbCableStatus(showToastOnDone = false) {
   } finally {
     vbCableLoading = false;
     if (refreshBtn) refreshBtn.disabled = false;
+  }
+}
+
+async function handleOpenVbCableSoundSettings(btn) {
+  const api = appApi();
+  if (!api?.OpenWindowsSoundSettings) return;
+  const target = btn?.dataset?.target || resolveVbCableSoundAction(vbCableStatus).target;
+  try {
+    await api.OpenWindowsSoundSettings(target);
+  } catch (err) {
+    showToast(`打开系统设置失败：${err?.message || err}`, true);
   }
 }
 
@@ -379,7 +456,14 @@ async function handleInstallVbCableClick(btn) {
     if (!st) return;
   }
   if (st.installed) {
-    showToast(st.active ? "VB-CABLE 已就绪，无需重复安装" : "已检测到 VB-CABLE 驱动，请重启或启用设备");
+    const state = resolveVbCableState(st);
+    if (state === "ready") {
+      showToast("VB-CABLE 已就绪，无需重复安装");
+    } else if (state === "disabled") {
+      showToast("VB-CABLE 已安装但被禁用，请先启用设备", true);
+    } else {
+      showToast("已检测到 VB-CABLE 驱动，请重启电脑后重试");
+    }
     return;
   }
   if (!st.archiveAvailable) {
@@ -2634,6 +2718,12 @@ function wireEvents() {
     await installVirtualDisplayDriver(e.currentTarget);
   };
 
+  const openSoundBtn = document.getElementById("openSoundSettingsBtn");
+  if (openSoundBtn) {
+    openSoundBtn.onclick = async () => {
+      await handleOpenVbCableSoundSettings(openSoundBtn);
+    };
+  }
   const refreshVbBtn = document.getElementById("refreshVbCableBtn");
   if (refreshVbBtn) {
     refreshVbBtn.onclick = async () => {

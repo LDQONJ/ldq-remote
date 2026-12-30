@@ -96,16 +96,31 @@ func propString(props *wca.IPropertyStore, key *wca.PROPERTYKEY) string {
 	return v.String()
 }
 
-func hasActiveVBCableEndpoint(devices *wca.IMMDeviceEnumerator, flow uint32, wantDesc string) bool {
+func vbCableEndpointState(devices *wca.IMMDeviceEnumerator, flow uint32, wantDesc string) string {
 	var list *wca.IMMDeviceCollection
-	if devices.EnumAudioEndpoints(flow, wca.DEVICE_STATE_ACTIVE, &list) != nil || list == nil {
-		return false
+	if devices.EnumAudioEndpoints(flow, wca.DEVICE_STATEMASK_ALL, &list) != nil || list == nil {
+		return "missing"
 	}
 	defer list.Release()
 	var count uint32
 	if list.GetCount(&count) != nil {
-		return false
+		return "missing"
 	}
+	rank := func(s string) int {
+		switch s {
+		case "active":
+			return 4
+		case "disabled":
+			return 3
+		case "unplugged":
+			return 2
+		case "not_present":
+			return 1
+		default:
+			return 0
+		}
+	}
+	best := "missing"
 	for i := uint32(0); i < count; i++ {
 		var dev *wca.IMMDevice
 		if list.Item(i, &dev) != nil || dev == nil {
@@ -119,21 +134,37 @@ func hasActiveVBCableEndpoint(devices *wca.IMMDeviceEnumerator, flow uint32, wan
 			matched = strings.EqualFold(friendly, "VB-Audio Virtual Cable") && strings.EqualFold(desc, wantDesc)
 			props.Release()
 		}
-		dev.Release()
 		if matched {
-			return true
+			var state uint32
+			if dev.GetState(&state) == nil {
+				cand := "missing"
+				switch state {
+				case wca.DEVICE_STATE_ACTIVE:
+					cand = "active"
+				case wca.DEVICE_STATE_DISABLED:
+					cand = "disabled"
+				case wca.DEVICE_STATE_UNPLUGGED:
+					cand = "unplugged"
+				case wca.DEVICE_STATE_NOTPRESENT:
+					cand = "not_present"
+				}
+				if rank(cand) > rank(best) {
+					best = cand
+				}
+			}
 		}
+		dev.Release()
 	}
-	return false
+	return best
 }
 
-// vbCableEndpointsReady returns true only when both active CABLE Input (render)
-// and CABLE Output (capture) endpoints are present.
-func vbCableEndpointsReady() (bool, error) {
+// inspectVBCableEndpoints reports the Core Audio endpoint states of CABLE Input (render)
+// and CABLE Output (capture), distinguishing active, disabled, unplugged, not_present, and missing.
+func inspectVBCableEndpoints() (inputState, outputState string, err error) {
 	runtime.LockOSThread()
 	if err := windows.CoInitializeEx(0, windows.COINIT_MULTITHREADED); err != nil && err != syscall.Errno(1) {
 		runtime.UnlockOSThread()
-		return false, err
+		return "missing", "missing", err
 	}
 	defer func() {
 		windows.CoUninitialize()
@@ -142,12 +173,12 @@ func vbCableEndpointsReady() (bool, error) {
 	var devices *wca.IMMDeviceEnumerator
 	if err := wca.CoCreateInstance(wca.CLSID_MMDeviceEnumerator, 0, wca.CLSCTX_INPROC_SERVER,
 		wca.IID_IMMDeviceEnumerator, &devices); err != nil {
-		return false, err
+		return "missing", "missing", err
 	}
 	defer devices.Release()
-	hasRender := hasActiveVBCableEndpoint(devices, wca.ERender, "CABLE Input")
-	hasCapture := hasActiveVBCableEndpoint(devices, wca.ECapture, "CABLE Output")
-	return hasRender && hasCapture, nil
+	return vbCableEndpointState(devices, wca.ERender, "CABLE Input"),
+		vbCableEndpointState(devices, wca.ECapture, "CABLE Output"),
+		nil
 }
 
 // Core Audio exposes GetDefaultAudioEndpoint but has no public setter.
