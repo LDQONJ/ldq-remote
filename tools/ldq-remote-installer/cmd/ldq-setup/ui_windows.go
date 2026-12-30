@@ -88,6 +88,7 @@ const (
 	idChkPurgeData = 106
 	idChkPurgeVDD  = 107
 	idChkAddToPath = 108
+	idChkVBCable   = 109
 	idBtnPrimary   = 201
 	idBtnCancel    = 202
 	idBtnOpenLog   = 203
@@ -416,6 +417,7 @@ type installerUI struct {
 	chkDesktop   windows.Handle
 	chkAutostart windows.Handle
 	chkAddToPath windows.Handle
+	chkVBCable   windows.Handle
 	chkLaunch    windows.Handle
 	chkPurgeData windows.Handle
 	chkPurgeVDD  windows.Handle
@@ -424,10 +426,12 @@ type installerUI struct {
 	btnOpenLog   windows.Handle
 
 	hoverID       uint32
-	optDesktop    bool
-	optAutostart  bool
-	optAddToPath  bool
-	optLaunch     bool
+	optDesktop              bool
+	optAutostart            bool
+	optAddToPath            bool
+	optVBCable              bool
+	vbCableAlreadyInstalled bool
+	optLaunch               bool
 	optPurgeData  bool
 	optPurgeVDD   bool
 	cutoverActive bool
@@ -639,6 +643,13 @@ func runInstallerGUI(pkg *installer.OpenedPackage, isUninstall bool, opts winupd
 	if opts.AddToPathSet {
 		optAddToPath = opts.AddToPath
 	}
+	vbInstalled := false
+	if !isUninstall {
+		if ok, err := vbCableInstalled(); err == nil && ok {
+			vbInstalled = true
+		}
+	}
+	optVBCable := !vbInstalled && opts.InstallVBCable
 
 	initDPI := initialSystemDPI()
 	initW, initH := defaultClientSize(isUninstall)
@@ -662,10 +673,12 @@ func runInstallerGUI(pkg *installer.OpenedPackage, isUninstall bool, opts winupd
 		opts:         opts,
 		phase:        phaseConfig,
 		isUpgrade:    isUpgrade,
-		optDesktop:   optDesktop,
-		optAutostart: optAutostart,
-		optAddToPath: optAddToPath,
-		optLaunch:    true,
+		optDesktop:              optDesktop,
+		optAutostart:            optAutostart,
+		optAddToPath:            optAddToPath,
+		optVBCable:              optVBCable,
+		vbCableAlreadyInstalled: vbInstalled,
+		optLaunch:               true,
 		exitCode:     0,
 	}
 	ui.updateTargetOuterSize()
@@ -899,9 +912,17 @@ func (u *installerUI) initControls() {
 		u.chkDesktop = u.createCtrl("BUTTON", "创建桌面快捷方式", bsOwnerDraw|wsTabStop, idChkDesktop)
 		u.chkAutostart = u.createCtrl("BUTTON", "开机自动启动", bsOwnerDraw|wsTabStop, idChkAutostart)
 		u.chkAddToPath = u.createCtrl("BUTTON", "添加到系统环境变量 PATH（支持直接运行 ldq）", bsOwnerDraw|wsTabStop, idChkAddToPath)
+		vbLabel := "安装 VB-CABLE 虚拟麦克风驱动（仅串流麦克风需要）"
+		if u.vbCableAlreadyInstalled {
+			vbLabel = "已安装 VB-CABLE 虚拟麦克风驱动（无需重复安装）"
+		}
+		u.chkVBCable = u.createCtrl("BUTTON", vbLabel, bsOwnerDraw|wsTabStop, idChkVBCable)
 		u.chkLaunch = u.createCtrl("BUTTON", "打开 "+winupdate.AppDisplayName, bsOwnerDraw|wsTabStop, idChkLaunch)
-		for _, h := range []windows.Handle{u.btnBrowse, u.chkDesktop, u.chkAutostart, u.chkAddToPath, u.chkLaunch} {
+		for _, h := range []windows.Handle{u.btnBrowse, u.chkDesktop, u.chkAutostart, u.chkAddToPath, u.chkVBCable, u.chkLaunch} {
 			u.subclassHover(h)
+		}
+		if u.vbCableAlreadyInstalled {
+			enableCtrl(u.chkVBCable, false)
 		}
 	} else {
 		u.chkPurgeData = u.createCtrl("BUTTON", "清除配对数据与配置", bsOwnerDraw|wsTabStop, idChkPurgeData)
@@ -928,6 +949,7 @@ func (u *installerUI) layoutControls() {
 		moveCtrlRect(u.chkDesktop, l.ChkDesktop)
 		moveCtrlRect(u.chkAutostart, l.ChkAutostart)
 		moveCtrlRect(u.chkAddToPath, l.ChkAddToPath)
+		moveCtrlRect(u.chkVBCable, l.ChkVBCable)
 		moveCtrlRect(u.chkLaunch, l.ChkLaunch)
 	} else {
 		moveCtrlRect(u.chkPurgeData, l.ChkPurgeData)
@@ -954,6 +976,7 @@ func (u *installerUI) syncPhaseVisibility() {
 		showCtrl(u.chkDesktop, isCfg)
 		showCtrl(u.chkAutostart, isCfg)
 		showCtrl(u.chkAddToPath, isCfg)
+		showCtrl(u.chkVBCable, isCfg)
 		showCtrl(u.chkLaunch, isDone)
 	} else {
 		showCtrl(u.chkPurgeData, isCfg)
@@ -1051,6 +1074,7 @@ func (u *installerUI) startOperation() {
 		CreateDesktopIcon: u.optDesktop,
 		EnableAutostart:   u.optAutostart,
 		AddToPath:         u.optAddToPath,
+		InstallVBCable:    u.optVBCable && !u.vbCableAlreadyInstalled,
 		Silent:            false,
 		LaunchAfter:       u.optLaunch,
 		LaunchMinimized:   false,
@@ -1246,7 +1270,7 @@ func (u *installerUI) paintMain(hdc windows.Handle) {
 	case phaseConfig:
 		if !u.isUninstall {
 			drawTextRect(memDC, u.fontSub, u.pal.muted, "安装位置", toWinRect(l.LabelDir), dtLeft|dtSingleLine|dtVCenter)
-			drawTextRect(memDC, u.fontSub, u.pal.muted, "含 VB-CABLE 虚拟音频驱动（捐赠软件） · www.vb-cable.com", toWinRect(l.AudioNotice), dtLeft|dtSingleLine|dtVCenter)
+			drawTextRect(memDC, u.fontSub, u.pal.muted, "VB-CABLE 为 VB-Audio 捐赠软件，欢迎支持 · www.vb-cable.com", toWinRect(l.AudioNotice), dtLeft|dtSingleLine|dtVCenter)
 		} else {
 			drawTextRect(memDC, u.fontSub, u.pal.muted, u.targetDir, winRect{l.Card.X + u.px(18), l.Card.Y + u.px(18), l.Card.right() - u.px(18), l.Card.Y + u.px(38)}, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 		}
@@ -1295,7 +1319,7 @@ func (u *installerUI) drawOwnerItem(dis *drawItemStruct) {
 	hovered := u.hoverID == id && !disabled
 	pressed := (dis.ItemState & odsSelected) != 0
 
-	if id == idChkDesktop || id == idChkAutostart || id == idChkAddToPath || id == idChkLaunch || id == idChkPurgeData || id == idChkPurgeVDD {
+	if id == idChkDesktop || id == idChkAutostart || id == idChkAddToPath || id == idChkVBCable || id == idChkLaunch || id == idChkPurgeData || id == idChkPurgeVDD {
 		canvas.clear(u.pal.surface)
 		checked := false
 		switch id {
@@ -1305,6 +1329,8 @@ func (u *installerUI) drawOwnerItem(dis *drawItemStruct) {
 			checked = u.optAutostart
 		case idChkAddToPath:
 			checked = u.optAddToPath
+		case idChkVBCable:
+			checked = u.optVBCable || u.vbCableAlreadyInstalled
 		case idChkLaunch:
 			checked = u.optLaunch
 		case idChkPurgeData:
@@ -1314,27 +1340,31 @@ func (u *installerUI) drawOwnerItem(dis *drawItemStruct) {
 		}
 		boxSz := u.pxf(16)
 		boxY := (float64(h) - boxSz) * 0.5
-		if checked {
-			fillCol := u.pal.primaryBg
-			if hovered {
-				fillCol = u.pal.primaryHov
+			if checked {
+				fillCol := u.pal.primaryBg
+				if disabled {
+					fillCol = u.pal.borderStrong
+				} else if hovered {
+					fillCol = u.pal.primaryHov
+				}
+				canvas.fillRoundRect(0, boxY, boxSz, boxSz, u.pxf(4.5), fillCol, 1.0)
+				icSz := u.pxf(11)
+				off := (boxSz - icSz) * 0.5
+				canvas.drawSVG(iconCheck, off, boxY+off, icSz, icSz, u.pal.primaryText, 1.0)
+			} else {
+				bdCol := u.pal.borderStrong
+				if hovered {
+					bdCol = u.pal.secondary
+				}
+				canvas.fillStrokeRoundRect(0, boxY, boxSz, boxSz, u.pxf(4.5), u.pal.inputBg, 1.0, bdCol, 1.0, u.pxf(1.2))
 			}
-			canvas.fillRoundRect(0, boxY, boxSz, boxSz, u.pxf(4.5), fillCol, 1.0)
-			icSz := u.pxf(11)
-			off := (boxSz - icSz) * 0.5
-			canvas.drawSVG(iconCheck, off, boxY+off, icSz, icSz, u.pal.primaryText, 1.0)
-		} else {
-			bdCol := u.pal.borderStrong
-			if hovered {
-				bdCol = u.pal.secondary
+			procGdiFlush.Call()
+			txtCol := u.pal.secondary
+			if disabled {
+				txtCol = u.pal.muted
+			} else if checked || hovered {
+				txtCol = u.pal.text
 			}
-			canvas.fillStrokeRoundRect(0, boxY, boxSz, boxSz, u.pxf(4.5), u.pal.inputBg, 1.0, bdCol, 1.0, u.pxf(1.2))
-		}
-		procGdiFlush.Call()
-		txtCol := u.pal.secondary
-		if checked || hovered {
-			txtCol = u.pal.text
-		}
 		drawTextRect(memDC, u.fontBody, txtCol, getText(dis.HwndItem), winRect{int32(boxSz) + u.px(10), 0, w, h}, dtLeft|dtSingleLine|dtVCenter|dtEndEllipsis)
 		blitAndFreeSurface(dis.HDC, memDC, hbmp, oldBmp, rc.Left, rc.Top, w, h)
 		return
@@ -1514,6 +1544,11 @@ func mainWndProc(hwnd windows.Handle, msg uint32, wp, lp uintptr) uintptr {
 			case idChkAddToPath:
 				u.optAddToPath = !u.optAddToPath
 				procInvalidateRect.Call(uintptr(u.chkAddToPath), 0, 0)
+			case idChkVBCable:
+				if !u.vbCableAlreadyInstalled {
+					u.optVBCable = !u.optVBCable
+					procInvalidateRect.Call(uintptr(u.chkVBCable), 0, 0)
+				}
 			case idChkLaunch:
 				u.optLaunch = !u.optLaunch
 				procInvalidateRect.Call(uintptr(u.chkLaunch), 0, 0)

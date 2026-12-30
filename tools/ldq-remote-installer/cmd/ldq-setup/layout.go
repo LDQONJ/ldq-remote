@@ -28,6 +28,7 @@ type uiLayout struct {
 	ChkDesktop   uiRect
 	ChkAutostart uiRect
 	ChkAddToPath uiRect
+	ChkVBCable   uiRect
 	AudioNotice  uiRect
 
 	ChkPurgeData uiRect
@@ -63,7 +64,7 @@ func defaultClientSize(isUninstall bool) (w, h int32) {
 	if isUninstall {
 		return 460, 248
 	}
-	return 460, 330
+	return 460, 354
 }
 
 // computeLayout is the single source of truth for both paintMain and Win32 child control
@@ -114,8 +115,9 @@ func computeLayout(cw, ch, dpi int32, isUninstall, hasDoneExtra bool, launchCtrl
 	l.ChkDesktop = uiRect{X: innerX, Y: card.Y + px(84), W: innerW, H: px(22)}
 	l.ChkAutostart = uiRect{X: innerX, Y: card.Y + px(110), W: innerW, H: px(22)}
 	l.ChkAddToPath = uiRect{X: innerX, Y: card.Y + px(136), W: innerW, H: px(22)}
+	l.ChkVBCable = uiRect{X: innerX, Y: card.Y + px(162), W: innerW, H: px(22)}
 
-	l.AudioNotice = uiRect{X: innerX, Y: card.Y + px(164), W: innerW, H: px(20)}
+	l.AudioNotice = uiRect{X: innerX, Y: card.Y + px(188), W: innerW, H: px(20)}
 
 	// Config phase (uninstall)
 	l.ChkPurgeData = uiRect{X: innerX, Y: card.Y + px(50), W: innerW, H: px(22)}

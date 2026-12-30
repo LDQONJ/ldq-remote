@@ -20,6 +20,7 @@ type SetupInstallConfig struct {
 	CreateDesktopIcon bool
 	EnableAutostart   bool
 	AddToPath         bool
+	InstallVBCable    bool
 	Silent            bool
 	LaunchAfter       bool
 	LaunchMinimized   bool
@@ -370,12 +371,16 @@ func RunSetupInstall(cfg SetupInstallConfig, cancelCh <-chan struct{}, emit func
 		}
 	}
 
-	report("配置环境", "检查虚拟麦克风驱动 VB-CABLE", 93, true)
-	reboot, audioErr := installVBCable(appDir, pkg.Manifest.Files, vbCableInstalled, winupdate.RunHiddenExe, logger.Logf)
-	needsRestart = needsRestart || reboot
-	if audioErr != nil {
-		logger.Logf("VB-CABLE 自动安装未完成: %v", audioErr)
-		warnings = append(warnings, "虚拟麦克风未就绪，可重新运行安装程序修复。")
+	if cfg.InstallVBCable {
+		report("配置环境", "安装虚拟麦克风驱动 VB-CABLE", 93, true)
+		reboot, audioErr := installVBCable(appDir, pkg.Manifest.Files, vbCableInstalled, winupdate.RunHiddenExe, logger.Logf)
+		needsRestart = needsRestart || reboot
+		if audioErr != nil {
+			logger.Logf("VB-CABLE 安装未完成: %v", audioErr)
+			warnings = append(warnings, "虚拟麦克风未就绪，可稍后在设置页或重新运行安装程序安装。")
+		}
+	} else {
+		logger.Logf("未勾选安装 VB-CABLE 虚拟麦克风驱动，跳过")
 	}
 
 	// Launch desktop GUI right after the service is back online (don't wait for shortcut/registry writes).

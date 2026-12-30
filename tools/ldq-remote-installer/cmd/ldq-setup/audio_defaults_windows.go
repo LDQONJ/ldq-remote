@@ -88,6 +88,68 @@ func preserveAudioDefaults(logf func(string, ...any)) func() {
 	}
 }
 
+func propString(props *wca.IPropertyStore, key *wca.PROPERTYKEY) string {
+	var v wca.PROPVARIANT
+	if props.GetValue(key, &v) != nil || v.VT != ole.VT_LPWSTR || v.Val == 0 {
+		return ""
+	}
+	return v.String()
+}
+
+func hasActiveVBCableEndpoint(devices *wca.IMMDeviceEnumerator, flow uint32, wantDesc string) bool {
+	var list *wca.IMMDeviceCollection
+	if devices.EnumAudioEndpoints(flow, wca.DEVICE_STATE_ACTIVE, &list) != nil || list == nil {
+		return false
+	}
+	defer list.Release()
+	var count uint32
+	if list.GetCount(&count) != nil {
+		return false
+	}
+	for i := uint32(0); i < count; i++ {
+		var dev *wca.IMMDevice
+		if list.Item(i, &dev) != nil || dev == nil {
+			continue
+		}
+		var props *wca.IPropertyStore
+		matched := false
+		if dev.OpenPropertyStore(wca.STGM_READ, &props) == nil && props != nil {
+			friendly := propString(props, &wca.PKEY_DeviceInterface_FriendlyName)
+			desc := propString(props, &wca.PKEY_Device_DeviceDesc)
+			matched = strings.EqualFold(friendly, "VB-Audio Virtual Cable") && strings.EqualFold(desc, wantDesc)
+			props.Release()
+		}
+		dev.Release()
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+// vbCableEndpointsReady returns true only when both active CABLE Input (render)
+// and CABLE Output (capture) endpoints are present.
+func vbCableEndpointsReady() (bool, error) {
+	runtime.LockOSThread()
+	if err := windows.CoInitializeEx(0, windows.COINIT_MULTITHREADED); err != nil && err != syscall.Errno(1) {
+		runtime.UnlockOSThread()
+		return false, err
+	}
+	defer func() {
+		windows.CoUninitialize()
+		runtime.UnlockOSThread()
+	}()
+	var devices *wca.IMMDeviceEnumerator
+	if err := wca.CoCreateInstance(wca.CLSID_MMDeviceEnumerator, 0, wca.CLSCTX_INPROC_SERVER,
+		wca.IID_IMMDeviceEnumerator, &devices); err != nil {
+		return false, err
+	}
+	defer devices.Release()
+	hasRender := hasActiveVBCableEndpoint(devices, wca.ERender, "CABLE Input")
+	hasCapture := hasActiveVBCableEndpoint(devices, wca.ECapture, "CABLE Output")
+	return hasRender && hasCapture, nil
+}
+
 // Core Audio exposes GetDefaultAudioEndpoint but has no public setter.
 // Use only this IPolicyConfig IID (SetDefaultEndpoint is slot 13, not Vista's 12).
 func restoreEndpoint(id string, role uint32) error {

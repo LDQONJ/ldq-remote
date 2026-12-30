@@ -57,6 +57,9 @@ type CLIOptions struct {
 	AutostartSet     bool
 	AddToPath        bool
 	AddToPathSet     bool
+	InstallVBCable   bool
+	VBCableOnly      bool
+	VBCableStatus    bool
 	Minimized        bool
 	InstallDir       string
 }
@@ -117,6 +120,12 @@ func ParseCLIOptions(args []string, exeName string) CLIOptions {
 		case lower == "/no-add-to-path" || lower == "/addtopath=0" || lower == "/addtopath=false":
 			opts.AddToPath = false
 			opts.AddToPathSet = true
+		case lower == "/install-vbcable" || lower == "/vbcable":
+			opts.InstallVBCable = true
+		case lower == "/vbcable-only":
+			opts.VBCableOnly = true
+		case lower == "/vbcable-status":
+			opts.VBCableStatus = true
 		case lower == "/minimized" || lower == "-minimized" || lower == "/ldq-minimized":
 			opts.Minimized = true
 		case strings.HasPrefix(lower, "/dir="):

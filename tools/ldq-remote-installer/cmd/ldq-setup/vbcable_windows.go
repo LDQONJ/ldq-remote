@@ -6,6 +6,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,39 @@ import (
 	"com.ldq/ldq-tunnel/winupdate"
 	"golang.org/x/sys/windows/registry"
 )
+
+const vbCableArchiveSHA256 = "BC44E8974191A5A2427D6C979E2DAB08DBB09925F3F435DFA2F0BA3E45B6EB90"
+
+type vbCableStatusOutput struct {
+	Installed bool   `json:"installed"`
+	Active    bool   `json:"active"`
+	Error     string `json:"error,omitempty"`
+}
+
+func vbCableStatusJSON() string {
+	installed, err := vbCableInstalled()
+	out := vbCableStatusOutput{Installed: installed}
+	if err != nil {
+		out.Error = err.Error()
+	} else if installed {
+		active, epErr := vbCableEndpointsReady()
+		out.Active = active
+		if epErr != nil {
+			out.Error = epErr.Error()
+		}
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
+}
+
+func installVBCableFromInstalledDir(appDir string, installed func() (bool, error),
+	run runDriverSetup, logf func(string, ...any)) (bool, error) {
+	files := []installer.ManifestFile{{
+		Path:   installer.VBCableArchive,
+		SHA256: vbCableArchiveSHA256,
+	}}
+	return installVBCable(appDir, files, installed, run, logf)
+}
 
 // Use the driver's service, not a localized or user-renamed endpoint. An
 // existing installation (including a disabled device) belongs to the user.
