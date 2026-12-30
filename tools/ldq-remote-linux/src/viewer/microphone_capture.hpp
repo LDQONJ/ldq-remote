@@ -3,31 +3,45 @@
 #include <pulse/pulseaudio.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 
 namespace ldq_viewer {
 
-// Pump PulseAudio without blocking the GTK thread. No capture object exists
-// until the host has acknowledged the current request.
+// Capture microphone audio on PulseAudio's dedicated threaded mainloop so GTK
+// rendering stalls never delay 20 ms voice packets.
 class MicrophoneCapture {
  public:
   using Frame = std::array<uint8_t, 640>;  // 20 ms mono PCM16LE at 16 kHz
+  using Emit = std::function<void(const Frame&)>;
 
   MicrophoneCapture() = default;
   ~MicrophoneCapture();
   MicrophoneCapture(const MicrophoneCapture&) = delete;
   MicrophoneCapture& operator=(const MicrophoneCapture&) = delete;
 
-  bool start();
-  bool poll(const std::function<void(const Frame&)>& emit);
+  bool start(Emit emit);
+  void stop();
+  bool isHealthy() const { return !failed_.load(); }
 
  private:
-  pa_mainloop* loop_ = nullptr;
+  static void onContextState(pa_context* ctx, void* userdata);
+  static void onStreamState(pa_stream* stream, void* userdata);
+  static void onStreamRead(pa_stream* stream, size_t nbytes, void* userdata);
+
+  void handleContextState(pa_context* ctx);
+  void handleStreamState(pa_stream* stream);
+  void handleStreamRead(pa_stream* stream);
+
+  pa_threaded_mainloop* loop_ = nullptr;
   pa_context* context_ = nullptr;
   pa_stream* stream_ = nullptr;
+  Emit emit_;
   Frame frame_{};
   size_t used_ = 0;
+  std::atomic<bool> failed_{false};
+  bool started_ = false;
 };
 
 }  // namespace ldq_viewer

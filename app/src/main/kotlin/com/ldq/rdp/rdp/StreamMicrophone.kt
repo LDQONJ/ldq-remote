@@ -73,22 +73,50 @@ internal class StreamMicrophone(
     }
     if (current.value != MicState.WAITING) return
     current.value = MicState.STREAMING
-    val pending = AtomicBoolean(false)
+    val pendingQueue = ArrayDeque<ByteArray>()
+    val draining = AtomicBoolean(false)
+    val maxPendingFrames = 4 // 80 ms cap: absorbs short bursts while keeping one queued sender task
     val active = { request == id && state.value == MicState.STREAMING }
+    fun scheduleDrain() {
+      if (!draining.compareAndSet(false, true)) return
+      sender.execute {
+        val next = synchronized(pendingQueue) {
+          if (!active()) {
+            pendingQueue.clear()
+            null
+          } else {
+            pendingQueue.removeFirstOrNull()
+          }
+        }
+        try {
+          if (next != null && active()) write(DirectStreamProtocol.MSG_MIC_FRAME, next)
+        } finally {
+          draining.set(false)
+          val hasMore = synchronized(pendingQueue) {
+            if (!active()) {
+              pendingQueue.clear()
+              false
+            } else {
+              pendingQueue.isNotEmpty()
+            }
+          }
+          if (hasMore) scheduleDrain()
+        }
+      }
+    }
     Thread({
       try {
         if (active()) record(active) { pcm ->
-          // At most one audio packet may wait behind keyboard and touch input.
-          if (pending.compareAndSet(false, true)) {
-            val frame = ByteBuffer.allocate(4 + pcm.size).putInt(id).put(pcm).array()
-            sender.execute {
-              try {
-                if (active()) write(DirectStreamProtocol.MSG_MIC_FRAME, frame)
-              } finally {
-                pending.set(false)
-              }
+          val frame = ByteBuffer.allocate(4 + pcm.size).putInt(id).put(pcm).array()
+          synchronized(pendingQueue) {
+            if (!active()) {
+              pendingQueue.clear()
+              return@record
             }
+            while (pendingQueue.size >= maxPendingFrames) pendingQueue.removeFirst()
+            pendingQueue.addLast(frame)
           }
+          scheduleDrain()
         }
       } catch (_: Exception) {
         synchronized(this) { if (active()) stop(MicState.LOCAL_ERROR) }

@@ -6,6 +6,7 @@
 #include "viewer_protocol.hpp"
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -108,7 +109,7 @@ class DirectStreamClient {
   std::mutex sendMu_;
 
   std::mutex micMu_;
-  std::vector<uint8_t> pendingMicFrame_;
+  std::deque<std::vector<uint8_t>> pendingMicFrames_;
 
   std::mutex moveMu_;
   stream::MouseMoveCoalesceState moveState_{};

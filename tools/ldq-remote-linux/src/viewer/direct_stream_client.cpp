@@ -146,7 +146,7 @@ void DirectStreamClient::stop() {
   hasVideoInfo_.store(false);
   audioPlayer_.stop();
   std::lock_guard<std::mutex> lk(micMu_);
-  pendingMicFrame_.clear();
+  pendingMicFrames_.clear();
 }
 
 bool DirectStreamClient::copyLatestFrame(DecodedVideoFrame& dst, uint64_t& lastCopiedSerial) {
@@ -206,7 +206,7 @@ void DirectStreamClient::sendVideoConfig(
 void DirectStreamClient::sendMicrophoneControl(uint32_t request, bool enable) {
   {
     std::lock_guard<std::mutex> lk(micMu_);
-    pendingMicFrame_.clear();
+    pendingMicFrames_.clear();
   }
   uint8_t body[5]{};
   stream::writeU32BE(body, request);
@@ -215,11 +215,16 @@ void DirectStreamClient::sendMicrophoneControl(uint32_t request, bool enable) {
 }
 
 void DirectStreamClient::queueMicrophoneFrame(uint32_t request, const uint8_t* pcm, size_t size) {
+  constexpr size_t kMaxPendingMicFrames = 4;  // 80 ms cap to avoid overwriting bursts or stalling input
+  std::vector<uint8_t> pkt(4 + size);
+  stream::writeU32BE(pkt.data(), request);
+  std::memcpy(pkt.data() + 4, pcm, size);
   {
     std::lock_guard<std::mutex> lk(micMu_);
-    pendingMicFrame_.resize(4 + size);
-    stream::writeU32BE(pendingMicFrame_.data(), request);
-    std::memcpy(pendingMicFrame_.data() + 4, pcm, size);
+    while (pendingMicFrames_.size() >= kMaxPendingMicFrames) {
+      pendingMicFrames_.pop_front();
+    }
+    pendingMicFrames_.push_back(std::move(pkt));
   }
   wakeIoLoop();
 }
@@ -426,13 +431,19 @@ void DirectStreamClient::ioLoop(ViewerConfig cfg, uint32_t initialW, uint32_t in
       }
     }
 
-    // Keep only the latest audio frame if the connection stalls.
+    // Drain queued voice frames (bounded to 4 frames) without starving poll/input.
     std::vector<uint8_t> micFrame;
+    bool moreMicFrames = false;
     {
       std::lock_guard<std::mutex> lk(micMu_);
-      micFrame.swap(pendingMicFrame_);
+      if (!pendingMicFrames_.empty()) {
+        micFrame = std::move(pendingMicFrames_.front());
+        pendingMicFrames_.pop_front();
+        moreMicFrames = !pendingMicFrames_.empty();
+      }
     }
     if (!micFrame.empty()) sendPacket(stream::MSG_MIC_FRAME, micFrame.data(), micFrame.size());
+    if (moreMicFrames) pollTimeoutMs = 0;
 
     struct pollfd pfds[2]{};
     pfds[0].fd = s;

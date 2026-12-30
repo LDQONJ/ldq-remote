@@ -77,7 +77,6 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
         output.audioSettings = [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: 16000,
-            AVNumberOfChannelsKey: 1,
             AVLinearPCMBitDepthKey: 16,
             AVLinearPCMIsFloatKey: false,
             AVLinearPCMIsBigEndianKey: false,
@@ -115,7 +114,7 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
         let length = CMBlockBufferGetDataLength(block)
         guard length > 0, let desc = CMSampleBufferGetFormatDescription(sampleBuffer),
               let format = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
-              format.mSampleRate == 16000, format.mChannelsPerFrame == 1, format.mBitsPerChannel == 16 else {
+              format.mSampleRate == 16000, format.mChannelsPerFrame >= 1, format.mBitsPerChannel == 16 else {
             finish(.failed("麦克风采样格式不可用"))
             return
         }
@@ -123,6 +122,31 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
         let result = bytes.withUnsafeMutableBytes { buf in
             CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: buf.baseAddress!)
         }
-        if result == noErr { session.append(bytes) { send(.micFrame, $0) } }
+        guard result == noErr else { return }
+        let channels = Int(format.mChannelsPerFrame)
+        let mono: Data
+        if channels == 1 {
+            mono = bytes
+        } else {
+            // Arithmetic average avoids Core Audio's +3 dB (sqrt(2)) downmix boost on L==R virtual mics.
+            let sampleCount = length / (2 * channels)
+            var out = Data(count: sampleCount * 2)
+            bytes.withUnsafeBytes { srcRaw in
+                out.withUnsafeMutableBytes { dstRaw in
+                    let src = srcRaw.bindMemory(to: Int16.self)
+                    let dst = dstRaw.bindMemory(to: Int16.self)
+                    for i in 0..<sampleCount {
+                        var acc: Int32 = 0
+                        let base = i * channels
+                        for c in 0..<channels {
+                            acc += Int32(Int16(littleEndian: src[base + c]))
+                        }
+                        dst[i] = Int16(acc / Int32(channels)).littleEndian
+                    }
+                }
+            }
+            mono = out
+        }
+        session.append(mono) { send(.micFrame, $0) }
     }
 }

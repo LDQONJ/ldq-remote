@@ -21,6 +21,7 @@ class MicrophoneSink {
     client_.Reset();
     if (lease_) CloseHandle(lease_);
     lease_ = nullptr;
+    last_sample_ = 0;
   }
 
   void expire(ULONGLONG now) {
@@ -121,18 +122,32 @@ class MicrophoneSink {
   bool write(const uint8_t* pcm) {
     UINT32 padding = 0;
     if (FAILED(client_->GetCurrentPadding(&padding))) return false;
-    // Drop excess audio instead of blocking input events on a congested link.
-    if (padding > 2 * mic::kFrameSamples || padding + mic::kFrameSamples > capacity_) return true;
-    // On underrun, leave one frame of headroom for arrival jitter.
+    // Allow brief burst headroom while still dropping excess audio under congestion.
+    if (padding > 3 * mic::kFrameSamples || padding + mic::kFrameSamples > capacity_) return true;
+    // On underrun, prime one frame with a short fade-out/fade-in to avoid audible clicks/buzz.
     const bool prime = padding == 0 && capacity_ >= 2 * mic::kFrameSamples;
     const UINT32 samples = prime ? 2 * mic::kFrameSamples : mic::kFrameSamples;
     BYTE* dest = nullptr;
     if (FAILED(render_->GetBuffer(samples, &dest))) return false;
+    constexpr UINT32 kFadeSamples = 64;  // 4 ms at 16 kHz
     if (prime) {
       std::memset(dest, 0, mic::kFrameBytes);
+      auto* silence = reinterpret_cast<int16_t*>(dest);
+      for (UINT32 i = 0; i < kFadeSamples && i < mic::kFrameSamples; ++i) {
+        const float gain = 1.0f - static_cast<float>(i + 1) / static_cast<float>(kFadeSamples);
+        silence[i] = static_cast<int16_t>(static_cast<float>(last_sample_) * gain);
+      }
       dest += mic::kFrameBytes;
     }
     std::memcpy(dest, pcm, mic::kFrameBytes);
+    auto* out = reinterpret_cast<int16_t*>(dest);
+    if (prime) {
+      for (UINT32 i = 0; i < kFadeSamples && i < mic::kFrameSamples; ++i) {
+        const float gain = static_cast<float>(i + 1) / static_cast<float>(kFadeSamples);
+        out[i] = static_cast<int16_t>(static_cast<float>(out[i]) * gain);
+      }
+    }
+    last_sample_ = out[mic::kFrameSamples - 1];
     return SUCCEEDED(render_->ReleaseBuffer(samples, 0));
   }
 
@@ -143,6 +158,7 @@ class MicrophoneSink {
   uint32_t request_ = 0;
   ULONGLONG deadline_ = 0;
   ULONGLONG last_reply_ = 0;
+  int16_t last_sample_ = 0;
 };
 
 }  // namespace ldq

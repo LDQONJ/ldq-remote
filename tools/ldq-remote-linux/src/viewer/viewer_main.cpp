@@ -1894,7 +1894,7 @@ class RemoteViewerApp {
     micHint_ = "正在确认远端设备，可关闭取消";
     micDeadline_ = nowMs() + 3000;
     streamClient_.sendMicrophoneControl(++micRequest_, true);
-    micTimerId_ = g_timeout_add(10, +[](gpointer data) -> gboolean {
+    micTimerId_ = g_timeout_add(50, +[](gpointer data) -> gboolean {
       auto* self = static_cast<RemoteViewerApp*>(data);
       self->pollMicrophone();
       return self->micTimerId_ ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
@@ -1927,8 +1927,15 @@ class RemoteViewerApp {
     micDeadline_ = nowMs() + 3000;
     if (micCapture_) return;
     micCapture_ = std::make_unique<MicrophoneCapture>();
-    if (!micCapture_->start()) return stopMicrophone("请检查本机默认麦克风和录音权限");
-    micCaptureDeadline_ = micDeadline_;
+    const uint32_t reqId = micRequest_;
+    micCaptureDeadline_.store(micDeadline_);
+    if (!micCapture_->start([this, reqId](const MicrophoneCapture::Frame& frame) {
+          micCaptureDeadline_.store(nowMs() + 3000);
+          streamClient_.queueMicrophoneFrame(reqId, frame.data(), frame.size());
+        })) {
+      micCapture_.reset();
+      return stopMicrophone("请检查本机默认麦克风和录音权限");
+    }
     micHint_ = "传输中，远端应用请选择 CABLE Output";
     refreshHudSnapshot();
   }
@@ -1939,10 +1946,7 @@ class RemoteViewerApp {
       return stopMicrophone("远端未响应，请检查网络和两端版本");
     }
     if (!micCapture_) return;
-    if (now >= micCaptureDeadline_ || !micCapture_->poll([this, now](const MicrophoneCapture::Frame& frame) {
-          micCaptureDeadline_ = now + 3000;
-          streamClient_.queueMicrophoneFrame(micRequest_, frame.data(), frame.size());
-        })) {
+    if (now >= micCaptureDeadline_.load() || !micCapture_->isHealthy()) {
       stopMicrophone("请检查本机默认麦克风和录音权限");
     }
   }
@@ -3601,7 +3605,7 @@ class RemoteViewerApp {
   guint micTimerId_ = 0;
   uint32_t micRequest_ = 0;
   int64_t micDeadline_ = 0;
-  int64_t micCaptureDeadline_ = 0;
+  std::atomic<int64_t> micCaptureDeadline_{0};
   std::string micHint_ = "本机麦克风传到远端，仅本次会话";
   HudPanel hudPanel_;
   GtkRemoteCursorCache cursorCache_;
