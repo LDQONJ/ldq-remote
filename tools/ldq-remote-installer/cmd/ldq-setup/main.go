@@ -43,6 +43,12 @@ func main() {
 	}
 	opts := winupdate.ParseCLIOptions(os.Args[1:], exePath)
 
+	// Read-only VB-CABLE status query (used by desktop settings UI without elevation or mutex).
+	if opts.VBCableStatus {
+		fmt.Println(vbCableStatusJSON())
+		os.Exit(0)
+	}
+
 	// Guard against accidentally running two concurrent setup/uninstall transactions.
 	mtx, acquired := acquireSingleInstanceMutex()
 	if mtx != 0 {
@@ -56,6 +62,28 @@ func main() {
 			os.Exit(0)
 		}
 		showFatalBox("安装或卸载程序已在运行中，请等待当前操作完成。")
+		os.Exit(0)
+	}
+
+	// Standalone elevated VB-CABLE driver installation from an already installed directory.
+	if opts.VBCableOnly {
+		appDir := opts.InstallDir
+		if appDir == "" {
+			appDir = filepath.Dir(exePath)
+		}
+		logger := winupdate.OpenLogger("")
+		defer logger.Close()
+		logger.Logf("=== 独立安装 VB-CABLE 驱动: %s ===", appDir)
+		reboot, vbErr := installVBCableFromInstalledDir(appDir, vbCableInstalled, winupdate.RunHiddenExe, logger.Logf)
+		if vbErr != nil {
+			logger.Logf("VB-CABLE 安装失败: %v", vbErr)
+			os.Exit(1)
+		}
+		if reboot {
+			logger.Logf("VB-CABLE 安装成功，需要重启系统生效")
+			os.Exit(winupdate.VddExitRebootRequired)
+		}
+		logger.Logf("VB-CABLE 已安装，无需重复操作")
 		os.Exit(0)
 	}
 
@@ -121,6 +149,7 @@ func main() {
 			CreateDesktopIcon: opts.DesktopIcon,
 			EnableAutostart:   opts.Autostart,
 			AddToPath:         addToPath,
+			InstallVBCable:    opts.InstallVBCable,
 			Silent:            true,
 			LaunchAfter:       true,
 			LaunchMinimized:   launchMin,

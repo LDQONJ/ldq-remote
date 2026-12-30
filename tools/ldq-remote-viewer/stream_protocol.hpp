@@ -58,6 +58,9 @@ enum MsgType : uint8_t {
   MSG_SET_VIDEO_ENCODER = 0x20,
   MSG_IME_STATE = 0x21,
   MSG_IME_TOGGLE = 0x22,
+  MSG_MIC_CONTROL = 0x23,  // request ID (BE32), 1=start / 0=stop
+  MSG_MIC_STATUS = 0x24,   // request ID (BE32), MicrophoneStatus
+  MSG_MIC_FRAME = 0x25,    // request ID (BE32), 20 ms PCM16LE mono at 16 kHz
 };
 
 enum VideoFlags : uint8_t {
@@ -98,6 +101,14 @@ enum AudioCodec : uint8_t {
   AUDIO_CODEC_AAC = 1,
   AUDIO_CODEC_PCM_S16 = 2,
 };
+
+enum class MicState {
+  Off, Waiting, Ready, Streaming, Timeout, NoCable, Busy, DefaultSpeaker, RemoteError, LocalError,
+};
+
+inline bool micEnabled(MicState state) {
+  return state == MicState::Waiting || state == MicState::Ready || state == MicState::Streaming;
+}
 
 enum AudioFlags : uint8_t {
   AUDIO_FLAG_DISCONTINUITY = 0x01,

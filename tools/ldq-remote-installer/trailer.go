@@ -19,6 +19,7 @@ import (
 )
 
 const (
+	VBCableArchive       = "drivers/VBCABLE_Driver_Pack46.zip"
 	TrailerMagic         = "LDQINST1"
 	FooterSize           = 64
 	MaxManifestSize      = 16 << 20

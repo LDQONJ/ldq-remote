@@ -510,9 +510,15 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         toggleBorderlessFullscreen(persistToBridge: true)
     }
 
+    func hudDidToggleMicrophone(_ enabled: Bool) {
+        guard !enabled || (hasVideoInfo && !isViewOnlyMode && !inPipMode) else { return }
+        streamClient.setMicrophoneEnabled(enabled)
+    }
+
     func hudDidRequestToggleViewOnly() {
         isViewOnlyMode.toggle()
         if isViewOnlyMode {
+            streamClient.setMicrophoneEnabled(false)
             canvasView.clearAllInputState()
         }
         canvasView.refreshCursorAfterViewOnlyChange()
@@ -1035,6 +1041,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.syncInterceptorAndWindowSize()
         }
 
+        streamClient.microphone.onState = { [weak self] state in
+            self?.hudController.setMicrophoneState(state)
+        }
         streamClient.onConnectionStateChanged = { [weak self] connected, text in
             guard let self else { return }
             guard !self.isSessionEndedState && !self.isHostUpdatingState else { return }
@@ -1532,6 +1541,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     // MARK: - Window Modes, Menus & Helpers
 
     private func enterFloatingPipMode() {
+        streamClient.setMicrophoneEnabled(false)
         captureNormalContentSize()
         inPipMode = true
         syncAndroidBottomNavLayout(resizeWindowDelta: false, prevReservePoints: 0)

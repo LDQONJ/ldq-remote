@@ -145,6 +145,8 @@ void DirectStreamClient::stop() {
   connected_.store(false);
   hasVideoInfo_.store(false);
   audioPlayer_.stop();
+  std::lock_guard<std::mutex> lk(micMu_);
+  pendingMicFrames_.clear();
 }
 
 bool DirectStreamClient::copyLatestFrame(DecodedVideoFrame& dst, uint64_t& lastCopiedSerial) {
@@ -199,6 +201,32 @@ void DirectStreamClient::sendVideoConfig(
       preferHevc, useVirtualDisplay, privacyScreen, true /* enableCursorCache */,
       redirectAudio, lockOnDisconnect, scalePercent, blockHostInput, androidResMode, linuxScaleMode);
   sendPacket(stream::MSG_SET_VIDEO_CONFIG, body.data(), body.size());
+}
+
+void DirectStreamClient::sendMicrophoneControl(uint32_t request, bool enable) {
+  {
+    std::lock_guard<std::mutex> lk(micMu_);
+    pendingMicFrames_.clear();
+  }
+  uint8_t body[5]{};
+  stream::writeU32BE(body, request);
+  body[4] = enable ? 1 : 0;
+  sendPacket(stream::MSG_MIC_CONTROL, body, sizeof(body));
+}
+
+void DirectStreamClient::queueMicrophoneFrame(uint32_t request, const uint8_t* pcm, size_t size) {
+  constexpr size_t kMaxPendingMicFrames = 4;  // 80 ms cap to avoid overwriting bursts or stalling input
+  std::vector<uint8_t> pkt(4 + size);
+  stream::writeU32BE(pkt.data(), request);
+  std::memcpy(pkt.data() + 4, pcm, size);
+  {
+    std::lock_guard<std::mutex> lk(micMu_);
+    while (pendingMicFrames_.size() >= kMaxPendingMicFrames) {
+      pendingMicFrames_.pop_front();
+    }
+    pendingMicFrames_.push_back(std::move(pkt));
+  }
+  wakeIoLoop();
 }
 
 void DirectStreamClient::sendRequestIdr() {
@@ -403,6 +431,20 @@ void DirectStreamClient::ioLoop(ViewerConfig cfg, uint32_t initialW, uint32_t in
       }
     }
 
+    // Drain queued voice frames (bounded to 4 frames) without starving poll/input.
+    std::vector<uint8_t> micFrame;
+    bool moreMicFrames = false;
+    {
+      std::lock_guard<std::mutex> lk(micMu_);
+      if (!pendingMicFrames_.empty()) {
+        micFrame = std::move(pendingMicFrames_.front());
+        pendingMicFrames_.pop_front();
+        moreMicFrames = !pendingMicFrames_.empty();
+      }
+    }
+    if (!micFrame.empty()) sendPacket(stream::MSG_MIC_FRAME, micFrame.data(), micFrame.size());
+    if (moreMicFrames) pollTimeoutMs = 0;
+
     struct pollfd pfds[2]{};
     pfds[0].fd = s;
     pfds[0].events = POLLIN;
@@ -452,6 +494,11 @@ void DirectStreamClient::ioLoop(ViewerConfig cfg, uint32_t initialW, uint32_t in
     statsRxBytes += 5 + body.size();
 
     switch (msgType) {
+      case stream::MSG_MIC_STATUS:
+        if (body.size() == 5 && cb_.onMicrophoneStatus) {
+          cb_.onMicrophoneStatus(stream::readU32BE(body.data()), body[4]);
+        }
+        break;
       case stream::MSG_VIDEO_INFO: {
         stream::VideoInfo info{};
         if (stream::parseVideoInfo(body.data(), body.size(), info)) {

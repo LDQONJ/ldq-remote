@@ -34,7 +34,76 @@ using namespace ldq_viewer::stream;
 
 namespace {
 
+void testMicrophoneSession() {
+  MicrophoneCapture capture;
+  std::vector<uint8_t> input(3 * ldq::mic::kFrameBytes);
+  for (size_t i = 0; i < input.size(); ++i) input[i] = static_cast<uint8_t>(i);
+  std::vector<uint8_t> output;
+  auto emit = [&](const uint8_t* data) { output.insert(output.end(), data, data + ldq::mic::kFrameBytes); };
+  capture.append(input.data(), 17, 0, emit);
+  capture.append(input.data() + 34, 943, 0, emit);
+  assert(output == input);
+  output.clear();
+  capture.append(input.data(), 319, 0, emit);
+  capture.append(nullptr, 320, AUDCLNT_BUFFERFLAGS_SILENT | AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, emit);
+  assert(output == std::vector<uint8_t>(640, 0));
+
+  MicrophoneSession mic;
+  uint8_t pcm[ldq::mic::kFrameBytes]{};
+  mic.queueFrame(pcm);
+  assert(mic.pending.empty());
+  auto start = mic.control(true);
+  assert(mic.state == MicState::Waiting && start.size() == 5 && start[4] == 1);
+  auto reply = start;
+  reply[4] = ldq::mic::READY;
+  mic.onStatus({});
+  mic.onStatus({0, 0, 0, 1});
+  mic.onStatus({0, 0, 0, 1, 1, 1});
+  mic.queueFrame(pcm);
+  assert(mic.pending.empty() && mic.state == MicState::Waiting);
+  auto stop = mic.control(false);
+  assert(stop[4] == 0 && readU32BE(stop.data()) == readU32BE(start.data()));
+  mic.onStatus(reply);
+  assert(mic.state == MicState::Off);
+
+  auto next = mic.control(true);
+  mic.onStatus(reply);
+  assert(mic.state == MicState::Waiting);
+  next[4] = ldq::mic::READY;
+  mic.onStatus(next);
+  assert(mic.state == MicState::Ready);
+  mic.state = MicState::Streaming;
+  for (int i = 0; i < 10000; ++i) {
+    std::memset(pcm, i, sizeof(pcm));
+    mic.queueFrame(pcm);
+    assert(mic.pending.size() == 644 && readU32BE(mic.pending.data()) == mic.request);
+    assert(std::memcmp(mic.pending.data() + 4, pcm, sizeof(pcm)) == 0);
+  }
+  mic.onStatus(next);
+  assert(mic.state == MicState::Streaming);
+  mic.expire(mic.deadline);
+  mic.onStatus(next);
+  assert(mic.state == MicState::Timeout);
+  mic.control(false);
+  assert(mic.pending.empty());
+
+  for (uint8_t status : {2, 3, 4, 5, 255}) {
+    auto packet = mic.control(true);
+    packet[4] = status;
+    mic.onStatus(packet);
+    assert(!micEnabled(mic.state));
+  }
+  mic.control(true);
+  mic.expire(mic.deadline);
+  assert(mic.state == MicState::Timeout);
+}
+
 void testStreamConfigAndPackets() {
+  ViewerConfig rdp{};
+  assert(!rdp.redirectMicrophone);
+  assert(parseViewerConfigJson(R"({"host":"localhost","port":3389,"ctrlAddr":"localhost:1234","ctrlToken":"tok","redirectAudio":false,"redirectMicrophone":true})", rdp));
+  assert(!rdp.redirectAudio && rdp.redirectMicrophone);
+
   // 1. Video config encoding & VDD privacy coupling
   auto cfgNoVdd = encodeVideoConfig(2561, 1601, 200, 120, true, false, true, true, true, true, 150);
   assert(cfgNoVdd.size() == 9);
@@ -1746,6 +1815,7 @@ void testHudControlPanelSubLabels() {
   bool syncedClip = false;
   int appliedBitrate = -1;
   bool lastBlockHostInput = false;
+  bool micEnabledByUser = false;
   bool muteUnfocusedCalled = false;
   bool lastMuteWhenUnfocused = false;
   bool interceptToggleCalled = false;
@@ -1769,6 +1839,7 @@ void testHudControlPanelSubLabels() {
     appliedBitrate = br;
     lastBlockHostInput = blockInput;
   };
+  cb.onToggleMicrophone = [&](bool enabled) { micEnabledByUser = enabled; };
   cb.onToggleMuteWhenUnfocused = [&](bool enabled) {
     muteUnfocusedCalled = true;
     lastMuteWhenUnfocused = enabled;
@@ -2014,6 +2085,29 @@ void testHudControlPanelSubLabels() {
   assert(hud.hasPanelText(L"更多设置"));
   assert(hud.hasPanelHitLabel(L"左上角状态监控"));
   assert(hud.hasPanelHitLabel(L"音频重定向"));
+  assert(hud.hasPanelHitLabel(L"麦克风重定向"));
+  assert(!hud.isPanelItemSelectedForTest(L"麦克风重定向"));
+  assert(hud.clickPanelItemForTest(L"麦克风重定向") && micEnabledByUser);
+  hud.updateMicrophone(MicState::Streaming);
+  assert(hud.isPanelItemSelectedForTest(L"麦克风重定向"));
+  assert(hud.capsuleDisplayText().find(L"麦克风") != std::wstring::npos);
+  assert(hud.clickPanelItemForTest(L"麦克风重定向") && !micEnabledByUser);
+  hud.updateMicrophone(MicState::NoCable);
+  assert(hud.panelHitSubLabelForTest(L"麦克风重定向").find(L"VB-CABLE") != std::wstring::npos);
+  hud.updateMicrophone(MicState::Off);
+  auto other = cfg;
+  for (const char* os : {"darwin", "linux", "android"}) {
+    other.hostOs = os;
+    hud.updateState(other, tP2pOnly, 1920, 1080, true, false, false, false, {});
+    assert(!hud.hasPanelHitLabel(L"麦克风重定向"));
+  }
+  other.hostOs = "windows";
+  other.sessionProtocol = "RDP";
+  other.redirectMicrophone = true;
+  hud.updateState(other, tP2pOnly, 1920, 1080, true, false, false, false, {});
+  assert(hud.isPanelItemSelectedForTest(L"麦克风重定向"));
+  assert(!hud.isPanelItemEnabledForTest(L"麦克风重定向"));
+  hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, {});
   assert(hud.hasPanelHitLabel(L"失焦时静音"));
   assert(hud.hasPanelHitLabel(L"阻止被控端输入"));
   assert(hud.clickPanelItemForTest(L"失焦时静音"));
@@ -3948,6 +4042,7 @@ int main(int argc, char** argv) {
     }
   }
 
+  testMicrophoneSession();
   testStreamConfigAndPackets();
   testCoordinateMappingAndClipboard();
   testH264DecoderInitialization();

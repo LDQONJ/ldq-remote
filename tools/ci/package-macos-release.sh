@@ -272,6 +272,8 @@ cat > "${APP_DIR}/Contents/Info.plist" << EOF
       </array>
     </dict>
   </array>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>开启麦克风重定向后，将本机麦克风声音传给当前远程电脑。</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>LDQ远程 需要屏幕录制权限以便远控端实时查看桌面画面并捕获系统音频。</string>
   <key>NSDesktopFolderUsageDescription</key>

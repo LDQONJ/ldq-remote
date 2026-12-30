@@ -1134,7 +1134,8 @@ internal fun StandaloneRemoteTerminalRoute(
             if (profile.transportMode == com.ldq.rdp.model.TransportMode.RELAY_ONLY &&
               (lowerKind.startsWith("p2p") || lowerKind.startsWith("lan") || lowerKind.startsWith("overlay") || lowerKind.startsWith("direct"))
             ) {
-              latestOnUpdateProfile(profile.copy(transportMode = com.ldq.rdp.model.TransportMode.P2P_FIRST))
+              val updated = profile.copy(transportMode = com.ldq.rdp.model.TransportMode.P2P_FIRST)
+              latestOnUpdateProfile(updated.retainRdpMicrophoneFrom(profile))
             }
             preferredRoute = kind
             preferredAddr = addr
@@ -1155,7 +1156,7 @@ internal fun StandaloneRemoteTerminalRoute(
             if (!ok) networkNotice = TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER else networkNotice = null
             ok
           } else {
-            val updated = profile.copy(transportMode = targetMode)
+            val updated = profile.copy(transportMode = targetMode).retainRdpMicrophoneFrom(profile)
             latestOnUpdateProfile(updated)
             preferredRoute = if (targetMode == com.ldq.rdp.model.TransportMode.RELAY_ONLY) "relay-v4" else ""
             preferredAddr = ""
@@ -1176,7 +1177,7 @@ internal fun StandaloneRemoteTerminalRoute(
           relayServers = expanded,
           tunnelServer = serverStr,
           tunnelServerToken = uniformTok,
-        )
+        ).retainRdpMicrophoneFrom(latestProfile)
         latestOnUpdateProfile(updated)
         val activeRc = RemoteSessionCoordinator.getSession(profile.id)
         if (!ownsHandle && activeRc != null) {

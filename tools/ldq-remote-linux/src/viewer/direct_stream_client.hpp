@@ -6,6 +6,7 @@
 #include "viewer_protocol.hpp"
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -16,6 +17,7 @@ namespace ldq_viewer {
 
 struct StreamClientCallbacks {
   std::function<void()> onFrameReady;
+  std::function<void(uint32_t, uint8_t)> onMicrophoneStatus;
   std::function<void(const stream::VideoInfo&)> onVideoInfo;
   std::function<void(const stream::CursorPacket&, std::vector<uint8_t>&&)> onCursorState;
   std::function<void(const stream::CursorMetricsPacket&)> onCursorMetrics;
@@ -71,6 +73,8 @@ class DirectStreamClient {
       int androidResMode = stream::ANDROID_RES_MODE_NONE,
       int linuxScaleMode = stream::LINUX_SCALE_MODE_NONE);
   void sendRequestIdr();
+  void sendMicrophoneControl(uint32_t request, bool enable);
+  void queueMicrophoneFrame(uint32_t request, const uint8_t* pcm, size_t size);
   void sendKeyEvent(uint16_t scancode, bool isDown, bool extended, bool hasNumLock = false, bool numLockOn = false);
   void queueMouseMove(uint16_t x, uint16_t y);
   void flushMouseMove();
@@ -103,6 +107,9 @@ class DirectStreamClient {
   int sock_ = -1;
   int wakeFd_ = -1;
   std::mutex sendMu_;
+
+  std::mutex micMu_;
+  std::deque<std::vector<uint8_t>> pendingMicFrames_;
 
   std::mutex moveMu_;
   stream::MouseMoveCoalesceState moveState_{};

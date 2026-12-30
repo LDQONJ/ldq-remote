@@ -41,6 +41,9 @@ enum MsgType : uint8_t {
   MSG_SET_VIDEO_ENCODER = 0x20,
   MSG_IME_STATE = 0x21,
   MSG_IME_TOGGLE = 0x22,
+  MSG_MIC_CONTROL = 0x23,  // request ID (BE32), 1=start / 0=stop
+  MSG_MIC_STATUS = 0x24,   // request ID (BE32), MicrophoneStatus
+  MSG_MIC_FRAME = 0x25,    // request ID (BE32), 20 ms PCM16LE mono at 16 kHz
 };
 
 constexpr size_t kMaxTextInputUtf8Bytes = 64 * 1024;

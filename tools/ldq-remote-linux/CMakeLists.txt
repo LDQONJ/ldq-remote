@@ -220,6 +220,7 @@ set(LDQ_VIEWER_SOURCES
     src/viewer/viewer_main.cpp
     src/viewer/video_decoder.cpp
     src/viewer/audio_player.cpp
+    src/viewer/microphone_capture.cpp
     src/viewer/direct_stream_client.cpp
     src/viewer/hud_panel.cpp
 )

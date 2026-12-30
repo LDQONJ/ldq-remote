@@ -174,6 +174,7 @@ struct ViewerConfig {
   int scalePercent = 0;  // 0 = default (100%)
   bool fullscreen = true;
   bool redirectAudio = true;
+  bool redirectMicrophone = false;
   bool muteWhenUnfocused = false;
   bool redirectClipboard = true;
   bool dynamicResolution = true;
@@ -868,6 +869,7 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "scalePercent") cfg.scalePercent = std::atoi(v.c_str());
     else if (k == "fullscreen") cfg.fullscreen = (v == "true");
     else if (k == "redirectAudio") cfg.redirectAudio = (v == "true");
+    else if (k == "redirectMicrophone") cfg.redirectMicrophone = (v == "true");
     else if (k == "muteWhenUnfocused") cfg.muteWhenUnfocused = (v == "true");
     else if (k == "redirectClipboard") cfg.redirectClipboard = (v == "true");
     else if (k == "dynamicResolution") cfg.dynamicResolution = (v == "true");

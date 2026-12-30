@@ -142,6 +142,7 @@ type RemoteHostProfile struct {
 	Height              int    `json:"height"`       // 0 = native/auto
 	ScalePercent        int    `json:"scalePercent"` // 0 = default, or 100..500
 	RedirectAudio       bool   `json:"redirectAudio"`
+	RedirectMicrophone  bool   `json:"redirectMicrophone"`
 	MuteWhenUnfocused   bool   `json:"muteWhenUnfocused"`
 	RedirectClipboard   bool   `json:"redirectClipboard"`
 	DynamicResolution   bool   `json:"dynamicResolution"`
@@ -525,6 +526,9 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 		p.SessionProtocol = SessionProtocolDirectStream
 	} else {
 		p.SessionProtocol = normalizeSessionProtocol(p.SessionProtocol)
+	}
+	if p.SessionProtocol != SessionProtocolRDP {
+		p.RedirectMicrophone = false
 	}
 	p.TransportMode = normalizeTransportMode(p.TransportMode)
 	if p.Port <= 0 || p.Port > 65535 {
@@ -979,6 +983,8 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			PortForwards:        append([]tunnel.PortForwardRule(nil), prev.PortForwards...),
 			UpdatedAtMs:         nowMs,
 		})
+		next.RedirectMicrophone = prev.redirectRDPMicrophone() && next.SessionProtocol == SessionProtocolRDP &&
+			len(hostFP) == 64 && prev.sameRDPMicrophoneTarget(next)
 		out := append([]RemoteHostProfile(nil), existing...)
 		out[matchIdx] = next
 		return out, next
@@ -1326,6 +1332,9 @@ func (a *App) SaveRemoteProfile(raw RemoteHostProfile) (RemoteClientSnapshot, er
 			endpointChanged := !strings.EqualFold(p.TunnelRoom, norm.TunnelRoom) ||
 				(p.PeerCertFingerprint != "" && norm.PeerCertFingerprint != "" &&
 					!strings.EqualFold(p.PeerCertFingerprint, norm.PeerCertFingerprint))
+			if !p.sameRDPMicrophoneTarget(norm) {
+				norm.RedirectMicrophone = false
+			}
 			if endpointChanged {
 				norm.WallpaperHash = ""
 				clearThumbForID = p.ID
@@ -2951,6 +2960,9 @@ func (a *App) applyViewerNetworkConfigForSession(active *activeClientSession, cm
 	}
 
 	norm := normalizeRemoteProfile(candidate)
+	if !prev.sameRDPMicrophoneTarget(norm) {
+		norm.RedirectMicrophone = false
+	}
 	norm.UpdatedAtMs = time.Now().UnixMilli()
 	punchStrengthChanged := norm.PunchStrength != prev.PunchStrength
 	if punchStrengthChanged {

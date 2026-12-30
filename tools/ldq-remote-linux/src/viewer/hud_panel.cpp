@@ -3089,6 +3089,10 @@ void HudPanel::rebuildMorePage(GtkBox* content) {
           "开启时被控端静音，音频转发到本机播放",
           snap_.cfg.redirectAudio, true,
           [this](bool v) { if (cb_.onToggleAudio) cb_.onToggleAudio(v); }),
+      snap_.cfg.isWindowsHost() ? makeToggleRow(
+          "麦克风重定向", snap_.microphoneHint, snap_.microphoneEnabled,
+          snap_.connected && !snap_.viewOnly && !snap_.isFloating,
+          [this](bool v) { if (cb_.onToggleMicrophone) cb_.onToggleMicrophone(v); }) : nullptr,
       makeToggleRow(
           "失焦时静音",
           snap_.cfg.redirectAudio ? "切到其他窗口时自动静音此远控窗口" : "开启音频重定向后生效；切出窗口时自动静音",

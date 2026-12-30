@@ -1,6 +1,7 @@
 #include "direct_stream_client.hpp"
 #include "hud_format.hpp"
 #include "hud_panel.hpp"
+#include "microphone_capture.hpp"
 #include "keymap_linux_to_win.hpp"
 #include "remote_cursor.hpp"
 #include "stream_protocol.hpp"
@@ -1059,6 +1060,7 @@ class RemoteViewerApp {
       fullscreen_ = false;
     }
 
+    stopMicrophone();
     isFloating_ = true;
     int workW = 1920, workH = 1080;
     queryMonitorWorkArea(workW, workH);
@@ -1133,6 +1135,7 @@ class RemoteViewerApp {
   }
 
   void startStreamConnection() {
+    stopMicrophone();
     const uint64_t gen = ++streamGen_;
     hasVideoInfo_ = false;
     uint32_t initW = 1920, initH = 1080;
@@ -1145,6 +1148,11 @@ class RemoteViewerApp {
     lastRequestedDynH_ = initH;
 
     StreamClientCallbacks cb{};
+    cb.onMicrophoneStatus = [this, gen](uint32_t request, uint8_t status) {
+      runOnMainThread([this, gen, request, status]() {
+        if (gen == streamGen_) onMicrophoneStatus(request, status);
+      });
+    };
     cb.onFrameReady = [this, gen]() {
       if (!redrawQueued_.exchange(true)) {
         runOnMainThread([this, gen]() {
@@ -1436,6 +1444,7 @@ class RemoteViewerApp {
 
   void enterHostUpdatingState(const std::string& subtitle) {
     releaseAllHeldKeys();
+    stopMicrophone();
     hostUpdating_ = true;
     reconnecting_ = false;
     autoRetryPaused_ = true;
@@ -1449,6 +1458,7 @@ class RemoteViewerApp {
   }
 
   void enterReconnectingState(const std::string& subtitle) {
+    stopMicrophone();
     reconnecting_ = true;
     autoRetryPaused_ = false;
     const int64_t now = nowMs();
@@ -1464,6 +1474,7 @@ class RemoteViewerApp {
 
   void enterSessionEndedState(const std::string& reason, const std::string& by, const std::string& msg) {
     releaseAllHeldKeys();
+    stopMicrophone();
     sessionEnded_ = true;
     autoRetryPaused_ = true;
     const std::string norm = stream::normalizeSessionEndedReason(reason);
@@ -1877,6 +1888,69 @@ class RemoteViewerApp {
     }
   }
 
+  void startMicrophone() {
+    if (micTimerId_ || viewOnly_ || isFloating_ || !cfg_.isWindowsHost() ||
+        !hasVideoInfo_ || !streamClient_.isConnected()) return;
+    micHint_ = "正在确认远端设备，可关闭取消";
+    micDeadline_ = nowMs() + 3000;
+    streamClient_.sendMicrophoneControl(++micRequest_, true);
+    micTimerId_ = g_timeout_add(50, +[](gpointer data) -> gboolean {
+      auto* self = static_cast<RemoteViewerApp*>(data);
+      self->pollMicrophone();
+      return self->micTimerId_ ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+    }, this);
+  }
+
+  void stopMicrophone(const std::string& reason = {}) {
+    if (micTimerId_) {
+      g_source_remove(micTimerId_);
+      micTimerId_ = 0;
+      micCapture_.reset();
+      streamClient_.sendMicrophoneControl(micRequest_, false);
+    }
+    micHint_ = reason.empty() ? "本机麦克风传到远端，仅本次会话" : reason;
+    if (!reason.empty()) {
+      showToast(reason);
+      refreshHudSnapshot();
+    }
+  }
+
+  void onMicrophoneStatus(uint32_t request, uint8_t status) {
+    if (!micTimerId_ || request != micRequest_ || nowMs() >= micDeadline_) return;
+    switch (status) {
+      case 1: break;
+      case 2: return stopMicrophone("远端需安装并启用 VB-CABLE");
+      case 3: return stopMicrophone("远端虚拟麦克风正被其他会话占用");
+      case 5: return stopMicrophone("请将远端默认播放设备改为实际扬声器");
+      default: return stopMicrophone("请检查远端虚拟音频设备");
+    }
+    micDeadline_ = nowMs() + 3000;
+    if (micCapture_) return;
+    micCapture_ = std::make_unique<MicrophoneCapture>();
+    const uint32_t reqId = micRequest_;
+    micCaptureDeadline_.store(micDeadline_);
+    if (!micCapture_->start([this, reqId](const MicrophoneCapture::Frame& frame) {
+          micCaptureDeadline_.store(nowMs() + 3000);
+          streamClient_.queueMicrophoneFrame(reqId, frame.data(), frame.size());
+        })) {
+      micCapture_.reset();
+      return stopMicrophone("请检查本机默认麦克风和录音权限");
+    }
+    micHint_ = "传输中，远端应用请选择 CABLE Output";
+    refreshHudSnapshot();
+  }
+
+  void pollMicrophone() {
+    const int64_t now = nowMs();
+    if (now >= micDeadline_ || !streamClient_.isConnected()) {
+      return stopMicrophone("远端未响应，请检查网络和两端版本");
+    }
+    if (!micCapture_) return;
+    if (now >= micCaptureDeadline_.load() || !micCapture_->isHealthy()) {
+      stopMicrophone("请检查本机默认麦克风和录音权限");
+    }
+  }
+
   // ---------- Audio Focus Mute & Shortcut Intercept ----------
 
   void syncLocalAudioMuteState() {
@@ -1964,6 +2038,8 @@ class RemoteViewerApp {
     s.hasVideoInfo = hasVideoInfo_;
     s.fullscreen = fullscreen_;
     s.viewOnly = viewOnly_;
+    s.microphoneEnabled = micTimerId_ != 0;
+    s.microphoneHint = micHint_;
     s.isFloating = isFloating_;
     s.showStatsHud = showStatsHud_;
     s.interceptPaused = interceptPaused_;
@@ -1977,6 +2053,7 @@ class RemoteViewerApp {
     s.networkLabel = networkLabel_;
     s.streamRetransTotal = streamRetransTotal_;
     s.statusNotice = statusNotice_;
+    if (s.statusNotice.empty() && micCapture_) s.statusNotice = "麦克风开启";
     s.isLightTheme = cfg_.lightTheme;
     s.uiFont = cfg_.uiFont;
     return s;
@@ -2010,7 +2087,13 @@ class RemoteViewerApp {
       pushVideoConfigToRemote(true);
       refreshHudSnapshot();
     };
+    cb.onToggleMicrophone = [this](bool en) {
+      if (en) startMicrophone();
+      else stopMicrophone();
+      refreshHudSnapshot();
+    };
     cb.onToggleViewOnly = [this](bool en) {
+      if (en) stopMicrophone();
       viewOnly_ = en;
       if (viewOnly_) releaseAllHeldKeys();
       updateShortcutInterceptState();
@@ -3467,6 +3550,7 @@ class RemoteViewerApp {
 
   void shutdownInternal(bool notifyController) {
     if (shuttingDown_) return;
+    stopMicrophone();
     shuttingDown_ = true;
 
     if (tickTimerId_ != 0) { g_source_remove(tickTimerId_); tickTimerId_ = 0; }
@@ -3517,6 +3601,12 @@ class RemoteViewerApp {
   stream::HostEncoderList encoders_{};
   DesktopControlClient ctrlClient_;
   DirectStreamClient streamClient_;
+  std::unique_ptr<MicrophoneCapture> micCapture_;
+  guint micTimerId_ = 0;
+  uint32_t micRequest_ = 0;
+  int64_t micDeadline_ = 0;
+  std::atomic<int64_t> micCaptureDeadline_{0};
+  std::string micHint_ = "本机麦克风传到远端，仅本次会话";
   HudPanel hudPanel_;
   GtkRemoteCursorCache cursorCache_;
 

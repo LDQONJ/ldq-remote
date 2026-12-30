@@ -6,6 +6,24 @@ import (
 	"unicode/utf16"
 )
 
+// A saved RDP preference must never opt a streaming session into microphone capture.
+func (p RemoteHostProfile) redirectRDPMicrophone() bool {
+	return p.RedirectMicrophone && normalizeSessionProtocol(p.SessionProtocol) == SessionProtocolRDP
+}
+
+// Direct RDP targets are identified by address and port. A tunnel can change
+// routes without changing its paired computer.
+func (p RemoteHostProfile) sameRDPMicrophoneTarget(other RemoteHostProfile) bool {
+	if !strings.EqualFold(p.PeerCertFingerprint, other.PeerCertFingerprint) ||
+		!strings.EqualFold(p.TunnelRoom, other.TunnelRoom) {
+		return false
+	}
+	if p.TransportMode == TransportDirectTCP || other.TransportMode == TransportDirectTCP {
+		return p.TransportMode == other.TransportMode && strings.EqualFold(p.Host, other.Host) && p.Port == other.Port
+	}
+	return true
+}
+
 // BuildRDPFileContent generates standard Microsoft RDP (.rdp) settings matching the profile.
 func BuildRDPFileContent(profile RemoteHostProfile, targetHost string, targetPort int) string {
 	host := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(targetHost, "["), "]"))
@@ -27,6 +45,10 @@ func BuildRDPFileContent(profile RemoteHostProfile, targetHost string, targetPor
 	audioMode := 2
 	if profile.RedirectAudio {
 		audioMode = 0
+	}
+	captureMode := 0
+	if profile.redirectRDPMicrophone() {
+		captureMode = 1
 	}
 	clipMode := 0
 	if profile.RedirectClipboard {
@@ -58,6 +80,7 @@ func BuildRDPFileContent(profile RemoteHostProfile, targetHost string, targetPor
 		"negotiate security layer:i:1",
 		fmt.Sprintf("prompt for credentials:i:%d", promptCreds),
 		fmt.Sprintf("audiomode:i:%d", audioMode),
+		fmt.Sprintf("audiocapturemode:i:%d", captureMode),
 		fmt.Sprintf("redirectclipboard:i:%d", clipMode),
 		fmt.Sprintf("dynamic resolution:i:%d", dynRes),
 		fmt.Sprintf("keyboardhook:i:%d", keyboardHook),

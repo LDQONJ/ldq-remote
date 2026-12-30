@@ -426,6 +426,17 @@
               </div>
               <button id="installVddBtn" class="btn btn-outline">安装 / 修复驱动</button>
             </div>
+            <div id="hostVbCableDivider" class="divider"></div>
+            <div id="hostVbCableRow" class="inline-action-row">
+              <div>
+                <div class="switch-title">虚拟麦克风驱动 (VB-CABLE)</div>
+                <div id="vbCableSettingsDetail" class="switch-sub">检测中...</div>
+              </div>
+              <div class="btn-row">
+                <button id="refreshVbCableBtn" type="button" class="btn btn-outline">重新检测</button>
+                <button id="installVbCableBtn" type="button" class="btn btn-outline hidden">安装 VB-CABLE</button>
+              </div>
+            </div>
             <div id="hostMacPermDivider" class="divider hidden"></div>
             <div id="hostMacPermRow" class="inline-action-row hidden">
               <div>
@@ -1211,6 +1222,14 @@
             <div id="reAudioSub" class="switch-sub">被控端静音，由本机播放被控端音频</div>
           </div>
           <input id="reAudioCheck" type="checkbox" checked />
+          <span class="slider-pill"></span>
+        </label>
+        <label id="reMicrophoneRow" class="switch-row hidden">
+          <div>
+            <div class="switch-title">麦克风重定向</div>
+            <div class="switch-sub">每次 RDP 连接时允许远端应用使用本机默认麦克风，重新连接后生效</div>
+          </div>
+          <input id="reMicrophoneCheck" type="checkbox" />
           <span class="slider-pill"></span>
         </label>
         <label class="switch-row">

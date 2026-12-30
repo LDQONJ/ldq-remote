@@ -63,6 +63,8 @@ func TestRemoteProfilePersistenceAndPairingMerge(t *testing.T) {
 	// credentials and display preferences must be preserved across re-pairing.
 	created1.Username = "ldq"
 	created1.Password = "secret"
+	created1.SessionProtocol = SessionProtocolRDP
+	created1.RedirectMicrophone = true
 	created1.Width = 1920
 	created1.Height = 1200
 	created1.ScalePercent = 150
@@ -87,6 +89,9 @@ func TestRemoteProfilePersistenceAndPairingMerge(t *testing.T) {
 	if len(list2) != 1 {
 		t.Fatalf("expected in-place update on same fingerprint, got %d profiles", len(list2))
 	}
+	if !updatedProfile.RedirectMicrophone {
+		t.Fatal("expected RDP microphone preference preserved for the same paired host")
+	}
 	if updatedProfile.Username != "ldq" || updatedProfile.Password != "secret" || updatedProfile.Width != 1920 || updatedProfile.ScalePercent != 150 {
 		t.Fatalf("expected credentials & display settings preserved, got %+v", updatedProfile)
 	}
@@ -100,6 +105,112 @@ func TestRemoteProfilePersistenceAndPairingMerge(t *testing.T) {
 	snapAfterDel, err := app.GetRemoteClientSnapshot()
 	if err != nil || len(snapAfterDel.Profiles) != 0 {
 		t.Fatalf("expected empty profiles after delete, err=%v count=%d", err, len(snapAfterDel.Profiles))
+	}
+}
+
+func TestPairingDoesNotTransferDirectMicrophoneConsent(t *testing.T) {
+	paired := &tunnel.PairHostResult{
+		HostFingerprint: strings.Repeat("A", 64), Room: "lab", ServerHost: "relay.example.test",
+		ServerPort: 34880, Token: "new-token", TargetPort: 3389,
+	}
+	_, old := mergePairedRemoteProfile(nil, paired)
+	old.SessionProtocol = SessionProtocolRDP
+	old.TransportMode = TransportDirectTCP
+	old.Host = "pc-a"
+	old.RedirectMicrophone = true
+	for _, fp := range []string{"", paired.HostFingerprint} {
+		old.PeerCertFingerprint = fp
+		profiles, merged := mergePairedRemoteProfile([]RemoteHostProfile{old}, paired)
+		if len(profiles) != 1 || merged.ID != old.ID || merged.RedirectMicrophone {
+			t.Fatal("pairing must not reuse microphone consent from a direct RDP connection")
+		}
+	}
+}
+
+func TestRDPMicrophoneTarget(t *testing.T) {
+	direct := RemoteHostProfile{TransportMode: TransportDirectTCP, Host: "pc-a", Port: 3389}
+	paired := RemoteHostProfile{TransportMode: TransportP2PFirst, TunnelRoom: "lab", PeerCertFingerprint: strings.Repeat("A", 64)}
+	for _, tc := range []struct {
+		name string
+		from RemoteHostProfile
+		edit func(*RemoteHostProfile)
+		same bool
+	}{
+		{"same host", direct, func(p *RemoteHostProfile) { p.Host = "PC-A" }, true},
+		{"other host", direct, func(p *RemoteHostProfile) { p.Host = "pc-b" }, false},
+		{"other port", direct, func(p *RemoteHostProfile) { p.Port++ }, false},
+		{"direct to tunnel", direct, func(p *RemoteHostProfile) { p.TransportMode = TransportP2PFirst }, false},
+		{"tunnel to direct", paired, func(p *RemoteHostProfile) { p.TransportMode = TransportDirectTCP }, false},
+		{"same peer via relay", paired, func(p *RemoteHostProfile) { p.TransportMode = TransportRelayOnly }, true},
+		{"other room", paired, func(p *RemoteHostProfile) { p.TunnelRoom = "other" }, false},
+		{"removed fingerprint", paired, func(p *RemoteHostProfile) { p.PeerCertFingerprint = "" }, false},
+	} {
+		next := tc.from
+		tc.edit(&next)
+		if got := tc.from.sameRDPMicrophoneTarget(next); got != tc.same {
+			t.Errorf("%s: same target = %t, want %t", tc.name, got, tc.same)
+		}
+	}
+}
+
+func TestMicrophoneAccessIsBoundToTarget(t *testing.T) {
+	app := &App{stateDirOverride: t.TempDir()}
+	p := RemoteHostProfile{
+		ID: "mic-test", Host: "127.0.0.1", Port: 3389, SessionProtocol: SessionProtocolRDP,
+		TransportMode: TransportDirectTCP, RedirectMicrophone: true,
+	}
+	save := func(want bool) {
+		t.Helper()
+		snap, err := app.SaveRemoteProfile(p)
+		if err != nil || len(snap.Profiles) != 1 || snap.Profiles[0].RedirectMicrophone != want {
+			t.Fatalf("unexpected microphone permission, want %t, err=%v", want, err)
+		}
+	}
+	save(true)
+	p.Name = "renamed"
+	save(true)
+	p.Host = "127.0.0.2"
+	save(false)
+	save(true)
+	p.TransportMode = TransportRelayOnly
+	p.TunnelServer = "relay.example.test"
+	p.TunnelToken = "test"
+	save(false)
+	p.SessionProtocol = SessionProtocolDirectStream
+	if normalizeRemoteProfile(p).RedirectMicrophone {
+		t.Fatal("streaming must not retain RDP microphone access")
+	}
+}
+
+func TestMicrophoneRedirection(t *testing.T) {
+	var legacy RemoteHostProfile
+	if err := json.Unmarshal([]byte("{\"redirectAudio\":true}"), &legacy); err != nil || legacy.RedirectMicrophone {
+		t.Fatalf("legacy profiles must not share the microphone: %v", err)
+	}
+	for _, protocol := range []string{SessionProtocolRDP, SessionProtocolDirectStream} {
+		for _, playback := range []bool{false, true} {
+			for _, mic := range []bool{false, true} {
+				p := RemoteHostProfile{SessionProtocol: protocol, RedirectAudio: playback, RedirectMicrophone: mic}
+				data, err := json.Marshal(p)
+				var saved RemoteHostProfile
+				if err != nil || json.Unmarshal(data, &saved) != nil || saved.RedirectMicrophone != mic {
+					t.Fatal("microphone preference did not survive profile round trip")
+				}
+				init := buildViewerInitPayload(saved, "localhost", 3389, "", "")
+				want := mic && protocol == SessionProtocolRDP
+				if init.RedirectAudio != playback || init.RedirectMicrophone != want {
+					t.Fatalf("%s playback=%t mic=%t: wrong viewer settings", protocol, playback, mic)
+				}
+				rdp := BuildRDPFileContent(saved, "localhost", 3389)
+				mode := "0"
+				if want {
+					mode = "1"
+				}
+				if strings.Count(rdp, "audiocapturemode:i:") != 1 || !strings.Contains(rdp, "audiocapturemode:i:"+mode+"\r\n") {
+					t.Fatalf("wrong RDP recording mode for %s mic=%t", protocol, mic)
+				}
+			}
+		}
 	}
 }
 

@@ -76,6 +76,10 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/LDQONJ/ldq-remot
 
 - **多平台支持**：提供安卓客户端、Windows 客户端、macOS 客户端以及 Linux 中转服务端，三个客户端均可互相远程操作。
 - **双模式远控**：支持串流模式与RDP模式。
+- **麦克风重定向** 支持把本机默认麦克风传给 Windows 被控端，默认关闭，可独立于声音播放使用。
+  - **串流** 支持 Windows、Android、macOS 和 Linux 桌面主控。连接后在远控面板「更多设置」开启，远端应用选择 **CABLE Output** 作为麦克风。仅本次会话生效，进入仅观看、悬浮小窗、断线或 Android 退到后台时关闭。
+  - **Windows 安装版** 自动配置 [VB-Audio 的 VB-CABLE](https://www.vb-cable.com/) 虚拟音频驱动（捐赠软件，欢迎支持），已安装则跳过。首次安装后请根据提示重启。被控端用便携版时需自备该驱动。
+  - **RDP** 支持 Windows 和 Android 主控，通过系统录音重定向工作，无需 VB-CABLE。在设备「更多设置」开启，重新连接后生效。选项随设备保存，远端系统策略需允许录音重定向。
 - **快捷配对**: 可通过二维码或者配对码一键完成配对。
 - **虚拟局域网支持**: 自动检测并连接已建立的虚拟局域网中的其他设备，支持 Easytier、Tailscale 等组网工具。
 - **全键盘按键拦截**: 远控时接管所有快捷键，不会触发主控端快捷键。

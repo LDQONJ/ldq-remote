@@ -91,6 +91,7 @@ import com.ldq.rdp.model.resolveVideoEncoderSubtitle
 import com.ldq.rdp.model.validatePortForwardRules
 import com.ldq.rdp.rdp.ConnectionStats
 import com.ldq.rdp.rdp.DirectStreamProtocol
+import com.ldq.rdp.rdp.MicState
 import com.ldq.rdp.rdp.RdpSessionState
 import com.ldq.rdp.rdp.StatsCalculator
 import com.ldq.rdp.rdp.resolveQuickTransportSwitch
@@ -284,6 +285,8 @@ internal fun RemoteSessionControlPanelCard(
   modifier: Modifier = Modifier,
   onDismissPanel: () -> Unit,
   onDisconnect: () -> Unit,
+  micState: MicState = MicState.OFF,
+  onToggleMicrophone: (Boolean) -> Unit = {},
   onToggleMute: () -> Unit,
   onToggleMuteWhenUnfocused: (Boolean) -> Unit = {},
   onToggleViewOnly: () -> Unit,
@@ -652,6 +655,9 @@ internal fun RemoteSessionControlPanelCard(
                   overflow = TextOverflow.Ellipsis,
                   modifier = Modifier.weight(1f, fill = false),
                 )
+                if (micState == MicState.STREAMING) {
+                  MinimalTag(text = "麦克风开启", textColor = StatusWarning)
+                }
                 if (stats.codecLabel != "--") {
                   MinimalTag(text = stats.codecLabel, textColor = TextSecondary)
                 }
@@ -2621,6 +2627,16 @@ internal fun RemoteSessionControlPanelCard(
                         },
                       )
                       HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      if (profile.isWindowsHost && profile.sessionProtocol == SessionProtocol.DIRECT_STREAM && !isFloatingPopupMode) {
+                        MinimalSwitchRow(
+                          title = "麦克风重定向",
+                          subtitle = if (viewOnly) "请先退出仅观看" else micState.hint,
+                          checked = micState.enabled,
+                          enabled = isConnected && !viewOnly,
+                          onCheckedChange = onToggleMicrophone,
+                        )
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      }
                       MinimalSwitchRow(
                         title = "失焦时静音",
                         subtitle = if (muteLocked) {
@@ -2850,7 +2866,7 @@ internal fun RemoteSessionControlPanelCard(
                     tunnelServerToken = reconciled.map { it.token }.distinct().singleOrNull().orEmpty(),
                   )
                 }
-                onApplySettings(updated, needReconnect)
+                onApplySettings(updated.retainRdpMicrophoneFrom(profile), needReconnect)
                 onDismissPanel()
               },
             ) {

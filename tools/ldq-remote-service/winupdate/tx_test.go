@@ -31,6 +31,18 @@ func TestParseCLIOptions(t *testing.T) {
 	if !addPathOpt.AddToPathSet || !addPathOpt.AddToPath {
 		t.Fatalf("unexpected add-to-path parse: %+v", addPathOpt)
 	}
+	vbOpt := ParseCLIOptions([]string{`/vbcable-only`, `/dir=C:\LDQ`}, `C:\LDQ\ldq-uninstall.exe`)
+	if !vbOpt.VBCableOnly || vbOpt.InstallDir != `C:\LDQ` {
+		t.Fatalf("unexpected vbcable-only parse: %+v", vbOpt)
+	}
+	vbStatus := ParseCLIOptions([]string{`--vbcable-status`}, `C:\LDQ\ldq-uninstall.exe`)
+	if !vbStatus.VBCableStatus {
+		t.Fatalf("unexpected vbcable-status parse: %+v", vbStatus)
+	}
+	vbInst := ParseCLIOptions([]string{`/install-vbcable`}, "setup.exe")
+	if !vbInst.InstallVBCable {
+		t.Fatalf("unexpected install-vbcable parse: %+v", vbInst)
+	}
 }
 
 func TestSystemPathValueHelpers(t *testing.T) {

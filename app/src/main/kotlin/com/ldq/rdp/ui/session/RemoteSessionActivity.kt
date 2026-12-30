@@ -1,5 +1,6 @@
 package com.ldq.rdp.ui.session
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.ActivityOptions
 import android.content.BroadcastReceiver
@@ -7,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.ConnectivityManager
@@ -31,6 +33,7 @@ import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -165,6 +168,8 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import com.ldq.rdp.BuildConfig
 import com.ldq.rdp.R
 import com.ldq.rdp.ui.MainActivity
@@ -214,6 +219,7 @@ import com.ldq.rdp.rdp.CursorVisualState
 import com.ldq.rdp.rdp.DirectStreamProtocol
 import com.ldq.rdp.rdp.ExtendSessionOptions
 import com.ldq.rdp.rdp.RdpMouseButton
+import com.ldq.rdp.rdp.MicState
 import com.ldq.rdp.rdp.RdpSessionState
 import com.ldq.rdp.rdp.RemoteSessionCoordinator
 import com.ldq.rdp.rdp.StatsCalculator
@@ -276,6 +282,34 @@ class RemoteSessionActivity : FragmentActivity() {
   private lateinit var session: RemoteSessionCoordinator.ActiveSession
   private val engine: SwitchableRdpEngine
     get() = session.engine
+  private var pendingMicSession: RdpSessionState.Connected? = null
+  private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+    val requested = pendingMicSession ?: return@registerForActivityResult
+    pendingMicSession = null
+    if (!granted) {
+      Toast.makeText(this, "未授予麦克风权限", Toast.LENGTH_SHORT).show()
+    } else {
+      lifecycleScope.launch {
+        lifecycle.withResumed {
+          if (engine.sessionState.value === requested && !isEffectiveViewOnly() && !session.isFloatingFlow.value) {
+            engine.setMicrophoneEnabled(true)
+          }
+        }
+      }
+    }
+  }
+
+  private fun toggleMicrophone(enabled: Boolean) {
+    if (!enabled) return engine.setMicrophoneEnabled(false)
+    if (isEffectiveViewOnly() || session.isFloatingFlow.value) return
+    if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+      engine.setMicrophoneEnabled(true)
+    } else {
+      pendingMicSession = engine.sessionState.value as? RdpSessionState.Connected ?: return
+      microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+    }
+  }
+
   private val pointerController: PointerCaptureController
     get() = session.pointerController
   private lateinit var profile: ConnectionProfile
@@ -440,6 +474,7 @@ class RemoteSessionActivity : FragmentActivity() {
   private fun applyEffectiveViewOnly(enabled: Boolean) {
     RdpInputSessionBridge.setViewOnlyMode(enabled)
     if (enabled) {
+      engine.setMicrophoneEnabled(false)
       disableSoftKeyboardForViewOnly()
     }
     surfaceView?.setViewOnlyMode(enabled)
@@ -629,6 +664,7 @@ class RemoteSessionActivity : FragmentActivity() {
         val multiControlEnabled by multiControlEnabledState
         val sessionState by engine.sessionState.collectAsStateWithLifecycle()
         val stats by engine.connectionStats.collectAsStateWithLifecycle()
+        val micState by engine.microphoneState.collectAsStateWithLifecycle()
         val displayList by engine.displayList.collectAsStateWithLifecycle()
         val encoderList by engine.encoderList.collectAsStateWithLifecycle()
         val caretState by engine.caretState.collectAsStateWithLifecycle()
@@ -1014,6 +1050,8 @@ class RemoteSessionActivity : FragmentActivity() {
               runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
             }
           },
+          micState = micState,
+          onToggleMicrophone = ::toggleMicrophone,
           onToggleMute = { RemoteSessionCoordinator.toggleMute(applicationContext, session.sessionId) },
           onToggleMuteWhenUnfocused = { enabled ->
             RemoteSessionCoordinator.setMuteWhenUnfocused(applicationContext, session.sessionId, enabled)
@@ -1117,7 +1155,7 @@ class RemoteSessionActivity : FragmentActivity() {
               val updated = profile.copy(
                 transportMode = targetMode,
                 tunnelServer = profile.tunnelServer.ifBlank { profile.host },
-              )
+              ).retainRdpMicrophoneFrom(profile)
               profile = updated
               activeProfileState.value = updated
               RemoteSessionCoordinator.updateProfile(session.sessionId, updated)
@@ -1317,6 +1355,11 @@ class RemoteSessionActivity : FragmentActivity() {
     }
   }
 
+  override fun onStop() {
+    pendingMicSession = null
+    super.onStop()
+  }
+
   override fun onUserLeaveHint() {
     super.onUserLeaveHint()
     if (!::session.isInitialized) return
@@ -1346,6 +1389,7 @@ class RemoteSessionActivity : FragmentActivity() {
     mainHandler.removeCallbacks(bridgeDismissRunnable)
     RemoteSessionCoordinator.dismissFullscreenTransitionBridge()
     if (::session.isInitialized) {
+      engine.setMicrophoneEnabled(false)
       surfaceView?.releasePointerCaptureForTransition("pause")
       accessoryKeyController.releaseAll()
       pcKeyboardController.releaseAll()
@@ -2078,6 +2122,8 @@ private fun RemoteSessionScreen(
   onRestoreCanvasFocus: () -> Unit,
   onOpenAccessibilitySettings: () -> Unit,
   onOpenAppDetailsSettings: () -> Unit,
+  micState: MicState,
+  onToggleMicrophone: (Boolean) -> Unit,
   onToggleMute: () -> Unit,
   onToggleMuteWhenUnfocused: (Boolean) -> Unit,
   onToggleViewOnly: () -> Unit,
@@ -3101,6 +3147,8 @@ private fun RemoteSessionScreen(
           ),
           onDismissPanel = { toolbarExpanded = false },
           onDisconnect = onDisconnect,
+          micState = micState,
+          onToggleMicrophone = onToggleMicrophone,
           onToggleMute = onToggleMute,
           onToggleMuteWhenUnfocused = onToggleMuteWhenUnfocused,
           onToggleViewOnly = onToggleViewOnly,

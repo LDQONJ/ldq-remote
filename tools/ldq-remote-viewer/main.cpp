@@ -1065,6 +1065,7 @@ void applyFloatingMode(ViewerApp* app, bool wantFloating) {
   if (wantFloating) {
     app->hud.closePanel();
     if (app->isDirectStream) {
+      app->directStream.setMicrophoneEnabled(false);
       app->interceptor.advanceReleaseGeneration();
       app->directStream.releaseAllHeldKeys();
     } else {
@@ -1807,6 +1808,7 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             refreshHudState(app);
           }
         } else if (wp == kTimerFocusGuard) {
+          if (app->isDirectStream) app->hud.updateMicrophone(app->directStream.microphoneState());
           if (app->tempInterceptSuspended) {
             HWND fg = GetForegroundWindow();
             if (!isInternalHudWindow(app, fg)) {
@@ -2607,6 +2609,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
 
   HudCallbacks hudCb{};
   hudCb.onToggleFullscreen = [&]() { applyFullscreenMode(app.get(), !app->isFullscreen); };
+  hudCb.onToggleMicrophone = [&](bool enabled) {
+    if (!app->isDirectStream || app->viewOnly || app->isFloating || !app->isConnected) return;
+    app->directStream.setMicrophoneEnabled(enabled);
+    app->hud.updateMicrophone(app->directStream.microphoneState());
+  };
   hudCb.onToggleViewOnly = [&]() {
     app->viewOnly = !app->viewOnly;
     if (app->isDirectStream) {

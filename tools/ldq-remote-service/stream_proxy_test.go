@@ -1104,6 +1104,76 @@ func TestProxyStreamRebindsStreamerWithoutDroppingClientOnSessionSwitch(t *testi
 	}
 }
 
+// Microphone packets share the existing reliable control stream in both directions.
+func TestProxyStreamMicrophone(t *testing.T) {
+	for _, relay := range []bool{false, true} {
+		t.Run(fmt.Sprintf("relay=%t", relay), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			host, client, cleanup := setupLoopbackQUICPair(t, ctx)
+			defer cleanup()
+			cli, err := client.OpenStreamSync(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := cli.Write([]byte{streamTypeStreamCtrl}); err != nil {
+				t.Fatal(err)
+			}
+			ctrl, err := host.AcceptStream(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.ReadFull(ctrl, make([]byte, 1)); err != nil {
+				t.Fatal(err)
+			}
+			viewer, local := net.Pipe()
+			streamer, remote := net.Pipe()
+			defer viewer.Close()
+			defer streamer.Close()
+			deadline, _ := ctx.Deadline()
+			viewer.SetDeadline(deadline)
+			streamer.SetDeadline(deadline)
+			go proxyStreamHostWithOpts(host, ctrl, remote, relay, nil)
+			go proxyStreamClient(ctx, client, cli, local)
+
+			check := func(src, dst net.Conn, typ byte, payload []byte) {
+				t.Helper()
+				if err := writeFramedPacket(src, typ, payload); err != nil {
+					t.Fatal(err)
+				}
+				for {
+					mt, got, err := readFramedPacket(dst)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if mt == streamMsgTunnelMetrics {
+						continue
+					}
+					if mt != typ || string(got) != string(payload) {
+						t.Fatalf("expected type %x (%d bytes), got %x (%d bytes)", typ, len(payload), mt, len(got))
+					}
+					return
+				}
+			}
+			check(viewer, streamer, 0x23, []byte{0, 0, 0, 1, 1})
+			check(streamer, viewer, 0x24, []byte{0, 0, 0, 1, 1})
+			frame := make([]byte, 4+640)
+			frame[3] = 1
+			for i := 0; i < 100; i++ {
+				for j := 4; j < len(frame); j++ {
+					frame[j] = byte(i + j)
+				}
+				check(viewer, streamer, 0x25, frame)
+				if i%25 == 0 {
+					check(viewer, streamer, streamMsgInputKey, []byte{0, 30, 0})
+					check(streamer, viewer, streamMsgClipboardText, []byte("剪贴板"))
+				}
+			}
+			check(viewer, streamer, 0x23, []byte{0, 0, 0, 1, 0})
+		})
+	}
+}
+
 func TestProxyStreamReplaysSetVideoEncoderOnStreamerSwitch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

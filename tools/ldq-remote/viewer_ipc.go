@@ -56,6 +56,7 @@ type viewerInitPayload struct {
 	ScalePercent        int                      `json:"scalePercent"`
 	Fullscreen          bool                     `json:"fullscreen"`
 	RedirectAudio       bool                     `json:"redirectAudio"`
+	RedirectMicrophone  bool                     `json:"redirectMicrophone"`
 	MuteWhenUnfocused   bool                     `json:"muteWhenUnfocused"`
 	RedirectClipboard   bool                     `json:"redirectClipboard"`
 	DynamicResolution   bool                     `json:"dynamicResolution"`
@@ -708,6 +709,7 @@ func buildViewerInitPayloadWithPrefsAndPool(profile RemoteHostProfile, targetHos
 		ScalePercent:        profile.ScalePercent,
 		Fullscreen:          profile.Fullscreen,
 		RedirectAudio:       profile.RedirectAudio,
+		RedirectMicrophone:  profile.redirectRDPMicrophone(),
 		MuteWhenUnfocused:   profile.MuteWhenUnfocused,
 		RedirectClipboard:   profile.RedirectClipboard,
 		DynamicResolution:   profile.DynamicResolution,

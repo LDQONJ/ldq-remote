@@ -14,6 +14,7 @@ import (
 
 func main() {
 	stubPath := flag.String("stub", "", "编译好的 ldq-setup.exe stub 路径")
+	cablePath := flag.String("vbcable", "", "VB-CABLE 官方原始 ZIP 路径")
 	stageDir := flag.String("stage", "", "Windows 产物暂存目录 (如 build/stage/windows-amd64)")
 	repoRoot := flag.String("repo-root", ".", "仓库根目录 (读取 LICENSE/THIRD_PARTY_NOTICES.md)")
 	version := flag.String("version", "0.1.0", "语义化版本号 (不含 v 前缀)")
@@ -24,11 +25,12 @@ func main() {
 	_ = flag.String("sevenzip", "", "已废弃（安装包已切换为内置纯 Go ZSTD 压缩）")
 	flag.Parse()
 
-	if *stubPath == "" || *stageDir == "" || *outPath == "" {
-		log.Fatalf("用法: ldq-pack -stub <stub.exe> -stage <stageDir> -repo-root <repo> -version <ver> -tag <tag> -winver <wver> -arch <amd64|arm64> -out <setup.exe> [-sevenzip <7z.exe>]")
+	if *stubPath == "" || *stageDir == "" || *outPath == "" || *cablePath == "" {
+		log.Fatalf("用法: ldq-pack -vbcable <driver.zip> -stub <stub.exe> -stage <stageDir> -repo-root <repo> -version <ver> -tag <tag> -winver <wver> -arch <amd64|arm64> -out <setup.exe> [-sevenzip <7z.exe>]")
 	}
 
 	inputs := []installer.PackFileInput{
+		{RelPath: installer.VBCableArchive, SrcPath: *cablePath},
 		{RelPath: "LICENSE", SrcPath: filepath.Join(*repoRoot, "LICENSE")},
 		{RelPath: "THIRD_PARTY_NOTICES.md", SrcPath: filepath.Join(*repoRoot, "THIRD_PARTY_NOTICES.md")},
 		{RelPath: winupdate.DesktopExeName, SrcPath: filepath.Join(*stageDir, winupdate.DesktopExeName)},

@@ -52,6 +52,9 @@ object DirectStreamProtocol {
   const val MSG_SET_VIDEO_ENCODER = 0x20
   const val MSG_IME_STATE = 0x21
   const val MSG_IME_TOGGLE = 0x22
+  const val MSG_MIC_CONTROL = 0x23
+  const val MSG_MIC_STATUS = 0x24
+  const val MSG_MIC_FRAME = 0x25
 
   const val VIDEO_FLAG_IDR = 0x01
   const val VIDEO_FLAG_HEVC = 0x02

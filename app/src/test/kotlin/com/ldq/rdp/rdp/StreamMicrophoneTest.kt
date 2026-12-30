@@ -1,0 +1,139 @@
+package com.ldq.rdp.rdp
+
+import com.ldq.rdp.model.ConnectionProfile
+import com.ldq.rdp.model.SessionProtocol
+import com.ldq.rdp.model.TransportMode
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class StreamMicrophoneTest {
+  private val direct = Executor { it.run() }
+
+  @Test fun rdpNeedsBothProfileConsentAndPermission() {
+    val profile = ConnectionProfile(name = "test", host = "localhost", redirectAudio = false)
+    fun args(p: ConnectionProfile, permission: Boolean) =
+      FreeRdpEngine.buildFreeRdpArgs(p, hasH264 = true, canRecord = permission).toList()
+    val mic = "/microphone:sys:opensles"
+    val enabled = profile.copy(redirectMicrophone = true)
+    assertTrue(mic !in args(profile, true))
+    assertTrue(mic !in args(enabled, false))
+    assertTrue(mic in args(enabled, true) && "/sound" !in args(enabled, true))
+    assertTrue(mic !in args(enabled.copy(sessionProtocol = SessionProtocol.DIRECT_STREAM), true))
+    assertTrue(mic !in args(enabled.copy(hostOs = "android"), true))
+  }
+
+  @Test fun sessionEditsCannotTransferMicrophoneAccess() {
+    val direct = ConnectionProfile(
+      name = "test", host = "pc-a", transportMode = TransportMode.DIRECT_TCP, redirectMicrophone = true,
+    )
+    fun sendsMic(old: ConnectionProfile, edited: ConnectionProfile): Boolean {
+      val next = edited.retainRdpMicrophoneFrom(old)
+      return "/microphone:sys:opensles" in FreeRdpEngine.buildFreeRdpArgs(next, hasH264 = true, canRecord = true)
+    }
+    assertTrue(sendsMic(direct, direct.copy(host = "PC-A", width = 1280)))
+    assertTrue(!sendsMic(direct, direct.copy(host = "pc-b")))
+    assertTrue(!sendsMic(direct, direct.copy(port = 3391)))
+    assertTrue(!sendsMic(direct, direct.copy(transportMode = TransportMode.P2P_FIRST)))
+    assertTrue(!sendsMic(direct.copy(redirectMicrophone = false), direct))
+    assertTrue(!direct.copy(sessionProtocol = SessionProtocol.DIRECT_STREAM)
+      .retainRdpMicrophoneFrom(direct).redirectMicrophone)
+
+    val paired = direct.copy(transportMode = TransportMode.P2P_FIRST, peerCertFingerprint = "A".repeat(64))
+    assertTrue(sendsMic(paired, paired.copy(transportMode = TransportMode.RELAY_ONLY, tunnelServer = "relay-b")))
+    assertTrue(!sendsMic(paired, paired.copy(transportMode = TransportMode.DIRECT_TCP)))
+    assertTrue(!sendsMic(paired, paired.copy(peerCertFingerprint = "B".repeat(64))))
+    assertTrue(!sendsMic(paired, paired.copy(tunnelRoom = "other")))
+  }
+
+  @Test fun requiresFreshAckAndExpires() {
+    var now = 0L
+    var opened = false
+    val mic = StreamMicrophone(direct, { now }) { _, _ -> opened = true }
+    val writes = mutableListOf<Pair<Int, ByteArray>>()
+    mic.start { type, body -> writes += type to body }
+    assertEquals(0x23, writes.first().first)
+    assertArrayEquals(byteArrayOf(0, 0, 0, 1, 1), writes.first().second)
+    mic.onStatus(byteArrayOf(0, 0, 0, 1))
+    mic.onStatus(byteArrayOf(0, 0, 0, 1, 1, 1))
+    assertEquals(MicState.WAITING, mic.state.value)
+    mic.stop()
+    assertArrayEquals(byteArrayOf(0, 0, 0, 1, 0), writes.last().second)
+    mic.start { _, _ -> }
+    mic.onStatus(writes.first().second)
+    assertEquals(MicState.WAITING, mic.state.value)
+    now = 3000
+    mic.onStatus(byteArrayOf(0, 0, 0, 2, 1))
+    assertEquals(MicState.TIMEOUT, mic.state.value)
+    assertTrue(!opened)
+  }
+
+  @Test fun hostErrorsNeverStartRecording() {
+    for ((code, state) in mapOf(2 to MicState.NO_CABLE, 3 to MicState.BUSY,
+      4 to MicState.REMOTE_ERROR, 5 to MicState.DEFAULT_SPEAKER, 255 to MicState.REMOTE_ERROR)) {
+      val mic = StreamMicrophone(direct, { 0L }) { _, _ -> error("unexpected capture") }
+      mic.start { _, _ -> }
+      mic.onStatus(byteArrayOf(0, 0, 0, 1, code.toByte()))
+      assertEquals(state, mic.state.value)
+    }
+  }
+
+  @Test fun capturesOnlyOnceAndDropsQueuedAudioOnStop() {
+    val queue = ConcurrentLinkedQueue<Runnable>()
+    val writes = mutableListOf<Pair<Int, ByteArray>>()
+    val emitted = CountDownLatch(1)
+    var now = 0L
+    val mic = StreamMicrophone(Executor { queue.add(it) }, { now }) { _, emit ->
+      repeat(100) { emit(ByteArray(640) { it.toByte() }) }
+      emitted.countDown()
+    }
+    mic.start { type, data -> writes += type to data }
+    queue.remove().run()
+    val start = writes.first().second
+    mic.onStatus(start)
+    assertTrue(emitted.await(2, TimeUnit.SECONDS))
+    assertEquals(1, queue.size)
+    now = 2200
+    mic.onStatus(start)
+    now = 4000
+    mic.checkTimeout()
+    assertEquals(MicState.STREAMING, mic.state.value)
+    now = 5200
+    mic.checkTimeout()
+    while (queue.isNotEmpty()) queue.remove().run()
+    assertEquals(MicState.TIMEOUT, mic.state.value)
+    assertEquals(listOf(0x23, 0x23), writes.map { it.first })
+  }
+
+  @Test fun localFailureReleasesRemoteDevice() {
+    val stopped = CountDownLatch(1)
+    val mic = StreamMicrophone(direct, { 0L }) { _, _ -> throw SecurityException("permission revoked") }
+    mic.start { type, body ->
+      if (type == 0x23 && body.contentEquals(byteArrayOf(0, 0, 0, 1, 0))) stopped.countDown()
+    }
+    mic.onStatus(byteArrayOf(0, 0, 0, 1, 1))
+    assertTrue(stopped.await(2, TimeUnit.SECONDS))
+    mic.onStatus(byteArrayOf(0, 0, 0, 1, 1))
+    assertEquals(MicState.LOCAL_ERROR, mic.state.value)
+  }
+
+  @Test fun pcmMatchesWindowsWireFormat() {
+    val pcm = ByteArray(640) { (it * 13).toByte() }
+    val done = CountDownLatch(1)
+    val mic = StreamMicrophone(direct, { 0L }) { _, emit -> emit(pcm) }
+    mic.start { type, data ->
+      if (type == 0x25) {
+        assertArrayEquals(byteArrayOf(0, 0, 0, 1) + pcm, data)
+        done.countDown()
+      }
+    }
+    mic.onStatus(byteArrayOf(0, 0, 0, 1, 1))
+    assertTrue(done.await(2, TimeUnit.SECONDS))
+    mic.stop()
+  }
+}

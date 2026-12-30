@@ -315,6 +315,107 @@ function formatCountdown(sec) {
   return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
 }
 
+let vbCableStatus = null;
+let vbCableStatusLoaded = false;
+let vbCableLoading = false;
+
+function renderVbCableStatus(st) {
+  const detailEl = document.getElementById("vbCableSettingsDetail");
+  const installBtn = document.getElementById("installVbCableBtn");
+  const refreshBtn = document.getElementById("refreshVbCableBtn");
+  if (!detailEl || !installBtn) return;
+  if (!st) {
+    detailEl.textContent = "检测中...";
+    installBtn.classList.add("hidden");
+    if (refreshBtn) refreshBtn.disabled = false;
+    return;
+  }
+  detailEl.textContent = st.detail || (st.installed ? "已检测到 VB-CABLE 驱动" : "未安装 VB-CABLE（www.vb-cable.com）");
+  if (st.installed) {
+    installBtn.classList.add("hidden");
+  } else {
+    installBtn.classList.remove("hidden");
+    installBtn.textContent = st.archiveAvailable ? "安装 VB-CABLE" : "前往官网下载";
+  }
+  if (refreshBtn) refreshBtn.disabled = false;
+}
+
+async function refreshVbCableStatus(showToastOnDone = false) {
+  if (vbCableLoading) return vbCableStatus;
+  const api = appApi();
+  if (!api?.GetVBCableStatus) return null;
+  vbCableLoading = true;
+  const refreshBtn = document.getElementById("refreshVbCableBtn");
+  if (refreshBtn) refreshBtn.disabled = true;
+  try {
+    const st = await api.GetVBCableStatus();
+    vbCableStatus = st;
+    vbCableStatusLoaded = true;
+    renderVbCableStatus(st);
+    if (showToastOnDone) {
+      showToast(st.installed ? (st.active ? "VB-CABLE 已就绪" : "已检测到 VB-CABLE 驱动") : "尚未安装 VB-CABLE");
+    }
+    return st;
+  } catch (err) {
+    if (showToastOnDone) {
+      showToast(`检测 VB-CABLE 失败：${err?.message || err}`, true);
+    }
+    return null;
+  } finally {
+    vbCableLoading = false;
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+}
+
+function ensureVbCableStatusLoaded() {
+  if (vbCableStatusLoaded || vbCableLoading) return;
+  void refreshVbCableStatus(false);
+}
+
+async function handleInstallVbCableClick(btn) {
+  let st = vbCableStatus;
+  if (!st) {
+    st = await refreshVbCableStatus(false);
+    if (!st) return;
+  }
+  if (st.installed) {
+    showToast(st.active ? "VB-CABLE 已就绪，无需重复安装" : "已检测到 VB-CABLE 驱动，请重启或启用设备");
+    return;
+  }
+  if (!st.archiveAvailable) {
+    const target = st.officialUrl || "https://www.vb-cable.com/";
+    if (window.runtime?.BrowserOpenURL) {
+      window.runtime.BrowserOpenURL(target);
+    } else {
+      window.open(target, "_blank", "noopener,noreferrer");
+    }
+    return;
+  }
+  const ok = window.confirm(
+    "即将安装 VB-CABLE 虚拟麦克风驱动（VB-Audio 捐赠软件，来源 www.vb-cable.com）。\n首次安装可能需要重启电脑后生效，是否继续？"
+  );
+  if (!ok) return;
+  const api = appApi();
+  if (!api?.InstallVBCable) return;
+  try {
+    btn.disabled = true;
+    const res = await api.InstallVBCable();
+    if (res?.status) {
+      vbCableStatus = res.status;
+      vbCableStatusLoaded = true;
+      renderVbCableStatus(res.status);
+    } else {
+      await refreshVbCableStatus(false);
+    }
+    showToast(res?.message || (res?.needsRestart ? "VB-CABLE 已安装，请重启电脑生效" : "VB-CABLE 安装完成"));
+  } catch (err) {
+    showToast(`安装 VB-CABLE 失败：${err?.message || err}`, true);
+    await refreshVbCableStatus(false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function renderStatusOverview(snap) {
   const verEl = document.getElementById("sidebarAppVersion");
   if (verEl && snap.appVersion) {
@@ -433,6 +534,11 @@ function renderStatusOverview(snap) {
   }
   document.getElementById("hostVddDivider")?.classList.toggle("hidden", isUnixLocalHost);
   document.getElementById("hostVddRow")?.classList.toggle("hidden", isUnixLocalHost);
+  document.getElementById("hostVbCableDivider")?.classList.toggle("hidden", isUnixLocalHost);
+  document.getElementById("hostVbCableRow")?.classList.toggle("hidden", isUnixLocalHost);
+  if (!isUnixLocalHost) {
+    ensureVbCableStatusLoaded();
+  }
 
   const macPerms = snap.macPermissions || null;
   const macBadge = document.getElementById("metricMacPermBadge");
@@ -2527,6 +2633,19 @@ function wireEvents() {
   document.getElementById("installVddBtn").onclick = async (e) => {
     await installVirtualDisplayDriver(e.currentTarget);
   };
+
+  const refreshVbBtn = document.getElementById("refreshVbCableBtn");
+  if (refreshVbBtn) {
+    refreshVbBtn.onclick = async () => {
+      await refreshVbCableStatus(true);
+    };
+  }
+  const installVbBtn = document.getElementById("installVbCableBtn");
+  if (installVbBtn) {
+    installVbBtn.onclick = async () => {
+      await handleInstallVbCableClick(installVbBtn);
+    };
+  }
 
   document.getElementById("addClientBtn").onclick = async (e) => {
     const btn = e.currentTarget;
@@ -6152,6 +6271,7 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   document.getElementById("reDynResCheck").checked = p.dynamicResolution !== false;
   document.getElementById("reInterceptKeysCheck").checked = p.interceptSystemKeys !== false;
   document.getElementById("reAudioCheck").checked = p.redirectAudio !== false;
+  document.getElementById("reMicrophoneCheck").checked = p.redirectMicrophone === true;
   document.getElementById("reClipCheck").checked = p.redirectClipboard !== false;
   document.getElementById("reVirtualDisplayCheck").checked = p.useVirtualDisplay !== false;
   document.getElementById("rePrivacyScreenCheck").checked = Boolean(p.privacyScreen) && (p.useVirtualDisplay !== false);
@@ -6263,6 +6383,7 @@ function applyRemoteEditorSectionScope(sectionKey, isStream, isHeadless = false)
     allow(document.getElementById("reNameInput")?.closest(".field"));
     if (!isHeadless) {
       allow(document.getElementById("reAudioCheck")?.closest(".switch-row"));
+      allow(document.getElementById("reMicrophoneRow"));
       allow(document.getElementById("reClipCheck")?.closest(".switch-row"));
     }
   }
@@ -6311,6 +6432,7 @@ function syncRemoteEditorUI() {
   document.getElementById("reScaleChips")?.closest(".field")?.classList.toggle("hidden", isHeadless || isAndroidTarget);
   document.getElementById("reInterceptKeysCheck")?.closest(".switch-row")?.classList.toggle("hidden", isHeadless);
   document.getElementById("reAudioCheck")?.closest(".switch-row")?.classList.toggle("hidden", isHeadless);
+  document.getElementById("reMicrophoneRow").classList.toggle("hidden", isStream || isHeadless);
   document.getElementById("reClipCheck")?.closest(".switch-row")?.classList.toggle("hidden", isHeadless);
   document.getElementById("reUnlockPassField").classList.toggle("hidden", isHeadless || isAndroidTarget || !autoUnlock);
   document.getElementById("reStreamUnlockHint").classList.toggle("hidden", isHeadless || isAndroidTarget || !isStream || !(autoUnlock && unlockPassBlank));
@@ -6438,7 +6560,9 @@ function syncRemoteEditorUI() {
   document.getElementById("reStreamBehaviorSection").classList.toggle("hidden", isHeadless || !isStream);
   document.getElementById("reDynResRow").classList.toggle("hidden", isHeadless || isStream || isAndroidTarget);
   document.getElementById("reAudioSub").textContent = isStream
-    ? "将被控端声音转发至本机播放"
+    ? (!isStreamOnlyTarget && !isLocalStreamOnlyController
+        ? "将被控端声音转发至本机。麦克风请在远控时通过「更多设置」开启"
+        : "将被控端声音转发至本机播放")
     : "对应 Windows RDP 音频模式 audiomode:0";
 
   const vddOn = document.getElementById("reVirtualDisplayCheck").checked;
@@ -7267,6 +7391,7 @@ function wireRemoteClientEvents() {
       height: editorState.height,
       scalePercent: editorState.scalePercent,
       redirectAudio: document.getElementById("reAudioCheck").checked,
+      redirectMicrophone: !isStream && document.getElementById("reMicrophoneCheck").checked,
       redirectClipboard: document.getElementById("reClipCheck").checked,
       dynamicResolution: document.getElementById("reDynResCheck").checked,
       interceptSystemKeys: document.getElementById("reInterceptKeysCheck").checked,

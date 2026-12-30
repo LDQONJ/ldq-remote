@@ -35,6 +35,9 @@ public enum MsgType: UInt8, Sendable {
     case setVideoEncoder = 0x20
     case imeState = 0x21
     case imeToggle = 0x22
+    case micControl = 0x23
+    case micStatus = 0x24
+    case micFrame = 0x25
 }
 
 public enum VideoFlags {

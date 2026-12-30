@@ -34,6 +34,8 @@ final class DirectStreamClient {
     // Outbound send queue
     private let sendCond = NSCondition()
     private var sendQueue: [Data] = []
+    private var pendingMicFrame: Data?
+    let microphone = ViewerMicrophone()
     private var sendThread: Thread?
     private var recvThread: Thread?
 
@@ -248,6 +250,7 @@ final class DirectStreamClient {
             stateLock.unlock()
             return
         }
+        microphone.stop()
         activeHost = host
         activePort = port
         generation &+= 1
@@ -273,14 +276,12 @@ final class DirectStreamClient {
         activeShapeHash = 0
         stateLock.unlock()
 
-        if oldFD >= 0 {
-            Darwin.shutdown(oldFD, SHUT_RDWR)
-            Darwin.close(oldFD)
-        }
+        closeStreamSocket(oldFD)
         releaseAllHeldInputs()
 
         sendCond.lock()
         sendQueue.removeAll(keepingCapacity: false)
+        pendingMicFrame = nil
         sendCond.unlock()
 
         DispatchQueue.main.async { [weak self] in
@@ -307,6 +308,7 @@ final class DirectStreamClient {
         let shouldLockRemote = sendGracefulLock && config.lockOnDisconnect && hadVideo
         let fallbackW = currentStreamW
         let fallbackH = currentStreamH
+        microphone.stop()
         stopped = true
         generation &+= 1
         let fd = sockFD
@@ -348,13 +350,11 @@ final class DirectStreamClient {
         stateLock.lock()
         if sockFD == fd { sockFD = -1 }
         stateLock.unlock()
-        if fd >= 0 {
-            Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
-        }
+        closeStreamSocket(fd)
 
         sendCond.lock()
         sendQueue.removeAll(keepingCapacity: false)
+        pendingMicFrame = nil
         sendCond.broadcast()
         sendCond.unlock()
 
@@ -827,6 +827,35 @@ final class DirectStreamClient {
 
     // MARK: - Private Send / Recv Engine
 
+    func setMicrophoneEnabled(_ enabled: Bool) {
+        guard enabled else {
+            microphone.stop()
+            return
+        }
+        stateLock.lock()
+        let ready = !stopped && sockFD >= 0 && videoInfoReceived && config.isHostWindows
+        let gen = generation
+        stateLock.unlock()
+        guard ready else { return }
+        microphone.start { [weak self] type, body in
+            guard let self else { return }
+            self.sendCond.lock()
+            defer { self.sendCond.unlock() }
+            self.stateLock.lock()
+            let connected = !self.stopped && self.generation == gen && self.sockFD >= 0
+            self.stateLock.unlock()
+            guard connected else { return }
+            let packet = StreamProtocol.encodePacket(type: type.rawValue, payload: body)
+            if type == .micFrame {
+                self.pendingMicFrame = packet
+            } else {
+                self.pendingMicFrame = nil
+                self.sendQueue.append(packet)
+            }
+            self.sendCond.signal()
+        }
+    }
+
     private func enqueuePacket(type: UInt8, payload: Data = Data()) {
         let packet = StreamProtocol.encodePacket(type: type, payload: payload)
         sendCond.lock()
@@ -839,10 +868,19 @@ final class DirectStreamClient {
         sendCond.unlock()
     }
 
+    private func closeStreamSocket(_ fd: Int32) {
+        guard fd >= 0 else { return }
+        Darwin.shutdown(fd, SHUT_RDWR)
+        // Let an in-flight write finish before a new connection can reuse this descriptor.
+        socketWriteLock.lock()
+        Darwin.close(fd)
+        socketWriteLock.unlock()
+    }
+
     private func sendThreadLoop() {
         while true {
             sendCond.lock()
-            while sendQueue.isEmpty {
+            while sendQueue.isEmpty && pendingMicFrame == nil {
                 stateLock.lock()
                 let isStopped = stopped
                 stateLock.unlock()
@@ -852,19 +890,25 @@ final class DirectStreamClient {
                 }
                 sendCond.wait()
             }
-            let packet = sendQueue.removeFirst()
-            sendCond.unlock()
-
+            let packet: Data
+            if sendQueue.isEmpty, let frame = pendingMicFrame {
+                packet = frame
+                pendingMicFrame = nil
+            } else {
+                packet = sendQueue.removeFirst()
+            }
+            socketWriteLock.lock()
             stateLock.lock()
             let fd = sockFD
             let isStopped = stopped
             stateLock.unlock()
-            if isStopped { return }
-            guard fd >= 0 else { continue }
+            sendCond.unlock()
 
-            socketWriteLock.lock()
-            _ = writeAllFD(fd, data: packet)
+            if !isStopped && fd >= 0 {
+                _ = writeAllFD(fd, data: packet)
+            }
             socketWriteLock.unlock()
+            if isStopped { return }
         }
     }
 
@@ -1042,11 +1086,12 @@ final class DirectStreamClient {
         stateLock.lock()
         let sameGen = (generation == gen && !stopped)
         let suppressDropCallback = generationHostUpdatingOrEnded
-        if sockFD == fd {
+        if sameGen { microphone.stop() }
+        if sameGen && sockFD == fd {
             sockFD = -1
         }
         stateLock.unlock()
-        Darwin.close(fd)
+        if sameGen { closeStreamSocket(fd) }
 
         if sameGen && !suppressDropCallback {
             DispatchQueue.main.async { [weak self] in
@@ -1119,6 +1164,11 @@ final class DirectStreamClient {
 
         case MsgType.cursorState.rawValue:
             handleCursorStatePacket(body)
+
+        case MsgType.micStatus.rawValue:
+            stateLock.lock()
+            if generation == gen && !stopped { microphone.receiveStatus(body) }
+            stateLock.unlock()
 
         case MsgType.audioInfo.rawValue:
             if let info = ViewerWireCodec.parseAudioInfo(body) {
