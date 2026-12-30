@@ -3142,7 +3142,7 @@ void HudPanel::rebuildAudioPage(GtkBox* content) {
   });
   gtk_box_pack_start(content, audioCard, FALSE, FALSE, 0);
 
-  if (snap_.cfg.isWindowsHost()) {
+  if (snap_.cfg.supportsStreamMicrophone()) {
     GtkWidget* micCard = makeCard("ldq-card-toggle", 0);
     const std::string curCodec = stream::normalizeMicrophoneCodec(snap_.cfg.microphoneCodec);
 

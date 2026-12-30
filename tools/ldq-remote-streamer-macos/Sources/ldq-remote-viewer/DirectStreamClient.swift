@@ -446,11 +446,12 @@ final class DirectStreamClient {
         stateLock.lock()
         let changed = (config.microphoneCodec != norm)
         config.microphoneCodec = norm
-        let ready = !stopped && sockFD >= 0 && videoInfoReceived && config.isHostWindows
+        let ready = !stopped && sockFD >= 0 && videoInfoReceived && config.supportsStreamMicrophone
+        let linuxHost = config.isHostLinux
         let gen = generation
         stateLock.unlock()
         guard changed, ready else { return }
-        microphone.restartIfActive(codec: codec) { [weak self] in
+        microphone.restartIfActive(codec: codec, isLinuxHost: linuxHost) { [weak self] in
             guard let self else { return nil }
             return self.makeMicSendClosure(generation: gen)
         }
@@ -888,12 +889,13 @@ final class DirectStreamClient {
             return
         }
         stateLock.lock()
-        let ready = !stopped && sockFD >= 0 && videoInfoReceived && config.isHostWindows
+        let ready = !stopped && sockFD >= 0 && videoInfoReceived && config.supportsStreamMicrophone
+        let linuxHost = config.isHostLinux
         let gen = generation
         let codec = MicCodec.fromConfigName(config.microphoneCodec)
         stateLock.unlock()
         guard ready else { return }
-        microphone.start(codec: codec, send: makeMicSendClosure(generation: gen))
+        microphone.start(codec: codec, isLinuxHost: linuxHost, send: makeMicSendClosure(generation: gen))
     }
 
     private func enqueuePacket(type: UInt8, payload: Data = Data()) {

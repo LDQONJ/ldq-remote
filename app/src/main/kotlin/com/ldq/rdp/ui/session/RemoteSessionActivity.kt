@@ -2199,7 +2199,7 @@ private fun RemoteSessionScreen(
   var lastObservedMicState by remember { mutableStateOf(micState) }
   LaunchedEffect(micState, toolbarExpanded) {
     if (lastObservedMicState.enabled && !micState.enabled && micState != MicState.OFF && !toolbarExpanded) {
-      Toast.makeText(panelContext, micState.hint, Toast.LENGTH_SHORT).show()
+      Toast.makeText(panelContext, micState.hintForHost(profile.isLinuxHost), Toast.LENGTH_SHORT).show()
     }
     lastObservedMicState = micState
   }
@@ -3063,8 +3063,7 @@ private fun RemoteSessionScreen(
         !viewOnly &&
           !extendState.enabled &&
           isConnected &&
-          profile.isWindowsHost &&
-          profile.sessionProtocol == SessionProtocol.DIRECT_STREAM &&
+          profile.supportsStreamMicrophone &&
           profile.showMicFloatingButton
       DraggableSessionFloatingButtons(
         isConnected = isConnected,

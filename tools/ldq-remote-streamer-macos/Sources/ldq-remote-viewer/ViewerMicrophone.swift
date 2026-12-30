@@ -7,6 +7,7 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
     var onState: ((MicrophoneState) -> Void)?
     private let queue = DispatchQueue(label: "com.ldq.remote.viewer.microphone")
     private var session = MicrophoneSession()
+    private var isLinuxHost = false
     private var opusEncoder: OpusMicEncoder?
     private var capture: AVCaptureSession?
     private var output: AVCaptureAudioDataOutput?
@@ -27,9 +28,10 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
         levelLock.unlock()
     }
 
-    func start(codec: MicCodec = .pcm, send: @escaping (MsgType, Data) -> Void) {
+    func start(codec: MicCodec = .pcm, isLinuxHost: Bool = false, send: @escaping (MsgType, Data) -> Void) {
         queue.async { [weak self] in
             guard let self, !self.session.state.enabled else { return }
+            self.isLinuxHost = isLinuxHost
             self.send = send
             self.session.begin(codec: codec)
             self.publish()
@@ -56,11 +58,12 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
         queue.async { [weak self] in self?.finish(.off) }
     }
 
-    func restartIfActive(codec: MicCodec, sendFactory: @escaping () -> ((MsgType, Data) -> Void)?) {
+    func restartIfActive(codec: MicCodec, isLinuxHost: Bool = false, sendFactory: @escaping () -> ((MsgType, Data) -> Void)?) {
         queue.async { [weak self] in
             guard let self, self.session.state.enabled, self.session.codec != codec else { return }
             self.finish(.off)
             guard let send = sendFactory() else { return }
+            self.isLinuxHost = isLinuxHost
             self.send = send
             self.session.begin(codec: codec)
             self.publish()
@@ -98,7 +101,7 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
         queue.async { [weak self] in
             guard let self else { return }
             let previous = self.session.state
-            self.session.acknowledge(packet, now: monotonicMs())
+            self.session.acknowledge(packet, now: monotonicMs(), isLinuxHost: self.isLinuxHost)
             guard previous != self.session.state else { return }
             guard self.session.state == .streaming else {
                 self.finish(self.session.state)

@@ -224,4 +224,23 @@ class StreamMicrophoneTest {
     }
     assertEquals(1f, computeMicLevelFromPcm16(loudPcm), 0.0001f)
   }
+
+  @Test fun linuxHostSupportsStreamMicrophoneAndUsesNativeHints() {
+    val win = ConnectionProfile(name = "w", host = "127.0.0.1", hostOs = "windows", sessionProtocol = SessionProtocol.DIRECT_STREAM)
+    val linux = ConnectionProfile(name = "l", host = "127.0.0.1", hostOs = "linux", sessionProtocol = SessionProtocol.DIRECT_STREAM)
+    val mac = ConnectionProfile(name = "m", host = "127.0.0.1", hostOs = "darwin", sessionProtocol = SessionProtocol.DIRECT_STREAM)
+    val android = ConnectionProfile(name = "a", host = "127.0.0.1", hostOs = "android", sessionProtocol = SessionProtocol.DIRECT_STREAM)
+    val linuxRdp = linux.copy(sessionProtocol = SessionProtocol.RDP)
+
+    assertTrue(win.supportsStreamMicrophone)
+    assertTrue(linux.supportsStreamMicrophone)
+    assertTrue(!mac.supportsStreamMicrophone)
+    assertTrue(!android.supportsStreamMicrophone)
+    assertTrue(!linuxRdp.supportsStreamMicrophone)
+
+    assertTrue(MicState.STREAMING.hintForHost(isLinuxHost = false).contains("CABLE Output"))
+    assertTrue(MicState.STREAMING.hintForHost(isLinuxHost = true).contains("LDQ Remote Microphone"))
+    assertTrue(MicState.NO_CABLE.hintForHost(isLinuxHost = false).contains("VB-CABLE"))
+    assertTrue(MicState.NO_CABLE.hintForHost(isLinuxHost = true).contains("PipeWire"))
+  }
 }

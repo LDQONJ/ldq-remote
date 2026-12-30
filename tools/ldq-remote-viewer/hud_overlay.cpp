@@ -1797,7 +1797,11 @@ void HudOverlay::updateMicrophone(stream::MicState state) {
   } else if (stream::micEnabled(prev) && !panelOpen_) {
     const wchar_t* errHint = nullptr;
     switch (state) {
-      case MicState::NoCable: errHint = L"麦克风不可用 · 远端需安装并启用 VB-CABLE"; break;
+      case MicState::NoCable:
+        errHint = cfg_.isLinuxHost()
+                      ? L"麦克风不可用 · 远端音频服务不可用（需 PipeWire 或 PulseAudio）"
+                      : L"麦克风不可用 · 远端需安装并启用 VB-CABLE";
+        break;
       case MicState::Busy: errHint = L"麦克风不可用 · 远端虚拟麦克风正被占用"; break;
       case MicState::DefaultSpeaker: errHint = L"麦克风不可用 · 请将远端默认播放设备改为实际扬声器"; break;
       case MicState::RemoteError: errHint = L"麦克风不可用 · 请检查远端虚拟音频设备"; break;
@@ -3971,14 +3975,15 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       cy = innerY + scalePx(12, dpi);
     }
 
-    // Card 2: Microphone Redirection & Codec (Windows host)
-    if (cfg_.hostOs.empty() || cfg_.hostOs == "windows") {
+    // Card 2: Microphone Redirection & Codec (Windows & Linux hosts)
+    if (cfg_.supportsStreamMicrophone()) {
       int cardStart = cy;
       int innerY = cy + scalePx(6, dpi);
       const int inL = pad + cardPadX;
       const int inR = panelW_ - pad - cardPadX;
 
       using stream::MicState;
+      const bool linuxHost = cfg_.isLinuxHost();
       const wchar_t* hint = L"本机麦克风传到远端，仅本次会话";
       if (!isStream) {
         hint = L"请在设备的声音设置中修改后重新连接";
@@ -3988,8 +3993,14 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         switch (micState_) {
           case MicState::Waiting: hint = L"正在确认远端设备，可关闭取消"; break;
           case MicState::Ready: hint = L"正在打开本机麦克风"; break;
-          case MicState::Streaming: hint = L"传输中，远端应用请选择 CABLE Output"; break;
-          case MicState::NoCable: hint = L"远端需安装并启用 VB-CABLE"; break;
+          case MicState::Streaming:
+            hint = linuxHost ? L"传输中，远端应用请选择 LDQ Remote Microphone"
+                             : L"传输中，远端应用请选择 CABLE Output";
+            break;
+          case MicState::NoCable:
+            hint = linuxHost ? L"远端音频服务不可用（需 PipeWire 或 PulseAudio）"
+                             : L"远端需安装并启用 VB-CABLE";
+            break;
           case MicState::Busy: hint = L"远端虚拟麦克风正被其他会话占用"; break;
           case MicState::DefaultSpeaker: hint = L"请将远端默认播放设备改为实际扬声器"; break;
           case MicState::RemoteError: hint = L"请检查远端虚拟音频设备"; break;

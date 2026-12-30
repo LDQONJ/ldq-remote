@@ -223,6 +223,12 @@ struct ViewerConfig {
   bool isAndroidHost() const {
     return hostOs == "android";
   }
+  bool isWindowsHost() const {
+    return hostOs.empty() || hostOs == "windows" || hostOs == "win";
+  }
+  bool supportsStreamMicrophone() const {
+    return isWindowsHost() || isLinuxHost();
+  }
   bool isStreamOnlyHost() const {
     return isMacHost() || isAndroidHost();
   }

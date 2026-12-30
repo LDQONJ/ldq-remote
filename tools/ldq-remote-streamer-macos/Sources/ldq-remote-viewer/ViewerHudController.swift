@@ -2174,7 +2174,7 @@ final class ViewerHudController: NSObject {
     // MARK: - Capsule & Header Synchronization
 
     private var isMicFloatingSupersededOnCapsule: Bool {
-        hudIsStreamSession(config) && config.isHostWindows && config.showMicFloatingButton && !isViewOnly
+        hudIsStreamSession(config) && config.supportsStreamMicrophone && config.showMicFloatingButton && !isViewOnly
     }
 
     private var isCompactControlOrb: Bool {
@@ -2277,7 +2277,7 @@ final class ViewerHudController: NSObject {
             waitHidden = false
         }
         return hudIsStreamSession(config)
-            && config.isHostWindows
+            && config.supportsStreamMicrophone
             && config.showMicFloatingButton
             && telemetry.connected
             && !isViewOnly
@@ -5362,12 +5362,12 @@ final class ViewerHudController: NSObject {
             addDividedRows([audioRow, volWrap, muteUnfocusedRow], into: stack)
         }
 
-        if isStream && config.isHostWindows {
+        if isStream && config.supportsStreamMicrophone {
             let activeCodec = normalizeMicrophoneCodec(config.microphoneCodec)
             addCard(paddingH: 12, paddingV: 4) { stack in
                 let micRow = HudUiFactory.makeToggleRow(
                     title: "麦克风重定向",
-                    subtitle: isViewOnly ? "请先退出仅观看" : micState.hint,
+                    subtitle: isViewOnly ? "请先退出仅观看" : micState.hint(isLinuxHost: config.isHostLinux),
                     isOn: micState.enabled,
                     isEnabled: !isViewOnly,
                     palette: palette

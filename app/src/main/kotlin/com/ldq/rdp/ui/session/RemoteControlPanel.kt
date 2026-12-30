@@ -2687,7 +2687,7 @@ internal fun RemoteSessionControlPanelCard(
                     }
                   }
 
-                  if (profile.isWindowsHost && profile.sessionProtocol == SessionProtocol.DIRECT_STREAM && !isFloatingPopupMode) {
+                  if (profile.supportsStreamMicrophone && !isFloatingPopupMode) {
                     Surface(
                       modifier = Modifier.fillMaxWidth(),
                       shape = RoundedCornerShape(12.dp),
@@ -2700,7 +2700,7 @@ internal fun RemoteSessionControlPanelCard(
                       ) {
                         MinimalSwitchRow(
                           title = "麦克风重定向",
-                          subtitle = if (viewOnly) "请先退出仅观看" else micState.hint,
+                          subtitle = if (viewOnly) "请先退出仅观看" else micState.hintForHost(profile.isLinuxHost),
                           checked = micState.enabled,
                           enabled = isConnected && !viewOnly,
                           onCheckedChange = onToggleMicrophone,

@@ -6608,7 +6608,7 @@ function syncRemoteEditorUI() {
       : "开启音频重定向后生效；切出窗口时自动静音";
   }
   document.getElementById("reMicrophoneRow").classList.toggle("hidden", isStream || isHeadless);
-  const showStreamMicOpts = !isHeadless && isStream && (!editorState.hostOS || editorState.hostOS === "windows");
+  const showStreamMicOpts = !isHeadless && isStream && (!editorState.hostOS || editorState.hostOS === "windows" || editorState.hostOS === "linux");
   const showMicFloatingRow = document.getElementById("reShowMicFloatingRow");
   if (showMicFloatingRow) showMicFloatingRow.classList.toggle("hidden", !showStreamMicOpts);
   const micCodecField = document.getElementById("reMicCodecField");

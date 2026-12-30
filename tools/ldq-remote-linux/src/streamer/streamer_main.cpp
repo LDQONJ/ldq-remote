@@ -3,6 +3,7 @@
 #include "clipboard_sync.hpp"
 #include "display_backend.hpp"
 #include "key_repeat_guard.hpp"
+#include "microphone_sink.hpp"
 #include "protocol.hpp"
 #include "vdd_keeper_protocol.hpp"
 #include "video_encoder.hpp"
@@ -848,8 +849,25 @@ std::unique_ptr<IDisplayBackend> create_display_backend(const std::string& pref,
 
 void recv_loop(SessionShared& s, IDisplayBackend& backend, ClipboardSync& clipboard) {
   std::vector<uint8_t> body;
+  MicrophoneSink mic_sink;
+  auto send_mic_status = [&s](uint32_t request, uint8_t status) {
+    uint8_t packet[5]{};
+    write_u32be(packet, request);
+    packet[4] = status;
+    std::lock_guard<std::mutex> lk(s.send_mu);
+    if (s.stop.load() || g_shutdown.load() || s.sock < 0) return;
+    if (!send_packet(s.sock, MSG_MIC_STATUS, packet, sizeof(packet))) {
+      s.stop.store(true);
+    }
+  };
   while (!s.stop.load() && !g_shutdown.load()) {
-    if (!wait_fd_readable(s.sock, 100)) continue;
+    if (!wait_fd_readable(s.sock, 100)) {
+      const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      mic_sink.expire(now_ms);
+      continue;
+    }
     uint8_t hdr[5]{};
     if (!recv_exact(s.sock, hdr, sizeof(hdr))) {
       s.stop.store(true);
@@ -1027,6 +1045,11 @@ void recv_loop(SessionShared& s, IDisplayBackend& backend, ClipboardSync& clipbo
           }
           s.caret_cv.notify_one();
         }
+        break;
+
+      case MSG_MIC_CONTROL:
+      case MSG_MIC_FRAME:
+        mic_sink.receive(msg_type, body, send_mic_status);
         break;
 
       default:
@@ -1540,6 +1563,7 @@ void print_usage() {
       "  --list-encoders         Probe available hardware/CPU encoders and print JSON\n"
       "  --caret-self-test       Run caret/IME probe self-tests and exit\n"
       "  --encoder-self-test     Run hardware/CPU video encoder self-tests and exit\n"
+      "  --mic-self-test         Run virtual microphone sink self-tests and exit\n"
       "  --help, -h              Show this help\n");
 }
 
@@ -1575,6 +1599,8 @@ int main(int argc, char** argv) {
       return run_caret_probe_self_test();
     } else if (arg == "--encoder-self-test") {
       return run_video_encoder_self_test();
+    } else if (arg == "--mic-self-test") {
+      return run_microphone_sink_self_test();
     } else if (arg == "--help" || arg == "-h") {
       print_usage();
       return 0;

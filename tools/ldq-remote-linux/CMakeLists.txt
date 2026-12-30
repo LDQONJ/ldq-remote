@@ -21,6 +21,7 @@ pkg_check_modules(AVCODEC REQUIRED libavcodec)
 pkg_check_modules(AVUTIL REQUIRED libavutil)
 pkg_check_modules(SWSCALE REQUIRED libswscale)
 pkg_check_modules(SWRESAMPLE REQUIRED libswresample)
+pkg_check_modules(PULSE REQUIRED libpulse)
 pkg_check_modules(PULSE_SIMPLE REQUIRED libpulse-simple)
 pkg_check_modules(GTK3 REQUIRED gtk+-3.0)
 pkg_check_modules(PANGOCAIRO REQUIRED pangocairo)
@@ -33,10 +34,16 @@ option(LDQ_ENABLE_WAYLAND_MUTTER "Build native Wayland (Mutter ScreenCast/Remote
 option(LDQ_ENABLE_WAYLAND_PORTAL "Build generic Wayland (XDG Desktop Portal RemoteDesktop/ScreenCast + PipeWire) streamer backend" ON)
 if(LDQ_ENABLE_WAYLAND_MUTTER OR LDQ_ENABLE_WAYLAND_PORTAL)
     pkg_check_modules(PIPEWIRE REQUIRED libpipewire-0.3)
+else()
+    pkg_check_modules(PIPEWIRE QUIET libpipewire-0.3)
 endif()
 if(LDQ_ENABLE_WAYLAND_PORTAL)
     pkg_check_modules(STREAMER_WL_CLIENT REQUIRED wayland-client)
 endif()
+
+# Shared embedded Opus static library used by both ldq-remote-streamer (host mic decode)
+# and ldq-remote-viewer (client mic encode).
+include(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/opus/opus_sources.cmake)
 
 set(LDQ_STREAMER_SOURCES
     src/streamer/streamer_main.cpp
@@ -46,6 +53,7 @@ set(LDQ_STREAMER_SOURCES
     src/streamer/video_encoder.cpp
     src/streamer/clipboard_sync.cpp
     src/streamer/audio_capture.cpp
+    src/streamer/microphone_sink.cpp
     src/streamer/privacy_manager.cpp
 )
 if(LDQ_ENABLE_WAYLAND_MUTTER)
@@ -74,6 +82,10 @@ if(LDQ_ENABLE_WAYLAND_PORTAL)
     target_compile_definitions(ldq-remote-streamer PRIVATE LDQ_ENABLE_WAYLAND_PORTAL=1)
     set_source_files_properties(src/streamer/wayland_portal_backend.cpp PROPERTIES COMPILE_OPTIONS "-Wno-pedantic")
 endif()
+if(PIPEWIRE_FOUND)
+    target_compile_definitions(ldq-remote-streamer PRIVATE LDQ_HAVE_PIPEWIRE=1)
+    set_source_files_properties(src/streamer/microphone_sink.cpp PROPERTIES COMPILE_OPTIONS "-Wno-pedantic")
+endif()
 
 target_include_directories(ldq-remote-streamer PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src/common
@@ -87,6 +99,7 @@ target_include_directories(ldq-remote-streamer PRIVATE
     ${AVCODEC_INCLUDE_DIRS}
     ${AVUTIL_INCLUDE_DIRS}
     ${SWSCALE_INCLUDE_DIRS}
+    ${PULSE_INCLUDE_DIRS}
     ${PULSE_SIMPLE_INCLUDE_DIRS}
     ${GIO_INCLUDE_DIRS}
 )
@@ -102,11 +115,13 @@ target_compile_options(ldq-remote-streamer PRIVATE
     ${AVCODEC_CFLAGS_OTHER}
     ${AVUTIL_CFLAGS_OTHER}
     ${SWSCALE_CFLAGS_OTHER}
+    ${PULSE_CFLAGS_OTHER}
     ${PULSE_SIMPLE_CFLAGS_OTHER}
     ${GIO_CFLAGS_OTHER}
 )
 
 target_link_libraries(ldq-remote-streamer PRIVATE
+    ldq_opus
     Threads::Threads
     ${CMAKE_DL_LIBS}
     ${X11_LIBRARIES}
@@ -118,6 +133,7 @@ target_link_libraries(ldq-remote-streamer PRIVATE
     ${AVCODEC_LIBRARIES}
     ${AVUTIL_LIBRARIES}
     ${SWSCALE_LIBRARIES}
+    ${PULSE_LIBRARIES}
     ${PULSE_SIMPLE_LIBRARIES}
     ${GIO_LIBRARIES}
 )
@@ -132,11 +148,12 @@ target_link_directories(ldq-remote-streamer PRIVATE
     ${AVCODEC_LIBRARY_DIRS}
     ${AVUTIL_LIBRARY_DIRS}
     ${SWSCALE_LIBRARY_DIRS}
+    ${PULSE_LIBRARY_DIRS}
     ${PULSE_SIMPLE_LIBRARY_DIRS}
     ${GIO_LIBRARY_DIRS}
 )
 
-if(LDQ_ENABLE_WAYLAND_MUTTER OR LDQ_ENABLE_WAYLAND_PORTAL)
+if(PIPEWIRE_FOUND)
     target_include_directories(ldq-remote-streamer PRIVATE ${PIPEWIRE_INCLUDE_DIRS})
     target_compile_options(ldq-remote-streamer PRIVATE ${PIPEWIRE_CFLAGS_OTHER})
     target_link_libraries(ldq-remote-streamer PRIVATE ${PIPEWIRE_LIBRARIES})
@@ -216,8 +233,6 @@ target_link_directories(ldq-term-viewer PRIVATE
 )
 
 # Built-in Linux DirectStream remote viewer aligned with Windows/macOS ldq-remote-viewer.
-include(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/opus/opus_sources.cmake)
-
 set(LDQ_VIEWER_SOURCES
     src/viewer/viewer_main.cpp
     src/viewer/video_decoder.cpp

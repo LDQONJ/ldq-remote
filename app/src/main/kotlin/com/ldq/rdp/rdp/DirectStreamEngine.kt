@@ -380,7 +380,7 @@ class DirectStreamEngine(
 
   internal fun setMicrophoneEnabled(enabled: Boolean) {
     if (!enabled) return microphone.stop()
-    if (!foregroundActive || extendDisplayEnabled || !videoInfoReceived || activeProfile?.isWindowsHost != true) return
+    if (!foregroundActive || extendDisplayEnabled || !videoInfoReceived || activeProfile?.supportsStreamMicrophone != true) return
     val output = outStream ?: return
     val codec = DirectStreamProtocol.micCodecWireCode(activeProfile?.microphoneCodec)
     microphone.start(codec) { type, payload ->
@@ -394,7 +394,7 @@ class DirectStreamEngine(
     val prev = com.ldq.rdp.model.normalizeMicrophoneCodec(activeProfile?.microphoneCodec)
     activeProfile = activeProfile?.copy(microphoneCodec = norm)
     if (norm == prev) return
-    if (!foregroundActive || extendDisplayEnabled || !videoInfoReceived || activeProfile?.isWindowsHost != true) return
+    if (!foregroundActive || extendDisplayEnabled || !videoInfoReceived || activeProfile?.supportsStreamMicrophone != true) return
     val output = outStream ?: return
     microphone.restartIfActive(DirectStreamProtocol.micCodecWireCode(norm)) { type, payload ->
       if (output === outStream) sendPacketSync(type, payload, output)

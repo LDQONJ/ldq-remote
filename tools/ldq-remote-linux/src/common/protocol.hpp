@@ -50,7 +50,35 @@ enum MsgType : uint8_t {
   MSG_SET_VIDEO_ENCODER = 0x20,
   MSG_IME_STATE = 0x21,
   MSG_IME_TOGGLE = 0x22,
+  MSG_MIC_CONTROL = 0x23,
+  MSG_MIC_STATUS = 0x24,
+  MSG_MIC_FRAME = 0x25,
 };
+
+namespace mic {
+
+constexpr uint32_t kSampleRate = 16000;
+constexpr uint32_t kFrameSamples = kSampleRate / 50;  // 320 samples (20 ms)
+constexpr uint32_t kFrameBytes = kFrameSamples * sizeof(int16_t);  // 640 bytes
+constexpr int64_t kTimeoutMs = 3000;
+constexpr int64_t kHeartbeatIntervalMs = 500;
+constexpr int kOpusBitrateBps = 32000;
+constexpr size_t kMaxOpusFrameBytes = 1276;
+
+enum MicrophoneStatus : uint8_t {
+  READY = 1,
+  NO_CABLE = 2,
+  BUSY = 3,
+  DEVICE_ERROR = 4,
+  DEFAULT_SPEAKER = 5,
+};
+
+enum MicrophoneCodec : uint8_t {
+  CODEC_PCM = 0,
+  CODEC_OPUS = 1,
+};
+
+}  // namespace mic
 
 constexpr size_t kMaxPacketBytes = 16U * 1024U * 1024U;
 constexpr size_t kMaxClipboardUtf8Bytes = 512U * 1024U;

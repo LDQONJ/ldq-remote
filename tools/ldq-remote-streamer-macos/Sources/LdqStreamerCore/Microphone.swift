@@ -34,11 +34,18 @@ public enum MicrophoneState: Equatable, Sendable {
     }
 
     public var hint: String {
+        hint(isLinuxHost: false)
+    }
+
+    public func hint(isLinuxHost: Bool) -> String {
         switch self {
         case .off: return "本机麦克风传到远端，仅本次会话"
         case .permission: return "等待系统麦克风授权"
         case .waiting: return "正在确认远端设备，可关闭取消"
-        case .streaming: return "传输中，远端应用请选择 CABLE Output"
+        case .streaming:
+            return isLinuxHost
+                ? "传输中，远端应用请选择 LDQ Remote Microphone"
+                : "传输中，远端应用请选择 CABLE Output"
         case .failed(let reason): return reason
         }
     }
@@ -175,14 +182,19 @@ public struct MicrophoneSession {
         (state == .waiting || state == .streaming) && now >= deadline
     }
 
-    public mutating func acknowledge(_ packet: Data, now: Int64) {
+    public mutating func acknowledge(_ packet: Data, now: Int64, isLinuxHost: Bool = false) {
         guard state == .waiting || state == .streaming, !expired(now: now),
               packet.count == 5, readUInt32BE(packet, offset: 0) == request else { return }
         switch packet.last {
         case 1:
             deadline = now + 3000
             state = .streaming
-        case 2: state = .failed("远端需安装并启用 VB-CABLE")
+        case 2:
+            state = .failed(
+                isLinuxHost
+                    ? "远端音频服务不可用（需 PipeWire 或 PulseAudio）"
+                    : "远端需安装并启用 VB-CABLE"
+            )
         case 3: state = .failed("远端虚拟麦克风正被其他会话占用")
         case 5: state = .failed("请将远端默认播放设备改为实际扬声器")
         default: state = .failed("请检查远端虚拟音频设备")

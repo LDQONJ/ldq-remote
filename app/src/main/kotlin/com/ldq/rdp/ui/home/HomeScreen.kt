@@ -5297,6 +5297,9 @@ private class ProfileEditorFormState(
   val supportsHostVideoEncoderSelection: Boolean
     get() = !isAndroidHost && !isMacOsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
 
+  val supportsStreamMicrophone: Boolean
+    get() = !isAndroidHost && !isMacOsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
+
   val hasLegacyFallbackRelay: Boolean = relayPool.isEmpty() && initial.resolvedRelayServers().isNotEmpty()
 
   fun effectiveTransport(): TransportMode = effectiveProfileTransportMode(sessionProtocol, transportMode)
@@ -6376,7 +6379,7 @@ private fun ProfileSectionEditorFields(
               if (enabled) requestMic.launch(Manifest.permission.RECORD_AUDIO) else form.redirectMicrophone = false
             },
           )
-        } else if (isStream && !form.isStreamOnlyHost) {
+        } else if (form.supportsStreamMicrophone) {
           val activeMicCodec = com.ldq.rdp.model.normalizeMicrophoneCodec(form.microphoneCodec)
           HorizontalDivider(color = HairlineBorder)
           MinimalSwitchRow(

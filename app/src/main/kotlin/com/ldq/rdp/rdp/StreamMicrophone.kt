@@ -44,6 +44,16 @@ internal enum class MicState(val enabled: Boolean, val hint: String) {
   REMOTE_ERROR(false, "请检查远端虚拟音频设备"),
   LOCAL_ERROR(false, "请检查手机麦克风和录音权限"),
   TIMEOUT(false, "远端未响应，请检查网络和两端版本"),
+  ;
+
+  fun hintForHost(isLinuxHost: Boolean): String {
+    if (!isLinuxHost) return hint
+    return when (this) {
+      STREAMING -> "传输中，远端应用请选择 LDQ Remote Microphone"
+      NO_CABLE -> "远端音频服务不可用（需 PipeWire 或 PulseAudio）"
+      else -> hint
+    }
+  }
 }
 
 internal class StreamMicrophone(

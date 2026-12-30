@@ -1906,7 +1906,7 @@ class RemoteViewerApp {
   }
 
   void startMicrophone() {
-    if (micTimerId_ || viewOnly_ || isFloating_ || !cfg_.isWindowsHost() ||
+    if (micTimerId_ || viewOnly_ || isFloating_ || !cfg_.supportsStreamMicrophone() ||
         !hasVideoInfo_ || !streamClient_.isConnected()) return;
     micHint_ = "正在确认远端设备，可关闭取消";
     micDeadline_ = nowMs() + 3000;
@@ -1946,7 +1946,10 @@ class RemoteViewerApp {
     if (!micTimerId_ || request != micRequest_ || nowMs() >= micDeadline_) return;
     switch (status) {
       case 1: break;
-      case 2: return stopMicrophone("远端需安装并启用 VB-CABLE");
+      case 2:
+        return stopMicrophone(cfg_.isLinuxHost()
+                                  ? "远端音频服务不可用（需 PipeWire 或 PulseAudio）"
+                                  : "远端需安装并启用 VB-CABLE");
       case 3: return stopMicrophone("远端虚拟麦克风正被其他会话占用");
       case 5: return stopMicrophone("请将远端默认播放设备改为实际扬声器");
       default: return stopMicrophone("请检查远端虚拟音频设备");
@@ -1984,7 +1987,9 @@ class RemoteViewerApp {
       micOpusEncoder_.reset();
       return stopMicrophone("请检查本机默认麦克风和录音权限");
     }
-    micHint_ = "传输中，远端应用请选择 CABLE Output";
+    micHint_ = cfg_.isLinuxHost()
+                   ? "传输中，远端应用请选择 LDQ Remote Microphone"
+                   : "传输中，远端应用请选择 CABLE Output";
     refreshHudSnapshot();
     queueCanvasRedraw();
   }
@@ -2556,7 +2561,7 @@ class RemoteViewerApp {
   }
 
   bool shouldShowMicFloatingOrb() const {
-    return cfg_.isWindowsHost() && cfg_.showMicFloatingButton &&
+    return cfg_.supportsStreamMicrophone() && cfg_.showMicFloatingButton &&
            streamClient_.isConnected() && hasVideoInfo_ &&
            !viewOnly_ && !hudPanel_.isOpen() && !hudPanel_.isWaitModalVisible() && !isFloating_;
   }

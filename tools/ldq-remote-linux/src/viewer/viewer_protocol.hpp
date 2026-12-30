@@ -242,6 +242,9 @@ struct ViewerConfig {
   bool supportsHostVideoEncoderSelection() const {
     return isWindowsHost() || isLinuxHost();
   }
+  bool supportsStreamMicrophone() const {
+    return isWindowsHost() || isLinuxHost();
+  }
   bool isStreamOnlyHost() const {
     return isMacHost() || isLinuxHost() || isAndroidHost();
   }

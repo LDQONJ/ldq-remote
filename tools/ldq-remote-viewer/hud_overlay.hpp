@@ -197,7 +197,7 @@ class HudOverlay {
   }
   bool isMicFloatingSupersededOnCapsule() const {
     return cfg_.sessionProtocol == "DIRECT_STREAM" &&
-           (cfg_.hostOs.empty() || cfg_.hostOs == "windows") &&
+           cfg_.supportsStreamMicrophone() &&
            cfg_.showMicFloatingButton && !isViewOnly_ && !isFloating_;
   }
   std::wstring capsuleDisplayText() const {
@@ -463,7 +463,7 @@ class HudOverlay {
   }
   bool shouldShowMicFloatingButton() const {
     return cfg_.sessionProtocol == "DIRECT_STREAM" &&
-           (cfg_.hostOs.empty() || cfg_.hostOs == "windows") &&
+           cfg_.supportsStreamMicrophone() &&
            cfg_.showMicFloatingButton && isConnected_ &&
            !isViewOnly_ && !panelOpen_ && !isFloating_ && !isWaitModalVisible();
   }

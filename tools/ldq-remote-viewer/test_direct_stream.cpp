@@ -2232,8 +2232,20 @@ void testHudControlPanelSubLabels() {
   hud.updateMicrophone(MicState::NoCable);
   assert(hud.panelHitSubLabelForTest(L"麦克风重定向").find(L"VB-CABLE") != std::wstring::npos);
   hud.updateMicrophone(MicState::Off);
+  // Linux host supports stream microphone redirection with native PipeWire/PulseAudio hints.
+  auto linuxCfg = cfg;
+  linuxCfg.hostOs = "linux";
+  hud.updateState(linuxCfg, tP2pOnly, 1920, 1080, true, false, false, false, {});
+  assert(hud.hasPanelHitLabel(L"麦克风重定向"));
+  assert(hud.hasPanelHitLabel(L"显示麦克风悬浮按钮"));
+  assert(hud.hasPanelHitLabel(L"Opus"));
+  hud.updateMicrophone(MicState::Streaming);
+  assert(hud.panelHitSubLabelForTest(L"麦克风重定向").find(L"LDQ Remote Microphone") != std::wstring::npos);
+  hud.updateMicrophone(MicState::NoCable);
+  assert(hud.panelHitSubLabelForTest(L"麦克风重定向").find(L"PipeWire") != std::wstring::npos);
+  hud.updateMicrophone(MicState::Off);
   auto other = cfg;
-  for (const char* os : {"darwin", "linux", "android"}) {
+  for (const char* os : {"darwin", "android"}) {
     other.hostOs = os;
     hud.updateState(other, tP2pOnly, 1920, 1080, true, false, false, false, {});
     assert(!hud.hasPanelHitLabel(L"麦克风重定向"));
