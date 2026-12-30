@@ -13,6 +13,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -45,22 +46,30 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.ldq.rdp.BuildConfig
 import com.ldq.rdp.model.ConnectionProfile
@@ -235,6 +244,7 @@ fun SettingsScreen(
   onSaveUpdateMirror: (String) -> Result<String> = { Result.success(it) },
   onSavePoolEntry: (RelayPoolEntry) -> Result<Unit>,
   onDeletePoolEntry: (String) -> Result<Unit>,
+  onReorderPoolEntries: (List<String>) -> Result<Unit> = { Result.success(Unit) },
   onOpenAccessibilitySettings: () -> Unit,
   onOpenAppDetailsSettings: (() -> Unit)? = null,
   onOpenOverlaySettings: () -> Unit,
@@ -261,6 +271,7 @@ fun SettingsScreen(
   var draftAddr by remember { mutableStateOf("") }
   var draftToken by remember { mutableStateOf("") }
   var poolError by remember { mutableStateOf<String?>(null) }
+  var poolListError by remember { mutableStateOf<String?>(null) }
   var pendingDeleteId by remember { mutableStateOf("") }
   var mirrorDraft by remember(updateMirrorPrefix) { mutableStateOf(updateMirrorPrefix) }
   var mirrorStatusMsg by remember { mutableStateOf<String?>(null) }
@@ -484,6 +495,7 @@ fun SettingsScreen(
                     draftAddr = ""
                     draftToken = ""
                     poolError = null
+                    poolListError = null
                     draftVisible = true
                   },
                   modifier = Modifier.widthIn(min = 84.dp).height(36.dp),
@@ -627,8 +639,65 @@ fun SettingsScreen(
               }
             }
 
+            AnimatedVisibility(
+              visible = !poolListError.isNullOrBlank(),
+              enter = fadeIn() + expandVertically(),
+              exit = fadeOut() + shrinkVertically(),
+            ) {
+              Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(9.dp),
+                color = StatusDanger.copy(alpha = 0.10f),
+                border = BorderStroke(1.dp, StatusDanger.copy(alpha = 0.35f)),
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 11.dp, vertical = 7.dp),
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text(
+                    text = poolListError.orEmpty(),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = StatusDanger,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp),
+                  )
+                  Text(
+                    text = "关闭",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = StatusDanger,
+                    modifier = Modifier
+                      .clip(RoundedCornerShape(6.dp))
+                      .clickable { poolListError = null }
+                      .padding(horizontal = 6.dp, vertical = 2.dp),
+                  )
+                }
+              }
+            }
+
             val displayPoolItems = buildRelayPoolDisplayItems(relayPool)
-            if (displayPoolItems.isEmpty() && !draftVisible) {
+            val displayPoolById = remember(displayPoolItems) { displayPoolItems.associateBy { it.id } }
+            val canonicalDisplayIds = remember(displayPoolItems) { displayPoolItems.map { it.id } }
+            var localPoolOrder by remember { mutableStateOf(canonicalDisplayIds) }
+            var draggingPoolId by remember { mutableStateOf<String?>(null) }
+            var dragOffsetY by remember { mutableFloatStateOf(0f) }
+            var poolItemHeights by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+            val poolItemSpacingPx = with(LocalDensity.current) { 8.dp.toPx() }
+            LaunchedEffect(canonicalDisplayIds) {
+              if (draggingPoolId == null) {
+                localPoolOrder = canonicalDisplayIds
+              }
+            }
+            val orderedDisplayItems = remember(localPoolOrder, displayPoolById, displayPoolItems) {
+              val mapped = localPoolOrder.mapNotNull { displayPoolById[it] }
+              if (mapped.size == displayPoolItems.size) mapped else displayPoolItems
+            }
+            val canReorderPool = orderedDisplayItems.size > 1 && !draftVisible
+            val latestOrder by rememberUpdatedState(orderedDisplayItems.map { it.id })
+            val latestHeights by rememberUpdatedState(poolItemHeights)
+            val latestOnReorder by rememberUpdatedState(onReorderPoolEntries)
+            if (orderedDisplayItems.isEmpty() && !draftVisible) {
               Surface(
                 modifier = Modifier
                   .fillMaxWidth()
@@ -649,46 +718,145 @@ fun SettingsScreen(
               }
             } else {
               Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                displayPoolItems.forEach { item ->
-                  val memberSet = item.memberIds.toHashSet()
-                  val usedBy = profiles
-                    .filter { p -> p.relayPoolIds.any { memberSet.contains(it) } }
-                    .map { it.name.ifBlank { it.tunnelRoom } }
-                  val confirmingDel = pendingDeleteId == item.id
-                  val manualEntry = item.manualEntry
-                  Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = SurfaceElevated,
-                    border = BorderStroke(1.dp, HairlineBorder),
-                  ) {
-                    Column(
-                      modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
-                      verticalArrangement = Arrangement.spacedBy(8.dp),
+                orderedDisplayItems.forEach { item ->
+                  key(item.id) {
+                    val memberSet = item.memberIds.toHashSet()
+                    val usedBy = profiles
+                      .filter { p -> p.relayPoolIds.any { memberSet.contains(it) } }
+                      .map { it.name.ifBlank { it.tunnelRoom } }
+                    val confirmingDel = pendingDeleteId == item.id
+                    val manualEntry = item.manualEntry
+                    val isDraggingThis = draggingPoolId == item.id
+                    Surface(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .onSizeChanged { sz ->
+                          if (poolItemHeights[item.id] != sz.height) {
+                            poolItemHeights = poolItemHeights + (item.id to sz.height)
+                          }
+                        }
+                        .zIndex(if (isDraggingThis) 10f else 0f)
+                        .graphicsLayer {
+                          translationY = if (isDraggingThis) dragOffsetY else 0f
+                          shadowElevation = if (isDraggingThis) 12f else 0f
+                          alpha = if (isDraggingThis) 0.96f else 1f
+                        },
+                      shape = RoundedCornerShape(10.dp),
+                      color = SurfaceElevated,
+                      border = BorderStroke(1.dp, if (isDraggingThis) BorderStrong else HairlineBorder),
                     ) {
                       Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
                       ) {
-                        Text(
-                          text = if (item.isFreeGroup) item.name else manualEntry!!.name.ifBlank { manualEntry.addr },
-                          style = MaterialTheme.typography.titleSmall,
-                          fontWeight = FontWeight.SemiBold,
-                          color = TextPrimary,
-                          maxLines = 1,
-                          overflow = TextOverflow.Ellipsis,
-                        )
-                        if (!item.isFreeGroup && manualEntry != null) {
-                          Text(
-                            text = manualEntry.addr,
-                            style = MaterialTheme.typography.bodySmall,
-                            fontFamily = FontFamily.Monospace,
-                            color = TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                          )
+                        Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          verticalAlignment = Alignment.CenterVertically,
+                          horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                          if (canReorderPool) {
+                            Box(
+                              modifier = Modifier
+                                .size(width = 24.dp, height = 32.dp)
+                                .pointerInput(item.id) {
+                                  var initialOrder = emptyList<String>()
+                                  detectVerticalDragGestures(
+                                    onDragStart = {
+                                      pendingDeleteId = ""
+                                      poolListError = null
+                                      initialOrder = latestOrder
+                                      draggingPoolId = item.id
+                                      dragOffsetY = 0f
+                                    },
+                                    onVerticalDrag = { change, dragAmount ->
+                                      change.consume()
+                                      if (draggingPoolId != item.id) return@detectVerticalDragGestures
+                                      dragOffsetY += dragAmount
+                                      val curOrder = latestOrder.toMutableList()
+                                      val myIdx = curOrder.indexOf(item.id)
+                                      if (myIdx < 0) return@detectVerticalDragGestures
+                                      if (myIdx > 0) {
+                                        val prevId = curOrder[myIdx - 1]
+                                        val prevStep = (latestHeights[prevId] ?: 0).toFloat() + poolItemSpacingPx
+                                        if (prevStep > poolItemSpacingPx && dragOffsetY < -prevStep * 0.5f) {
+                                          curOrder[myIdx] = prevId
+                                          curOrder[myIdx - 1] = item.id
+                                          localPoolOrder = curOrder
+                                          dragOffsetY += prevStep
+                                          return@detectVerticalDragGestures
+                                        }
+                                      }
+                                      if (myIdx < curOrder.lastIndex) {
+                                        val nextId = curOrder[myIdx + 1]
+                                        val nextStep = (latestHeights[nextId] ?: 0).toFloat() + poolItemSpacingPx
+                                        if (nextStep > poolItemSpacingPx && dragOffsetY > nextStep * 0.5f) {
+                                          curOrder[myIdx] = nextId
+                                          curOrder[myIdx + 1] = item.id
+                                          localPoolOrder = curOrder
+                                          dragOffsetY -= nextStep
+                                        }
+                                      }
+                                    },
+                                    onDragEnd = {
+                                      val finalOrder = latestOrder
+                                      draggingPoolId = null
+                                      dragOffsetY = 0f
+                                      if (finalOrder != initialOrder) {
+                                        latestOnReorder(finalOrder)
+                                          .onSuccess { poolListError = null }
+                                          .onFailure { err ->
+                                            localPoolOrder = initialOrder
+                                            poolListError = err.message ?: "调整中转节点顺序失败"
+                                          }
+                                      }
+                                    },
+                                    onDragCancel = {
+                                      draggingPoolId = null
+                                      dragOffsetY = 0f
+                                      if (initialOrder.isNotEmpty()) {
+                                        localPoolOrder = initialOrder
+                                      }
+                                    },
+                                  )
+                                },
+                              contentAlignment = Alignment.Center,
+                            ) {
+                              Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                repeat(3) {
+                                  Box(
+                                    modifier = Modifier
+                                      .size(width = 14.dp, height = 1.6.dp)
+                                      .clip(RoundedCornerShape(1.dp))
+                                      .background(TextMuted.copy(alpha = if (isDraggingThis) 1f else 0.72f)),
+                                  )
+                                }
+                              }
+                            }
+                          }
+                          Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                          ) {
+                            Text(
+                              text = if (item.isFreeGroup) item.name else manualEntry!!.name.ifBlank { manualEntry.addr },
+                              style = MaterialTheme.typography.titleSmall,
+                              fontWeight = FontWeight.SemiBold,
+                              color = TextPrimary,
+                              maxLines = 1,
+                              overflow = TextOverflow.Ellipsis,
+                            )
+                            if (!item.isFreeGroup && manualEntry != null) {
+                              Text(
+                                text = manualEntry.addr,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = TextSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                              )
+                            }
+                          }
                         }
-                      }
                       Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -735,6 +903,7 @@ fun SettingsScreen(
                                   draftAddr = manualEntry.addr
                                   draftToken = manualEntry.token
                                   poolError = null
+                                  poolListError = null
                                   draftVisible = true
                                 },
                             ) {
@@ -760,8 +929,15 @@ fun SettingsScreen(
                               .clickable {
                                 if (!confirmingDel) {
                                   pendingDeleteId = item.id
+                                  poolListError = null
                                 } else {
                                   onDeletePoolEntry(item.id)
+                                    .onSuccess {
+                                      poolListError = null
+                                    }
+                                    .onFailure { err ->
+                                      poolListError = err.message ?: "删除中转节点失败"
+                                    }
                                   pendingDeleteId = ""
                                 }
                               },
@@ -792,6 +968,7 @@ fun SettingsScreen(
                       }
                     }
                   }
+                }
                 }
               }
             }

@@ -732,3 +732,67 @@ func TestDarwinMeteredHotspotParsers(t *testing.T) {
 		t.Fatal("expected unrelated vendor option not to match")
 	}
 }
+
+func TestReorderRelayPoolEntriesPreservesFreeGroupAndSelections(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := &App{stateDirOverride: tmpDir}
+	st := relayPoolDiskState{
+		BootstrappedFromV1: true,
+		Entries: []RelayPoolEntry{
+			{ID: "m1", Name: "自建1", Addr: "m1.test:34880", Token: "t1"},
+			{ID: "f1", Name: "LDQ免费1", Addr: "f1.test:34880", Token: "tf1", PresetKey: "k1", P2POnly: true},
+			{ID: "f2", Name: "LDQ免费2", Addr: "f2.test:34880", Token: "tf2", PresetKey: "k2", P2POnly: true},
+			{ID: "m2", Name: "自建2", Addr: "m2.test:34880", Token: "t2"},
+			{ID: "m3", Name: "自建3", Addr: "m3.test:34880", Token: "t3"},
+		},
+		HostRelayIDs:   []string{"m1", "f1", "f2"},
+		DefaultPairIDs: []string{"m2", "m1"},
+	}
+	if err := saveRelayPoolStateAtomic(app.relayPoolFilePath(), st); err != nil {
+		t.Fatalf("saveRelayPoolStateAtomic: %v", err)
+	}
+	profiles := []RemoteHostProfile{
+		{ID: "pc1", Name: "PC1", Host: "127.0.0.1", RelayPoolIDs: []string{"m1", "m2"}},
+	}
+	if err := saveRemoteProfilesAtomic(app.clientProfilesFilePath(), profiles); err != nil {
+		t.Fatalf("saveRemoteProfilesAtomic: %v", err)
+	}
+
+	res, err := app.ReorderRelayPoolEntries([]string{"m2", FreeP2PRelayGroupID, "m1"})
+	if err != nil {
+		t.Fatalf("ReorderRelayPoolEntries: %v", err)
+	}
+	wantIDs := []string{"m2", "f1", "f2", "m1", "m3"}
+	gotIDs := make([]string, len(res.RelayPool))
+	for i, e := range res.RelayPool {
+		gotIDs[i] = e.ID
+	}
+	if !stringSlicesEqual(gotIDs, wantIDs) {
+		t.Fatalf("reordered pool IDs = %v, want %v", gotIDs, wantIDs)
+	}
+	vEntries := app.viewerRelayPoolEntries()
+	wantViewerIDs := []string{"m2", FreeP2PRelayGroupID, "m1", "m3"}
+	gotViewerIDs := make([]string, len(vEntries))
+	for i, e := range vEntries {
+		gotViewerIDs[i] = e.ID
+	}
+	if !stringSlicesEqual(gotViewerIDs, wantViewerIDs) {
+		t.Fatalf("viewerRelayPoolEntries IDs = %v, want %v", gotViewerIDs, wantViewerIDs)
+	}
+	// Existing selections must keep their original order.
+	loadedSt, _, err := loadRelayPoolStateFromPath(app.relayPoolFilePath())
+	if err != nil {
+		t.Fatalf("reload pool: %v", err)
+	}
+	if !stringSlicesEqual(loadedSt.HostRelayIDs, []string{"m1", "f1", "f2"}) ||
+		!stringSlicesEqual(loadedSt.DefaultPairIDs, []string{"m2", "m1"}) {
+		t.Fatalf("selections order unexpectedly changed: host=%v default=%v", loadedSt.HostRelayIDs, loadedSt.DefaultPairIDs)
+	}
+	loadedProfiles, err := loadRemoteProfilesFromPath(app.clientProfilesFilePath())
+	if err != nil {
+		t.Fatalf("reload profiles: %v", err)
+	}
+	if len(loadedProfiles) != 1 || !stringSlicesEqual(loadedProfiles[0].RelayPoolIDs, []string{"m1", "m2"}) {
+		t.Fatalf("profile relayPoolIds unexpectedly changed: %+v", loadedProfiles)
+	}
+}

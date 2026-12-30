@@ -915,6 +915,20 @@ class ProfileRepository(
     nextState to propagated
   }
 
+  fun reorderRelayPoolEntries(orderedIds: List<String>): RelayPoolState = synchronized(profileIoLock) {
+    val curState = requireRelayPoolStateLocked()
+    val nextEntries = com.ldq.rdp.model.reorderRelayPoolEntries(curState.entries, orderedIds)
+    if (nextEntries.map { it.id } == curState.entries.map { it.id }) {
+      return@synchronized curState
+    }
+    val nextState = curState.copy(
+      entries = nextEntries,
+      bootstrappedFromV1 = true,
+    )
+    writeRelayPoolStateLocked(nextState)
+    nextState
+  }
+
   fun prepareAutoBootstrapFreeP2P(hostRelayIds: List<String>): Boolean = synchronized(profileIoLock) {
     val curState = loadRelayPoolStateLocked() ?: return@synchronized false
     if (curState.autoBootstrapDone) return@synchronized false

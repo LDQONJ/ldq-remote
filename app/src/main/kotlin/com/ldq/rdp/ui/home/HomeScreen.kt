@@ -1304,6 +1304,11 @@ fun HomeScreen(
           triggerProbeAndWallpaperSync(nextProfiles, forceImmediate = true)
         }
       },
+      onReorderPoolEntries = { orderedIds ->
+        runCatching {
+          relayPoolState = repository.reorderRelayPoolEntries(orderedIds)
+        }
+      },
       onOpenAccessibilitySettings = openAccessibilitySettings,
       onOpenAppDetailsSettings = openAppDetailsSettings,
       onOpenOverlaySettings = openOverlaySettings,

@@ -218,4 +218,24 @@ class ConnectionProfileRelayConfigTest {
     val json = com.ldq.rdp.tunnel.TunnelClientManager.buildStartConfigJson(cfg)
     assertTrue(json.contains("\"p2pOnly\":true"))
   }
+
+  @Test
+  fun reorderRelayPoolEntriesMovesFreeGroupAtomicallyAndAppendsMissing() {
+    val m1 = RelayPoolEntry(id = "m1", name = "自建1", addr = "m1.example.com:34880", token = "t1")
+    val f1 = RelayPoolEntry(id = "f1", name = "LDQ免费1", addr = "f1.example.com:34880", presetKey = "k1", p2pOnly = true)
+    val f2 = RelayPoolEntry(id = "f2", name = "LDQ免费2", addr = "f2.example.com:34880", presetKey = "k2", p2pOnly = true)
+    val m2 = RelayPoolEntry(id = "m2", name = "自建2", addr = "m2.example.com:34880", token = "t2")
+    val m3 = RelayPoolEntry(id = "m3", name = "自建3", addr = "m3.example.com:34880", token = "t3")
+
+    val reordered = reorderRelayPoolEntries(
+      entries = listOf(m1, f1, f2, m2, m3),
+      orderedIds = listOf("m2", FREE_P2P_GROUP_ID, "m1"),
+    )
+    assertEquals(listOf("m2", "f1", "f2", "m1", "m3"), reordered.map { it.id })
+    assertEquals(listOf("m2", FREE_P2P_GROUP_ID, "m1", "m3"), buildRelayPoolDisplayItems(reordered).map { it.id })
+
+    // Same order returns original instance without unnecessary reordering.
+    val unchanged = reorderRelayPoolEntries(reordered, listOf("m2", "f2", "m1", "m3"))
+    assertEquals(reordered.map { it.id }, unchanged.map { it.id })
+  }
 }

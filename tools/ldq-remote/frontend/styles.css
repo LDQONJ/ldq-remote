@@ -2426,6 +2426,7 @@ textarea.mono-input:focus {
 }
 
 .relay-item-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2434,6 +2435,43 @@ textarea.mono-input:focus {
   background: var(--elevated);
   border: 1px solid var(--border);
   border-radius: 8px;
+}
+
+.relay-drag-handle {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  padding: 4px 2px;
+  cursor: move;
+  -webkit-user-select: none;
+  user-select: none;
+  opacity: 0.65;
+}
+
+.relay-drag-handle svg {
+  display: block;
+}
+
+.relay-item-row:hover .relay-drag-handle {
+  opacity: 1;
+}
+
+.relay-item-row.is-dragging {
+  z-index: 20;
+  cursor: move;
+  -webkit-user-select: none;
+  user-select: none;
+  opacity: 0.94;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  border-color: var(--accent, #3b82f6);
+}
+
+body.is-reordering-relay-pool,
+body.is-reordering-relay-pool * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
 }
 
 .relay-item-info {

@@ -1010,6 +1010,105 @@ func (a *App) DeleteRelayPoolEntry(id string) (RelayPoolMutationResult, error) {
 	}, nil
 }
 
+func reorderRelayPoolEntries(entries []RelayPoolEntry, orderedIDs []string) ([]RelayPoolEntry, bool) {
+	if len(entries) <= 1 || len(orderedIDs) == 0 {
+		return entries, false
+	}
+	freeEntries := make([]RelayPoolEntry, 0)
+	freeSet := make(map[string]bool)
+	byID := make(map[string]RelayPoolEntry, len(entries))
+	for _, e := range entries {
+		byID[e.ID] = e
+		if isFreeP2PRelayEntry(e) {
+			freeEntries = append(freeEntries, e)
+			freeSet[e.ID] = true
+		}
+	}
+
+	out := make([]RelayPoolEntry, 0, len(entries))
+	placed := make(map[string]bool, len(entries))
+	freePlaced := false
+	placeFreeGroup := func() {
+		if freePlaced || len(freeEntries) == 0 {
+			return
+		}
+		freePlaced = true
+		for _, fe := range freeEntries {
+			if !placed[fe.ID] {
+				placed[fe.ID] = true
+				out = append(out, fe)
+			}
+		}
+	}
+
+	for _, rawID := range orderedIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if id == FreeP2PRelayGroupID || freeSet[id] {
+			placeFreeGroup()
+			continue
+		}
+		entry, ok := byID[id]
+		if !ok || placed[id] {
+			continue
+		}
+		placed[id] = true
+		out = append(out, entry)
+	}
+	for _, e := range entries {
+		if !placed[e.ID] {
+			placed[e.ID] = true
+			out = append(out, e)
+		}
+	}
+
+	changed := false
+	for i := range entries {
+		if out[i].ID != entries[i].ID {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return entries, false
+	}
+	return out, true
+}
+
+func (a *App) ReorderRelayPoolEntries(orderedIDs []string) (RelayPoolMutationResult, error) {
+	poolPath := a.relayPoolFilePath()
+	a.relayPoolMu.Lock()
+	st, _, poolErr := loadRelayPoolStateFromPath(poolPath)
+	if poolErr != nil {
+		a.relayPoolMu.Unlock()
+		return RelayPoolMutationResult{}, poolErr
+	}
+	nextEntries, changed := reorderRelayPoolEntries(st.Entries, orderedIDs)
+	if changed {
+		st.Entries = nextEntries
+		st.BootstrappedFromV1 = true
+		if err := saveRelayPoolStateAtomic(poolPath, st); err != nil {
+			a.relayPoolMu.Unlock()
+			return RelayPoolMutationResult{}, err
+		}
+	}
+	finalPool := append([]RelayPoolEntry(nil), st.Entries...)
+	hostPending := st.HostSyncPending
+	a.relayPoolMu.Unlock()
+
+	clientSnap, snapErr := a.GetRemoteClientSnapshot()
+	if snapErr != nil {
+		return RelayPoolMutationResult{}, snapErr
+	}
+	return RelayPoolMutationResult{
+		RelayPool:       finalPool,
+		HostSyncPending: hostPending,
+		ClientSnapshot:  clientSnap,
+	}, nil
+}
+
 func (a *App) SaveDefaultPairRelayIDs(ids []string) error {
 	poolPath := a.relayPoolFilePath()
 	a.relayPoolMu.Lock()

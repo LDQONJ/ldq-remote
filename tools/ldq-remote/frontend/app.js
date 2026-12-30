@@ -1284,6 +1284,11 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
   let poolRows = [];
   let pendingConfirmDeleteId = "";
   let syncingFreeNodes = false;
+  let draggingRelayId = "";
+  let reorderInFlight = false;
+  let pendingPoolSync = null;
+
+  const isReordering = () => Boolean(draggingRelayId || reorderInFlight);
 
   const getListEl = () => document.getElementById(listId);
 
@@ -1298,6 +1303,10 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
   const syncFromPool = (pool, force = false) => {
     const clean = Array.isArray(pool) ? pool : [];
     updateSyncBtnVisibility(clean);
+    if (isReordering()) {
+      pendingPoolSync = clean;
+      return;
+    }
     if (!force && hasPendingEdits()) return;
     pendingConfirmDeleteId = "";
     const displayRows = getRelayPoolViewApi().buildDisplayRelayPoolRows(clean);
@@ -1469,6 +1478,145 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
       } else {
         const wrap = document.createElement("div");
         wrap.className = "relay-item-row";
+        wrap.dataset.relayId = row.id;
+
+        if (poolRows.length > 1 && !hasPendingEdits()) {
+          const handle = document.createElement("span");
+          handle.className = "relay-drag-handle";
+          handle.title = "按住上下拖动调整顺序";
+          handle.innerHTML = `<svg viewBox="0 0 1024 1024" width="14" height="14" aria-hidden="true"><path d="M153.6 237.056a32.256 32.256 0 0 1 0-64h716.8a32.256 32.256 0 0 1 0 64z m0 307.2a32.256 32.256 0 0 1 0-64h716.8a32.256 32.256 0 0 1 0 64z m0 307.2a32.256 32.256 0 0 1 0-64h716.8a32.256 32.256 0 0 1 0 64z" fill="currentColor"></path></svg>`;
+          wrap.appendChild(handle);
+
+          wrap.addEventListener("pointerdown", (ev) => {
+            if (ev.button !== 0 || hasPendingEdits() || isReordering()) return;
+            const t = ev.target;
+            if (t && (t.closest("button") || t.closest("input") || t.closest("a"))) return;
+            // Prevent WKWebView/WebKitGTK from starting native text selection across rows while dragging.
+            ev.preventDefault();
+            const startY = ev.clientY;
+            const pointerId = ev.pointerId;
+            let dragging = false;
+            draggingRelayId = row.id;
+            const initialIds = Array.from(listEl.querySelectorAll(".relay-item-row[data-relay-id]")).map((el) => el.dataset.relayId || "");
+            let lastAnchorY = startY;
+
+            const onSelectStart = (sev) => {
+              sev.preventDefault();
+            };
+
+            const onMove = (mev) => {
+              if (mev.pointerId !== pointerId) return;
+              if (!dragging) {
+                if (Math.abs(mev.clientY - startY) < 6) return;
+                dragging = true;
+                pendingConfirmDeleteId = "";
+                wrap.classList.add("is-dragging");
+                document.body.classList.add("is-reordering-relay-pool");
+                try { window.getSelection?.()?.removeAllRanges?.(); } catch (_) {}
+                try { wrap.setPointerCapture(pointerId); } catch (_) {}
+              }
+              mev.preventDefault();
+              const dy = mev.clientY - lastAnchorY;
+              wrap.style.transform = `translateY(${dy}px)`;
+
+              const siblings = Array.from(listEl.querySelectorAll(".relay-item-row[data-relay-id]"));
+              const myIdx = siblings.indexOf(wrap);
+              if (myIdx < 0) return;
+              const prev = myIdx > 0 ? siblings[myIdx - 1] : null;
+              const next = myIdx < siblings.length - 1 ? siblings[myIdx + 1] : null;
+              if (prev) {
+                const pr = prev.getBoundingClientRect();
+                if (mev.clientY < pr.top + pr.height * 0.5) {
+                  const oldTop = wrap.getBoundingClientRect().top;
+                  listEl.insertBefore(wrap, prev);
+                  lastAnchorY += wrap.getBoundingClientRect().top - oldTop;
+                  wrap.style.transform = `translateY(${mev.clientY - lastAnchorY}px)`;
+                  return;
+                }
+              }
+              if (next) {
+                const nr = next.getBoundingClientRect();
+                if (mev.clientY > nr.top + nr.height * 0.5) {
+                  const oldTop = wrap.getBoundingClientRect().top;
+                  listEl.insertBefore(wrap, next.nextSibling);
+                  lastAnchorY += wrap.getBoundingClientRect().top - oldTop;
+                  wrap.style.transform = `translateY(${mev.clientY - lastAnchorY}px)`;
+                }
+              }
+            };
+
+            const flushDeferredSync = (fallbackRender) => {
+              if (pendingPoolSync !== null) {
+                const deferred = pendingPoolSync;
+                pendingPoolSync = null;
+                currentRelayPool = deferred;
+                syncFromPool(deferred);
+                refreshAllRelaySelectors();
+              } else if (fallbackRender) {
+                render();
+              }
+            };
+
+            const finish = async (fev) => {
+              if (fev && fev.pointerId !== pointerId) return;
+              window.removeEventListener("pointermove", onMove);
+              window.removeEventListener("pointerup", finish);
+              window.removeEventListener("pointercancel", finish);
+              document.removeEventListener("selectstart", onSelectStart);
+              document.body.classList.remove("is-reordering-relay-pool");
+              const wasDragging = dragging;
+              dragging = false;
+              wrap.classList.remove("is-dragging");
+              wrap.style.transform = "";
+              if (wasDragging) {
+                try { wrap.releasePointerCapture(pointerId); } catch (_) {}
+              }
+              if (!wasDragging) {
+                draggingRelayId = "";
+                flushDeferredSync(false);
+                return;
+              }
+              const nextIds = Array.from(listEl.querySelectorAll(".relay-item-row[data-relay-id]"))
+                .map((el) => el.dataset.relayId || "")
+                .filter(Boolean);
+              const changed = nextIds.length === initialIds.length && nextIds.some((id, i) => id !== initialIds[i]);
+              if (!changed) {
+                draggingRelayId = "";
+                flushDeferredSync(true);
+                return;
+              }
+              const api = appApi();
+              if (!api?.ReorderRelayPoolEntries) {
+                draggingRelayId = "";
+                flushDeferredSync(true);
+                return;
+              }
+              reorderInFlight = true;
+              draggingRelayId = "";
+              try {
+                const res = await api.ReorderRelayPoolEntries(nextIds);
+                pendingPoolSync = null;
+                reorderInFlight = false;
+                currentRelayPool = res.relayPool || [];
+                if (res.clientSnapshot) {
+                  currentClientSnap = res.clientSnapshot;
+                  renderRemoteClientUI(res.clientSnapshot);
+                }
+                syncFromPool(currentRelayPool);
+                refreshAllRelaySelectors();
+              } catch (err) {
+                reorderInFlight = false;
+                showToast(`调整中转节点顺序失败：${err?.message || err}`, true);
+                flushDeferredSync(true);
+              }
+            };
+
+            document.addEventListener("selectstart", onSelectStart);
+            window.addEventListener("pointermove", onMove, { passive: false });
+            window.addEventListener("pointerup", finish);
+            window.addEventListener("pointercancel", finish);
+          });
+        }
 
         const infoCol = document.createElement("div");
         infoCol.style.minWidth = "0";
@@ -1666,7 +1814,7 @@ function createRelayPoolManager({ listId, addBtnId, syncBtnId }) {
     updateSyncBtnVisibility(currentRelayPool);
   };
 
-  return { wire, syncFromPool, hasPendingEdits, addDraftRow };
+  return { wire, syncFromPool, hasPendingEdits, isReordering, addDraftRow };
 }
 
 const relayPoolEditor = createRelayPoolManager({
@@ -1772,13 +1920,13 @@ async function refreshSnapshot(forceFull = false) {
     const snap = forceFull ? await api.RefreshDashboardFull() : await api.GetDashboard();
     const firstLoad = !currentSnapshot;
     currentSnapshot = snap;
-    if (Array.isArray(snap.relayPool) && !relayPoolEditor.hasPendingEdits()) {
+    if (Array.isArray(snap.relayPool) && !relayPoolEditor.hasPendingEdits() && !relayPoolEditor.isReordering()) {
       currentRelayPool = snap.relayPool;
       relayPoolEditor.syncFromPool(currentRelayPool);
     }
-    if (firstLoad || (!formDirty && !relayPoolEditor.hasPendingEdits())) {
+    if (firstLoad || (!formDirty && !relayPoolEditor.hasPendingEdits() && !relayPoolEditor.isReordering())) {
       syncFormFromSnapshot(snap);
-    } else {
+    } else if (!relayPoolEditor.isReordering()) {
       refreshAllRelaySelectors();
     }
     renderStatusOverview(snap);
@@ -1967,11 +2115,11 @@ function wireEvents() {
       }
       const snap = await appApi().ControlService("start");
       currentSnapshot = snap;
-      if (Array.isArray(snap.relayPool) && !relayPoolEditor.hasPendingEdits()) {
+      if (Array.isArray(snap.relayPool) && !relayPoolEditor.hasPendingEdits() && !relayPoolEditor.isReordering()) {
         currentRelayPool = snap.relayPool;
         relayPoolEditor.syncFromPool(currentRelayPool);
       }
-      if (!wasInstalled || (!formDirty && !relayPoolEditor.hasPendingEdits())) {
+      if (!wasInstalled || (!formDirty && !relayPoolEditor.hasPendingEdits() && !relayPoolEditor.isReordering())) {
         syncFormFromSnapshot(snap);
       }
       renderStatusOverview(snap);
@@ -2492,7 +2640,7 @@ async function refreshClientSnapshot() {
   try {
     const snap = await api.GetRemoteClientSnapshot();
     currentClientSnap = snap;
-    if (Array.isArray(snap.relayPool) && !relayPoolEditor.hasPendingEdits()) {
+    if (Array.isArray(snap.relayPool) && !relayPoolEditor.hasPendingEdits() && !relayPoolEditor.isReordering()) {
       currentRelayPool = snap.relayPool;
       relayPoolEditor.syncFromPool(currentRelayPool);
       refreshAllRelaySelectors();

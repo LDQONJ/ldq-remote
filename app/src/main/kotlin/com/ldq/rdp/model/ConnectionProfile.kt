@@ -389,6 +389,49 @@ fun buildRelayPoolDisplayItems(pool: List<RelayPoolEntry>): List<RelayPoolDispla
   return out
 }
 
+fun reorderRelayPoolEntries(
+  entries: List<RelayPoolEntry>,
+  orderedIds: List<String>,
+): List<RelayPoolEntry> {
+  if (entries.size <= 1 || orderedIds.isEmpty()) return entries
+  val freeEntries = entries.filter(::isFreeP2PRelayEntry)
+  val freeIds = freeEntries.mapTo(hashSetOf()) { it.id }
+  val byId = entries.associateBy { it.id }
+
+  val out = ArrayList<RelayPoolEntry>(entries.size)
+  val placed = HashSet<String>(entries.size)
+  var freePlaced = false
+
+  fun placeFreeGroup() {
+    if (freePlaced || freeEntries.isEmpty()) return
+    freePlaced = true
+    for (fe in freeEntries) {
+      if (placed.add(fe.id)) {
+        out.add(fe)
+      }
+    }
+  }
+
+  for (rawId in orderedIds) {
+    val id = rawId.trim()
+    if (id.isEmpty()) continue
+    if (id == FREE_P2P_GROUP_ID || id in freeIds) {
+      placeFreeGroup()
+      continue
+    }
+    val entry = byId[id] ?: continue
+    if (placed.add(id)) {
+      out.add(entry)
+    }
+  }
+  for (entry in entries) {
+    if (placed.add(entry.id)) {
+      out.add(entry)
+    }
+  }
+  return if (out.map { it.id } == entries.map { it.id }) entries else out
+}
+
 fun isRelayPoolDisplayItemSelected(
   item: RelayPoolDisplayItem,
   selectedIds: List<String>,
