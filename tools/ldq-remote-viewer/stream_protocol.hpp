@@ -549,6 +549,27 @@ inline int wireCodeForAndroidResolutionMode(const std::string& raw) {
   return ANDROID_RES_MODE_AUTO;
 }
 
+constexpr int LINUX_SCALE_MODE_NONE = 0x00;
+constexpr int LINUX_SCALE_MODE_PROPORTIONAL = 0x10;
+constexpr int LINUX_SCALE_MODE_FRACTIONAL = 0x11;
+
+inline std::string normalizeLinuxScaleMode(const std::string& raw) {
+  std::string s;
+  s.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+    s.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  if (s == "fractional") return "fractional";
+  return "proportional";
+}
+
+inline int wireCodeForLinuxScaleMode(const std::string& raw) {
+  return (normalizeLinuxScaleMode(raw) == "fractional")
+             ? LINUX_SCALE_MODE_FRACTIONAL
+             : LINUX_SCALE_MODE_PROPORTIONAL;
+}
+
 inline std::pair<int, int> computeAndroidTierDimensions(int screenW, int screenH, const std::string& modeRaw) {
   const std::string norm = normalizeAndroidResolutionMode(modeRaw);
   if (norm == "auto") return {0, 0};
@@ -640,10 +661,12 @@ inline std::vector<uint8_t> encodeVideoConfig(
     bool lockOnDisconnect,
     int streamScalePercent,
     bool blockHostInput = false,
-    int androidResolutionMode = ANDROID_RES_MODE_NONE) {
+    int androidResolutionMode = ANDROID_RES_MODE_NONE,
+    int linuxScaleMode = LINUX_SCALE_MODE_NONE) {
   uint32_t cw = 0;
   uint32_t ch = 0;
   const bool isAndroidWire = (androidResolutionMode != ANDROID_RES_MODE_NONE);
+  const bool isLinuxScaleWire = (!isAndroidWire && linuxScaleMode != LINUX_SCALE_MODE_NONE);
   if (isAndroidWire) {
     cw = (width == 0) ? 0U : static_cast<uint32_t>(std::clamp(static_cast<int>(width) & ~1, 256, 3840));
     ch = (height == 0) ? 0U : static_cast<uint32_t>(std::clamp(static_cast<int>(height) & ~1, 256, 3840));
@@ -664,7 +687,7 @@ inline std::vector<uint8_t> encodeVideoConfig(
   if (lockOnDisconnect) flags |= CFG_FLAG_LOCK_ON_DISCONNECT;
   if (blockHostInput) flags |= CFG_FLAG_BLOCK_HOST_INPUT;
 
-  std::vector<uint8_t> out(isAndroidWire ? 10U : 9U);
+  std::vector<uint8_t> out((isAndroidWire || isLinuxScaleWire) ? 10U : 9U);
   writeU16BE(out.data() + 0, static_cast<uint16_t>(cw));
   writeU16BE(out.data() + 2, static_cast<uint16_t>(ch));
   out[4] = cfps;
@@ -673,6 +696,8 @@ inline std::vector<uint8_t> encodeVideoConfig(
   writeU16BE(out.data() + 7, cscale);
   if (isAndroidWire) {
     out[9] = static_cast<uint8_t>(std::clamp(androidResolutionMode, 1, 255));
+  } else if (isLinuxScaleWire) {
+    out[9] = static_cast<uint8_t>(std::clamp(linuxScaleMode, 1, 255));
   }
   return out;
 }

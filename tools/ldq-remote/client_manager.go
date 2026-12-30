@@ -136,6 +136,7 @@ type RemoteHostProfile struct {
 	HostScreenWidth       int    `json:"hostScreenWidth,omitempty"`
 	HostScreenHeight      int    `json:"hostScreenHeight,omitempty"`
 	AndroidResolutionMode string `json:"androidResolutionMode,omitempty"`
+	LinuxScaleMode        string `json:"linuxScaleMode,omitempty"`
 	Fullscreen            bool   `json:"fullscreen"`
 	Width               int    `json:"width"`        // 0 = native/auto
 	Height              int    `json:"height"`       // 0 = native/auto
@@ -636,6 +637,11 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 		p.AndroidKeepUnlocked = false
 		p.AndroidDimScreen = false
 		p.AndroidBottomNav = false
+		if p.HostOS == "linux" {
+			p.LinuxScaleMode = NormalizeLinuxScaleMode(p.LinuxScaleMode)
+		} else {
+			p.LinuxScaleMode = ""
+		}
 		if p.Width <= 0 || p.Height <= 0 {
 			p.Width = 0
 			p.Height = 0
@@ -740,6 +746,20 @@ func NormalizeAndroidResolutionMode(raw string) string {
 		return AndroidResModeNative
 	default:
 		return AndroidResModeAuto
+	}
+}
+
+const (
+	LinuxScaleModeProportional = "proportional"
+	LinuxScaleModeFractional   = "fractional"
+)
+
+func NormalizeLinuxScaleMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case LinuxScaleModeFractional:
+		return LinuxScaleModeFractional
+	default:
+		return LinuxScaleModeProportional
 	}
 }
 
@@ -933,6 +953,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			HostScreenHeight:      func() int { if paired.ScreenHeight > 0 { return paired.ScreenHeight }; return prev.HostScreenHeight }(),
 			HostVideoEncoders:     func() *tunnel.VideoEncoderCapabilities { if paired.VideoEncoders != nil && paired.VideoEncoders.Detected { return paired.VideoEncoders }; return prev.HostVideoEncoders }(),
 			AndroidResolutionMode: prev.AndroidResolutionMode,
+			LinuxScaleMode:        prev.LinuxScaleMode,
 			Fullscreen:            prev.Fullscreen,
 			Width:               prev.Width,
 			Height:              prev.Height,
@@ -1018,6 +1039,7 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		HostScreenHeight:      max(0, paired.ScreenHeight),
 		HostVideoEncoders:     paired.VideoEncoders,
 		AndroidResolutionMode: func() string { if isAndroidHost { return AndroidResModeAuto }; return "" }(),
+		LinuxScaleMode:        func() string { if pairedOS == "linux" { return LinuxScaleModeProportional }; return "" }(),
 		Fullscreen:            !isAndroidHost,
 		Width:               0,
 		Height:              0,
@@ -2443,6 +2465,9 @@ func (a *App) applyViewerDisplayUpdateForSession(active *activeClientSession, cm
 	}
 	if cmd.AndroidResolutionMode != "" {
 		updated.AndroidResolutionMode = NormalizeAndroidResolutionMode(cmd.AndroidResolutionMode)
+	}
+	if cmd.LinuxScaleMode != "" {
+		updated.LinuxScaleMode = NormalizeLinuxScaleMode(cmd.LinuxScaleMode)
 	}
 	updated.ScalePercent = cmd.ScalePercent
 	updated.Fullscreen = cmd.Fullscreen

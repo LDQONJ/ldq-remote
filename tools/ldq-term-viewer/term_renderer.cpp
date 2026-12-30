@@ -1723,8 +1723,7 @@ void TermRenderer::drawTerminalGrid(const RenderFrameState& st) {
   }
 
   // 2.5. Inline ghost command suggestion overlay (visual-only, never mutates TerminalBuffer)
-  if (st.prefs.inlineSuggestEnabled && st.imeCompStr.empty() &&
-      buf->scrollOffset() == 0 && !buf->altScreen() && buf->mouseMode() == 0 && buf->cursorVisible()) {
+  if (st.prefs.inlineSuggestEnabled && st.imeCompStr.empty() && buf->canRenderGhost()) {
     const auto& ghost = buf->ghostSuggestion();
     if (ghost.active && !ghost.suffix.empty() && ghost.row >= 0 && ghost.row < rows && ghost.col >= 0 && ghost.col < cols) {
       const float ghostAlpha = st.scheme.isLight ? 0.44f : 0.42f;
@@ -1965,7 +1964,7 @@ void TermRenderer::drawChevron(float cx, float cy, float size, bool down, uint32
 }
 
 void TermRenderer::drawReconnectBanner(const RenderFrameState& st) {
-  const auto& th = viewerHudPalette(st.scheme.isLight);
+  const auto& th = viewerHudPalette(st.panelIsLight);
   std::wstring txt = st.reconnectText.empty() ? L"连接中断，后台任务仍在运行，正在重连..." : st.reconnectText;
   float rightPad = st.reconnectShowRetry ? 56.0f : 16.0f;
   float w = std::min(viewW_ - 32.0f, std::max(260.0f, static_cast<float>(txt.size()) * 12.0f + 42.0f + rightPad));
@@ -2002,7 +2001,7 @@ void TermRenderer::drawReconnectBanner(const RenderFrameState& st) {
 }
 
 void TermRenderer::drawEmptyCard(const RenderFrameState& st) {
-  const auto& th = viewerHudPalette(st.scheme.isLight);
+  const auto& th = viewerHudPalette(st.panelIsLight);
   float cw = std::min(400.0f, viewW_ - 40.0f);
   float ch = st.emptyShowRetry ? 152.0f : 112.0f;
   D2D1_RECT_F r = D2D1::RectF((viewW_ - cw) * 0.5f, (viewH_ + kTitlebarDip - ch) * 0.5f,
@@ -2066,7 +2065,7 @@ D2D1_RECT_F TermRenderer::calcFontSearchRect(const TermPrefs& prefs, float overr
 }
 
 void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_F& orbRect) {
-  const auto& th = viewerHudPalette(st.scheme.isLight);
+  const auto& th = viewerHudPalette(st.panelIsLight);
   const float pad = 12.0f;
   panelMaxScrollY_ = 0.0f;
 
@@ -2315,7 +2314,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
       bool hover = (!isDragging && st.hoveredKind == hk);
       if (isDragging) {
         fillRoundRect(D2D1::RectF(rt.left, rt.top + 2.5f, rt.right, rt.bottom + 2.5f), 11.0f, 0x000000,
-                      st.scheme.isLight ? 0.16f : 0.36f);
+                      st.panelIsLight ? 0.16f : 0.36f);
       }
       if (danger) {
         fillRoundRect(rt, 11.0f, th.dangerBtnBg, hover ? th.dangerBtnHoverAlpha : th.dangerBtnAlpha);
@@ -3181,7 +3180,7 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
 }
 
 void TermRenderer::drawToast(const RenderFrameState& st) {
-  const auto& th = viewerHudPalette(st.scheme.isLight);
+  const auto& th = viewerHudPalette(st.panelIsLight);
   float w = std::min(viewW_ - 40.0f, std::max(140.0f, static_cast<float>(st.toastText.size()) * 12.5f + 32.0f));
   D2D1_RECT_F r = D2D1::RectF((viewW_ - w) * 0.5f, viewH_ - 48.0f, (viewW_ + w) * 0.5f, viewH_ - 16.0f);
   fillRoundRect(r, 10.0f, th.panelSurface, th.panelSurfaceAlpha);

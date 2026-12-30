@@ -58,6 +58,8 @@ class ProfileRepository(
   private val hostStatusCacheFile = File(appContext.filesDir, "host_statuses_cache.json")
   private val clientIdentityFile = File(appContext.filesDir, "ldq-tunnel/client_identity.json")
   private val uiPrefs = appContext.getSharedPreferences("ldq_ui_prefs", Context.MODE_PRIVATE)
+  // Never write the UI's empty fallback back to disk after a failed read.
+  private var profilesReadFailed = false
   private val deviceNativeSize: Pair<Int, Int> by lazy {
     DeviceDisplayResolver.detectLandscapeResolution(appContext)
   }
@@ -218,7 +220,7 @@ class ProfileRepository(
 
   private fun decodeStoredSecret(rawValue: String, trackPlaintext: () -> Unit): String {
     if (rawValue.isEmpty()) return ""
-    val res = runCatching { secretCipher.decrypt(rawValue) }.getOrNull() ?: return ""
+    val res = secretCipher.decrypt(rawValue)
     if (res.wasPlaintext && res.plaintext.isNotEmpty()) {
       trackPlaintext()
     }
@@ -226,6 +228,7 @@ class ProfileRepository(
   }
 
   fun loadProfiles(): List<ConnectionProfile> = synchronized(profileIoLock) {
+    profilesReadFailed = false
     if (!storageFile.exists()) {
       saveProfiles(emptyList())
       uiPrefs.edit()
@@ -361,6 +364,7 @@ class ProfileRepository(
               hostScreenWidth = hostScreenW,
               hostScreenHeight = hostScreenH,
               androidResolutionMode = androidResMode,
+              linuxScaleMode = com.ldq.rdp.model.normalizeLinuxScaleMode(obj.optString("linuxScaleMode", "")),
               sessionProtocol = effectiveProtocol,
               width = resolvedProfileW,
               height = resolvedProfileH,
@@ -433,7 +437,10 @@ class ProfileRepository(
           )
         }
       }
-    }.getOrDefault(emptyList())
+    }.getOrElse {
+      profilesReadFailed = true
+      return@synchronized emptyList()
+    }
 
     if (!uiPrefs.getBoolean(KEY_MIGRATED_LEGACY_RES, false)) {
       uiPrefs.edit().putBoolean(KEY_MIGRATED_LEGACY_RES, true).apply()
@@ -477,7 +484,14 @@ class ProfileRepository(
     return result
   }
 
+  private fun requireProfilesLocked(): List<ConnectionProfile> = loadProfiles().also {
+    check(!profilesReadFailed) { "读取设备配置失败，请稍后重试" }
+  }
+
   fun saveProfiles(profiles: List<ConnectionProfile>) = synchronized(profileIoLock) {
+    if (profilesReadFailed) {
+      return@synchronized Result.failure<Unit>(IllegalStateException("读取设备配置失败，请稍后重试"))
+    }
     val array = JSONArray()
     profiles.forEach { profile ->
       array.put(
@@ -508,6 +522,7 @@ class ProfileRepository(
             put("hostScreenHeight", profile.hostScreenHeight)
           }
           put("androidResolutionMode", AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode))
+          put("linuxScaleMode", com.ldq.rdp.model.normalizeLinuxScaleMode(profile.linuxScaleMode))
           put("sessionProtocol", profile.sessionProtocol.name)
           put("width", profile.width)
           put("height", profile.height)
@@ -702,30 +717,28 @@ class ProfileRepository(
     return out.distinct()
   }
 
-  private fun readRelayPoolStateRawLocked(): Pair<RelayPoolState, Boolean> {
+  private fun readRelayPoolStateRawLocked(): Pair<RelayPoolState, Boolean>? {
     if (!relayPoolFile.exists()) return RelayPoolState() to false
     var needsSave = false
     val parsed = runCatching {
       val obj = JSONObject(relayPoolFile.readText())
-      val arr = obj.optJSONArray("entries")
+      val arr = obj.getJSONArray("entries")
       val list = mutableListOf<RelayPoolEntry>()
-      if (arr != null) {
-        for (i in 0 until arr.length()) {
-          val item = arr.optJSONObject(i) ?: continue
-          val addr = item.optString("addr", "").trim()
-          if (addr.isEmpty()) continue
-          val tok = decodeStoredSecret(item.optString("token", "")) { needsSave = true }
-          list.add(
-            RelayPoolEntry(
-              id = item.optString("id", "").trim(),
-              name = item.optString("name", "").trim(),
-              addr = addr,
-              token = tok,
-              presetKey = item.optString("presetKey", "").trim(),
-              p2pOnly = item.optBoolean("p2pOnly", false),
-            )
+      for (i in 0 until arr.length()) {
+        val item = arr.getJSONObject(i)
+        val addr = item.optString("addr", "").trim()
+        require(addr.isNotEmpty())
+        val tok = decodeStoredSecret(item.optString("token", "")) { needsSave = true }
+        list.add(
+          RelayPoolEntry(
+            id = item.optString("id", "").trim(),
+            name = item.optString("name", "").trim(),
+            addr = addr,
+            token = tok,
+            presetKey = item.optString("presetKey", "").trim(),
+            p2pOnly = item.optBoolean("p2pOnly", false),
           )
-        }
+        )
       }
       val normEntries = normalizeRelayPoolEntries(list)
       val defaultIds = filterValidRelayPoolIds(decodeStringArray(obj.optJSONArray("defaultPairIds")), normEntries)
@@ -737,7 +750,7 @@ class ProfileRepository(
         bootstrappedFromV1 = bootstrapped,
         autoBootstrapDone = autoBootstrapDone,
       )
-    }.getOrDefault(RelayPoolState())
+    }.getOrElse { return null }
     return parsed to needsSave
   }
 
@@ -788,24 +801,26 @@ class ProfileRepository(
     }
   }
 
-  private fun loadRelayPoolStateLocked(): RelayPoolState {
-    val (rawState, needsResave) = readRelayPoolStateRawLocked()
+  private fun loadRelayPoolStateLocked(): RelayPoolState? {
+    val (rawState, needsResave) = readRelayPoolStateRawLocked() ?: return null
     if (rawState.bootstrappedFromV1) {
       if (needsResave) writeRelayPoolStateLocked(rawState)
       if (!uiPrefs.getBoolean(KEY_BACKFILLED_RELAY_NAMES, false)) {
-        uiPrefs.edit().putBoolean(KEY_BACKFILLED_RELAY_NAMES, true).apply()
         if (storageFile.exists() && rawState.entries.isNotEmpty()) {
           val profiles = loadProfiles()
+          if (profilesReadFailed) return null
           val backfilled = backfillRelayNamesIntoProfiles(rawState.entries, profiles)
           if (backfilled != profiles) {
             saveProfiles(backfilled)
           }
         }
+        uiPrefs.edit().putBoolean(KEY_BACKFILLED_RELAY_NAMES, true).apply()
       }
       cachedRelayPoolByPath[relayPoolFile.absolutePath] = rawState
       return rawState
     }
     val profiles = loadProfiles()
+    if (profilesReadFailed) return null
     val (bootstrappedPool, updatedProfiles) = bootstrapRelayPoolFromProfiles(rawState, profiles)
     writeRelayPoolStateLocked(bootstrappedPool)
     uiPrefs.edit().putBoolean(KEY_BACKFILLED_RELAY_NAMES, true).apply()
@@ -819,8 +834,11 @@ class ProfileRepository(
     cachedRelayPoolByPath[relayPoolFile.absolutePath]
 
   fun loadRelayPoolState(): RelayPoolState = synchronized(profileIoLock) {
-    loadRelayPoolStateLocked()
+    loadRelayPoolStateLocked() ?: peekCachedRelayPoolState() ?: RelayPoolState()
   }
+
+  private fun requireRelayPoolStateLocked(): RelayPoolState =
+    checkNotNull(loadRelayPoolStateLocked()) { "读取节点配置失败，请稍后重试" }
 
   fun saveRelayPoolEntry(entry: RelayPoolEntry): Pair<RelayPoolState, List<ConnectionProfile>> = synchronized(profileIoLock) {
     val cleanName = entry.name.trim()
@@ -830,7 +848,7 @@ class ProfileRepository(
     val addrKey = canonicalRelayPoolKey(cleanAddr)
     require(addrKey.isNotEmpty()) { "中转服务器地址格式无效" }
 
-    val curState = loadRelayPoolStateLocked()
+    val curState = requireRelayPoolStateLocked()
     val dup = curState.entries.firstOrNull {
       it.id != entry.id && canonicalRelayPoolKey(it.addr) == addrKey
     }
@@ -865,9 +883,9 @@ class ProfileRepository(
       bootstrappedFromV1 = true,
       autoBootstrapDone = curState.autoBootstrapDone || !exists,
     )
+    val profiles = requireProfilesLocked()
     writeRelayPoolStateLocked(nextState)
 
-    val profiles = loadProfiles()
     val propagated = propagateRelayPoolToProfiles(nextState.entries, profiles)
     if (propagated != profiles) {
       saveProfiles(propagated)
@@ -877,7 +895,7 @@ class ProfileRepository(
 
   fun deleteRelayPoolEntry(id: String): Pair<RelayPoolState, List<ConnectionProfile>> = synchronized(profileIoLock) {
     val cleanId = id.trim()
-    val curState = loadRelayPoolStateLocked()
+    val curState = requireRelayPoolStateLocked()
     val nextEntries = if (cleanId == com.ldq.rdp.model.FREE_P2P_GROUP_ID) {
       curState.entries.filterNot { com.ldq.rdp.model.isFreeP2PRelayEntry(it) }
     } else {
@@ -889,9 +907,9 @@ class ProfileRepository(
       bootstrappedFromV1 = true,
       autoBootstrapDone = curState.autoBootstrapDone,
     )
+    val profiles = requireProfilesLocked()
     writeRelayPoolStateLocked(nextState)
 
-    val profiles = loadProfiles()
     val propagated = propagateRelayPoolToProfiles(nextState.entries, profiles)
     if (propagated != profiles) {
       saveProfiles(propagated)
@@ -899,10 +917,25 @@ class ProfileRepository(
     nextState to propagated
   }
 
+  fun reorderRelayPoolEntries(orderedIds: List<String>): RelayPoolState = synchronized(profileIoLock) {
+    val curState = requireRelayPoolStateLocked()
+    val nextEntries = com.ldq.rdp.model.reorderRelayPoolEntries(curState.entries, orderedIds)
+    if (nextEntries.map { it.id } == curState.entries.map { it.id }) {
+      return@synchronized curState
+    }
+    val nextState = curState.copy(
+      entries = nextEntries,
+      bootstrappedFromV1 = true,
+    )
+    writeRelayPoolStateLocked(nextState)
+    nextState
+  }
+
   fun prepareAutoBootstrapFreeP2P(hostRelayIds: List<String>): Boolean = synchronized(profileIoLock) {
-    val curState = loadRelayPoolStateLocked()
+    val curState = loadRelayPoolStateLocked() ?: return@synchronized false
     if (curState.autoBootstrapDone) return@synchronized false
     val curProfiles = loadProfiles()
+    if (profilesReadFailed) return@synchronized false
     if (shouldAutoBootstrapFreeP2P(curState, curProfiles, hostRelayIds)) {
       return@synchronized true
     }
@@ -911,11 +944,11 @@ class ProfileRepository(
   }
 
   fun needsFreeP2PPresetBackfill(): Boolean = synchronized(profileIoLock) {
-    com.ldq.rdp.update.needsFreeP2PPresetBackfill(loadRelayPoolStateLocked())
+    com.ldq.rdp.update.needsFreeP2PPresetBackfill(loadRelayPoolStateLocked() ?: return@synchronized false)
   }
 
   fun hasFreeP2PRelayNodes(): Boolean = synchronized(profileIoLock) {
-    com.ldq.rdp.update.hasFreeP2PRelayNodes(loadRelayPoolStateLocked())
+    com.ldq.rdp.update.hasFreeP2PRelayNodes(loadRelayPoolStateLocked() ?: return@synchronized false)
   }
 
   suspend fun syncFreeP2PNodes(
@@ -931,8 +964,8 @@ class ProfileRepository(
     ).getOrThrow()
 
     synchronized(profileIoLock) {
-      val curState = loadRelayPoolStateLocked()
-      val curProfiles = loadProfiles()
+      val curState = requireRelayPoolStateLocked()
+      val curProfiles = requireProfilesLocked()
       val outcome = mergeFreeP2PNodes(
         currentState = curState,
         currentProfiles = curProfiles,
@@ -950,7 +983,7 @@ class ProfileRepository(
   }
 
   fun saveDefaultPairRelayIds(ids: List<String>): RelayPoolState = synchronized(profileIoLock) {
-    val curState = loadRelayPoolStateLocked()
+    val curState = requireRelayPoolStateLocked()
     val nextState = curState.copy(
       defaultPairIds = filterValidRelayPoolIds(ids, curState.entries),
       bootstrappedFromV1 = true,
@@ -1022,7 +1055,7 @@ class ProfileRepository(
   }
 
   fun upsertPairedProfile(paired: PairHostResult): List<ConnectionProfile> = synchronized(profileIoLock) {
-    val mergedList = mergePairedProfile(loadProfiles(), paired, nativeResolution = deviceNativeSize)
+    val mergedList = mergePairedProfile(requireProfilesLocked(), paired, nativeResolution = deviceNativeSize)
     val hostFp = paired.hostFingerprint.trim().uppercase()
     val matchedIdx = mergedList.indexOfFirst {
       hostFp.isNotBlank() && it.peerCertFingerprint.trim().equals(hostFp, ignoreCase = true)
@@ -1031,7 +1064,7 @@ class ProfileRepository(
     var finalList = mergedList
     if (matchedIdx >= 0) {
       val target = mergedList[matchedIdx]
-      val poolState = loadRelayPoolStateLocked()
+      val poolState = requireRelayPoolStateLocked()
       val (nextPoolState, matchedPoolIds) = syncPairedRelaysIntoPool(
         existingPool = poolState,
         pairedEntries = target.resolvedRelayServers(),

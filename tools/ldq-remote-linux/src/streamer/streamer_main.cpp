@@ -187,6 +187,7 @@ struct SessionConfig {
   uint32_t bitrate_bps = 12000000;
   uint32_t congestion_cap_bps = 0;
   uint32_t stream_scale_percent = 0;
+  uint8_t linux_scale_mode = LINUX_SCALE_MODE_WIRE_NONE;
   bool prefer_hevc = false;
   bool use_vdd = false;
   bool privacy_screen = false;
@@ -223,6 +224,12 @@ struct SessionConfig {
       uint32_t raw_scale = read_u16be(body + 7);
       next_scale = (raw_scale == 0) ? 0 : std::clamp<uint32_t>(raw_scale, 100, 300);
     }
+    uint8_t next_linux_scale_mode = linux_scale_mode;
+    if (len >= 10 && (flags & CFG_FLAG_EXTEND_DISPLAY) == 0) {
+      if (body[9] == LINUX_SCALE_MODE_WIRE_PROPORTIONAL || body[9] == LINUX_SCALE_MODE_WIRE_FRACTIONAL) {
+        next_linux_scale_mode = body[9];
+      }
+    }
     bool next_hevc = (flags & CFG_FLAG_HEVC) != 0;
     bool next_vdd = (flags & CFG_FLAG_VIRTUAL_DISPLAY) != 0;
     bool next_priv = next_vdd && ((flags & CFG_FLAG_PRIVACY_SCREEN) != 0);
@@ -231,7 +238,8 @@ struct SessionConfig {
     bool reinit = (next_w != req_w || next_h != req_h || next_fps != fps ||
                    next_hevc != prefer_hevc || next_vdd != use_vdd ||
                    next_priv != privacy_screen ||
-                   next_scale != stream_scale_percent);
+                   next_scale != stream_scale_percent ||
+                   next_linux_scale_mode != linux_scale_mode);
     if (next_bps != bitrate_bps) {
       bitrate_dirty = true;
     }
@@ -263,6 +271,7 @@ struct SessionConfig {
     bitrate_bps = next_bps;
     congestion_cap_bps = 0;
     stream_scale_percent = next_scale;
+    linux_scale_mode = next_linux_scale_mode;
     prefer_hevc = next_hevc;
     use_vdd = next_vdd;
     privacy_screen = next_priv;
@@ -1140,6 +1149,7 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
     uint32_t target_h = 0;
     bool virtual_active = false;
     backend->set_privacy_screen(cfg_copy.use_vdd && cfg_copy.privacy_screen);
+    backend->set_prefer_fractional_scale(cfg_copy.linux_scale_mode == LINUX_SCALE_MODE_WIRE_FRACTIONAL);
     if (!backend->configure_stream(
             cfg_copy.selected_display_id,
             cfg_copy.use_vdd,
@@ -1416,11 +1426,8 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
             do_idr = true;
           }
           if (warmup_frames > 0) --warmup_frames;
-          int delay_ms = shared.pace_delay_ms.load();
-          if (delay_ms > 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(std::min(80, delay_ms)));
-          }
-          int64_t pts_us = std::chrono::duration_cast<std::chrono::microseconds>(now - session_start).count();
+          auto enc_t0 = std::chrono::steady_clock::now();
+          int64_t pts_us = std::chrono::duration_cast<std::chrono::microseconds>(enc_t0 - session_start).count();
           pkts.clear();
           const bool prev_hevc = enc.is_hevc();
           const std::string prev_enc_id = enc.active_encoder_id();
@@ -1453,17 +1460,21 @@ void handle_session(int client_fd, const std::string& auth_token, const std::str
               }
             }
           }
-          // Advance from the scheduled slot rather than post-encode time so encode latency
-          // does not cut 30fps down to ~21fps.
+          // Aligned with Windows streamer: advance from the scheduled slot (adding pace_delay_ms
+          // to the interval rather than sleeping before encoding) so encode latency never halves
+          // 30fps, while clamping after idle so frames never burst back-to-back.
           auto frame_interval = std::chrono::microseconds(1000000 / std::max<uint32_t>(15, enc.fps()));
-          next_encode_at += frame_interval;
-          auto after_encode = std::chrono::steady_clock::now();
-          if (next_encode_at < after_encode - frame_interval) {
-            next_encode_at = after_encode;
+          auto paced_interval = frame_interval +
+                                std::chrono::milliseconds(std::clamp(shared.pace_delay_ms.load(), 0, 80));
+          next_encode_at += paced_interval;
+          if (next_encode_at < enc_t0) {
+            next_encode_at = enc_t0 + paced_interval;
           }
-        } else {
-          // Pace idle diff checks at the configured frame rate instead of spinning at 250Hz
-          // when a compositor emits continuous no-op XDamage events.
+        } else if (std::strcmp(backend->backend_name(), "x11") == 0) {
+          // On X11, pace idle diff checks at the configured frame rate instead of spinning at 250Hz
+          // when a compositor emits continuous no-op XDamage events. On Wayland backends, dirty checks
+          // are a cheap atomic counter read, so leave the slot due and encode immediately when a new
+          // compositor frame arrives (avoids 30fps -> 15fps phase-slip halving).
           auto frame_interval = std::chrono::microseconds(1000000 / std::max<uint32_t>(15, enc.fps()));
           next_encode_at += frame_interval;
           auto after_check = std::chrono::steady_clock::now();

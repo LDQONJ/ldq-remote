@@ -291,6 +291,8 @@ SwsContext* create_threaded_sws(
   return ctx;
 }
 
+void noop_av_buffer_free(void*, uint8_t*) {}
+
 void set_bt709_vui(AVCodecContext* c) {
   c->color_range = AVCOL_RANGE_MPEG;
   c->colorspace = AVCOL_SPC_BT709;
@@ -769,71 +771,84 @@ bool VideoEncoder::try_open_nvenc_codec(
   // Prefer BGR0 direct GPU RGB->YUV conversion when supported (eliminates CPU sws_scale on 1:1 streams),
   // falling back cleanly to NV12 if a driver/GPU rejects BGR0 for the selected codec.
   const AVPixelFormat fmts[2] = {AV_PIX_FMT_BGR0, AV_PIX_FMT_NV12};
+  const bool high_load_60 = (fps > 45U && static_cast<uint64_t>(dst_w) * dst_h > 4500000ULL);
+  const char* const multipass_modes[2] = {high_load_60 ? "disabled" : "qres", "disabled"};
+  const int multipass_count = high_load_60 ? 1 : 2;
   for (AVPixelFormat pix_fmt : fmts) {
-    AVCodecContext* c = avcodec_alloc_context3(codec);
-    if (!c) return false;
+    for (int mp_idx = 0; mp_idx < multipass_count; ++mp_idx) {
+      const char* want_mp = multipass_modes[mp_idx];
+      AVCodecContext* c = avcodec_alloc_context3(codec);
+      if (!c) return false;
 
-    // Use nearly full user bitrate budget (90% avg / 96% peak, aligned with Windows MfEncoder)
-    // and effectively infinite GOP (aligned with Windows CODECAPI_AVEncMPVGOPSize = fps*600):
-    // IDRs are requested explicitly via forced-idr on connect/reconfig/loss rather than firing
-    // huge periodic 4s IDR bursts that starve VBV and trigger relay congestion blur.
-    const uint32_t max_kbps = std::max<uint32_t>(400, (bitrate_bps / 1000U) * 96U / 100U);
-    const uint32_t target_kbps = std::max<uint32_t>(350, (bitrate_bps / 1000U) * 90U / 100U);
-    const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 2U, 300U, 5000U);
-    const int gop_frames = std::max<int>(static_cast<int>(fps * 600U), 18000);
+      // Use the full user bitrate budget (100% avg / peak, aligned with Windows MfEncoder NVENC)
+      // and effectively infinite GOP (aligned with Windows CODECAPI_AVEncMPVGOPSize = fps*600):
+      // IDRs are requested explicitly via forced-idr on connect/reconfig/loss rather than firing
+      // huge periodic 4s IDR bursts that starve VBV and trigger relay congestion blur.
+      const uint32_t max_kbps = std::max<uint32_t>(400, bitrate_bps / 1000U);
+      const uint32_t target_kbps = max_kbps;
+      const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 2U, 300U, 5000U);
+      const int gop_frames = std::max<int>(static_cast<int>(fps * 600U), 18000);
 
-    c->width = static_cast<int>(dst_w);
-    c->height = static_cast<int>(dst_h);
-    c->pix_fmt = pix_fmt;
-    c->time_base = AVRational{1, static_cast<int>(fps)};
-    c->framerate = AVRational{static_cast<int>(fps), 1};
-    c->gop_size = gop_frames;
-    c->max_b_frames = 0;
-    // Leave c->refs = 0 (NVENC default single-reference); setting c->refs > 0 triggers
-    // NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES rejection on Pascal (GTX 10-series) GPUs.
-    c->bit_rate = static_cast<int64_t>(target_kbps) * 1000LL;
-    c->rc_max_rate = static_cast<int64_t>(max_kbps) * 1000LL;
-    c->rc_buffer_size = static_cast<int64_t>(buf_kbps) * 1000LL;
-    c->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    set_bt709_vui(c);
+      c->width = static_cast<int>(dst_w);
+      c->height = static_cast<int>(dst_h);
+      c->pix_fmt = pix_fmt;
+      c->time_base = AVRational{1, static_cast<int>(fps)};
+      c->framerate = AVRational{static_cast<int>(fps), 1};
+      c->gop_size = gop_frames;
+      c->max_b_frames = 0;
+      // Leave c->refs = 0 (NVENC default single-reference); setting c->refs > 0 triggers
+      // NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES rejection on Pascal (GTX 10-series) GPUs.
+      c->bit_rate = static_cast<int64_t>(target_kbps) * 1000LL;
+      c->rc_max_rate = static_cast<int64_t>(max_kbps) * 1000LL;
+      c->rc_buffer_size = static_cast<int64_t>(buf_kbps) * 1000LL;
+      c->flags |= AV_CODEC_FLAG_LOW_DELAY;
+      set_bt709_vui(c);
 
-    // Preset p4 (or p3 at >45fps >4.5MP) + tune ll + spatial-aq delivers +2.0~2.5 dB sharper
-    // desktop text at 5 Mbps while preserving strict 0-frame-delay (1-in-1-out) output.
-    const bool high_load_60 = (fps > 45U && static_cast<uint64_t>(dst_w) * dst_h > 4500000ULL);
-    const char* want_preset = high_load_60 ? "p3" : "p4";
-    if (av_opt_set(c->priv_data, "preset", want_preset, 0) < 0) {
-      if (av_opt_set(c->priv_data, "preset", "p2", 0) < 0) {
-        av_opt_set(c->priv_data, "preset", "llhp", 0);
+      // Preset p5 + multipass=qres (or p4 single-pass at >45fps >4.5MP) + tune ll + VBR/CQ
+      // tracks scrolling desktop text cleanly (+4~7 dB over p4 on GTX 1070) while keeping
+      // strict 0-frame-delay (1-in-1-out) output. Keep spatial-aq disabled (aligned with
+      // Windows MfEncoder): on NVIDIA Linux drivers, spatial-aq runs heavy per-frame CUDA
+      // SM analysis shaders even on nearly static desktops with no benefit at 1:1 text scale.
+      const char* want_preset = high_load_60 ? "p4" : "p5";
+      if (av_opt_set(c->priv_data, "preset", want_preset, 0) < 0) {
+        if (av_opt_set(c->priv_data, "preset", "p4", 0) < 0) {
+          if (av_opt_set(c->priv_data, "preset", "p2", 0) < 0) {
+            av_opt_set(c->priv_data, "preset", "llhp", 0);
+          }
+        }
+      }
+      if (av_opt_set(c->priv_data, "tune", "ll", 0) < 0) {
+        av_opt_set(c->priv_data, "tune", "ull", 0);
+      }
+      bool mp_opt_ok = (av_opt_set(c->priv_data, "multipass", want_mp, 0) >= 0);
+      av_opt_set(c->priv_data, "rc", "vbr", 0);
+      av_opt_set_int(c->priv_data, "cq", nvenc_cq_for_bitrate_bps(bitrate_bps, hevc), 0);
+      av_opt_set_int(c->priv_data, "spatial-aq", 0, 0);
+      av_opt_set_int(c->priv_data, "zerolatency", 1, 0);
+      av_opt_set_int(c->priv_data, "delay", 0, 0);
+      av_opt_set_int(c->priv_data, "rc-lookahead", 0, 0);
+      av_opt_set_int(c->priv_data, "forced-idr", 1, 0);
+      av_opt_set_int(c->priv_data, "no-scenecut", 1, 0);
+      av_opt_set_int(c->priv_data, "aud", 0, 0);
+      av_opt_set(c->priv_data, "profile", "main", 0);
+
+      if (avcodec_open2(c, codec, nullptr) == 0) {
+        reset_codec_resources();
+        ctx_ = c;
+        backend_kind_ = BackendKind::Nvenc;
+        sw_pix_fmt_ = pix_fmt;
+        codec_name_ = cname;
+        is_hevc_ = hevc;
+        is_hw_ = true;
+        active_encoder_id_ = info.id;
+        active_encoder_name_ = info.adapter_name.empty() ? info.encoder_name : info.adapter_name;
+        return true;
+      }
+      avcodec_free_context(&c);
+      if (!mp_opt_ok) {
+        break;
       }
     }
-    if (av_opt_set(c->priv_data, "tune", "ll", 0) < 0) {
-      av_opt_set(c->priv_data, "tune", "ull", 0);
-    }
-    av_opt_set(c->priv_data, "rc", "vbr", 0);
-    av_opt_set_int(c->priv_data, "cq", nvenc_cq_for_bitrate_bps(bitrate_bps, hevc), 0);
-    av_opt_set_int(c->priv_data, "spatial-aq", 1, 0);
-    av_opt_set_int(c->priv_data, "aq-strength", 8, 0);
-    av_opt_set_int(c->priv_data, "zerolatency", 1, 0);
-    av_opt_set_int(c->priv_data, "delay", 0, 0);
-    av_opt_set_int(c->priv_data, "rc-lookahead", 0, 0);
-    av_opt_set_int(c->priv_data, "forced-idr", 1, 0);
-    av_opt_set_int(c->priv_data, "no-scenecut", 1, 0);
-    av_opt_set_int(c->priv_data, "aud", 0, 0);
-    av_opt_set(c->priv_data, "profile", "main", 0);
-
-    if (avcodec_open2(c, codec, nullptr) == 0) {
-      reset_codec_resources();
-      ctx_ = c;
-      backend_kind_ = BackendKind::Nvenc;
-      sw_pix_fmt_ = pix_fmt;
-      codec_name_ = cname;
-      is_hevc_ = hevc;
-      is_hw_ = true;
-      active_encoder_id_ = info.id;
-      active_encoder_name_ = info.adapter_name.empty() ? info.encoder_name : info.adapter_name;
-      return true;
-    }
-    avcodec_free_context(&c);
   }
   return false;
 }
@@ -1164,21 +1179,9 @@ bool VideoEncoder::update_bitrate(uint32_t bitrate_bps, bool is_user_change) {
     return false;
   }
 
-  // FFmpeg NVENC applies live ctx_->bit_rate / rc_max_rate changes on the next frame
-  // via nvenc_recalc_rc_params() without tearing down the CUDA context or emitting an IDR spike.
-  if (backend_kind_ == BackendKind::Nvenc) {
-    const uint32_t max_kbps = std::max<uint32_t>(400, (clamped / 1000U) * 96U / 100U);
-    const uint32_t target_kbps = std::max<uint32_t>(350, (clamped / 1000U) * 90U / 100U);
-    const uint32_t buf_kbps = std::clamp<uint32_t>(max_kbps / 2U, 300U, 5000U);
-    ctx_->bit_rate = static_cast<int64_t>(target_kbps) * 1000LL;
-    ctx_->rc_max_rate = static_cast<int64_t>(max_kbps) * 1000LL;
-    ctx_->rc_buffer_size = static_cast<int64_t>(buf_kbps) * 1000LL;
-    bitrate_bps_ = clamped;
-    std::printf("[enc] updated live NVENC bitrate -> %ukbps (%s)\n", bitrate_bps_ / 1000, codec_name_.c_str());
-    std::fflush(stdout);
-    return is_user_change;
-  }
-
+  // Always reopen NVENC on material bitrate changes instead of mutating ctx_->bit_rate live:
+  // FFmpeg's nvenc_recalc_rc_params() leaves stale cq and RC state, which severely degrades
+  // scrolling text quality (-3.1 to -5.6 dB) or destabilizes bitrate even when cq is unchanged.
   if (!reopen_codec_locked(clamped)) {
     return false;
   }
@@ -1267,15 +1270,15 @@ bool VideoEncoder::encode_bgra(
     return true;
   };
 
-  auto submit_and_drain = [&](bool do_idr) -> bool {
-    AVFrame* encode_frame = sw_frame_;
+  auto submit_and_drain = [&](AVFrame* src_frame, bool do_idr) -> bool {
+    AVFrame* encode_frame = src_frame;
     if (backend_kind_ == BackendKind::Vaapi) {
       if (!hw_frames_ctx_ || !hw_frame_) return false;
       av_frame_unref(hw_frame_);
       if (av_hwframe_get_buffer(hw_frames_ctx_, hw_frame_, 0) < 0) {
         return false;
       }
-      if (av_hwframe_transfer_data(hw_frame_, sw_frame_, 0) < 0) {
+      if (av_hwframe_transfer_data(hw_frame_, src_frame, 0) < 0) {
         av_frame_unref(hw_frame_);
         return false;
       }
@@ -1319,13 +1322,48 @@ bool VideoEncoder::encode_bgra(
     return true;
   };
 
+  bool do_idr = force_idr || force_next_idr_;
+  force_next_idr_ = false;
+
+  // Zero-copy fast path for 1:1 NVENC BGR0 input: avcodec_send_frame synchronously uploads
+  // host BGR0 rows to CUDA, eliminating the redundant per-frame CPU memcpy into sw_frame_.
+  const size_t row_bytes = static_cast<size_t>(dst_w_) * 4U;
+  if (backend_kind_ == BackendKind::Nvenc &&
+      sw_pix_fmt_ == AV_PIX_FMT_BGR0 &&
+      src_w == dst_w_ && src_h == dst_h_ &&
+      src_stride > 0 && static_cast<size_t>(src_stride) >= row_bytes) {
+    AVFrame* wrap_frame = av_frame_alloc();
+    if (wrap_frame) {
+      const size_t buf_bytes =
+          static_cast<size_t>(src_stride) * (static_cast<size_t>(dst_h_) - 1U) + row_bytes;
+      wrap_frame->format = AV_PIX_FMT_BGR0;
+      wrap_frame->width = static_cast<int>(dst_w_);
+      wrap_frame->height = static_cast<int>(dst_h_);
+      wrap_frame->data[0] = const_cast<uint8_t*>(bgra);
+      wrap_frame->linesize[0] = src_stride;
+      wrap_frame->buf[0] = av_buffer_create(
+          const_cast<uint8_t*>(bgra), buf_bytes, noop_av_buffer_free, nullptr, 0);
+      if (wrap_frame->buf[0]) {
+        sws_src_w_ = src_w;
+        sws_src_h_ = src_h;
+        const bool ok = submit_and_drain(wrap_frame, do_idr);
+        av_frame_free(&wrap_frame);
+        if (ok) {
+          return true;
+        }
+        out_packets.clear();
+      } else {
+        wrap_frame->data[0] = nullptr;
+        av_frame_free(&wrap_frame);
+      }
+    }
+  }
+
   if (!prepare_sw_frame()) {
     return false;
   }
 
-  bool do_idr = force_idr || force_next_idr_;
-  force_next_idr_ = false;
-  if (submit_and_drain(do_idr)) {
+  if (submit_and_drain(sw_frame_, do_idr)) {
     return true;
   }
 
@@ -1336,7 +1374,7 @@ bool VideoEncoder::encode_bgra(
                  codec_name_.c_str());
     std::fflush(stderr);
     if (open_sw_fallback(bitrate_bps_) && prepare_sw_frame()) {
-      return submit_and_drain(true);
+      return submit_and_drain(sw_frame_, true);
     }
   }
   return false;

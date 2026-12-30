@@ -125,7 +125,9 @@ XRRModeInfo build_cvt_rb_mode_info(uint32_t width, uint32_t height, int hz, char
   dot_clock = (dot_clock / 250000UL) * 250000UL;
   if (dot_clock == 0) dot_clock = 60000000UL;
 
-  std::snprintf(name_buf, name_cap, "ldq_%ux%u", width, height);
+  if (name_buf[0] == '\0') {
+    std::snprintf(name_buf, name_cap, "ldq_%ux%u_%d", width, height, refresh);
+  }
   XRRModeInfo mi{};
   mi.width = width;
   mi.height = height;
@@ -145,6 +147,131 @@ XRRModeInfo build_cvt_rb_mode_info(uint32_t width, uint32_t height, int hz, char
 
 int mm_for_pixels_96dpi(int px) {
   return std::max(1, static_cast<int>(std::llround(static_cast<double>(px) * 25.4 / 96.0)));
+}
+
+struct PackRect {
+  int x = 0;
+  int y = 0;
+  int w = 0;
+  int h = 0;
+};
+
+// Computes a minimal-bounding-box, strictly non-overlapping, edge-adjacent 2D layout for
+// physical monitors alongside a virtual monitor fixed at (0, 0, vw, vh). Used in privacy
+// screensaver curtain mode so tall portrait + wide monitors do not inflate the X11 root
+// framebuffer with huge wasted empty regions.
+bool pack_curtain_rects_compact(
+    int vw,
+    int vh,
+    const std::vector<std::pair<int, int>>& phys_sizes,
+    std::vector<std::pair<int, int>>& out_positions) {
+  out_positions.clear();
+  if (vw <= 0 || vh <= 0 || phys_sizes.empty()) return false;
+  const size_t n = phys_sizes.size();
+
+  auto overlaps = [](const PackRect& a, const PackRect& b) {
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  };
+  auto shares_edge = [](const PackRect& a, const PackRect& b) {
+    const bool h_touch = (a.x + a.w == b.x || a.x == b.x + b.w) &&
+                         (std::min(a.y + a.h, b.y + b.h) > std::max(a.y, b.y));
+    const bool v_touch = (a.y + a.h == b.y || a.y == b.y + b.h) &&
+                         (std::min(a.x + a.w, b.x + b.w) > std::max(a.x, b.x));
+    return h_touch || v_touch;
+  };
+
+  uint64_t best_area = UINT64_MAX;
+  int best_max_dim = INT32_MAX;
+  std::vector<std::pair<int, int>> best_pos(n, {0, 0});
+  bool found = false;
+
+  auto evaluate_order = [&](const std::vector<size_t>& order) {
+    std::vector<PackRect> placed;
+    placed.reserve(n + 1);
+    placed.push_back(PackRect{0, 0, vw, vh});
+    int cur_w = vw;
+    int cur_h = vh;
+    std::vector<std::pair<int, int>> cur_pos(n, {0, 0});
+
+    for (size_t idx : order) {
+      const int pw = phys_sizes[idx].first;
+      const int ph = phys_sizes[idx].second;
+      if (pw <= 0 || ph <= 0) return;
+
+      uint64_t step_area = UINT64_MAX;
+      int step_max_dim = INT32_MAX;
+      int pick_x = -1;
+      int pick_y = -1;
+
+      for (const auto& r : placed) {
+        const std::pair<int, int> cands[4] = {
+            {r.x + r.w, r.y},
+            {r.x + r.w, 0},
+            {r.x, r.y + r.h},
+            {0, r.y + r.h},
+        };
+        for (const auto& c : cands) {
+          if (c.first < 0 || c.second < 0) continue;
+          const PackRect pr{c.first, c.second, pw, ph};
+          bool bad = false;
+          bool adj = false;
+          for (const auto& ex : placed) {
+            if (overlaps(pr, ex)) {
+              bad = true;
+              break;
+            }
+            if (shares_edge(pr, ex)) adj = true;
+          }
+          if (bad || !adj) continue;
+          const int nw = std::max(cur_w, pr.x + pr.w);
+          const int nh = std::max(cur_h, pr.y + pr.h);
+          const uint64_t area = static_cast<uint64_t>(nw) * static_cast<uint64_t>(nh);
+          const int mdim = std::max(nw, nh);
+          if (area < step_area || (area == step_area && mdim < step_max_dim)) {
+            step_area = area;
+            step_max_dim = mdim;
+            pick_x = pr.x;
+            pick_y = pr.y;
+          }
+        }
+      }
+      if (pick_x < 0) return;
+      placed.push_back(PackRect{pick_x, pick_y, pw, ph});
+      cur_w = std::max(cur_w, pick_x + pw);
+      cur_h = std::max(cur_h, pick_y + ph);
+      cur_pos[idx] = {pick_x, pick_y};
+    }
+
+    const uint64_t total_area = static_cast<uint64_t>(cur_w) * static_cast<uint64_t>(cur_h);
+    const int total_max_dim = std::max(cur_w, cur_h);
+    if (!found || total_area < best_area ||
+        (total_area == best_area && total_max_dim < best_max_dim)) {
+      found = true;
+      best_area = total_area;
+      best_max_dim = total_max_dim;
+      best_pos = std::move(cur_pos);
+    }
+  };
+
+  std::vector<size_t> order(n);
+  for (size_t i = 0; i < n; ++i) order[i] = i;
+  if (n <= 4) {
+    do {
+      evaluate_order(order);
+    } while (std::next_permutation(order.begin(), order.end()));
+  } else {
+    evaluate_order(order);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+      return phys_sizes[a].second < phys_sizes[b].second;
+    });
+    evaluate_order(order);
+    std::reverse(order.begin(), order.end());
+    evaluate_order(order);
+  }
+
+  if (!found) return false;
+  out_positions = std::move(best_pos);
+  return true;
 }
 
 std::string format_scale_factor(int pct) {
@@ -620,8 +747,9 @@ RROutput X11Backend::find_virtual_xrandr_output(
   return None;
 }
 
-RRMode X11Backend::ensure_vdd_mode_on_output(RROutput output, uint32_t w, uint32_t h) {
+RRMode X11Backend::ensure_vdd_mode_on_output(RROutput output, uint32_t w, uint32_t h, int target_hz) {
   if (!cap_dpy_ || !use_xrandr_ || output == None || w == 0 || h == 0) return None;
+  const int want_hz = std::clamp(target_hz, 30, 120);
   XRRScreenResources* res = XRRGetScreenResourcesCurrent(cap_dpy_, root_);
   if (!res) return None;
 
@@ -632,8 +760,8 @@ RRMode X11Backend::ensure_vdd_mode_on_output(RROutput output, uint32_t w, uint32
     for (int i = 0; i < oi->nmode; ++i) {
       if (const XRRModeInfo* mi = find_mode_info(res, oi->modes[i])) {
         if (mi->width == w && mi->height == h) {
-          int diff = std::abs(mode_refresh_hz(*mi) - 60);
-          if (matched == None || diff < best_diff) {
+          int diff = std::abs(mode_refresh_hz(*mi) - want_hz);
+          if (diff <= 2 && (matched == None || diff < best_diff)) {
             matched = mi->id;
             best_diff = diff;
           }
@@ -648,7 +776,7 @@ RRMode X11Backend::ensure_vdd_mode_on_output(RROutput output, uint32_t w, uint32
   }
 
   char mode_name[64]{};
-  std::snprintf(mode_name, sizeof(mode_name), "ldq_vdd_%ux%u", w, h);
+  std::snprintf(mode_name, sizeof(mode_name), "ldq_vdd_%ux%u_%d", w, h, want_hz);
   if (const XRRModeInfo* existing = find_mode_by_name(res, mode_name)) {
     matched = existing->id;
     g_last_x11_err.store(0);
@@ -656,7 +784,7 @@ RRMode X11Backend::ensure_vdd_mode_on_output(RROutput output, uint32_t w, uint32
     XSync(cap_dpy_, False);
     created_output_modes_.push_back({output, matched});
   } else {
-    XRRModeInfo new_mi = build_cvt_rb_mode_info(w, h, 60, mode_name, sizeof(mode_name));
+    XRRModeInfo new_mi = build_cvt_rb_mode_info(w, h, want_hz, mode_name, sizeof(mode_name));
     g_last_x11_err.store(0);
     RRMode created = XRRCreateMode(cap_dpy_, root_, &new_mi);
     XSync(cap_dpy_, False);
@@ -667,8 +795,8 @@ RRMode X11Backend::ensure_vdd_mode_on_output(RROutput output, uint32_t w, uint32
       if (g_last_x11_err.load() == 0) {
         matched = created;
         created_output_modes_.push_back({output, created});
-        std::printf("[x11-vdd] created mode %s (id=0x%lx) on output 0x%lx\n",
-                    mode_name, static_cast<unsigned long>(created), static_cast<unsigned long>(output));
+        std::printf("[x11-vdd] created mode %s (%dHz, id=0x%lx) on output 0x%lx\n",
+                    mode_name, want_hz, static_cast<unsigned long>(created), static_cast<unsigned long>(output));
         std::fflush(stdout);
       } else {
         XRRDestroyMode(cap_dpy_, created);
@@ -757,6 +885,7 @@ bool X11Backend::apply_vdd_layout_xrandr(
     uint32_t vh,
     RRMode vmode,
     bool want_blackout,
+    bool want_curtain,
     std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& out_phys_specs) {
   out_phys_specs.clear();
   if (!cap_dpy_ || !use_xrandr_ || vdd_xrandr_output_ == None || vmode == None) return false;
@@ -796,11 +925,19 @@ bool X11Backend::apply_vdd_layout_xrandr(
     return false;
   }
 
+  struct PhysPlan {
+    size_t saved_idx = 0;
+    RRMode mode = None;
+    int x = 0;
+    int y = 0;
+  };
+  std::vector<PhysPlan> phys_plans;
   int fb_w = static_cast<int>(vw);
   int fb_h = static_cast<int>(vh);
-  int min_px = 0, min_py = 0;
-  bool have_min = false;
+
   if (!want_blackout) {
+    int min_px = 0, min_py = 0;
+    bool have_min = false;
     for (const auto& s : saved_xrr_outputs_) {
       if (!have_min) {
         min_px = s.x;
@@ -811,11 +948,67 @@ bool X11Backend::apply_vdd_layout_xrandr(
         min_py = std::min(min_py, s.y);
       }
     }
-    for (const auto& s : saved_xrr_outputs_) {
-      int sx = static_cast<int>(vw) + (s.x - min_px);
-      int sy = s.y - min_py;
-      fb_w = std::max(fb_w, sx + static_cast<int>(s.width));
-      fb_h = std::max(fb_h, sy + static_cast<int>(s.height));
+    for (size_t idx = 0; idx < saved_xrr_outputs_.size(); ++idx) {
+      const auto& s = saved_xrr_outputs_[idx];
+      if (s.crtc == None || s.crtc == vcrtc || s.mode == None) continue;
+      RRMode chosen_mode = s.mode;
+      if (want_curtain) {
+        if (const XRRModeInfo* orig_mi = find_mode_info(res, s.mode)) {
+          const int orig_hz = mode_refresh_hz(*orig_mi);
+          if (orig_hz > 62) {
+            XRROutputInfo* poi = XRRGetOutputInfo(cap_dpy_, res, s.output);
+            if (poi) {
+              RRMode best_60 = None;
+              int best_60_diff = 10000;
+              RRMode best_lower = None;
+              int best_lower_hz = orig_hz;
+              for (int mi = 0; mi < poi->nmode; ++mi) {
+                const XRRModeInfo* cand = find_mode_info(res, poi->modes[mi]);
+                if (!cand || cand->width != orig_mi->width || cand->height != orig_mi->height) continue;
+                const int hz = mode_refresh_hz(*cand);
+                if (hz >= 48 && hz <= 62) {
+                  const int diff = std::abs(hz - 60);
+                  if (best_60 == None || diff < best_60_diff) {
+                    best_60 = cand->id;
+                    best_60_diff = diff;
+                  }
+                } else if (hz >= 48 && hz < best_lower_hz) {
+                  best_lower = cand->id;
+                  best_lower_hz = hz;
+                }
+              }
+              if (best_60 != None) chosen_mode = best_60;
+              else if (best_lower != None) chosen_mode = best_lower;
+              XRRFreeOutputInfo(poi);
+            }
+          }
+        }
+      }
+      phys_plans.push_back(PhysPlan{
+          idx, chosen_mode, static_cast<int>(vw) + (s.x - min_px), s.y - min_py});
+    }
+
+    if (want_curtain && !phys_plans.empty()) {
+      std::vector<std::pair<int, int>> sizes;
+      sizes.reserve(phys_plans.size());
+      for (const auto& pp : phys_plans) {
+        const auto& s = saved_xrr_outputs_[pp.saved_idx];
+        sizes.emplace_back(static_cast<int>(s.width), static_cast<int>(s.height));
+      }
+      std::vector<std::pair<int, int>> packed;
+      if (pack_curtain_rects_compact(static_cast<int>(vw), static_cast<int>(vh), sizes, packed) &&
+          packed.size() == phys_plans.size()) {
+        for (size_t i = 0; i < phys_plans.size(); ++i) {
+          phys_plans[i].x = packed[i].first;
+          phys_plans[i].y = packed[i].second;
+        }
+      }
+    }
+
+    for (const auto& pp : phys_plans) {
+      const auto& s = saved_xrr_outputs_[pp.saved_idx];
+      fb_w = std::max(fb_w, pp.x + static_cast<int>(s.width));
+      fb_h = std::max(fb_h, pp.y + static_cast<int>(s.height));
     }
   }
 
@@ -840,20 +1033,19 @@ bool X11Backend::apply_vdd_layout_xrandr(
   }
 
   if (ok && !want_blackout) {
-    for (size_t idx = 0; idx < saved_xrr_outputs_.size(); ++idx) {
-      const auto& s = saved_xrr_outputs_[idx];
-      if (s.crtc == None || s.crtc == vcrtc || s.mode == None) continue;
-      int sx = static_cast<int>(vw) + (s.x - min_px);
-      int sy = s.y - min_py;
+    for (const auto& pp : phys_plans) {
+      const auto& s = saved_xrr_outputs_[pp.saved_idx];
       RROutput oarr[1] = {s.output};
       g_last_x11_err.store(0);
-      Status st = XRRSetCrtcConfig(cap_dpy_, res, s.crtc, CurrentTime, sx, sy, s.mode, s.rotation, oarr, 1);
+      Status st = XRRSetCrtcConfig(cap_dpy_, res, s.crtc, CurrentTime, pp.x, pp.y, pp.mode, s.rotation, oarr, 1);
       XSync(cap_dpy_, False);
       if (st == RRSetConfigSuccess && g_last_x11_err.load() == 0) {
         ldq::linux_privacy::PhysicalMonitorSpec sp;
-        sp.connector = (idx < saved_physical_displays_.size()) ? saved_physical_displays_[idx].name : ("phys-" + std::to_string(idx));
-        sp.x = sx;
-        sp.y = sy;
+        sp.connector = (pp.saved_idx < saved_physical_displays_.size())
+                           ? saved_physical_displays_[pp.saved_idx].name
+                           : ("phys-" + std::to_string(pp.saved_idx));
+        sp.x = pp.x;
+        sp.y = pp.y;
         sp.phys_w = s.width;
         sp.phys_h = s.height;
         sp.scale_percent = 100;
@@ -920,6 +1112,7 @@ bool X11Backend::restore_saved_xrandr_topology() {
 bool X11Backend::apply_vdd_layout(
     uint32_t vw,
     uint32_t vh,
+    int target_hz,
     int target_ui_scale,
     bool want_blackout,
     bool want_curtain,
@@ -937,10 +1130,11 @@ bool X11Backend::apply_vdd_layout(
   out_applied_ui_scale = 1;
   if (!cap_dpy_ || vdd_xrandr_output_ == None) return false;
 
-  RRMode vmode = ensure_vdd_mode_on_output(vdd_xrandr_output_, vw, vh);
+  const int want_hz = std::clamp(target_hz, 30, 120);
+  RRMode vmode = ensure_vdd_mode_on_output(vdd_xrandr_output_, vw, vh, want_hz);
   if (vmode == None) {
-    std::fprintf(stderr, "[x11-vdd] failed to create/attach %ux%u mode on %s\n",
-                 vw, vh, vdd_xrandr_name_.c_str());
+    std::fprintf(stderr, "[x11-vdd] failed to create/attach %ux%u@%dHz mode on %s\n",
+                 vw, vh, want_hz, vdd_xrandr_name_.c_str());
     std::fflush(stderr);
     return false;
   }
@@ -957,7 +1151,8 @@ bool X11Backend::apply_vdd_layout(
       if (!mutter_disp_.get_current_state(cur)) continue;
       for (const auto& m : cur.monitors) {
         if (m.connector == vdd_xrandr_name_) {
-          if (X11MutterDisplayClient::find_mode_for_size(m, vw, vh, vmode_id, &vmode_ptr)) {
+          if (X11MutterDisplayClient::find_mode_for_size(
+                  m, vw, vh, vmode_id, &vmode_ptr, static_cast<double>(want_hz))) {
             break;
           }
         }
@@ -979,20 +1174,56 @@ bool X11Backend::apply_vdd_layout(
         return nullptr;
       };
 
-      auto find_phys_mode = [&](const X11MutterState& st, const std::string& conn) -> const X11MutterMode* {
+      auto find_phys_mode = [&](const X11MutterState& st, const std::string& conn, bool lower_refresh_for_curtain) -> const X11MutterMode* {
         const X11MutterMonitor* cur_m = find_mon(st, conn);
         if (!cur_m || cur_m->modes.empty()) return nullptr;
+        const X11MutterMode* orig_mode = nullptr;
         if (const X11MutterMonitor* sav_m = find_mon(saved_mutter_state_, conn)) {
           const std::string want_id = X11MutterDisplayClient::current_or_preferred_mode_id(*sav_m);
           for (const auto& cm : cur_m->modes) {
-            if (cm.id == want_id) return &cm;
+            if (cm.id == want_id) {
+              orig_mode = &cm;
+              break;
+            }
           }
         }
-        const std::string fallback_id = X11MutterDisplayClient::current_or_preferred_mode_id(*cur_m);
-        for (const auto& cm : cur_m->modes) {
-          if (cm.id == fallback_id) return &cm;
+        if (!orig_mode) {
+          const std::string fallback_id = X11MutterDisplayClient::current_or_preferred_mode_id(*cur_m);
+          for (const auto& cm : cur_m->modes) {
+            if (cm.id == fallback_id) {
+              orig_mode = &cm;
+              break;
+            }
+          }
         }
-        return &cur_m->modes[0];
+        if (!orig_mode) orig_mode = &cur_m->modes[0];
+
+        // During privacy screensaver curtain mode, high-refresh physical monitors (e.g. 144Hz)
+        // only show a static curtain image. Temporarily drop to a same-resolution ~60Hz mode
+        // (restored automatically on disconnect or privacy exit) to cut scanout & compositor load.
+        if (lower_refresh_for_curtain && orig_mode->refresh > 62.5) {
+          const X11MutterMode* best_60 = nullptr;
+          double best_60_diff = 1e9;
+          const X11MutterMode* best_lower = nullptr;
+          double best_lower_hz = orig_mode->refresh;
+          for (const auto& cm : cur_m->modes) {
+            if (cm.width != orig_mode->width || cm.height != orig_mode->height) continue;
+            if (!X11MutterDisplayClient::mode_supports_scale(cm, static_cast<double>(eff_ui_scale))) continue;
+            if (cm.refresh >= 48.0 && cm.refresh <= 62.5) {
+              const double diff = std::fabs(cm.refresh - 60.0);
+              if (!best_60 || diff < best_60_diff) {
+                best_60 = &cm;
+                best_60_diff = diff;
+              }
+            } else if (cm.refresh >= 48.0 && cm.refresh < best_lower_hz) {
+              best_lower = &cm;
+              best_lower_hz = cm.refresh;
+            }
+          }
+          if (best_60) return best_60;
+          if (best_lower) return best_lower;
+        }
+        return orig_mode;
       };
 
       if (eff_ui_scale > 1 && !want_blackout && cur.global_scale_required &&
@@ -1002,7 +1233,7 @@ bool X11Backend::apply_vdd_layout(
           for (const auto& slm : saved_mutter_state_.logical_monitors) {
             for (const auto& conn : slm.connectors) {
               if (ldq::linux_privacy::is_virtual_monitor_fields(conn, "", "")) continue;
-              const X11MutterMode* pm = find_phys_mode(cur, conn);
+              const X11MutterMode* pm = find_phys_mode(cur, conn, false);
               if (pm && !X11MutterDisplayClient::mode_supports_scale(*pm, static_cast<double>(eff_ui_scale))) {
                 all_phys_ok = false;
                 break;
@@ -1028,10 +1259,18 @@ bool X11Backend::apply_vdd_layout(
       }
 
       auto build_layout = [&](const X11MutterState& st,
+                              bool optimize_curtain,
                               std::vector<ldq::linux_privacy::PhysicalMonitorSpec>& specs) {
         specs.clear();
         std::vector<X11MutterApplyLogical> layout;
         const bool is_logical_layout = (st.layout_mode == 1);
+        const int v_coord_w = is_logical_layout
+                                  ? static_cast<int>(vw / static_cast<uint32_t>(std::max(1, eff_ui_scale)))
+                                  : static_cast<int>(vw);
+        const int v_coord_h = is_logical_layout
+                                  ? static_cast<int>(vh / static_cast<uint32_t>(std::max(1, eff_ui_scale)))
+                                  : static_cast<int>(vh);
+
         X11MutterApplyLogical v_entry;
         v_entry.x = 0;
         v_entry.y = 0;
@@ -1063,47 +1302,85 @@ bool X11Backend::apply_vdd_layout(
             }
           }
 
-          const int v_offset_x = is_logical_layout
-                                     ? static_cast<int>(vw / static_cast<uint32_t>(std::max(1, eff_ui_scale)))
-                                     : static_cast<int>(vw);
+          struct PhysEntry {
+            X11MutterApplyLogical logical;
+            std::vector<ldq::linux_privacy::PhysicalMonitorSpec> entry_specs;
+            int coord_w = 0;
+            int coord_h = 0;
+          };
+          std::vector<PhysEntry> phys_entries;
 
           for (const auto& slm : saved_mutter_state_.logical_monitors) {
-            X11MutterApplyLogical pe;
-            pe.x = v_offset_x + (slm.x - min_x);
-            pe.y = slm.y - min_y;
-            pe.scale = st.global_scale_required
-                           ? static_cast<double>(eff_ui_scale)
-                           : (slm.scale > 0.0 ? slm.scale : 1.0);
-            pe.transform = slm.transform;
-            pe.primary = false;
+            PhysEntry item;
+            item.logical.x = v_coord_w + (slm.x - min_x);
+            item.logical.y = slm.y - min_y;
+            item.logical.scale = st.global_scale_required
+                                     ? static_cast<double>(eff_ui_scale)
+                                     : (slm.scale > 0.0 ? slm.scale : 1.0);
+            item.logical.transform = slm.transform;
+            item.logical.primary = false;
 
             for (const auto& conn : slm.connectors) {
               if (ldq::linux_privacy::is_virtual_monitor_fields(conn, "", "")) continue;
               const X11MutterMonitor* cur_m = find_mon(st, conn);
-              const X11MutterMode* pm = find_phys_mode(st, conn);
+              const X11MutterMode* pm = find_phys_mode(st, conn, optimize_curtain);
               if (!cur_m || !pm || pm->id.empty()) continue;
 
-              pe.connector_modes.emplace_back(conn, pm->id);
-              const bool swap_axes = (pe.transform & 1U) == 1U;
+              item.logical.connector_modes.emplace_back(conn, pm->id);
+              const bool swap_axes = (item.logical.transform & 1U) == 1U;
+              const uint32_t rot_w = swap_axes ? pm->height : pm->width;
+              const uint32_t rot_h = swap_axes ? pm->width : pm->height;
+              const int cw = is_logical_layout
+                                 ? static_cast<int>(std::llround(static_cast<double>(rot_w) / std::max(1.0, item.logical.scale)))
+                                 : static_cast<int>(rot_w);
+              const int ch = is_logical_layout
+                                 ? static_cast<int>(std::llround(static_cast<double>(rot_h) / std::max(1.0, item.logical.scale)))
+                                 : static_cast<int>(rot_h);
+              item.coord_w = std::max(item.coord_w, cw);
+              item.coord_h = std::max(item.coord_h, ch);
+
               ldq::linux_privacy::PhysicalMonitorSpec sp;
               sp.connector = conn;
               sp.vendor = cur_m->vendor;
               sp.product = cur_m->product;
+              sp.phys_w = rot_w;
+              sp.phys_h = rot_h;
+              sp.scale_percent = std::clamp<int>(static_cast<int>(std::llround(item.logical.scale * 100.0)), 100, 300);
+              item.entry_specs.push_back(std::move(sp));
+            }
+            if (!item.logical.connector_modes.empty()) {
+              phys_entries.push_back(std::move(item));
+            }
+          }
+
+          if (optimize_curtain && !phys_entries.empty()) {
+            std::vector<std::pair<int, int>> sizes;
+            sizes.reserve(phys_entries.size());
+            for (const auto& pe : phys_entries) {
+              sizes.emplace_back(pe.coord_w, pe.coord_h);
+            }
+            std::vector<std::pair<int, int>> packed;
+            if (pack_curtain_rects_compact(v_coord_w, v_coord_h, sizes, packed) &&
+                packed.size() == phys_entries.size()) {
+              for (size_t i = 0; i < phys_entries.size(); ++i) {
+                phys_entries[i].logical.x = packed[i].first;
+                phys_entries[i].logical.y = packed[i].second;
+              }
+            }
+          }
+
+          for (auto& pe : phys_entries) {
+            for (auto& sp : pe.entry_specs) {
               // GDK X11 monitor geometry reports logical coordinates (physical / scale).
               sp.x = is_logical_layout
-                         ? pe.x
-                         : static_cast<int>(std::llround(static_cast<double>(pe.x) / std::max(1.0, pe.scale)));
+                         ? pe.logical.x
+                         : static_cast<int>(std::llround(static_cast<double>(pe.logical.x) / std::max(1.0, pe.logical.scale)));
               sp.y = is_logical_layout
-                         ? pe.y
-                         : static_cast<int>(std::llround(static_cast<double>(pe.y) / std::max(1.0, pe.scale)));
-              sp.phys_w = swap_axes ? pm->height : pm->width;
-              sp.phys_h = swap_axes ? pm->width : pm->height;
-              sp.scale_percent = std::clamp<int>(static_cast<int>(std::llround(pe.scale * 100.0)), 100, 300);
+                         ? pe.logical.y
+                         : static_cast<int>(std::llround(static_cast<double>(pe.logical.y) / std::max(1.0, pe.logical.scale)));
               specs.push_back(std::move(sp));
             }
-            if (!pe.connector_modes.empty()) {
-              layout.push_back(std::move(pe));
-            }
+            layout.push_back(std::move(pe.logical));
           }
         }
         return layout;
@@ -1111,7 +1388,9 @@ bool X11Backend::apply_vdd_layout(
 
       for (int round = 0; round < 3; ++round) {
         if (round > 0 && !mutter_disp_.get_current_state(cur)) break;
-        auto layout = build_layout(cur, out_phys_specs);
+        // On the final retry, fall back to plain unoptimized layout in case Mutter rejected compact packing or 60Hz.
+        const bool opt_curtain = want_curtain && (round < 2);
+        auto layout = build_layout(cur, opt_curtain, out_phys_specs);
         if (mutter_disp_.apply_monitors_config(cur.serial, layout)) {
           applied = true;
           vdd_used_mutter_ = true;
@@ -1124,7 +1403,7 @@ bool X11Backend::apply_vdd_layout(
   }
 
   if (!applied && target_ui_scale <= 1) {
-    applied = apply_vdd_layout_xrandr(vw, vh, vmode, want_blackout, out_phys_specs);
+    applied = apply_vdd_layout_xrandr(vw, vh, vmode, want_blackout, want_curtain, out_phys_specs);
     if (applied) {
       vdd_used_mutter_ = false;
       out_applied_ui_scale = 1;
@@ -1151,7 +1430,6 @@ bool X11Backend::apply_vdd_layout(
     }
     if (confirmed) break;
   }
-  (void)want_curtain;
   return confirmed;
 }
 
@@ -1176,9 +1454,23 @@ bool X11Backend::activate_or_update_virtual_display(
     if (min_h > 0 && static_cast<int>(clean_req_h) < min_h) clean_req_h = static_cast<uint32_t>(min_h);
   }
   const uint32_t eff_fps = (fps > 0) ? std::clamp<uint32_t>(fps, 15, 120) : 60U;
-  const int clean_scale_pct = (target_scale_percent > 0) ? std::clamp(target_scale_percent, 100, 300) : 100;
 
   snapshot_physical_topology_once();
+
+  int native_ui_scale = 1;
+  if (mutter_disp_.is_available() && !saved_mutter_state_.logical_monitors.empty()) {
+    double base_sc = 1.0;
+    bool found_primary = false;
+    for (const auto& lm : saved_mutter_state_.logical_monitors) {
+      if (lm.scale > 0.0 && (lm.primary || !found_primary)) {
+        base_sc = lm.scale;
+        if (lm.primary) found_primary = true;
+      }
+    }
+    native_ui_scale = std::clamp(static_cast<int>(std::llround(base_sc)), 1, 3);
+  }
+  const int clean_scale_pct =
+      (target_scale_percent > 0) ? std::clamp(target_scale_percent, 100, 300) : (native_ui_scale * 100);
 
   const std::string conf_path = ldq::linux_privacy::default_privacy_conf_path();
   const std::string json_path = ldq::linux_privacy::sibling_settings_json_path(conf_path);
@@ -1190,12 +1482,15 @@ bool X11Backend::activate_or_update_virtual_display(
   const bool has_phys = !saved_physical_displays_.empty();
   const bool want_curtain = privacy_screen_enabled_ && pcfg.screensaver_mode && has_phys;
   const bool want_blackout = privacy_screen_enabled_ && !want_curtain && has_phys;
+  const int target_mode_hz = std::clamp<int>(static_cast<int>(eff_fps), 30, 120);
 
   if (vdd_acquired_ && vdd_req_w_ == clean_req_w && vdd_req_h_ == clean_req_h &&
       vdd_req_scale_pct_ == clean_scale_pct &&
+      vdd_req_fractional_scale_ == prefer_fractional_scale_ &&
+      vdd_req_mode_hz_ == target_mode_hz &&
       vdd_blackout_active_ == want_blackout && vdd_curtain_active_ == want_curtain) {
     vdd_active_fps_ = eff_fps;
-    active_disp_.refresh_hz = static_cast<int>(eff_fps);
+    active_disp_.refresh_hz = vdd_applied_mode_hz_;
     return true;
   }
 
@@ -1239,115 +1534,166 @@ bool X11Backend::activate_or_update_virtual_display(
 
   restore_dpms_if_needed();
 
-  // Plan integer Mutter HiDPI supersampling (Retina-style: integer scale=2/3 on a larger
-  // virtual monitor, downscaled cleanly to req_w x req_h by VideoEncoder, with zero XRandR
-  // CRTC transform matrix so NVIDIA click coordinates and menus stay 100% distortion-free).
-  int desired_ui_scale = 1;
+  // Universal X11 1:1 logical-resolution scaling:
+  // Keep the host's native X11 global UI scale untouched (almost always 1x) instead of
+  // forcing global 2x/3x supersampling or mutating Xft.dpi / gsettings. This avoids:
+  //   1) Cross-toolkit scale splits (already-running Qt/WeChat/Electron/Wine apps shrinking
+  //      to 0.75x or mismatching font vs widget sizes on live 1x->2x transitions),
+  //   2) Blowing up the X11 root framebuffer, VKMS PRIME SinkOutput DMA bandwidth, and
+  //      XShmGetImage readback by 1.78x~2.56x, plus heavy CPU bilinear downscaling,
+  //   3) GNOME-only dependencies (works identically on GNOME, KDE X11, XFCE, MATE, Cinnamon).
+  auto calc_logical_dims = [&](int ui_scale, uint32_t& out_w, uint32_t& out_h) {
+    const double factor = static_cast<double>(ui_scale * 100) / static_cast<double>(clean_scale_pct);
+    const uint32_t min_vw = (min_w > 0) ? std::max<uint32_t>(640U, static_cast<uint32_t>(min_w)) : 640U;
+    const uint32_t min_vh = (min_h > 0) ? std::max<uint32_t>(480U, static_cast<uint32_t>(min_h)) : 480U;
+    const uint32_t max_vw = std::min<uint32_t>(4096U, xrr_max_w);
+    const uint32_t max_vh = std::min<uint32_t>(4096U, xrr_max_h);
+    const uint32_t raw_w = static_cast<uint32_t>(std::llround(static_cast<double>(clean_req_w) * factor / 2.0)) * 2U;
+    const uint32_t raw_h = static_cast<uint32_t>(std::llround(static_cast<double>(clean_req_h) * factor / 2.0)) * 2U;
+    out_w = std::clamp<uint32_t>(raw_w, min_vw, max_vw) & ~1U;
+    out_h = std::clamp<uint32_t>(raw_h, min_vh, max_vh) & ~1U;
+  };
+
+  int desired_ui_scale = native_ui_scale;
   uint32_t vw = clean_req_w;
   uint32_t vh = clean_req_h;
-  if (mutter_disp_.is_available() && clean_scale_pct > 100) {
-    int max_ui_scale = 3;
-    X11MutterState cur_st;
-    if (mutter_disp_.get_current_state(cur_st) && !want_blackout && cur_st.global_scale_required &&
-        !saved_mutter_state_.logical_monitors.empty()) {
-      auto find_mon = [](const X11MutterState& s, const std::string& conn) -> const X11MutterMonitor* {
-        for (const auto& m : s.monitors) {
-          if (m.connector == conn) return &m;
-        }
-        return nullptr;
-      };
-      while (max_ui_scale > 1) {
-        bool ok_all = true;
-        for (const auto& slm : saved_mutter_state_.logical_monitors) {
-          for (const auto& conn : slm.connectors) {
-            if (ldq::linux_privacy::is_virtual_monitor_fields(conn, "", "")) continue;
-            const X11MutterMonitor* cur_m = find_mon(cur_st, conn);
-            if (!cur_m || cur_m->modes.empty()) continue;
-            const X11MutterMode* pm = nullptr;
-            if (const X11MutterMonitor* sav_m = find_mon(saved_mutter_state_, conn)) {
-              const std::string want_id = X11MutterDisplayClient::current_or_preferred_mode_id(*sav_m);
-              for (const auto& cm : cur_m->modes) {
-                if (cm.id == want_id) {
-                  pm = &cm;
-                  break;
-                }
-              }
-            }
-            if (!pm) {
-              const std::string fb_id = X11MutterDisplayClient::current_or_preferred_mode_id(*cur_m);
-              for (const auto& cm : cur_m->modes) {
-                if (cm.id == fb_id) {
-                  pm = &cm;
-                  break;
-                }
-              }
-            }
-            if (pm && !X11MutterDisplayClient::mode_supports_scale(*pm, static_cast<double>(max_ui_scale))) {
-              ok_all = false;
-              break;
-            }
+  if (prefer_fractional_scale_) {
+    // Fractional / HiDPI mode (user-selected): keep target stream resolution sharp using
+    // Mutter integer HiDPI supersampling (200% = native 1:1 2x; 125%/150%/175% = 2x/3x
+    // supersampled then SSE2-downscaled to clean_req_w x clean_req_h). Falls back to
+    // 1:1 + Xft.dpi/text-scaling on non-Mutter desktops.
+    desired_ui_scale = 1;
+    if (mutter_disp_.is_available() && clean_scale_pct > 100) {
+      int max_ui_scale = 3;
+      X11MutterState cur_st;
+      if (mutter_disp_.get_current_state(cur_st) && !want_blackout && cur_st.global_scale_required &&
+          !saved_mutter_state_.logical_monitors.empty()) {
+        auto find_mon = [](const X11MutterState& s, const std::string& conn) -> const X11MutterMonitor* {
+          for (const auto& m : s.monitors) {
+            if (m.connector == conn) return &m;
           }
-          if (!ok_all) break;
+          return nullptr;
+        };
+        while (max_ui_scale > 1) {
+          bool ok_all = true;
+          for (const auto& slm : saved_mutter_state_.logical_monitors) {
+            for (const auto& conn : slm.connectors) {
+              if (ldq::linux_privacy::is_virtual_monitor_fields(conn, "", "")) continue;
+              const X11MutterMonitor* cur_m = find_mon(cur_st, conn);
+              if (!cur_m || cur_m->modes.empty()) continue;
+              const X11MutterMode* pm = nullptr;
+              if (const X11MutterMonitor* sav_m = find_mon(saved_mutter_state_, conn)) {
+                const std::string want_id = X11MutterDisplayClient::current_or_preferred_mode_id(*sav_m);
+                for (const auto& cm : cur_m->modes) {
+                  if (cm.id == want_id) {
+                    pm = &cm;
+                    break;
+                  }
+                }
+              }
+              if (!pm) {
+                const std::string fb_id = X11MutterDisplayClient::current_or_preferred_mode_id(*cur_m);
+                for (const auto& cm : cur_m->modes) {
+                  if (cm.id == fb_id) {
+                    pm = &cm;
+                    break;
+                  }
+                }
+              }
+              if (pm && !X11MutterDisplayClient::mode_supports_scale(*pm, static_cast<double>(max_ui_scale))) {
+                ok_all = false;
+                break;
+              }
+            }
+            if (!ok_all) break;
+          }
+          if (ok_all) break;
+          --max_ui_scale;
         }
-        if (ok_all) break;
-        --max_ui_scale;
       }
-    }
 
-    int cand_ui = std::min(max_ui_scale, (clean_scale_pct + 99) / 100);
-    while (cand_ui > 1) {
-      const uint32_t align = 2U * static_cast<uint32_t>(cand_ui);
-      const double raw_w = static_cast<double>(clean_req_w) * static_cast<double>(cand_ui) * 100.0 /
-                           static_cast<double>(clean_scale_pct);
-      const double raw_h = static_cast<double>(clean_req_h) * static_cast<double>(cand_ui) * 100.0 /
-                           static_cast<double>(clean_scale_pct);
-      const uint32_t cw = static_cast<uint32_t>(std::llround(raw_w / static_cast<double>(align))) * align;
-      const uint32_t ch = static_cast<uint32_t>(std::llround(raw_h / static_cast<double>(align))) * align;
-      const uint32_t lw = cw / static_cast<uint32_t>(cand_ui);
-      const uint32_t lh = ch / static_cast<uint32_t>(cand_ui);
-      // Mutter requires logical dimensions >= 800x480 to advertise integer scale,
-      // and VKMS/Xorg cap virtual modes at 8192 (we keep <= 7680x4320 and XRandR max).
-      if (cw <= xrr_max_w && ch <= xrr_max_h && lw >= 800 && lh >= 480) {
-        desired_ui_scale = cand_ui;
-        vw = cw;
-        vh = ch;
-        break;
+      int cand_ui = std::min(max_ui_scale, (clean_scale_pct + 99) / 100);
+      while (cand_ui > 1) {
+        const uint32_t align = 2U * static_cast<uint32_t>(cand_ui);
+        const double raw_w = static_cast<double>(clean_req_w) * static_cast<double>(cand_ui) * 100.0 /
+                             static_cast<double>(clean_scale_pct);
+        const double raw_h = static_cast<double>(clean_req_h) * static_cast<double>(cand_ui) * 100.0 /
+                             static_cast<double>(clean_scale_pct);
+        const uint32_t cw = static_cast<uint32_t>(std::llround(raw_w / static_cast<double>(align))) * align;
+        const uint32_t ch = static_cast<uint32_t>(std::llround(raw_h / static_cast<double>(align))) * align;
+        const uint32_t lw = cw / static_cast<uint32_t>(cand_ui);
+        const uint32_t lh = ch / static_cast<uint32_t>(cand_ui);
+        if (cw <= xrr_max_w && ch <= xrr_max_h && lw >= 800 && lh >= 480) {
+          desired_ui_scale = cand_ui;
+          vw = cw;
+          vh = ch;
+          break;
+        }
+        --cand_ui;
       }
-      --cand_ui;
     }
+  } else if (clean_scale_pct != desired_ui_scale * 100) {
+    const double factor = static_cast<double>(desired_ui_scale * 100) / static_cast<double>(clean_scale_pct);
+    const double raw_w = static_cast<double>(clean_req_w) * factor;
+    const double raw_h = static_cast<double>(clean_req_h) * factor;
+    // If a HiDPI host (native_ui_scale > 1) receives a lower requested scale that would require
+    // an oversized virtual canvas (> 4096x2560), fall back to 1x logical resolution instead.
+    if (desired_ui_scale > 1 &&
+        (raw_w > static_cast<double>(std::min<uint32_t>(4096U, xrr_max_w)) ||
+         raw_h > static_cast<double>(std::min<uint32_t>(2560U, xrr_max_h)))) {
+      desired_ui_scale = 1;
+    }
+    calc_logical_dims(desired_ui_scale, vw, vh);
   }
 
-  // Restore any legacy Xft.dpi / text-scaling-factor override BEFORE applying Mutter HiDPI
-  // (or 100% scale) so gsd-xsettings cleanly controls Gdk/WindowScalingFactor & Xft.dpi
-  // without double-scaling fonts.
-  if (has_saved_scale() && (desired_ui_scale > 1 || clean_scale_pct <= 100)) {
+  // Restore any legacy Xft.dpi / text-scaling-factor override BEFORE applying Mutter HiDPI,
+  // 100% scale, or proportional logical-resolution mode so gsd-xsettings cleanly controls DPI.
+  if (has_saved_scale() && (!prefer_fractional_scale_ || desired_ui_scale > 1 || clean_scale_pct <= 100)) {
     restore_original_scale();
   }
 
   int vx = 0, vy = 0;
   uint32_t actual_vw = vw, actual_vh = vh;
   int applied_ui_scale = 1;
+  int applied_mode_hz = target_mode_hz;
   std::vector<ldq::linux_privacy::PhysicalMonitorSpec> phys_specs;
   if (!want_curtain && !want_blackout && vdd_curtain_active_) {
     privacy_curtain_.hide();
     vdd_curtain_active_ = false;
   }
 
-  bool layout_ok = apply_vdd_layout(
-      vw, vh, desired_ui_scale, want_blackout, want_curtain,
-      vx, vy, actual_vw, actual_vh, applied_ui_scale, phys_specs);
+  auto try_apply_with_hz_fallback = [&](uint32_t try_w, uint32_t try_h, int try_ui_scale) -> bool {
+    applied_mode_hz = target_mode_hz;
+    if (apply_vdd_layout(
+            try_w, try_h, target_mode_hz, try_ui_scale, want_blackout, want_curtain,
+            vx, vy, actual_vw, actual_vh, applied_ui_scale, phys_specs)) {
+      return true;
+    }
+    if (target_mode_hz != 60) {
+      applied_mode_hz = 60;
+      if (apply_vdd_layout(
+              try_w, try_h, 60, try_ui_scale, want_blackout, want_curtain,
+              vx, vy, actual_vw, actual_vh, applied_ui_scale, phys_specs)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  bool layout_ok = try_apply_with_hz_fallback(vw, vh, desired_ui_scale);
   if (!layout_ok && desired_ui_scale > 1) {
-    // Graceful fallback to 1:1 virtual resolution + DPI/text-scaling if Mutter rejected HiDPI.
-    vw = clean_req_w;
-    vh = clean_req_h;
     desired_ui_scale = 1;
-    layout_ok = apply_vdd_layout(
-        vw, vh, 1, want_blackout, want_curtain,
-        vx, vy, actual_vw, actual_vh, applied_ui_scale, phys_specs);
+    if (prefer_fractional_scale_) {
+      vw = clean_req_w;
+      vh = clean_req_h;
+    } else {
+      calc_logical_dims(1, vw, vh);
+    }
+    layout_ok = try_apply_with_hz_fallback(vw, vh, 1);
   }
   if (!layout_ok) {
-    std::fprintf(stderr, "[x11-vdd] failed to apply virtual display layout %ux%u on %s\n",
-                 vw, vh, vdd_xrandr_name_.c_str());
+    std::fprintf(stderr, "[x11-vdd] failed to apply virtual display layout %ux%u@%dHz on %s\n",
+                 vw, vh, target_mode_hz, vdd_xrandr_name_.c_str());
     std::fflush(stderr);
     if (initial_activation) {
       teardown_virtual_display();
@@ -1371,11 +1717,16 @@ bool X11Backend::activate_or_update_virtual_display(
   vdd_req_w_ = clean_req_w;
   vdd_req_h_ = clean_req_h;
   vdd_req_scale_pct_ = clean_scale_pct;
+  vdd_req_fractional_scale_ = prefer_fractional_scale_;
   vdd_mutter_ui_scale_ = applied_ui_scale;
   vdd_active_fps_ = eff_fps;
+  vdd_req_mode_hz_ = target_mode_hz;
+  vdd_applied_mode_hz_ = applied_mode_hz;
   vdd_blackout_active_ = want_blackout;
 
-  if (applied_ui_scale > 1) {
+  if (!prefer_fractional_scale_) {
+    vdd_effective_scale_pct_ = clean_scale_pct;
+  } else if (applied_ui_scale > 1) {
     vdd_effective_scale_pct_ = clean_scale_pct;
   } else if (clean_scale_pct > 100) {
     (void)try_set_display_scale(clean_scale_pct);
@@ -1397,7 +1748,7 @@ bool X11Backend::activate_or_update_virtual_display(
   active_disp_.height = actual_vh;
   active_disp_.native_width = clean_req_w;
   active_disp_.native_height = clean_req_h;
-  active_disp_.refresh_hz = static_cast<int>(eff_fps);
+  active_disp_.refresh_hz = applied_mode_hz;
   active_disp_.scale_percent = vdd_effective_scale_pct_;
   active_disp_.native_scale_percent = 100;
   active_disp_.modes = {
@@ -1439,9 +1790,10 @@ bool X11Backend::activate_or_update_virtual_display(
     }
   }
 
-  std::printf("[x11-vdd] active %s cap=%ux%u+%d+%d stream=%ux%u@%uHz scale=%d%% (mutter_ui=%dx) privacy=%d (blackout=%d curtain=%d mutter=%d)\n",
-              vdd_xrandr_name_.c_str(), actual_vw, actual_vh, vx, vy,
+  std::printf("[x11-vdd] active %s cap=%ux%u+%d+%d@%dHz req=%ux%u@%uHz scale=%d%% mode=%s (mutter_ui=%dx) privacy=%d (blackout=%d curtain=%d mutter=%d)\n",
+              vdd_xrandr_name_.c_str(), actual_vw, actual_vh, vx, vy, applied_mode_hz,
               clean_req_w, clean_req_h, eff_fps, vdd_effective_scale_pct_,
+              prefer_fractional_scale_ ? "fractional" : "proportional",
               vdd_mutter_ui_scale_, privacy_screen_enabled_ ? 1 : 0, want_blackout ? 1 : 0,
               vdd_curtain_active_ ? 1 : 0, vdd_used_mutter_ ? 1 : 0);
   std::fflush(stdout);
@@ -1529,8 +1881,11 @@ void X11Backend::teardown_virtual_display() {
   vdd_req_w_ = 0;
   vdd_req_h_ = 0;
   vdd_req_scale_pct_ = 0;
+  vdd_req_fractional_scale_ = false;
   vdd_mutter_ui_scale_ = 1;
   vdd_effective_scale_pct_ = 100;
+  vdd_req_mode_hz_ = 60;
+  vdd_applied_mode_hz_ = 60;
   vdd_blackout_active_ = false;
   vdd_used_mutter_ = false;
   vdd_pipeline_dirty_ = false;
@@ -2196,8 +2551,12 @@ bool X11Backend::configure_stream(
 
   if (want_dynamic_vdd) {
     if (activate_or_update_virtual_display(req_w, req_h, fps, target_scale_percent)) {
-      out_target_w = vdd_req_w_ > 0 ? vdd_req_w_ : active_disp_.width;
-      out_target_h = vdd_req_h_ > 0 ? vdd_req_h_ : active_disp_.height;
+      // Stream 1:1 when virtual monitor is at or below requested size (logical-resolution mode);
+      // only cap to req_w x req_h if a HiDPI host rendered a larger canvas.
+      const uint32_t cap_w = active_disp_.width;
+      const uint32_t cap_h = active_disp_.height;
+      out_target_w = (vdd_req_w_ > 0 && cap_w > vdd_req_w_) ? vdd_req_w_ : cap_w;
+      out_target_h = (vdd_req_h_ > 0 && cap_h > vdd_req_h_) ? vdd_req_h_ : cap_h;
       out_virtual_active = true;
       return true;
     }
@@ -2214,12 +2573,36 @@ bool X11Backend::configure_stream(
   }
   const std::string active_id = active_display().id;
   const bool virtual_out = is_single_virtual_output();
+  bool logical_res_scaled = false;
 
   if (virtual_out && use_vdd) {
-    out_target_w = req_w;
-    out_target_h = req_h;
+    uint32_t want_w = req_w;
+    uint32_t want_h = req_h;
+    const int scale_pct = (target_scale_percent > 100) ? std::clamp(target_scale_percent, 100, 300) : 100;
+    if (!prefer_fractional_scale_ && want_w > 0 && want_h > 0 && scale_pct > 100 && resize_supported_) {
+      want_w = std::clamp<uint32_t>(
+                   static_cast<uint32_t>(std::llround(static_cast<double>(req_w) * 100.0 /
+                                                      static_cast<double>(scale_pct) / 2.0)) *
+                       2U,
+                   640U, 4096U) &
+               ~1U;
+      want_h = std::clamp<uint32_t>(
+                   static_cast<uint32_t>(std::llround(static_cast<double>(req_h) * 100.0 /
+                                                      static_cast<double>(scale_pct) / 2.0)) *
+                       2U,
+                   480U, 4096U) &
+               ~1U;
+    }
+    out_target_w = want_w;
+    out_target_h = want_h;
     if (out_target_w > 0 && out_target_h > 0) {
-      (void)try_set_display_mode(active_id, out_target_w, out_target_h);
+      const bool mode_ok = try_set_display_mode(active_id, out_target_w, out_target_h);
+      if (!prefer_fractional_scale_ && mode_ok && scale_pct > 100 && resize_supported_) {
+        logical_res_scaled = true;
+      } else if (!resize_supported_) {
+        out_target_w = req_w;
+        out_target_h = req_h;
+      }
     }
     out_virtual_active = resize_supported_;
   } else if (has_display_override && override_w > 0 && override_h > 0 &&
@@ -2248,7 +2631,11 @@ bool X11Backend::configure_stream(
   }
 
   if (virtual_out) {
-    if (target_scale_percent > 0) {
+    if (logical_res_scaled) {
+      if (has_saved_scale()) {
+        restore_original_scale();
+      }
+    } else if (target_scale_percent > 0) {
       (void)try_set_display_scale(target_scale_percent);
     } else if (has_saved_scale()) {
       restore_original_scale();
@@ -2978,6 +3365,7 @@ void X11Backend::destroy_capture_resources() {
   prev_frame_w_ = 0;
   prev_frame_h_ = 0;
   has_prev_frame_ = false;
+  last_shm_capture_ms_ = 0;
 }
 
 bool X11Backend::init_capture_resources() {
@@ -3047,7 +3435,9 @@ bool X11Backend::init_capture_resources() {
 
   if (use_xdamage_) {
     g_last_x11_err.store(0);
-    damage_ = XDamageCreate(cap_dpy_, root_, XDamageReportNonEmpty);
+    // Use XDamageReportBoundingBox so damage events carry dirty rectangle coordinates,
+    // allowing updates strictly on physical monitors/curtains to be ignored without XShmGetImage.
+    damage_ = XDamageCreate(cap_dpy_, root_, XDamageReportBoundingBox);
     XSync(cap_dpy_, False);
     if (g_last_x11_err.load() != 0) {
       damage_ = 0;
@@ -3055,6 +3445,7 @@ bool X11Backend::init_capture_resources() {
   }
   sync_server_cursor_visibility();
   damage_dirty_ = true;
+  last_shm_capture_ms_ = 0;
   return true;
 }
 
@@ -3130,17 +3521,37 @@ void X11Backend::restore_server_cursor_if_hidden() {
 
 void X11Backend::drain_damage_events() {
   if (!cap_dpy_) return;
+  bool saw_damage = false;
   while (XPending(cap_dpy_) > 0) {
     XEvent ev{};
     XNextEvent(cap_dpy_, &ev);
     if (damage_ && ev.type == damage_event_base_ + XDamageNotify) {
-      damage_dirty_ = true;
-      XDamageSubtract(cap_dpy_, damage_, None, None);
+      saw_damage = true;
+      const auto* dev = reinterpret_cast<const XDamageNotifyEvent*>(&ev);
+      if (active_disp_.width == 0 || active_disp_.height == 0 ||
+          dev->area.width == 0 || dev->area.height == 0) {
+        damage_dirty_ = true;
+      } else {
+        const int ax1 = dev->area.x;
+        const int ay1 = dev->area.y;
+        const int ax2 = ax1 + static_cast<int>(dev->area.width);
+        const int ay2 = ay1 + static_cast<int>(dev->area.height);
+        const int dx1 = active_disp_.x;
+        const int dy1 = active_disp_.y;
+        const int dx2 = dx1 + static_cast<int>(active_disp_.width);
+        const int dy2 = dy1 + static_cast<int>(active_disp_.height);
+        if (ax1 < dx2 && ax2 > dx1 && ay1 < dy2 && ay2 > dy1) {
+          damage_dirty_ = true;
+        }
+      }
     } else if (use_xrandr_ && (ev.type == xrandr_event_base_ + RRScreenChangeNotify ||
                                ev.type == xrandr_event_base_ + RRNotify)) {
       XRRUpdateConfiguration(&ev);
       topology_dirty_ = true;
     }
+  }
+  if (saw_damage && damage_) {
+    XDamageSubtract(cap_dpy_, damage_, None, None);
   }
 }
 
@@ -3226,6 +3637,24 @@ bool X11Backend::capture_frame(CapturedFrame& out) {
   const bool xdamage_dirty = damage_dirty_ || !damage_;
   damage_dirty_ = false;
 
+  // Skip expensive XShmGetImage GPU->CPU readback and full-frame memcmp when XDamage reports
+  // zero dirty rectangles overlapping active_disp_. Keep a low-frequency 500ms safety poll so
+  // drivers that occasionally drop XDamage notifications never freeze the stream.
+  const int64_t now_ms = static_cast<int64_t>(steady_now_ms());
+  const bool need_periodic_verify =
+      !has_prev_frame_ ||
+      prev_frame_w_ != active_disp_.width ||
+      prev_frame_h_ != active_disp_.height ||
+      (now_ms - last_shm_capture_ms_) >= 500;
+  if (damage_ && !xdamage_dirty && !need_periodic_verify) {
+    out.data = prev_frame_buf_.data();
+    out.stride = static_cast<int>(prev_frame_w_ * 4U);
+    out.width = prev_frame_w_;
+    out.height = prev_frame_h_;
+    out.dirty = false;
+    return true;
+  }
+
   const uint8_t* src_data = nullptr;
   int src_stride = 0;
   uint32_t src_w = 0;
@@ -3278,6 +3707,7 @@ bool X11Backend::capture_frame(CapturedFrame& out) {
     src_w = static_cast<uint32_t>(fallback_img_->width);
     src_h = static_cast<uint32_t>(fallback_img_->height);
   }
+  last_shm_capture_ms_ = now_ms;
 
   // Some compositors (e.g. mutter on dummy Xorg) emit continuous full-screen XDamage events
   // even when zero pixels changed. Compare row-by-row against the previous frame so idle
@@ -3299,7 +3729,7 @@ bool X11Backend::capture_frame(CapturedFrame& out) {
       prev_frame_h_ = src_h;
       has_prev_frame_ = true;
       content_dirty = true;
-    } else if (xdamage_dirty) {
+    } else {
       bool changed = false;
       for (uint32_t y = 0; y < src_h; ++y) {
         const uint8_t* src_row = src_data + static_cast<size_t>(y) * static_cast<size_t>(src_stride);

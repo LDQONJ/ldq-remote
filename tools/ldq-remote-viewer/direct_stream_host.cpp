@@ -204,6 +204,9 @@ std::vector<uint8_t> DirectStreamHost::buildVideoConfigPayload(bool hevcAllowed)
   const int androidWireMode = cfg_.isAndroidHost()
       ? stream::wireCodeForAndroidResolutionMode(cfg_.androidResolutionMode)
       : stream::ANDROID_RES_MODE_NONE;
+  const int linuxWireMode = cfg_.isLinuxHost()
+      ? stream::wireCodeForLinuxScaleMode(cfg_.linuxScaleMode)
+      : stream::LINUX_SCALE_MODE_NONE;
   return stream::encodeVideoConfig(
       tw,
       th,
@@ -217,7 +220,8 @@ std::vector<uint8_t> DirectStreamHost::buildVideoConfigPayload(bool hevcAllowed)
       cfg_.lockOnDisconnect,
       cfg_.scalePercent,
       cfg_.blockHostInput,
-      androidWireMode);
+      androidWireMode,
+      linuxWireMode);
 }
 
 bool DirectStreamHost::createAndConnect(
@@ -1601,6 +1605,16 @@ void DirectStreamHost::updateAndroidResolutionMode(const std::string& mode) {
   }
 }
 
+void DirectStreamHost::updateLinuxScaleMode(const std::string& mode) {
+  cfg_.linuxScaleMode = stream::normalizeLinuxScaleMode(mode);
+  enqueuePacket(stream::MSG_SET_VIDEO_CONFIG, buildVideoConfigPayload(true));
+  if (videoInfoReceived_.load() && callbacks_.onResolutionChanging) {
+    uint32_t tw = 1920, th = 1080;
+    computeTargetStreamDimensions(tw, th);
+    callbacks_.onResolutionChanging(static_cast<int>(tw), static_cast<int>(th));
+  }
+}
+
 void DirectStreamHost::selectDisplay(
     const std::string& displayId, int width, int height, int scalePercent, bool followWindow) {
   if (cfg_.isAndroidHost()) return;
@@ -1725,6 +1739,9 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
   }
   if (!msg.androidResolutionMode.empty()) {
     cfg_.androidResolutionMode = stream::normalizeAndroidResolutionMode(msg.androidResolutionMode);
+  }
+  if (!msg.linuxScaleMode.empty()) {
+    cfg_.linuxScaleMode = stream::normalizeLinuxScaleMode(msg.linuxScaleMode);
   }
   if (msg.width >= 0 && msg.height >= 0) {
     cfg_.width = msg.width;

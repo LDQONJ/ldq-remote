@@ -682,6 +682,11 @@ class DirectStreamEngine(
           extendPlacement = extendPlacementCode,
           blockHostInput = profile.blockHostInput && !extendDisplayEnabled,
           androidResolutionMode = androidWireMode,
+          linuxScaleMode = if (profile.isLinuxHost && !extendDisplayEnabled) {
+            DirectStreamProtocol.wireCodeForLinuxScaleMode(profile.linuxScaleMode)
+          } else {
+            DirectStreamProtocol.LINUX_SCALE_MODE_WIRE_NONE
+          },
         )
         sendPacketSync(DirectStreamProtocol.MSG_HELLO, helloPayload)
 
@@ -920,6 +925,7 @@ class DirectStreamEngine(
     extendPlacement: Int = extendPlacementCode,
     blockHostInput: Boolean = activeProfile?.blockHostInput ?: false,
     androidResolutionMode: String = activeProfile?.androidResolutionMode ?: AndroidResolutionPolicy.MODE_AUTO,
+    linuxScaleMode: String = activeProfile?.linuxScaleMode ?: com.ldq.rdp.model.LINUX_SCALE_MODE_PROPORTIONAL,
     hostScreenWidth: Int = activeProfile?.hostScreenWidth ?: 0,
     hostScreenHeight: Int = activeProfile?.hostScreenHeight ?: 0,
     preferHevc: Boolean? = null,
@@ -931,6 +937,7 @@ class DirectStreamEngine(
     )
     val cur = activeProfile ?: return
     val normAndroidMode = AndroidResolutionPolicy.normalizeMode(androidResolutionMode)
+    val normLinuxScaleMode = com.ldq.rdp.model.normalizeLinuxScaleMode(linuxScaleMode)
     val effSW = if (hostScreenWidth > 0) hostScreenWidth else cur.hostScreenWidth
     val effSH = if (hostScreenHeight > 0) hostScreenHeight else cur.hostScreenHeight
     val effPreferHevc = preferHevc ?: cur.preferHevc
@@ -940,6 +947,7 @@ class DirectStreamEngine(
       hostScreenWidth = effSW,
       hostScreenHeight = effSH,
       androidResolutionMode = normAndroidMode,
+      linuxScaleMode = normLinuxScaleMode,
       streamFps = fps,
       preferHevc = effPreferHevc,
       targetBitrateMbps = bitrateMbps,
@@ -998,6 +1006,11 @@ class DirectStreamEngine(
       extendPlacement = extendPlacementCode,
       blockHostInput = blockHostInput && !extendDisplay,
       androidResolutionMode = wireAndroidMode,
+      linuxScaleMode = if (cur.isLinuxHost && !extendDisplay) {
+        DirectStreamProtocol.wireCodeForLinuxScaleMode(normLinuxScaleMode)
+      } else {
+        DirectStreamProtocol.LINUX_SCALE_MODE_WIRE_NONE
+      },
     )
     sendExecutor.execute {
       sendPacketSync(DirectStreamProtocol.MSG_SET_VIDEO_CONFIG, payload)
@@ -1054,6 +1067,7 @@ class DirectStreamEngine(
       lockOnDisconnect = cur.lockOnDisconnect,
       blockHostInput = cur.blockHostInput,
       androidResolutionMode = cur.androidResolutionMode,
+      linuxScaleMode = cur.linuxScaleMode,
       hostScreenWidth = cur.hostScreenWidth,
       hostScreenHeight = cur.hostScreenHeight,
     )

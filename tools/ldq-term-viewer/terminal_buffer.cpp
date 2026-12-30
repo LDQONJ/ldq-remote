@@ -44,7 +44,9 @@ TerminalBuffer::TerminalBuffer(int cols, int rows, const ColorScheme& scheme)
   selCbs_.query = nullptr; // Write-only OSC 52 so remote programs cannot silently read host clipboard.
   vterm_state_set_selection_callbacks(state_, &selCbs_, this, selDecodeBuf_, sizeof(selDecodeBuf_));
   vterm_screen_enable_altscreen(screen_, 1);
-  vterm_screen_enable_reflow(screen_, true);
+  // Authoritative host emulator (charm.land/cvt) does not reflow lines on resize;
+  // disable client-side reflow so cursor rows stay aligned across window resizes.
+  vterm_screen_enable_reflow(screen_, false);
   vterm_screen_set_damage_merge(screen_, VTERM_DAMAGE_SCROLL);
   vterm_screen_reset(screen_, 1);
   applyColorScheme(scheme);
@@ -1156,6 +1158,16 @@ void TerminalBuffer::clearGhostSuggestion() {
   }
 }
 
+bool TerminalBuffer::canRenderGhost() const {
+  if (!ghost_.active || ghost_.suffix.empty()) return false;
+  if (altScreen_ || !cursorVisible_ || mouseMode_ != 0 || scrollOffset_ != 0) return false;
+  if (ghostOptimisticCols_ > 0) return true;
+  if (ghost_.cursorAtEnd) {
+    return cursorPos_.row == ghost_.row && cursorPos_.col == ghost_.col;
+  }
+  return cursorPos_.row >= 0 && cursorPos_.row <= ghost_.row && (ghost_.row - cursorPos_.row) <= 3;
+}
+
 bool TerminalBuffer::canAcceptGhostAtCursor() const {
   if (!ghost_.active || !ghost_.cursorAtEnd || ghost_.suffix.empty()) return false;
   if (altScreen_ || !cursorVisible_ || mouseMode_ != 0 || scrollOffset_ != 0) return false;
@@ -1415,7 +1427,7 @@ void TerminalBuffer::handleOscNotification(int command, const std::string& paylo
 int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* user) {
   auto* self = static_cast<TerminalBuffer*>(user);
   if (!self) return 0;
-  if (command != 9 && command != 99 && command != 133 && command != 777 && command != 7771) {
+  if (command != 9 && command != 99 && command != 133 && command != 777 && command != 7771 && command != 7773) {
     return 0;
   }
   if (frag.initial) {
@@ -1446,6 +1458,10 @@ int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* u
         }
       } else if (command == 7771) {
         self->handleOsc7771Suggestion(self->oscNotifyAccum_);
+      } else if (command == 7773) {
+        // Private passive-framed indicator from ldq-term-host (1 = framed wrapper, 0 = matched).
+        if (self->oscNotifyAccum_ == "1") self->framedMode_ = true;
+        else if (self->oscNotifyAccum_ == "0") self->framedMode_ = false;
       } else {
         self->handleOscNotification(command, self->oscNotifyAccum_);
       }

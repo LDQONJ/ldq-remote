@@ -25,6 +25,7 @@ struct TermBufferState {
     var cursorCol: Int
     var mouseMode: Int
     var altScreen: Bool
+    var framedMode: Bool
     var cursorVisible: Bool
     var hasSelection: Bool
 }
@@ -198,6 +199,7 @@ final class TermBuffer {
             cursorCol: Int(st.cursor_col),
             mouseMode: Int(st.mouse_mode),
             altScreen: st.alt_screen,
+            framedMode: st.framed_mode,
             cursorVisible: st.cursor_visible,
             hasSelection: st.has_selection
         )

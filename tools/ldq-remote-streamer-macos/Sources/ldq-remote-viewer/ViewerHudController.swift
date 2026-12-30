@@ -679,6 +679,7 @@ final class ViewerHudController: NSObject {
     // Collapsible UI states inside subpages
     private var expandResPicker: Bool = false
     private var expandScalePicker: Bool = false
+    private var expandLinuxScaleModePicker: Bool = false
     private var expandProtocolConfig: Bool = false
     private var expandPortForward: Bool = false
 
@@ -1273,6 +1274,7 @@ final class ViewerHudController: NSObject {
             heroRowScrollX = 0
             expandResPicker = false
             expandScalePicker = false
+            expandLinuxScaleModePicker = false
             expandProtocolConfig = false
             syncNetworkDraftFromConfig(force: false)
             rebuildDrawerChrome()
@@ -2838,6 +2840,7 @@ final class ViewerHudController: NSObject {
         heroRowScrollX = 0
         expandResPicker = false
         expandScalePicker = false
+        expandLinuxScaleModePicker = false
         expandProtocolConfig = false
         rebuildDrawerChrome()
         rebuildCurrentTabBody(preserveScroll: false)
@@ -3172,6 +3175,7 @@ final class ViewerHudController: NSObject {
                         self.displayList = DisplayListMessage(activeDisplayId: disp.id, displays: self.displayList.displays)
                         self.expandResPicker = false
                         self.expandScalePicker = false
+                        self.expandLinuxScaleModePicker = false
                         self.setAdaptingResolution(true)
                         self.delegate?.hudDidSelectDisplay(disp.id)
                         self.rebuildCurrentTabBody()
@@ -3498,6 +3502,64 @@ final class ViewerHudController: NSObject {
                         }
                     }
                     items.append(makeWrapChipGrid(buttons: chipButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10)))
+                }
+
+                if config.isHostLinux && config.useVirtualDisplay {
+                    let normLinuxMode = normalizeLinuxScaleMode(config.linuxScaleMode)
+                    let modeVal = normLinuxMode == "fractional" ? "分数缩放" : "等比放大"
+                    items.append(
+                        HudNavRowView(
+                            title: "缩放模式",
+                            value: modeVal,
+                            expandedChevron: expandLinuxScaleModePicker,
+                            palette: palette,
+                            height: 46
+                        ) { [weak self] in
+                            self?.expandLinuxScaleModePicker.toggle()
+                            self?.rebuildCurrentTabBody()
+                        }
+                    )
+
+                    if expandLinuxScaleModePicker {
+                        let modeContainer = NSStackView()
+                        modeContainer.orientation = .vertical
+                        modeContainer.alignment = .leading
+                        modeContainer.spacing = 6
+                        modeContainer.translatesAutoresizingMaskIntoConstraints = false
+                        let modeOptions: [(String, String)] = [
+                            ("proportional", "等比放大"),
+                            ("fractional", "分数缩放"),
+                        ]
+                        let modeButtons = modeOptions.map { opt in
+                            CallbackButton.pill(
+                                opt.1,
+                                palette: palette,
+                                selected: normLinuxMode == opt.0,
+                                fontSize: 11.5,
+                                minHeight: 30
+                            ) { [weak self] in
+                                guard let self else { return }
+                                self.config.linuxScaleMode = opt.0
+                                self.expandLinuxScaleModePicker = false
+                                self.setAdaptingResolution(true)
+                                self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
+                                self.rebuildCurrentTabBody()
+                            }
+                        }
+                        let grid = makeWrapChipGrid(buttons: modeButtons, maxWidth: currentDrawerCardInnerWidth(cardPadX: 10))
+                        modeContainer.addArrangedSubview(grid)
+                        grid.widthAnchor.constraint(equalTo: modeContainer.widthAnchor).isActive = true
+                        let hint = HudUiFactory.makeWrappingLabel(
+                            normLinuxMode == "fractional"
+                                ? "保持完整目标分辨率并启用桌面高分屏缩放：适合 200% 原生高分或需要完整物理像素（非整数倍 GPU 占用较高）"
+                                : "等比降低虚拟屏渲染分辨率并放大显示：兼容所有应用、GPU 占用更低、文字不模糊",
+                            size: 11,
+                            color: palette.textSecondary
+                        )
+                        modeContainer.addArrangedSubview(hint)
+                        hint.widthAnchor.constraint(equalTo: modeContainer.widthAnchor).isActive = true
+                        items.append(modeContainer)
+                    }
                 }
 
                 addDividedRows(items, into: stack)
@@ -3911,10 +3973,20 @@ final class ViewerHudController: NSObject {
     }
 
     private func buildProtocolConfigExpandedContent(into stack: NSStackView) {
-        // 1. Session protocol header + macOS native stream capability pill
+        // 1. Session protocol header + host-matched native stream capability label
+        let protoRightText: String
+        if config.isHostAndroid {
+            protoRightText = "串流模式（Android）"
+        } else if config.isHostLinux {
+            protoRightText = "串流模式（Linux 原生）"
+        } else if config.isHostDarwin {
+            protoRightText = "串流模式（macOS 原生）"
+        } else {
+            protoRightText = "串流模式（Windows 原生）"
+        }
         let protoSplit = HudUiFactory.makeSplitRow(
             left: HudUiFactory.makeLabel("会话协议", size: 11.5, weight: .medium, color: palette.textMuted),
-            right: HudUiFactory.makeLabel("串流模式（macOS 原生）", size: 11.5, weight: .medium, color: palette.textSecondary)
+            right: HudUiFactory.makeLabel(protoRightText, size: 11.5, weight: .medium, color: palette.textSecondary)
         )
         stack.addArrangedSubview(protoSplit)
         protoSplit.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true

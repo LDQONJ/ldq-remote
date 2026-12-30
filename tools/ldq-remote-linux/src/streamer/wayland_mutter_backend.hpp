@@ -324,6 +324,9 @@ class WaylandMutterBackend final : public IDisplayBackend {
   uint32_t frame_w_ = 0;
   uint32_t frame_h_ = 0;
   int frame_stride_ = 0;
+  uint32_t out_frame_w_ = 0;
+  uint32_t out_frame_h_ = 0;
+  int out_frame_stride_ = 0;
   bool frame_dirty_ = false;
 
   // Cursor state from SPA_META_Cursor.

@@ -962,6 +962,32 @@ class DirectStreamProtocolTest {
       preferHevc = true,
     )
     assertEquals(9, desktopLegacy.size)
+
+    val linuxProp = DirectStreamProtocol.encodeVideoConfig(
+      width = 2800,
+      height = 1752,
+      fps = 30,
+      bitrateMbps = 5,
+      preferHevc = true,
+      useVirtualDisplay = true,
+      streamScalePercent = 150,
+      linuxScaleMode = DirectStreamProtocol.wireCodeForLinuxScaleMode("proportional"),
+    )
+    assertEquals(10, linuxProp.size)
+    assertEquals(DirectStreamProtocol.LINUX_SCALE_MODE_WIRE_PROPORTIONAL, linuxProp[9].toInt() and 0xFF)
+
+    val linuxFrac = DirectStreamProtocol.encodeVideoConfig(
+      width = 2800,
+      height = 1752,
+      fps = 30,
+      bitrateMbps = 5,
+      preferHevc = true,
+      useVirtualDisplay = true,
+      streamScalePercent = 150,
+      linuxScaleMode = DirectStreamProtocol.wireCodeForLinuxScaleMode("fractional"),
+    )
+    assertEquals(10, linuxFrac.size)
+    assertEquals(DirectStreamProtocol.LINUX_SCALE_MODE_WIRE_FRACTIONAL, linuxFrac[9].toInt() and 0xFF)
   }
 
   @Test

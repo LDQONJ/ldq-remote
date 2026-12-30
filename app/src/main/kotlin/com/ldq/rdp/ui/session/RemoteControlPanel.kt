@@ -160,6 +160,7 @@ internal fun hasDeferredControlPanelChanges(
   physicalDisplayOverrideChanged: Boolean = false,
   pendingVideoEncoder: String = "",
   pendingPreferHevc: Boolean = profile.preferHevc,
+  pendingLinuxScaleMode: String = profile.linuxScaleMode,
 ): Boolean = needReconnect ||
   liveResolutionMismatch ||
   physicalDisplayOverrideChanged ||
@@ -167,6 +168,7 @@ internal fun hasDeferredControlPanelChanges(
   pendingPreferHevc != profile.preferHevc ||
   pendingBitrateMbps != profile.targetBitrateMbps ||
   (profile.isAndroidHost && pendingAndroidResMode != AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode)) ||
+  (profile.isLinuxHost && com.ldq.rdp.model.normalizeLinuxScaleMode(pendingLinuxScaleMode) != com.ldq.rdp.model.normalizeLinuxScaleMode(profile.linuxScaleMode)) ||
   pendingWidth != profile.width ||
   pendingHeight != profile.height ||
   scaleChanged ||
@@ -343,6 +345,7 @@ internal fun RemoteSessionControlPanelCard(
   var portForwardEditorEpoch by remember { mutableIntStateOf(0) }
   var expandResPicker by remember { mutableStateOf(false) }
   var expandScalePicker by remember { mutableStateOf(false) }
+  var expandLinuxScaleModePicker by remember { mutableStateOf(false) }
   var expandProtocolConfig by remember { mutableStateOf(false) }
   var expandPortForward by remember { mutableStateOf(false) }
   var networkInlineNotice by remember { mutableStateOf<String?>(null) }
@@ -367,6 +370,7 @@ internal fun RemoteSessionControlPanelCard(
       editingPortForwardRule = null
       expandResPicker = false
       expandScalePicker = false
+      expandLinuxScaleModePicker = false
       expandProtocolConfig = false
       expandPortForward = false
       networkInlineNotice = null
@@ -407,6 +411,9 @@ internal fun RemoteSessionControlPanelCard(
   var pendingHeight by remember(profile.height) { mutableIntStateOf(profile.height) }
   var pendingAndroidResMode by remember(profile.androidResolutionMode) {
     mutableStateOf(AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode))
+  }
+  var pendingLinuxScaleMode by remember(profile.id, profile.linuxScaleMode) {
+    mutableStateOf(com.ldq.rdp.model.normalizeLinuxScaleMode(profile.linuxScaleMode))
   }
   var pendingFps by remember(profile.streamFps) { mutableIntStateOf(profile.streamFps) }
   var pendingPreferHevc by remember(profile.id, profile.preferHevc) { mutableStateOf(profile.preferHevc) }
@@ -577,6 +584,9 @@ internal fun RemoteSessionControlPanelCard(
         sessionState = sessionState,
         targetWidth = pendingWidth,
         targetHeight = pendingHeight,
+        isLinuxProportionalScale = profile.isLinuxHost &&
+          com.ldq.rdp.model.normalizeLinuxScaleMode(pendingLinuxScaleMode) == com.ldq.rdp.model.LINUX_SCALE_MODE_PROPORTIONAL,
+        scalePercent = pendingScalePercent,
       )
   val hasPendingChanges = hasDeferredControlPanelChanges(
     profile = profile,
@@ -596,6 +606,7 @@ internal fun RemoteSessionControlPanelCard(
     physicalDisplayOverrideChanged = physicalDisplayOverrideChanged,
     pendingVideoEncoder = pendingVideoEncoder,
     pendingPreferHevc = pendingPreferHevc,
+    pendingLinuxScaleMode = pendingLinuxScaleMode,
   )
 
   val panelSurfaceColor = if (LocalLdqPalette.current.isLight) Color(0xF7FFFFFF) else Color(0xF5111116)
@@ -680,6 +691,7 @@ internal fun RemoteSessionControlPanelCard(
                   panelPage = targetPage
                   expandResPicker = false
                   expandScalePicker = false
+                  expandLinuxScaleModePicker = false
                 }
                 .padding(vertical = 4.dp, horizontal = 4.dp),
               verticalAlignment = Alignment.CenterVertically,
@@ -1256,7 +1268,10 @@ internal fun RemoteSessionControlPanelCard(
                         expanded = expandResPicker,
                         onClick = {
                           expandResPicker = !expandResPicker
-                          if (expandResPicker) expandScalePicker = false
+                          if (expandResPicker) {
+                            expandScalePicker = false
+                            expandLinuxScaleModePicker = false
+                          }
                         },
                       )
                       if (expandResPicker) {
@@ -1294,7 +1309,10 @@ internal fun RemoteSessionControlPanelCard(
                         expanded = expandResPicker,
                         onClick = {
                           expandResPicker = !expandResPicker
-                          if (expandResPicker) expandScalePicker = false
+                          if (expandResPicker) {
+                            expandScalePicker = false
+                            expandLinuxScaleModePicker = false
+                          }
                         },
                       )
                       if (expandResPicker) {
@@ -1370,7 +1388,10 @@ internal fun RemoteSessionControlPanelCard(
                         expanded = expandResPicker,
                         onClick = {
                           expandResPicker = !expandResPicker
-                          if (expandResPicker) expandScalePicker = false
+                          if (expandResPicker) {
+                            expandScalePicker = false
+                            expandLinuxScaleModePicker = false
+                          }
                         },
                       )
                       if (expandResPicker) {
@@ -1399,7 +1420,10 @@ internal fun RemoteSessionControlPanelCard(
                         expanded = expandScalePicker,
                         onClick = {
                           expandScalePicker = !expandScalePicker
-                          if (expandScalePicker) expandResPicker = false
+                          if (expandScalePicker) {
+                            expandResPicker = false
+                            expandLinuxScaleModePicker = false
+                          }
                         },
                       )
                       if (expandScalePicker) {
@@ -1416,6 +1440,51 @@ internal fun RemoteSessionControlPanelCard(
                                 pendingScalePercent = preset
                                 expandScalePicker = false
                               },
+                            )
+                          }
+                        }
+                      }
+                      if (profile.isLinuxHost && pendingVirtualDisplay) {
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        PanelNavRow(
+                          title = "缩放模式",
+                          value = com.ldq.rdp.model.linuxScaleModeLabel(pendingLinuxScaleMode),
+                          expanded = expandLinuxScaleModePicker,
+                          onClick = {
+                            expandLinuxScaleModePicker = !expandLinuxScaleModePicker
+                            if (expandLinuxScaleModePicker) {
+                              expandResPicker = false
+                              expandScalePicker = false
+                            }
+                          },
+                        )
+                        if (expandLinuxScaleModePicker) {
+                          Column(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                          ) {
+                            FlowRow(
+                              modifier = Modifier.fillMaxWidth(),
+                              horizontalArrangement = Arrangement.spacedBy(6.dp),
+                              verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                              listOf(
+                                com.ldq.rdp.model.LINUX_SCALE_MODE_PROPORTIONAL to "等比放大",
+                                com.ldq.rdp.model.LINUX_SCALE_MODE_FRACTIONAL to "分数缩放",
+                              ).forEach { (modeVal, modeLabel) ->
+                                MinimalChip(
+                                  label = modeLabel,
+                                  selected = pendingLinuxScaleMode == modeVal,
+                                  onClick = {
+                                    pendingLinuxScaleMode = modeVal
+                                  },
+                                )
+                              }
+                            }
+                            Text(
+                              text = com.ldq.rdp.model.linuxScaleModeSubtitle(pendingLinuxScaleMode),
+                              style = MaterialTheme.typography.bodySmall,
+                              color = TextMuted,
                             )
                           }
                         }
@@ -2125,10 +2194,10 @@ internal fun RemoteSessionControlPanelCard(
                           }
                         } else {
                           Text(
-                            text = if (profile.isAndroidHost) {
-                              "会话协议：低延迟视频串流（Android）"
-                            } else {
-                              "会话协议：低延迟视频串流（macOS 原生）"
+                            text = when {
+                              profile.isAndroidHost -> "会话协议：低延迟视频串流（Android）"
+                              profile.isLinuxHost -> "会话协议：低延迟视频串流（Linux 原生）"
+                              else -> "会话协议：低延迟视频串流（macOS 原生）"
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = TextMuted,
@@ -2656,6 +2725,7 @@ internal fun RemoteSessionControlPanelCard(
                 pendingPhysHeight = savedPhysOverride.height
                 pendingPhysScalePercent = savedPhysOverride.scalePercent
                 pendingAndroidResMode = AndroidResolutionPolicy.normalizeMode(profile.androidResolutionMode)
+                pendingLinuxScaleMode = com.ldq.rdp.model.normalizeLinuxScaleMode(profile.linuxScaleMode)
                 pendingFps = profile.streamFps
                 pendingPreferHevc = profile.preferHevc
                 pendingScalePercent = profile.resolvedUnifiedScale()
@@ -2738,6 +2808,7 @@ internal fun RemoteSessionControlPanelCard(
                   width = pendingWidth,
                   height = pendingHeight,
                   androidResolutionMode = if (profile.isAndroidHost) pendingAndroidResMode else profile.androidResolutionMode,
+                  linuxScaleMode = if (profile.isLinuxHost) pendingLinuxScaleMode else profile.linuxScaleMode,
                   streamFps = pendingFps,
                   preferHevc = pendingPreferHevc,
                   targetBitrateMbps = pendingBitrateMbps,

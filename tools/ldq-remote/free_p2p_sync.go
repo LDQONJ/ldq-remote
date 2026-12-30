@@ -16,13 +16,8 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-func isLegacyFreeP2PDisplayName(name string) bool {
-	compact := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(name), " ", ""), "　", ""))
-	return strings.Contains(compact, "ldq免费p2p")
-}
-
 func isLegacyFreeP2PRelayCandidate(e RelayPoolEntry) bool {
-	return strings.TrimSpace(e.PresetKey) == "" && (e.P2POnly || isLegacyFreeP2PDisplayName(e.Name))
+	return tunnel.IsLegacyFreeP2PRelayEntry(tunnel.RelayServerEntry{Name: e.Name, PresetKey: e.PresetKey})
 }
 
 func needsFreeP2PPresetBackfill(st relayPoolDiskState) bool {
@@ -262,15 +257,13 @@ func mergeFreeP2PNodesIntoState(
 	kept := make([]RelayPoolEntry, 0, len(st.Entries))
 	for _, e := range st.Entries {
 		pk := strings.TrimSpace(e.PresetKey)
-		if pk != "" && !activePresets[pk] {
-			stats.Removed++
-			if hostSet[e.ID] {
-				stats.HostTouched = true
+		retired := pk != "" && !activePresets[pk]
+		legacy := len(stats.SyncedIDs) > 0 && isLegacyFreeP2PRelayCandidate(e)
+		if retired || legacy {
+			// Keep the group selected even when every member has been replaced.
+			if len(stats.SyncedIDs) > 0 {
+				rebind[e.ID] = stats.SyncedIDs[0]
 			}
-			continue
-		}
-		if pk == "" && isLegacyFreeP2PRelayCandidate(e) && len(stats.SyncedIDs) > 0 {
-			rebind[e.ID] = stats.SyncedIDs[0]
 			stats.Removed++
 			if hostSet[e.ID] {
 				stats.HostTouched = true

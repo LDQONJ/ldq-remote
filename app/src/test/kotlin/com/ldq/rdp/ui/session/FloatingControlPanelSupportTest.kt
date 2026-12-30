@@ -190,5 +190,25 @@ class FloatingControlPanelSupportTest {
       pendingPreferHevc = false,
     )
     assertTrue(codecChanged)
+
+    val linuxProfile = profile.copy(hostOs = "linux", linuxScaleMode = "proportional")
+    val linuxScaleChanged = hasDeferredControlPanelChanges(
+      profile = linuxProfile,
+      needReconnect = false,
+      liveResolutionMismatch = false,
+      pendingFps = linuxProfile.streamFps,
+      pendingBitrateMbps = linuxProfile.targetBitrateMbps,
+      pendingAndroidResMode = AndroidResolutionPolicy.normalizeMode(linuxProfile.androidResolutionMode),
+      pendingWidth = linuxProfile.width,
+      pendingHeight = linuxProfile.height,
+      scaleChanged = false,
+      pendingVirtualDisplay = linuxProfile.useVirtualDisplay,
+      pendingPrivacyScreen = linuxProfile.privacyScreen,
+      pendingAutoUnlockWindows = linuxProfile.autoUnlockWindows,
+      pendingUnlockPassword = linuxProfile.unlockPassword,
+      pendingCodecMode = linuxProfile.codecMode,
+      pendingLinuxScaleMode = "fractional",
+    )
+    assertTrue(linuxScaleChanged)
   }
 }

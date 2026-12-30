@@ -31,6 +31,7 @@ struct HudCallbacks {
   std::function<void()> onReconnectSession;
   std::function<void(int width, int height, int scalePercent)> onApplyDisplay;
   std::function<void(const std::string& mode)> onApplyAndroidResolution;
+  std::function<void(const std::string& mode)> onApplyLinuxScaleMode;
   std::function<void(const std::string& displayId)> onSelectDisplay;
   std::function<void(const std::string& displayId, int width, int height, int scalePercent)> onApplyPhysicalDisplay;
   std::function<void(int fps, int bitrateMbps, bool preferHevc, bool useVdd, bool privacyScreen, bool redirectAudio, bool lockOnDisconnect, bool blockHostInput)> onApplyStreamSettings;
@@ -111,6 +112,7 @@ class HudOverlay {
     heroDragged_ = false;
     expandResPicker_ = false;
     expandScalePicker_ = false;
+    expandLinuxScaleModePicker_ = false;
     expandProtocolConfig_ = false;
     if (panelHwnd_) {
       rebuildLayouts(currentDpi());
@@ -281,6 +283,7 @@ class HudOverlay {
       NAV_PAGE,
       TOGGLE_RES_PICKER,
       TOGGLE_SCALE_PICKER,
+      TOGGLE_LINUX_SCALE_MODE_PICKER,
       TOGGLE_FULLSCREEN,
       TOGGLE_VIEW_ONLY,
       TOGGLE_FLOATING,
@@ -297,6 +300,7 @@ class HudOverlay {
       SET_RES,
       SET_ANDROID_RES,
       SET_SCALE,
+      SET_LINUX_SCALE_MODE,
       SELECT_DISPLAY,
       SET_PHYS_RES,
       SET_PHYS_SCALE,
@@ -538,6 +542,7 @@ class HudOverlay {
   int activeTab_ = 0;  // 0 = HOME, 1 = DISPLAY, 2 = SECURITY, 3 = NETWORK, 4 = MORE, 5 = INPUT
   bool expandResPicker_ = false;
   bool expandScalePicker_ = false;
+  bool expandLinuxScaleModePicker_ = false;
   bool expandProtocolConfig_ = false;
   bool expandPortForward_ = false;
   bool networkDraftDirty_ = false;

@@ -793,6 +793,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         hud.updateState(
             prefs: prefs,
             scheme: scheme,
+            panelIsLight: appTheme == "light",
             deviceName: deviceName,
             routeBadge: routeBadge,
             tunnelConnected: tunnelConnected,
@@ -812,19 +813,19 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         if pipeDisconnected {
             banner.isHidden = false
             banner.update(text: "与 LDQ 远程主进程的终端通道已断开，请从主界面重新打开",
-                          showRetry: false, isLight: scheme.isLight, spinnerAngle: spinnerAngle)
+                          showRetry: false, isLight: appTheme == "light", spinnerAngle: spinnerAngle)
             return
         }
         if !tunnelConnected && initSyncDone {
             banner.isHidden = false
             banner.update(text: "连接中断，后台任务仍在运行，正在重连...",
-                          showRetry: true, isLight: scheme.isLight, spinnerAngle: spinnerAngle)
+                          showRetry: true, isLight: appTheme == "light", spinnerAngle: spinnerAngle)
             return
         }
         if let t = activeTab(), t.status == .reconnecting {
             banner.isHidden = false
             banner.update(text: "连接中断，后台任务仍在运行，正在重连...",
-                          showRetry: true, isLight: scheme.isLight, spinnerAngle: spinnerAngle)
+                          showRetry: true, isLight: appTheme == "light", spinnerAngle: spinnerAngle)
             return
         }
         banner.isHidden = true
@@ -832,7 +833,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func showToast(_ text: String) {
         toastWorkItem?.cancel()
-        toastView.update(text: text, isLight: scheme.isLight)
+        toastView.update(text: text, isLight: appTheme == "light")
         toastView.isHidden = false
         let work = DispatchWorkItem { [weak self] in
             self?.toastView.isHidden = true
@@ -915,7 +916,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
         deviceName = (v["deviceName"] as? String) ?? (localMode ? "本机" : "远程设备")
         if let os = v["hostOs"] as? String, !os.isEmpty { hostOs = os.lowercased() }
-        if let th = v["theme"] as? String, !th.isEmpty { appTheme = th }
+        if let th = v["theme"] as? String, !th.isEmpty { appTheme = (th == "light") ? "light" : "dark" }
         tunnelConnected = (v["connected"] as? Bool) ?? false
         routeBadge = formatRouteBadge(label: (v["routeLabel"] as? String) ?? "",
                                       rttMs: (v["rttMs"] as? Double) ?? 0)
@@ -931,14 +932,17 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         tunnelConnected = (v["connected"] as? Bool) ?? false
         routeBadge = formatRouteBadge(label: (v["routeLabel"] as? String) ?? "",
                                       rttMs: (v["rttMs"] as? Double) ?? 0)
-        if let th = v["theme"] as? String, th != appTheme {
-            appTheme = th
-            refreshUI()
-        } else {
-            refreshTabBar()
-            refreshHud()
-            refreshBanner()
+        if let th = v["theme"] as? String, !th.isEmpty {
+            let norm = (th == "light") ? "light" : "dark"
+            if norm != appTheme {
+                appTheme = norm
+                refreshUI()
+                return
+            }
         }
+        refreshTabBar()
+        refreshHud()
+        refreshBanner()
     }
 
     private func requestSyncSessions(passive: Bool) {

@@ -82,7 +82,8 @@ class X11MutterDisplayClient {
       uint32_t width,
       uint32_t height,
       std::string& out_mode_id,
-      const X11MutterMode** out_mode = nullptr);
+      const X11MutterMode** out_mode = nullptr,
+      double target_hz = 60.0);
   static std::string current_or_preferred_mode_id(const X11MutterMonitor& mon);
   static std::vector<X11MutterApplyLogical> build_restore_layout(
       const X11MutterState& saved,

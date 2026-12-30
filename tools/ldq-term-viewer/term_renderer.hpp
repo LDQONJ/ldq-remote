@@ -247,6 +247,7 @@ struct RenderFrameState {
   float spinnerAngle = 0.0f;
   TermPrefs prefs{};
   ColorScheme scheme{};
+  bool panelIsLight = false;
 };
 
 class TermRenderer {

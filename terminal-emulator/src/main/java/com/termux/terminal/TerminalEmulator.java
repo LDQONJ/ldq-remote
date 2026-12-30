@@ -218,6 +218,11 @@ public final class TerminalEmulator {
     private final Stack<String> mTitleStack = new Stack<>();
 
     private boolean mNotificationsSuppressed = false;
+    private boolean mFramedMode = false;
+
+    public boolean isFramedMode() {
+        return mFramedMode;
+    }
     private static final class Osc99Pending {
         final StringBuilder title = new StringBuilder();
         final StringBuilder body = new StringBuilder();
@@ -2904,6 +2909,10 @@ public final class TerminalEmulator {
             case 7771: // ldq-remote private inline command ghost suggestion
                 handleOsc7771Suggestion(textParameter);
                 break;
+            case 7773: // ldq-remote private passive-framed indicator (1 = framed wrapper, 0 = matched)
+                if ("1".equals(textParameter)) mFramedMode = true;
+                else if ("0".equals(textParameter)) mFramedMode = false;
+                break;
             case 10: // Set foreground color.
             case 11: // Set background color.
             case 12: // Set cursor color.
@@ -3606,6 +3615,7 @@ public final class TerminalEmulator {
         clearTerminalControlArgs();
         clearOscTypeVariables();
         mOsc99Pending.clear();
+        mFramedMode = false;
         mITermImage = null;
     }
 
@@ -3827,6 +3837,13 @@ public final class TerminalEmulator {
         if (!mGhostActive || mGhostSuffix.isEmpty()) return null;
         if (isAlternateBufferActive() || isMouseTrackingActive() || !isCursorEnabled()) return null;
         if (mGhostRow < 0 || mGhostRow >= mRows || mGhostCol < 0 || mGhostCol >= mColumns) return null;
+        if (mGhostOptimisticCols <= 0) {
+            if (mGhostCursorAtEnd) {
+                if (mCursorRow != mGhostRow || mCursorCol != mGhostCol) return null;
+            } else if (mCursorRow < 0 || mCursorRow > mGhostRow || (mGhostRow - mCursorRow) > 3) {
+                return null;
+            }
+        }
         return new GhostSuggestion(mGhostRow, mGhostCol, mGhostCursorAtEnd, mGhostSuffix);
     }
 

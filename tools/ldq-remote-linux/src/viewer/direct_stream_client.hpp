@@ -69,7 +69,8 @@ class DirectStreamClient {
       bool lockOnDisconnect,
       int scalePercent,
       bool blockHostInput,
-      int androidResMode = stream::ANDROID_RES_MODE_NONE);
+      int androidResMode = stream::ANDROID_RES_MODE_NONE,
+      int linuxScaleMode = stream::LINUX_SCALE_MODE_NONE);
   void sendRequestIdr();
   void sendMicrophoneControl(uint32_t request, bool enable);
   void queueMicrophoneFrame(uint32_t request, const uint8_t* pcm, size_t size);

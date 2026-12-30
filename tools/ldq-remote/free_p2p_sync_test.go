@@ -422,6 +422,82 @@ func TestFreeP2PGroupEditBlockGroupDeleteAndViewerCollapse(t *testing.T) {
 	}
 }
 
+func TestFreeP2PReplacingAllPresetsPreservesSelections(t *testing.T) {
+	private := RelayPoolEntry{ID: "mine", Name: "自建", Addr: "private.test:34880", Token: "local", P2POnly: true}
+	st := relayPoolDiskState{
+		Entries:        []RelayPoolEntry{private, {ID: "old", Addr: "old.test:34880", PresetKey: "old-key"}},
+		HostRelayIDs:   []string{"mine", "old"},
+		DefaultPairIDs: []string{"mine", "old"},
+	}
+	profiles := []RemoteHostProfile{
+		{ID: "pc1", RelayPoolIDs: []string{"old"}},
+		{ID: "pc2", RelayPoolIDs: []string{"mine", "old"}},
+		{ID: "pc3", RelayPoolIDs: []string{"mine"}},
+	}
+	nodes, _, err := parseFreeP2PNodesManifest([]byte(`{"nodes":[{"presetKey":"new","addr":"new.test:34880","token":"new-token"},{"addr":"other.test:34880"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, updated, _ := mergeFreeP2PNodesIntoState(&st, profiles, nodes)
+	if len(stats.SyncedIDs) != 2 || !stringSlicesEqual(updated[0].RelayPoolIDs, stats.SyncedIDs) {
+		t.Fatalf("lost free group after rotation: %v", updated[0].RelayPoolIDs)
+	}
+	mixed := append([]string{"mine"}, stats.SyncedIDs...)
+	for _, ids := range [][]string{st.HostRelayIDs, st.DefaultPairIDs, updated[1].RelayPoolIDs} {
+		if !stringSlicesEqual(ids, mixed) {
+			t.Errorf("mixed selection = %v, want %v", ids, mixed)
+		}
+	}
+	if !stringSlicesEqual(updated[2].RelayPoolIDs, []string{"mine"}) || st.Entries[0] != private {
+		t.Error("private selection or node changed")
+	}
+	if got := updated[1].RelayServers; len(got) != 3 || got[0].Token != private.Token || got[1].Token != "new-token" {
+		t.Error("unexpected relay credentials after rotation")
+	}
+	if _, _, changed := mergeFreeP2PNodesIntoState(&st, updated, nodes); changed {
+		t.Error("repeating the same sync changed profiles")
+	}
+
+	// With no enabled replacements, keep only the selected private node.
+	_, off, _ := mergeFreeP2PNodesIntoState(&st, updated, nil)
+	if len(off[0].RelayPoolIDs) != 0 || !stringSlicesEqual(off[1].RelayPoolIDs, []string{"mine"}) {
+		t.Error("unexpected selection after all free nodes were disabled")
+	}
+}
+
+func TestFreeP2PSyncPreservesPrivateP2POnlyRelay(t *testing.T) {
+	private := RelayPoolEntry{ID: "private", Name: "自建直连", Addr: "private.test:34880", Token: "local", P2POnly: true}
+	st := relayPoolDiskState{
+		Entries:        []RelayPoolEntry{private},
+		HostRelayIDs:   []string{private.ID},
+		DefaultPairIDs: []string{private.ID},
+	}
+	if needsFreeP2PPresetBackfill(st) || hasFreeP2PRelayNodes(st) {
+		t.Error("a private P2P-only relay must not trigger free-node sync")
+	}
+	profiles := []RemoteHostProfile{{
+		ID:           "pc",
+		RelayPoolIDs: []string{private.ID},
+		RelayServers: []tunnel.RelayServerEntry{{Name: private.Name, Addr: private.Addr, Token: private.Token, P2POnly: true}},
+		TunnelServer: private.Addr,
+	}}
+	nodes := []normalizedFreeP2PNode{
+		{PresetKey: "free-1", Name: "LDQ免费P2P节点-1", Addr: "free.test:34880", AddrKey: "free.test:34880", Token: "free", P2POnly: true},
+	}
+	stats, updated, changed := mergeFreeP2PNodesIntoState(&st, profiles, nodes)
+	if len(st.Entries) != 2 || st.Entries[0] != private {
+		t.Fatalf("sync replaced the private relay: %+v", st.Entries)
+	}
+	if stats.HostTouched || changed || len(updated) != 1 {
+		t.Fatalf("unexpected changes: host=%v profiles=%v count=%d", stats.HostTouched, changed, len(updated))
+	}
+	for _, ids := range [][]string{st.HostRelayIDs, st.DefaultPairIDs, updated[0].RelayPoolIDs} {
+		if len(ids) != 1 || ids[0] != private.ID {
+			t.Errorf("sync changed private relay selection: %v", ids)
+		}
+	}
+}
+
 func TestAutoBackfillLegacyFreeP2PWithoutPresetKeyMergesAutomatically(t *testing.T) {
 	tmpDir := t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -511,7 +587,7 @@ func TestPeriodicFreeP2PAutoSyncOnlyRunsWhenFreeNodesExist(t *testing.T) {
 
 	// Only manual node -> must NOT fetch upstream.
 	if _, err := app.SaveRelayPoolEntry(SaveRelayPoolEntryRequest{
-		Name:  "自建节点",
+		Name:  "自建（非 LDQ 免费 P2P）",
 		Addr:  "priv.example.com:34880",
 		Token: "ptok",
 	}); err != nil {
@@ -654,5 +730,69 @@ func TestDarwinMeteredHotspotParsers(t *testing.T) {
 	}
 	if isDarwinDHCPVendorSpecificMetered("0x0102030405060708090a0b0c0d0e0f") {
 		t.Fatal("expected unrelated vendor option not to match")
+	}
+}
+
+func TestReorderRelayPoolEntriesPreservesFreeGroupAndSelections(t *testing.T) {
+	tmpDir := t.TempDir()
+	app := &App{stateDirOverride: tmpDir}
+	st := relayPoolDiskState{
+		BootstrappedFromV1: true,
+		Entries: []RelayPoolEntry{
+			{ID: "m1", Name: "自建1", Addr: "m1.test:34880", Token: "t1"},
+			{ID: "f1", Name: "LDQ免费1", Addr: "f1.test:34880", Token: "tf1", PresetKey: "k1", P2POnly: true},
+			{ID: "f2", Name: "LDQ免费2", Addr: "f2.test:34880", Token: "tf2", PresetKey: "k2", P2POnly: true},
+			{ID: "m2", Name: "自建2", Addr: "m2.test:34880", Token: "t2"},
+			{ID: "m3", Name: "自建3", Addr: "m3.test:34880", Token: "t3"},
+		},
+		HostRelayIDs:   []string{"m1", "f1", "f2"},
+		DefaultPairIDs: []string{"m2", "m1"},
+	}
+	if err := saveRelayPoolStateAtomic(app.relayPoolFilePath(), st); err != nil {
+		t.Fatalf("saveRelayPoolStateAtomic: %v", err)
+	}
+	profiles := []RemoteHostProfile{
+		{ID: "pc1", Name: "PC1", Host: "127.0.0.1", RelayPoolIDs: []string{"m1", "m2"}},
+	}
+	if err := saveRemoteProfilesAtomic(app.clientProfilesFilePath(), profiles); err != nil {
+		t.Fatalf("saveRemoteProfilesAtomic: %v", err)
+	}
+
+	res, err := app.ReorderRelayPoolEntries([]string{"m2", FreeP2PRelayGroupID, "m1"})
+	if err != nil {
+		t.Fatalf("ReorderRelayPoolEntries: %v", err)
+	}
+	wantIDs := []string{"m2", "f1", "f2", "m1", "m3"}
+	gotIDs := make([]string, len(res.RelayPool))
+	for i, e := range res.RelayPool {
+		gotIDs[i] = e.ID
+	}
+	if !stringSlicesEqual(gotIDs, wantIDs) {
+		t.Fatalf("reordered pool IDs = %v, want %v", gotIDs, wantIDs)
+	}
+	vEntries := app.viewerRelayPoolEntries()
+	wantViewerIDs := []string{"m2", FreeP2PRelayGroupID, "m1", "m3"}
+	gotViewerIDs := make([]string, len(vEntries))
+	for i, e := range vEntries {
+		gotViewerIDs[i] = e.ID
+	}
+	if !stringSlicesEqual(gotViewerIDs, wantViewerIDs) {
+		t.Fatalf("viewerRelayPoolEntries IDs = %v, want %v", gotViewerIDs, wantViewerIDs)
+	}
+	// Existing selections must keep their original order.
+	loadedSt, _, err := loadRelayPoolStateFromPath(app.relayPoolFilePath())
+	if err != nil {
+		t.Fatalf("reload pool: %v", err)
+	}
+	if !stringSlicesEqual(loadedSt.HostRelayIDs, []string{"m1", "f1", "f2"}) ||
+		!stringSlicesEqual(loadedSt.DefaultPairIDs, []string{"m2", "m1"}) {
+		t.Fatalf("selections order unexpectedly changed: host=%v default=%v", loadedSt.HostRelayIDs, loadedSt.DefaultPairIDs)
+	}
+	loadedProfiles, err := loadRemoteProfilesFromPath(app.clientProfilesFilePath())
+	if err != nil {
+		t.Fatalf("reload profiles: %v", err)
+	}
+	if len(loadedProfiles) != 1 || !stringSlicesEqual(loadedProfiles[0].RelayPoolIDs, []string{"m1", "m2"}) {
+		t.Fatalf("profile relayPoolIds unexpectedly changed: %+v", loadedProfiles)
 	}
 }

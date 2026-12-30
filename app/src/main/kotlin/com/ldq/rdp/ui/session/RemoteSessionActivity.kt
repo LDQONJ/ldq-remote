@@ -1820,16 +1820,24 @@ class RemoteSessionActivity : FragmentActivity() {
       sessionState = curSession,
       targetWidth = updated.width,
       targetHeight = updated.height,
+      isLinuxProportionalScale = updated.isLinuxHost &&
+        updated.useVirtualDisplay &&
+        com.ldq.rdp.model.normalizeLinuxScaleMode(updated.linuxScaleMode) == com.ldq.rdp.model.LINUX_SCALE_MODE_PROPORTIONAL,
+      scalePercent = updated.streamScalePercent,
     )
     val androidResChanged = updated.isAndroidHost &&
       (updated.androidResolutionMode != prevProfile.androidResolutionMode ||
         updated.width != prevProfile.width ||
         updated.height != prevProfile.height)
+    val linuxScaleModeChanged = updated.isLinuxHost &&
+      com.ldq.rdp.model.normalizeLinuxScaleMode(updated.linuxScaleMode) !=
+      com.ldq.rdp.model.normalizeLinuxScaleMode(prevProfile.linuxScaleMode)
     val displaySelectionChanged = !updated.isAndroidHost &&
       (updated.selectedDisplayId != prevProfile.selectedDisplayId ||
         updated.displayOverrides != prevProfile.displayOverrides)
     val streamParamsChanged =
       androidResChanged ||
+        linuxScaleModeChanged ||
         (!updated.isAndroidHost && (updated.width != prevProfile.width || updated.height != prevProfile.height)) ||
         streamResolutionMismatch ||
         updated.streamFps != prevProfile.streamFps ||
@@ -1877,6 +1885,7 @@ class RemoteSessionActivity : FragmentActivity() {
             streamScalePercent = updated.streamScalePercent,
             blockHostInput = updated.blockHostInput,
             androidResolutionMode = updated.androidResolutionMode,
+            linuxScaleMode = updated.linuxScaleMode,
             hostScreenWidth = updated.hostScreenWidth,
             hostScreenHeight = updated.hostScreenHeight,
             preferHevc = updated.preferHevc,
@@ -3539,12 +3548,24 @@ internal fun hasLiveStreamResolutionMismatch(
   sessionState: RdpSessionState,
   targetWidth: Int,
   targetHeight: Int,
+  isLinuxProportionalScale: Boolean = false,
+  scalePercent: Int = 100,
 ): Boolean {
   val connected = sessionState as? RdpSessionState.Connected ?: return false
   if (connected.width <= 0 || connected.height <= 0 || targetWidth <= 0 || targetHeight <= 0) {
     return false
   }
-  return connected.width != targetWidth || connected.height != targetHeight
+  if (connected.width == targetWidth && connected.height == targetHeight) {
+    return false
+  }
+  if (isLinuxProportionalScale && scalePercent > 100) {
+    val expW = (((targetWidth * 100.0 / scalePercent) / 2.0).roundToInt() * 2).coerceIn(640, 4096)
+    val expH = (((targetHeight * 100.0 / scalePercent) / 2.0).roundToInt() * 2).coerceIn(480, 4096)
+    if (kotlin.math.abs(connected.width - expW) <= 4 && kotlin.math.abs(connected.height - expH) <= 4) {
+      return false
+    }
+  }
+  return true
 }
 
 internal fun resolveControlPanelStatusSubtitle(

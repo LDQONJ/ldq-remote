@@ -349,6 +349,12 @@ func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserve
 		}
 		wantFramed := int(other.viewCols) != int(c) || int(other.viewRows) != int(r)
 		if preserveSelfIfMatched && wasAlreadyMatchedActive && other.id == sub.id && !wantFramed {
+			if dimChanged {
+				// cvt does not reflow or push scrollback on Resize(), whereas libvterm/Termux do;
+				// queue a primary resync so exiting alt-screen (btop/nano/vim/agy) immediately
+				// re-aligns screen content and cursor row without flickering mid-drag.
+				other.needsPrimarySync = true
+			}
 			continue
 		}
 		shouldRefresh := dimChanged || (other.id == sub.id && other.isFramed) || other.isFramed != wantFramed
@@ -612,6 +618,8 @@ func (d *sessionDaemon) readLoop() {
 						primarySyncSnap = renderMatchedSnapshot(d.emu, d.modes)
 						if osc := d.suggest.CurrentOSCBytes(); len(osc) > 0 {
 							primarySyncSnap = append(primarySyncSnap, osc...)
+						} else {
+							primarySyncSnap = append(primarySyncSnap, "\x1b]7771;c\x1b\\"...)
 						}
 					}
 					if !d.enqueueBytesLocked(sub, primarySyncSnap, seqEnd) {

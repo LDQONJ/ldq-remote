@@ -89,6 +89,7 @@ typedef struct LdqTermState {
     int32_t cursor_col;
     int32_t mouse_mode;
     bool alt_screen;
+    bool framed_mode;
     bool cursor_visible;
     bool has_selection;
 } LdqTermState;

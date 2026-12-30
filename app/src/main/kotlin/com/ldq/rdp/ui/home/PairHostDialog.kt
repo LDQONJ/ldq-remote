@@ -295,7 +295,7 @@ fun PairHostDialog(
       }
       isPairing = false
       statusHint = null
-      result.onSuccess { paired ->
+      result.mapCatching { paired ->
         AndroidHostCoordinator.refreshTrustedClients(context)
         onPaired(paired)
       }.onFailure { err ->
@@ -456,8 +456,9 @@ fun PairHostDialog(
             pool = relayPool,
             selectedIds = selectedPoolIds,
             onSelectionChange = { next ->
-              selectedPoolIds = next
-              onDefaultSelectedIdsChange(next)
+              runCatching { onDefaultSelectedIdsChange(next) }
+                .onSuccess { selectedPoolIds = next }
+                .onFailure { errorText = it.message ?: "保存默认节点失败，请稍后重试" }
             },
             onManagePool = {
               onDismiss()

@@ -244,6 +244,7 @@ void ldq_term_buffer_get_state(const LdqTermBuffer* buf, LdqTermState* out_state
     out_state->cursor_col = cp.col;
     out_state->mouse_mode = buf->impl->mouseMode();
     out_state->alt_screen = buf->impl->altScreen();
+    out_state->framed_mode = buf->impl->framedMode();
     out_state->cursor_visible = buf->impl->cursorVisible();
     out_state->has_selection = buf->impl->hasSelection();
 }
@@ -403,7 +404,7 @@ char* ldq_term_buffer_copy_ghost_suggestion(const LdqTermBuffer* buf, LdqTermGho
         out_meta->col = 0;
         out_meta->cursor_at_end = false;
     }
-    if (!buf || !buf->impl) return nullptr;
+    if (!buf || !buf->impl || !buf->impl->canRenderGhost()) return nullptr;
     const ldq::termui::TermGhostSuggestion& g = buf->impl->ghostSuggestion();
     if (!g.active || g.suffix.empty()) return nullptr;
     if (out_meta) {

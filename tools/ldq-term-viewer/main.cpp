@@ -562,7 +562,7 @@ private:
             GetClientRect(hwnd, &rc);
             rc.left += 1;
             uint32_t cBg = 0, cFg = 0, cMuted = 0;
-            TermRenderer::getPanelSearchColors(self->scheme_.isLight, cBg, cFg, cMuted);
+            TermRenderer::getPanelSearchColors(self->appTheme_ == "light", cBg, cFg, cMuted);
             HFONT oldF = self->fontSearchFont_
                              ? static_cast<HFONT>(SelectObject(hdc, self->fontSearchFont_))
                              : nullptr;
@@ -1667,7 +1667,7 @@ private:
       fontSearchBgBrush_ = nullptr;
     }
     uint32_t cBg = 0, cFg = 0, cMuted = 0;
-    TermRenderer::getPanelSearchColors(scheme_.isLight, cBg, cFg, cMuted);
+    TermRenderer::getPanelSearchColors(appTheme_ == "light", cBg, cFg, cMuted);
     fontSearchBgBrush_ = CreateSolidBrush(rgbToColorRef(cBg));
   }
 
@@ -2870,7 +2870,7 @@ private:
           if (!fontSearchBgBrush_) updateFontSearchBrush();
           HDC hdc = reinterpret_cast<HDC>(wp);
           uint32_t cBg = 0, cFg = 0, cMuted = 0;
-          TermRenderer::getPanelSearchColors(scheme_.isLight, cBg, cFg, cMuted);
+          TermRenderer::getPanelSearchColors(appTheme_ == "light", cBg, cFg, cMuted);
           SetTextColor(hdc, rgbToColorRef(cFg));
           SetBkColor(hdc, rgbToColorRef(cBg));
           return reinterpret_cast<LRESULT>(fontSearchBgBrush_);
@@ -2961,6 +2961,7 @@ private:
         st.spinnerAngle = spinnerAngle_;
         st.prefs = prefs_;
         st.scheme = scheme_;
+        st.panelIsLight = (appTheme_ == "light");
         renderer_.render(st);
         EndPaint(hwnd, &ps);
         if (fontSearchHwnd_) positionFontSearchEdit();
@@ -3787,6 +3788,16 @@ private:
           int mod = currentVTermMod();
           for (int i = 0; i < count; ++i) {
             t->buf->sendMouseButton(btn, true, mod);
+          }
+          return 0;
+        }
+        if (!(GetKeyState(VK_SHIFT) & 0x8000) && t->buf->altScreen()) {
+          if (!t->buf->framedMode() && t->status == TabStatus::Connected) {
+            int key = steps > 0 ? VTERM_KEY_UP : VTERM_KEY_DOWN;
+            int count = std::min(std::abs(steps) * 3, 10);
+            for (int i = 0; i < count; ++i) {
+              t->buf->sendKey(key, VTERM_MOD_NONE);
+            }
           }
           return 0;
         }

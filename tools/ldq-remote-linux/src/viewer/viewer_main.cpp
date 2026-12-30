@@ -1371,6 +1371,7 @@ class RemoteViewerApp {
       if (msg.hostScreenWidth > 0) cfg_.hostScreenWidth = msg.hostScreenWidth;
       if (msg.hostScreenHeight > 0) cfg_.hostScreenHeight = msg.hostScreenHeight;
       if (!msg.androidResolutionMode.empty()) cfg_.androidResolutionMode = msg.androidResolutionMode;
+      if (!msg.linuxScaleMode.empty()) cfg_.linuxScaleMode = stream::normalizeLinuxScaleMode(msg.linuxScaleMode);
       cfg_.scalePercent = msg.scalePercent;
       if (msg.streamFps >= 15 && msg.streamFps <= 120) cfg_.streamFps = msg.streamFps;
       cfg_.targetBitrateMbps = msg.targetBitrateMbps;
@@ -1874,11 +1875,14 @@ class RemoteViewerApp {
     int androidCode = cfg_.isAndroidHost()
                           ? stream::wireCodeForAndroidResolutionMode(cfg_.androidResolutionMode)
                           : stream::ANDROID_RES_MODE_NONE;
+    int linuxScaleCode = cfg_.isLinuxHost()
+                             ? stream::wireCodeForLinuxScaleMode(cfg_.linuxScaleMode)
+                             : stream::LINUX_SCALE_MODE_NONE;
     streamClient_.sendVideoConfig(
         wantW, wantH, cfg_.streamFps, cfg_.targetBitrateMbps,
         cfg_.preferHevc, cfg_.useVirtualDisplay, cfg_.privacyScreen,
         cfg_.redirectAudio, cfg_.lockOnDisconnect, cfg_.scalePercent,
-        cfg_.blockHostInput, androidCode);
+        cfg_.blockHostInput, androidCode, linuxScaleCode);
     if (persist) {
       ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
     }
@@ -2264,6 +2268,12 @@ class RemoteViewerApp {
     };
     cb.onSetAndroidResolutionMode = [this](const std::string& mode) {
       cfg_.androidResolutionMode = stream::normalizeAndroidResolutionMode(mode);
+      beginAdaptingResolution(8000);
+      pushVideoConfigToRemote(true);
+      refreshHudSnapshot();
+    };
+    cb.onSetLinuxScaleMode = [this](const std::string& mode) {
+      cfg_.linuxScaleMode = stream::normalizeLinuxScaleMode(mode);
       beginAdaptingResolution(8000);
       pushVideoConfigToRemote(true);
       refreshHudSnapshot();

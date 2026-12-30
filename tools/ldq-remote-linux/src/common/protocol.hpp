@@ -78,6 +78,12 @@ constexpr uint8_t CFG_FLAG_LOCK_ON_DISCONNECT = 0x20;
 constexpr uint8_t CFG_FLAG_EXTEND_DISPLAY = 0x40;
 constexpr uint8_t CFG_FLAG_BLOCK_HOST_INPUT = 0x80;
 
+// Optional byte 9 in MSG_HELLO / MSG_SET_VIDEO_CONFIG when targeting a Linux host
+// (non-overlapping with Android resolution wire modes 1..5 and extend placement 1..4).
+constexpr uint8_t LINUX_SCALE_MODE_WIRE_NONE = 0x00;
+constexpr uint8_t LINUX_SCALE_MODE_WIRE_PROPORTIONAL = 0x10;
+constexpr uint8_t LINUX_SCALE_MODE_WIRE_FRACTIONAL = 0x11;
+
 constexpr uint8_t KEY_FLAG_DOWN = 0x01;
 constexpr uint8_t KEY_FLAG_EXTENDED = 0x02;
 constexpr uint8_t KEY_FLAG_HAS_NUMLOCK = 0x04;

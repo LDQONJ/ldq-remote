@@ -389,6 +389,49 @@ fun buildRelayPoolDisplayItems(pool: List<RelayPoolEntry>): List<RelayPoolDispla
   return out
 }
 
+fun reorderRelayPoolEntries(
+  entries: List<RelayPoolEntry>,
+  orderedIds: List<String>,
+): List<RelayPoolEntry> {
+  if (entries.size <= 1 || orderedIds.isEmpty()) return entries
+  val freeEntries = entries.filter(::isFreeP2PRelayEntry)
+  val freeIds = freeEntries.mapTo(hashSetOf()) { it.id }
+  val byId = entries.associateBy { it.id }
+
+  val out = ArrayList<RelayPoolEntry>(entries.size)
+  val placed = HashSet<String>(entries.size)
+  var freePlaced = false
+
+  fun placeFreeGroup() {
+    if (freePlaced || freeEntries.isEmpty()) return
+    freePlaced = true
+    for (fe in freeEntries) {
+      if (placed.add(fe.id)) {
+        out.add(fe)
+      }
+    }
+  }
+
+  for (rawId in orderedIds) {
+    val id = rawId.trim()
+    if (id.isEmpty()) continue
+    if (id == FREE_P2P_GROUP_ID || id in freeIds) {
+      placeFreeGroup()
+      continue
+    }
+    val entry = byId[id] ?: continue
+    if (placed.add(id)) {
+      out.add(entry)
+    }
+  }
+  for (entry in entries) {
+    if (placed.add(entry.id)) {
+      out.add(entry)
+    }
+  }
+  return if (out.map { it.id } == entries.map { it.id }) entries else out
+}
+
 fun isRelayPoolDisplayItemSelected(
   item: RelayPoolDisplayItem,
   selectedIds: List<String>,
@@ -811,6 +854,7 @@ data class ConnectionProfile(
   val hostScreenWidth: Int = 0,
   val hostScreenHeight: Int = 0,
   val androidResolutionMode: String = AndroidResolutionPolicy.MODE_AUTO,
+  val linuxScaleMode: String = LINUX_SCALE_MODE_PROPORTIONAL,
   val sessionProtocol: SessionProtocol = SessionProtocol.RDP,
   val width: Int = DeviceDisplayResolver.FALLBACK_WIDTH,
   val height: Int = DeviceDisplayResolver.FALLBACK_HEIGHT,
@@ -1301,4 +1345,22 @@ fun resolveVideoEncoderSubtitle(
     return "指定 $gpuName 硬件编码，跨卡自动高速直传"
   }
   return "优先使用屏幕所在显卡硬件编码，不可用时自动回退 CPU"
+}
+
+const val LINUX_SCALE_MODE_PROPORTIONAL = "proportional"
+const val LINUX_SCALE_MODE_FRACTIONAL = "fractional"
+
+fun normalizeLinuxScaleMode(raw: String?): String = when (raw?.trim()?.lowercase()) {
+  LINUX_SCALE_MODE_FRACTIONAL, "hidpi", "supersample" -> LINUX_SCALE_MODE_FRACTIONAL
+  else -> LINUX_SCALE_MODE_PROPORTIONAL
+}
+
+fun linuxScaleModeLabel(raw: String?): String = when (normalizeLinuxScaleMode(raw)) {
+  LINUX_SCALE_MODE_FRACTIONAL -> "分数缩放"
+  else -> "等比放大"
+}
+
+fun linuxScaleModeSubtitle(raw: String?): String = when (normalizeLinuxScaleMode(raw)) {
+  LINUX_SCALE_MODE_FRACTIONAL -> "启用桌面高分缩放，文字更锐利；X11 下部分应用可能缩放异常且显卡占用较高"
+  else -> "按逻辑分辨率等比放大，兼容全部应用且显卡占用更低（推荐）"
 }

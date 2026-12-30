@@ -147,4 +147,22 @@ public class TerminalEmulatorGhostSuggestionTest {
         assertEquals("in-place gcloud spinner at matched width must stay on row 1", 1, emu.getCursorRow());
         assertEquals(37, emu.getCursorCol());
     }
+
+    @Test
+    public void hidesDetachedGhostWhenHostCursorRowDriftsFromViewerCursor() {
+        TerminalEmulator emu = new TerminalEmulator(new DummyOutput(), 80, 30, 10, 20, 100, null);
+        feed(emu, "$ adb -s");
+        assertEquals(0, emu.getCursorRow());
+        assertEquals(8, emu.getCursorCol());
+
+        // Host reports cursorAtEnd=true on row 1 while viewer cursor is on row 0: must neither draw nor accept.
+        feed(emu, oscSuggest(1, 8, true, " s8p:5555 install"));
+        assertNull(emu.getGhostSuggestion());
+        assertFalse(emu.canAcceptGhostAtCursor());
+
+        // When host and viewer match on row 0 col 8, ghost displays and Right-Arrow accepts normally.
+        feed(emu, oscSuggest(0, 8, true, " s8p:5555 install"));
+        assertNotNull(emu.getGhostSuggestion());
+        assertTrue(emu.canAcceptGhostAtCursor());
+    }
 }

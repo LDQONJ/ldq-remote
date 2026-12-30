@@ -31,6 +31,7 @@ type viewerInitPayload struct {
 	HostScreenWidth       int    `json:"hostScreenWidth,omitempty"`
 	HostScreenHeight      int    `json:"hostScreenHeight,omitempty"`
 	AndroidResolutionMode string `json:"androidResolutionMode,omitempty"`
+	LinuxScaleMode        string `json:"linuxScaleMode,omitempty"`
 	SessionProtocol       string `json:"sessionProtocol"`
 	Host                string `json:"host"`
 	Port                int    `json:"port"`
@@ -161,6 +162,7 @@ type viewerInboundCmd struct {
 	HostScreenWidth       int                      `json:"hostScreenWidth,omitempty"`
 	HostScreenHeight      int                      `json:"hostScreenHeight,omitempty"`
 	AndroidResolutionMode string                   `json:"androidResolutionMode,omitempty"`
+	LinuxScaleMode        string                   `json:"linuxScaleMode,omitempty"`
 	ScalePercent          int                      `json:"scalePercent,omitempty"`
 	Fullscreen          bool                     `json:"fullscreen,omitempty"`
 	InterceptSystemKeys *bool                    `json:"interceptSystemKeys,omitempty"`
@@ -600,6 +602,7 @@ func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 		"hostScreenWidth":       profile.HostScreenWidth,
 		"hostScreenHeight":      profile.HostScreenHeight,
 		"androidResolutionMode": profile.AndroidResolutionMode,
+		"linuxScaleMode":        profile.LinuxScaleMode,
 		"scalePercent":          profile.ScalePercent,
 		"streamFps":         profile.StreamFps,
 		"targetBitrateMbps": profile.TargetBitrateMbps,
@@ -681,6 +684,7 @@ func buildViewerInitPayloadWithPrefsAndPool(profile RemoteHostProfile, targetHos
 		HostScreenWidth:       profile.HostScreenWidth,
 		HostScreenHeight:      profile.HostScreenHeight,
 		AndroidResolutionMode: profile.AndroidResolutionMode,
+		LinuxScaleMode:        profile.LinuxScaleMode,
 		SessionProtocol:       normalizeSessionProtocol(profile.SessionProtocol),
 		Host:                cleanHost,
 		Port:                targetPort,

@@ -72,6 +72,7 @@ final class DesktopControlClient {
             "hostScreenWidth": cfg.hostScreenWidth,
             "hostScreenHeight": cfg.hostScreenHeight,
             "androidResolutionMode": cfg.isHostAndroid ? normalizeAndroidResolutionMode(cfg.androidResolutionMode) : "",
+            "linuxScaleMode": cfg.isHostLinux ? normalizeLinuxScaleMode(cfg.linuxScaleMode) : "",
             "scalePercent": cfg.scalePercent,
             "fullscreen": cfg.fullscreen,
             "interceptSystemKeys": cfg.interceptSystemKeys,

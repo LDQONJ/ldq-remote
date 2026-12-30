@@ -91,6 +91,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
 
     private var prefs = TermPrefs()
     private var scheme: TermColorScheme = TermColorScheme.resolve(schemeId: "auto", themeOverride: "follow", appTheme: "dark")
+    private var panelIsLight = false
     private var deviceName = "远程终端"
     private var routeBadge = ""
     private var tunnelConnected = false
@@ -260,7 +261,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         return nil
     }
 
-    func updateState(prefs: TermPrefs, scheme: TermColorScheme, deviceName: String,
+    func updateState(prefs: TermPrefs, scheme: TermColorScheme, panelIsLight: Bool = false, deviceName: String,
                      routeBadge: String, tunnelConnected: Bool, tabCount: Int,
                      gridCols: Int, gridRows: Int, credLabel: String,
                      isDarwinHost: Bool, isLinuxHost: Bool = false, localMode: Bool = false,
@@ -268,6 +269,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
                      resolvedLatinFamily: String) {
         self.prefs = prefs
         self.scheme = scheme
+        self.panelIsLight = panelIsLight
         self.deviceName = deviceName
         self.routeBadge = routeBadge
         self.tunnelConnected = tunnelConnected
@@ -411,7 +413,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
             }
             return
         }
-        let pal = TermHudPalette.forTheme(isLight: scheme.isLight)
+        let pal = TermHudPalette.forTheme(isLight: panelIsLight)
         let panel = calcPanelRect()
         let box = calcSearchBoxRect(panel: panel)
         let rightReserve: CGFloat = fontSearchQuery.isEmpty ? 8.0 : 28.0
@@ -702,9 +704,17 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         case .themeFollow:
             updatePrefs { $0.themeOverride = "follow"; $0.colorSchemeId = "auto" }
         case .themeDark:
-            updatePrefs { $0.themeOverride = "dark"; $0.colorSchemeId = "auto" }
+            updatePrefs { prefs in
+                let cur = TermColorScheme.all().first(where: { $0.id == prefs.colorSchemeId })
+                prefs.themeOverride = "dark"
+                if cur == nil || cur?.isLight == true { prefs.colorSchemeId = "auto" }
+            }
         case .themeLight:
-            updatePrefs { $0.themeOverride = "light"; $0.colorSchemeId = "auto" }
+            updatePrefs { prefs in
+                let cur = TermColorScheme.all().first(where: { $0.id == prefs.colorSchemeId })
+                prefs.themeOverride = "light"
+                if cur == nil || cur?.isLight == false { prefs.colorSchemeId = "auto" }
+            }
         case .contrastOff:
             updatePrefs { $0.contrastBoost = "off" }
         case .contrastBalanced:
@@ -712,7 +722,12 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
         case .contrastHigh:
             updatePrefs { $0.contrastBoost = "high" }
         case let .schemeChip(sid):
-            updatePrefs { $0.colorSchemeId = sid }
+            updatePrefs { prefs in
+                prefs.colorSchemeId = sid
+                if let sc = TermColorScheme.all().first(where: { $0.id == sid }) {
+                    prefs.themeOverride = sc.isLight ? "light" : "dark"
+                }
+            }
         case .credManage:
             closePanel()
             delegate?.hudDidRequestManageCreds()
@@ -967,7 +982,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
     }
 
     private func drawPanel(ctx: CGContext) {
-        let pal = TermHudPalette.forTheme(isLight: scheme.isLight)
+        let pal = TermHudPalette.forTheme(isLight: panelIsLight)
         let pad: CGFloat = 12.0
         let panel = calcPanelRect()
 
@@ -1167,7 +1182,7 @@ final class TermHudOverlayView: NSView, NSTextFieldDelegate {
                 let dragBlue = NSColor(srgbRed: 59.0 / 255.0, green: 130.0 / 255.0, blue: 246.0 / 255.0, alpha: 1.0)
                 if isDragging {
                     self.drawRoundRect(ctx: ctx, rect: rt.offsetBy(dx: 0, dy: 2.5), radius: 11.0,
-                                       fill: NSColor.black.withAlphaComponent(self.scheme.isLight ? 0.16 : 0.36), stroke: nil)
+                                       fill: NSColor.black.withAlphaComponent(self.panelIsLight ? 0.16 : 0.36), stroke: nil)
                 }
                 if def.2 {
                     self.drawRoundRect(ctx: ctx, rect: rt, radius: 11.0,
