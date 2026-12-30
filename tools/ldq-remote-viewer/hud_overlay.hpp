@@ -19,6 +19,8 @@ struct HudCallbacks {
   std::function<void(bool enabled)> onToggleMicrophone;
   std::function<void(int percent, bool persist)> onSetAudioVolume;
   std::function<void(const std::string& codec)> onSetMicrophoneCodec;
+  std::function<void(bool enabled)> onToggleShowMicFloating;
+  std::function<float()> onQueryMicLevel;
   std::function<void()> onToggleFloating;
   std::function<void()> onToggleFloatingSize;
   std::function<void()> onToggleOrientation;
@@ -193,6 +195,11 @@ class HudOverlay {
     if (reason == "peer_unpaired") return L"对方已解除配对";
     return L"连接已被断开";
   }
+  bool isMicFloatingSupersededOnCapsule() const {
+    return cfg_.sessionProtocol == "DIRECT_STREAM" &&
+           (cfg_.hostOs.empty() || cfg_.hostOs == "windows") &&
+           cfg_.showMicFloatingButton && !isViewOnly_ && !isFloating_;
+  }
   std::wstring capsuleDisplayText() const {
     if (isSessionEnded_) {
       return sessionEndedCapsuleText(sessionEndedReason_);
@@ -201,12 +208,15 @@ class HudOverlay {
     if (isReconnecting_) return L"正在自动重连...";
     if (!isConnected_ && isConnecting_) return L"正在连接...";
     if (isAdaptingResolution_) return L"正在适配分辨率...";
-    if (micState_ == stream::MicState::Streaming) return L"控制 · 麦克风开启";
+    if (micState_ == stream::MicState::Streaming && !isMicFloatingSupersededOnCapsule()) {
+      return L"控制 · 麦克风开启";
+    }
     return isTempSuspended_ ? L"控制 · 已暂停" : L"控制";
   }
   bool isCompactControlIconMode() const {
     return !isSessionEnded_ && !isHostUpdating_ && !isReconnecting_ && isConnected_ &&
-           !isAdaptingResolution_ && !isTempSuspended_ && micState_ != stream::MicState::Streaming;
+           !isAdaptingResolution_ && !isTempSuspended_ &&
+           (micState_ != stream::MicState::Streaming || isMicFloatingSupersededOnCapsule());
   }
   bool isPanelOpen() const { return panelOpen_; }
   bool isFloatingMode() const { return isFloating_; }
@@ -237,6 +247,14 @@ class HudOverlay {
     callbacks_.onSendSpecialAction(stream::SPECIAL_ANDROID_SWITCH_IME);
     return true;
   }
+  bool isMicFloatingButtonVisible() const { return shouldShowMicFloatingButton(); }
+  bool clickMicFloatingForTest() {
+    if (!shouldShowMicFloatingButton() || !callbacks_.onToggleMicrophone) return false;
+    callbacks_.onToggleMicrophone(!stream::micEnabled(micState_));
+    return true;
+  }
+  float micSmoothedLevelForTest() const { return micSmoothedLevel_; }
+  void tickMicLevelAnimationForTest() { tickMicLevelAnimation(); }
   bool isBottomNavVisible() const { return shouldShowBottomNavBar(); }
   bool clickBottomNavForTest(int tabIndex) {
     if (!shouldShowBottomNavBar() || isViewOnly_ || !callbacks_.onSendSpecialAction) return false;
@@ -250,6 +268,7 @@ class HudOverlay {
   HWND imePillWindow() const { return imePillHwnd_; }
   HWND capsuleWindow() const { return capsuleHwnd_; }
   HWND imeSwitchWindow() const { return imeSwitchHwnd_; }
+  HWND micFloatingWindow() const { return micFloatingHwnd_; }
   HWND panelWindow() const { return panelHwnd_; }
   HWND waitWindow() const { return waitHwnd_; }
   HWND floatingOverlayWindow() const { return floatingOverlayHwnd_; }
@@ -318,6 +337,7 @@ class HudOverlay {
       SET_AUDIO_VOLUME_SLIDER,
       TOGGLE_MICROPHONE,
       SET_MICROPHONE_CODEC,
+      TOGGLE_SHOW_MIC_FLOATING,
       TOGGLE_MUTE_WHEN_UNFOCUSED,
       TOGGLE_STREAM_LOCK,
       TOGGLE_REQUIRE_AUTH,
@@ -419,6 +439,7 @@ class HudOverlay {
   static LRESULT CALLBACK imePillWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK capsuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK imeSwitchWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+  static LRESULT CALLBACK micFloatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK waitWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -428,6 +449,9 @@ class HudOverlay {
   void renderRightOrbButton(HWND targetHwnd, int winX, int winY, int sz, int iconId, bool hovered);
   void renderCapsule(int winX, int winY);
   void renderImeSwitchButton(int winX, int winY);
+  void renderMicFloatingButton(int winX, int winY);
+  void syncMicLevelTimer();
+  void tickMicLevelAnimation();
   void syncBottomNavSurface(bool repaint = true);
   bool queryBottomNavClientRect(RECT& outRc) const;
   void renderPanel(int winX, int winY, int anchorLocalX, int anchorLocalY);
@@ -435,6 +459,12 @@ class HudOverlay {
   void renderFloatingOverlay(int winX, int winY);
   bool shouldShowImeSwitchButton() const {
     return cfg_.isAndroidHost() && remoteImeShown_ && isConnected_ &&
+           !isViewOnly_ && !panelOpen_ && !isFloating_ && !isWaitModalVisible();
+  }
+  bool shouldShowMicFloatingButton() const {
+    return cfg_.sessionProtocol == "DIRECT_STREAM" &&
+           (cfg_.hostOs.empty() || cfg_.hostOs == "windows") &&
+           cfg_.showMicFloatingButton && isConnected_ &&
            !isViewOnly_ && !panelOpen_ && !isFloating_ && !isWaitModalVisible();
   }
   bool shouldShowBottomNavBar() const {
@@ -450,6 +480,7 @@ class HudOverlay {
   void repositionImePill();
   void repositionCapsule();
   void repositionImeSwitchButton();
+  void repositionMicFloatingButton();
   void repositionBottomNavBar();
   void repositionPanel();
   void repositionWaitModal();
@@ -507,6 +538,7 @@ class HudOverlay {
   HWND imePillHwnd_ = nullptr;
   HWND capsuleHwnd_ = nullptr;
   HWND imeSwitchHwnd_ = nullptr;
+  HWND micFloatingHwnd_ = nullptr;
   HWND panelHwnd_ = nullptr;
   HWND waitHwnd_ = nullptr;
   HWND floatingOverlayHwnd_ = nullptr;
@@ -574,6 +606,15 @@ class HudOverlay {
   bool draggingImeSwitch_ = false;
   bool imeSwitchMoved_ = false;
   POINT imeSwitchDragStartScreen_{};
+  bool hoverMicFloating_ = false;
+  bool draggingMicFloating_ = false;
+  bool micFloatingMoved_ = false;
+  POINT micFloatingDragStartScreen_{};
+  bool micLevelTimerActive_ = false;
+  float micSmoothedLevel_ = 0.0f;
+  float micLastDrawnLevel_ = 0.0f;
+  std::wstring micToastText_;
+  ULONGLONG micToastExpireTick_ = 0;
   int hoverBottomNavIdx_ = -1;
   int pressedBottomNavIdx_ = -1;
   bool bottomNavDragging_ = false;

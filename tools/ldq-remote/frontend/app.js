@@ -6203,6 +6203,7 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     redirectAudio: true,
     audioVolume: 100,
     microphoneCodec: "pcm",
+    showMicFloatingButton: false,
     muteWhenUnfocused: false,
     redirectClipboard: true,
     dynamicResolution: true,
@@ -6327,6 +6328,8 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   const muteUnfocusedChk = document.getElementById("reMuteWhenUnfocusedCheck");
   if (muteUnfocusedChk) muteUnfocusedChk.checked = Boolean(p.muteWhenUnfocused);
   document.getElementById("reMicrophoneCheck").checked = p.redirectMicrophone === true;
+  const showMicFloatingChk = document.getElementById("reShowMicFloatingCheck");
+  if (showMicFloatingChk) showMicFloatingChk.checked = p.showMicFloatingButton === true;
   document.getElementById("reClipCheck").checked = p.redirectClipboard !== false;
   document.getElementById("reVirtualDisplayCheck").checked = p.useVirtualDisplay !== false;
   document.getElementById("rePrivacyScreenCheck").checked = Boolean(p.privacyScreen) && (p.useVirtualDisplay !== false);
@@ -6440,6 +6443,7 @@ function applyRemoteEditorSectionScope(sectionKey, isStream, isHeadless = false)
       allow(document.getElementById("reAudioVolumeField"));
       allow(document.getElementById("reMuteWhenUnfocusedRow"));
       allow(document.getElementById("reMicrophoneRow"));
+      allow(document.getElementById("reShowMicFloatingRow"));
       allow(document.getElementById("reMicCodecField"));
     }
   } else if (sectionKey === "MORE") {
@@ -6514,9 +6518,11 @@ function syncRemoteEditorUI() {
       : "开启音频重定向后生效；切出窗口时自动静音";
   }
   document.getElementById("reMicrophoneRow").classList.toggle("hidden", isStream || isHeadless);
-  const showMicCodec = !isHeadless && isStream && (!editorState.hostOS || editorState.hostOS === "windows");
+  const showStreamMicOpts = !isHeadless && isStream && (!editorState.hostOS || editorState.hostOS === "windows");
+  const showMicFloatingRow = document.getElementById("reShowMicFloatingRow");
+  if (showMicFloatingRow) showMicFloatingRow.classList.toggle("hidden", !showStreamMicOpts);
   const micCodecField = document.getElementById("reMicCodecField");
-  if (micCodecField) micCodecField.classList.toggle("hidden", !showMicCodec);
+  if (micCodecField) micCodecField.classList.toggle("hidden", !showStreamMicOpts);
   const normMicCodec = normalizeMicCodecJS(editorState.microphoneCodec);
   editorState.microphoneCodec = normMicCodec;
   document.querySelectorAll("#reMicCodecChips .chip").forEach((c) => {
@@ -7503,6 +7509,7 @@ function wireRemoteClientEvents() {
       muteWhenUnfocused: Boolean(document.getElementById("reMuteWhenUnfocusedCheck")?.checked),
       redirectMicrophone: !isStream && document.getElementById("reMicrophoneCheck").checked,
       microphoneCodec: normalizeMicCodecJS(editorState.microphoneCodec),
+      showMicFloatingButton: Boolean(document.getElementById("reShowMicFloatingCheck")?.checked),
       redirectClipboard: document.getElementById("reClipCheck").checked,
       dynamicResolution: document.getElementById("reDynResCheck").checked,
       interceptSystemKeys: document.getElementById("reInterceptKeysCheck").checked,

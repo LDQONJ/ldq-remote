@@ -1,6 +1,28 @@
 import CLdqOpus
 import Foundation
 
+/// Computes normalized [0.0, 1.0] speech loudness from a 16-bit mono PCM16LE frame
+/// using a -50 dBFS .. -6 dBFS logarithmic curve shared across all client platforms.
+public func computeMicLevelFromPcm16(_ pcm16le: Data) -> Float {
+    let sampleCount = pcm16le.count / 2
+    guard sampleCount > 0 else { return 0 }
+    var sumSq: Double = 0
+    pcm16le.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        for i in 0..<sampleCount {
+            let lo = UInt16(base.load(fromByteOffset: i * 2, as: UInt8.self))
+            let hi = UInt16(base.load(fromByteOffset: i * 2 + 1, as: UInt8.self))
+            let s = Int16(bitPattern: lo | (hi << 8))
+            let norm = Double(s) / 32768.0
+            sumSq += norm * norm
+        }
+    }
+    let rms = sqrt(sumSq / Double(sampleCount))
+    if rms <= 1e-6 { return 0 }
+    let db = 20.0 * log10(rms)
+    return Float(min(1.0, max(0.0, (db + 50.0) / 44.0)))
+}
+
 public enum MicrophoneState: Equatable, Sendable {
     case off, permission, waiting, streaming, failed(String)
 
@@ -167,12 +189,18 @@ public struct MicrophoneSession {
         }
     }
 
-    public mutating func append(_ bytes: Data, encode: ((Data) -> Data?)? = nil, send: (Data) -> Void) {
+    public mutating func append(
+        _ bytes: Data,
+        onRawFrame: ((Data) -> Void)? = nil,
+        encode: ((Data) -> Data?)? = nil,
+        send: (Data) -> Void
+    ) {
         guard state == .streaming else { return }
         pcm.append(bytes)
         while pcm.count >= 640 {
             let rawFrame = Data(pcm.prefix(640))
             pcm.removeFirst(640)
+            onRawFrame?(rawFrame)
             let payload: Data
             if let encode {
                 guard let encoded = encode(rawFrame), !encoded.isEmpty else { continue }

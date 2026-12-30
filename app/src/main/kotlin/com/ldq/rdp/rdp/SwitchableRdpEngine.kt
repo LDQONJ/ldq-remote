@@ -150,6 +150,7 @@ class SwitchableRdpEngine(
   }
 
   internal val microphoneState = directStreamEngine.microphoneState
+  internal val microphoneLevel = directStreamEngine.microphoneLevel
 
   internal fun setMicrophoneEnabled(enabled: Boolean) {
     if (!enabled || activeProtocol == SessionProtocol.DIRECT_STREAM) {

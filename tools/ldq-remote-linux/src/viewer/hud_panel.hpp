@@ -70,6 +70,7 @@ struct HudCallbacks {
   std::function<void(int, bool)> onSetAudioVolume;
   std::function<void(bool)> onToggleMicrophone;
   std::function<void(const std::string&)> onSetMicrophoneCodec;
+  std::function<void(bool)> onSetShowMicFloating;
   std::function<void(bool)> onToggleViewOnly;
   std::function<void()> onToggleFloating;
   std::function<void()> onRotateScreen;

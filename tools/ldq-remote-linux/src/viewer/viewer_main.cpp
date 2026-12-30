@@ -1394,6 +1394,10 @@ class RemoteViewerApp {
           startMicrophone();
         }
       }
+      if (msg.hasShowMicFloatingButton) {
+        cfg_.showMicFloatingButton = msg.showMicFloatingButton;
+        queueCanvasRedraw();
+      }
       if (msg.hasMuteWhenUnfocused) cfg_.muteWhenUnfocused = msg.muteWhenUnfocused;
       cfg_.redirectClipboard = msg.redirectClipboard;
       cfg_.lockOnDisconnect = msg.lockOnDisconnect;
@@ -1906,6 +1910,9 @@ class RemoteViewerApp {
         !hasVideoInfo_ || !streamClient_.isConnected()) return;
     micHint_ = "正在确认远端设备，可关闭取消";
     micDeadline_ = nowMs() + 3000;
+    micRawLevel_.store(0.0f, std::memory_order_relaxed);
+    micSmoothedLevel_ = 0.0f;
+    micLastDrawnLevel_ = 0.0f;
     micActiveCodec_ = stream::micCodecCodeFromName(cfg_.microphoneCodec);
     streamClient_.sendMicrophoneControl(++micRequest_, true, micActiveCodec_);
     micTimerId_ = g_timeout_add(50, +[](gpointer data) -> gboolean {
@@ -1913,6 +1920,7 @@ class RemoteViewerApp {
       self->pollMicrophone();
       return self->micTimerId_ ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
     }, this);
+    queueCanvasRedraw();
   }
 
   void stopMicrophone(const std::string& reason = {}) {
@@ -1923,11 +1931,15 @@ class RemoteViewerApp {
       micOpusEncoder_.reset();
       streamClient_.sendMicrophoneControl(micRequest_, false);
     }
+    micRawLevel_.store(0.0f, std::memory_order_relaxed);
+    micSmoothedLevel_ = 0.0f;
+    micLastDrawnLevel_ = 0.0f;
     micHint_ = reason.empty() ? "本机麦克风传到远端，仅本次会话" : reason;
     if (!reason.empty()) {
       showToast(reason);
       refreshHudSnapshot();
     }
+    queueCanvasRedraw();
   }
 
   void onMicrophoneStatus(uint32_t request, uint8_t status) {
@@ -1956,6 +1968,9 @@ class RemoteViewerApp {
     micCaptureDeadline_.store(micDeadline_);
     if (!micCapture_->start([this, reqId, useOpus](const MicrophoneCapture::Frame& frame) {
           micCaptureDeadline_.store(nowMs() + 3000);
+          micRawLevel_.store(
+              computeMicLevelFromPcm16(frame.data(), frame.size()),
+              std::memory_order_relaxed);
           if (useOpus) {
             std::vector<uint8_t> encoded;
             if (micOpusEncoder_ && micOpusEncoder_->encodeFrame(frame.data(), frame.size(), encoded)) {
@@ -1971,6 +1986,7 @@ class RemoteViewerApp {
     }
     micHint_ = "传输中，远端应用请选择 CABLE Output";
     refreshHudSnapshot();
+    queueCanvasRedraw();
   }
 
   void pollMicrophone() {
@@ -1981,6 +1997,20 @@ class RemoteViewerApp {
     if (!micCapture_) return;
     if (now >= micCaptureDeadline_.load() || !micCapture_->isHealthy()) {
       stopMicrophone("请检查本机默认麦克风和录音权限");
+      return;
+    }
+    if (shouldShowMicFloatingOrb()) {
+      const float target = std::clamp(micRawLevel_.load(std::memory_order_relaxed), 0.0f, 1.0f);
+      const float alpha = (target > micSmoothedLevel_) ? 0.65f : 0.25f;
+      micSmoothedLevel_ += (target - micSmoothedLevel_) * alpha;
+      if (micSmoothedLevel_ < 0.015f && target < 0.015f) {
+        micSmoothedLevel_ = 0.0f;
+      }
+      if (std::fabs(micSmoothedLevel_ - micLastDrawnLevel_) >= 0.008f ||
+          (micSmoothedLevel_ == 0.0f && micLastDrawnLevel_ > 0.0f)) {
+        micLastDrawnLevel_ = micSmoothedLevel_;
+        queueCanvasRedraw();
+      }
     }
   }
 
@@ -2143,6 +2173,13 @@ class RemoteViewerApp {
         startMicrophone();
       }
       refreshHudSnapshot();
+    };
+    cb.onSetShowMicFloating = [this](bool en) {
+      if (cfg_.showMicFloatingButton == en) return;
+      cfg_.showMicFloatingButton = en;
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      refreshHudSnapshot();
+      queueCanvasRedraw();
     };
     cb.onToggleViewOnly = [this](bool en) {
       if (en) stopMicrophone();
@@ -2518,6 +2555,12 @@ class RemoteViewerApp {
            !viewOnly_ && !hudPanel_.isOpen() && !hudPanel_.isWaitModalVisible() && !isFloating_;
   }
 
+  bool shouldShowMicFloatingOrb() const {
+    return cfg_.isWindowsHost() && cfg_.showMicFloatingButton &&
+           streamClient_.isConnected() && hasVideoInfo_ &&
+           !viewOnly_ && !hudPanel_.isOpen() && !hudPanel_.isWaitModalVisible() && !isFloating_;
+  }
+
   RectD computeAndroidImeOrbRect(int w, int h, const RectD& cap) const {
     const double sz = 40.0, gap = 8.0, marginR = 8.0, marginV = 8.0;
     const double x = std::max(marginR, static_cast<double>(w) - sz - marginR);
@@ -2822,6 +2865,59 @@ class RemoteViewerApp {
       cairo_set_line_width(cr, 1.0);
       cairo_stroke(cr);
       svg_cairo::drawSvgIcon(cr, kSvgIconKeyboard, imeRc.x + 10.0, imeRc.y + 10.0, 20.0, 0.96, 0.96, 0.97, 0.96);
+    }
+
+    if (shouldShowMicFloatingOrb()) {
+      const RectD micRc = computeAndroidImeOrbRect(cw, ch, cap);
+      const double cx = micRc.x + micRc.w * 0.5;
+      const double cy = micRc.y + micRc.h * 0.5;
+      const double ringStroke = 2.4;
+      const double rFill = micRc.w * 0.5 - 0.5;
+      const double rRing = micRc.w * 0.5 - ringStroke * 0.5;
+      const bool streaming = (micCapture_ != nullptr);
+      const bool waiting = (!streaming && micTimerId_ != 0);
+
+      cairo_new_path(cr);
+      cairo_arc(cr, cx, cy, rFill, 0.0, 2.0 * 3.14159265358979323846);
+      cairo_set_source_rgba(cr,
+                            hoverMicOrb_ ? 76.0 / 255.0 : 58.0 / 255.0,
+                            hoverMicOrb_ ? 76.0 / 255.0 : 58.0 / 255.0,
+                            hoverMicOrb_ ? 86.0 / 255.0 : 66.0 / 255.0,
+                            hoverMicOrb_ ? 0.86 : 0.62);
+      cairo_fill(cr);
+
+      cairo_new_path(cr);
+      cairo_arc(cr, cx, cy, rRing, 0.0, 2.0 * 3.14159265358979323846);
+      const double bdAlpha = streaming ? (hoverMicOrb_ ? 0.34 : 0.20) : (hoverMicOrb_ ? 0.45 : 0.28);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, bdAlpha);
+      cairo_set_line_width(cr, 1.0);
+      cairo_stroke(cr);
+
+      const double level = streaming ? std::clamp(static_cast<double>(micSmoothedLevel_), 0.0, 1.0) : 0.0;
+      if (streaming && level > 0.004) {
+        constexpr double kPi = 3.14159265358979323846;
+        const double startAngle = kPi * 0.5;
+        const double endAngle = startAngle + level * 2.0 * kPi;
+        cairo_save(cr);
+        cairo_new_path(cr);
+        cairo_arc(cr, cx, cy, rRing, startAngle, endAngle);
+        cairo_set_source_rgba(cr, 52.0 / 255.0, 199.0 / 255.0, 89.0 / 255.0, 1.0);
+        cairo_set_line_width(cr, ringStroke);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_stroke(cr);
+        cairo_restore(cr);
+      }
+
+      if (streaming) {
+        svg_cairo::drawSvgIcon(cr, kSvgIconMicOn, micRc.x + 10.0, micRc.y + 10.0, 20.0,
+                               52.0 / 255.0, 199.0 / 255.0, 89.0 / 255.0, 1.0);
+      } else if (waiting) {
+        svg_cairo::drawSvgIcon(cr, kSvgIconMicOn, micRc.x + 10.0, micRc.y + 10.0, 20.0,
+                               245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0, 1.0);
+      } else {
+        svg_cairo::drawSvgIcon(cr, kSvgIconMicOff, micRc.x + 10.0, micRc.y + 10.0, 20.0,
+                               0.96, 0.96, 0.97, 0.96);
+      }
     }
   }
 
@@ -3204,7 +3300,7 @@ class RemoteViewerApp {
     if (hudPanel_.isOpen() || hudPanel_.isWaitModalVisible()) return FALSE;
 
     // 1. Dragging floating orb vertically
-    if (draggingCapsule_) {
+    if (draggingCapsule_ || draggingMicOrb_) {
       double dy = ev->y - capsuleDragStartY_;
       if (std::fabs(dy) >= 5.0) capsuleDidDrag_ = true;
       const double capH = isExpandedCapsuleMode() ? 31.0 : 40.0;
@@ -3245,11 +3341,13 @@ class RemoteViewerApp {
     const RectD cap = computeCapsuleRect(canvasW_, canvasH_);
     const bool overCap = cap.contains(ev->x, ev->y);
     const bool overIme = shouldShowAndroidImeOrb() && computeAndroidImeOrbRect(canvasW_, canvasH_, cap).contains(ev->x, ev->y);
+    const bool overMic = shouldShowMicFloatingOrb() && computeAndroidImeOrbRect(canvasW_, canvasH_, cap).contains(ev->x, ev->y);
     const bool overNav = androidBottomNavHeightPx() > 0 && computeAndroidNavRect(canvasW_, canvasH_).contains(ev->x, ev->y);
-    const bool overChrome = overCap || overIme || overNav;
-    if (overCap != hoverCapsule_ || overIme != hoverImeOrb_ || overChrome != hoveringHudChrome_) {
+    const bool overChrome = overCap || overIme || overMic || overNav;
+    if (overCap != hoverCapsule_ || overIme != hoverImeOrb_ || overMic != hoverMicOrb_ || overChrome != hoveringHudChrome_) {
       hoverCapsule_ = overCap;
       hoverImeOrb_ = overIme;
+      hoverMicOrb_ = overMic;
       hoveringHudChrome_ = overChrome;
       reapplyCurrentCursor();
       queueCanvasRedraw();
@@ -3342,6 +3440,29 @@ class RemoteViewerApp {
         }
         return TRUE;
       }
+    }
+
+    if (isDown && ev->button == 1 && shouldShowMicFloatingOrb() &&
+        computeAndroidImeOrbRect(canvasW_, canvasH_, cap).contains(ev->x, ev->y)) {
+      draggingMicOrb_ = true;
+      capsuleDidDrag_ = false;
+      capsuleDragStartY_ = ev->y;
+      capsuleDragOriginY_ = cap.y;
+      return TRUE;
+    }
+    if (!isDown && ev->button == 1 && draggingMicOrb_) {
+      draggingMicOrb_ = false;
+      if (!capsuleDidDrag_ && shouldShowMicFloatingOrb() &&
+          computeAndroidImeOrbRect(canvasW_, canvasH_, cap).contains(ev->x, ev->y)) {
+        if (micTimerId_ != 0) {
+          stopMicrophone();
+        } else {
+          startMicrophone();
+        }
+        refreshHudSnapshot();
+        queueCanvasRedraw();
+      }
+      return TRUE;
     }
 
     if (androidBottomNavHeightPx() > 0) {
@@ -3767,9 +3888,14 @@ class RemoteViewerApp {
   double capsuleFraction_ = 0.5;
   bool hoverCapsule_ = false;
   bool hoverImeOrb_ = false;
+  bool hoverMicOrb_ = false;
   bool hoveringHudChrome_ = false;
   bool draggingCapsule_ = false;
+  bool draggingMicOrb_ = false;
   bool capsuleDidDrag_ = false;
+  std::atomic<float> micRawLevel_{0.0f};
+  float micSmoothedLevel_ = 0.0f;
+  float micLastDrawnLevel_ = 0.0f;
   bool suppressNextCanvasRelease_ = false;
   double capsuleDragStartY_ = 0.0;
   double capsuleDragOriginY_ = 0.0;

@@ -11,6 +11,21 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
     private var capture: AVCaptureSession?
     private var output: AVCaptureAudioDataOutput?
     private var send: ((MsgType, Data) -> Void)?
+    private let levelLock = NSLock()
+    private var rawLevel: Float = 0
+
+    func currentLevel() -> Float {
+        levelLock.lock()
+        let v = rawLevel
+        levelLock.unlock()
+        return v
+    }
+
+    private func setRawLevel(_ v: Float) {
+        levelLock.lock()
+        rawLevel = v
+        levelLock.unlock()
+    }
 
     func start(codec: MicCodec = .pcm, send: @escaping (MsgType, Data) -> Void) {
         queue.async { [weak self] in
@@ -136,6 +151,7 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
     }
 
     private func finish(_ state: MicrophoneState) {
+        setRawLevel(0)
         if let packet = session.end(state) { send?(.micControl, packet) }
         send = nil
         opusEncoder = nil
@@ -187,9 +203,16 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
         }
         if session.codec == .opus {
             let enc = self.opusEncoder
-            session.append(mono, encode: { enc?.encode(pcm16le640: $0) }) { send(.micFrame, $0) }
+            session.append(
+                mono,
+                onRawFrame: { [weak self] raw in self?.setRawLevel(computeMicLevelFromPcm16(raw)) },
+                encode: { enc?.encode(pcm16le640: $0) }
+            ) { send(.micFrame, $0) }
         } else {
-            session.append(mono) { send(.micFrame, $0) }
+            session.append(
+                mono,
+                onRawFrame: { [weak self] raw in self?.setRawLevel(computeMicLevelFromPcm16(raw)) }
+            ) { send(.micFrame, $0) }
         }
     }
 }

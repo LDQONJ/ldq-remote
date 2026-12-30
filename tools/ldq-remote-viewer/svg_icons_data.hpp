@@ -51,6 +51,23 @@ inline constexpr const char* kSvgStrokePathsAudioOff[] = {
 };
 inline constexpr SvgStrokeIconSpec kSvgIconAudioOff{kSvgStrokePathsAudioOff, 3, nullptr, 0, 72.53f};
 
+inline constexpr const char* kSvgStrokePathsMicOn[] = {
+    "M 369.7 262.1 A 142.3 142.3 0 0 1 654.3 262.1 V 454.3 A 142.3 142.3 0 0 1 369.7 454.3 Z",
+    "M 242.8 473.6 A 269.2 269.2 0 0 0 781.2 473.6",
+    "M 512 742.8 V 896.6",
+    "M 414.8 896.6 H 609.2",
+};
+inline constexpr SvgStrokeIconSpec kSvgIconMicOn{kSvgStrokePathsMicOn, 4, nullptr, 0, 69.97f};
+
+inline constexpr const char* kSvgStrokePathsMicOff[] = {
+    "M 369.7 262.1 A 142.3 142.3 0 0 1 654.3 262.1 V 454.3 A 142.3 142.3 0 0 1 369.7 454.3 Z",
+    "M 242.8 473.6 A 269.2 269.2 0 0 0 781.2 473.6",
+    "M 512 742.8 V 896.6",
+    "M 414.8 896.6 H 609.2",
+    "M 188 188 L 836 836",
+};
+inline constexpr SvgStrokeIconSpec kSvgIconMicOff{kSvgStrokePathsMicOff, 5, nullptr, 0, 69.97f};
+
 inline constexpr const char* kSvgStrokePathsRefresh[] = {
     "M 836.3 588.8 A 332.8 332.8 0 1 1 759.5 298.7",
     "M 759.5 123.7 V 298.7 H 584.5",

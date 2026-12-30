@@ -5261,6 +5261,7 @@ private class ProfileEditorFormState(
   var redirectAudio by mutableStateOf(initial.redirectAudio)
   var audioVolume by mutableIntStateOf(com.ldq.rdp.model.clampAudioVolume(initial.audioVolume))
   var microphoneCodec by mutableStateOf(com.ldq.rdp.model.normalizeMicrophoneCodec(initial.microphoneCodec))
+  var showMicFloatingButton by mutableStateOf(initial.showMicFloatingButton)
   // Keep consent on the selected computer, even when editing a new profile.
   private fun microphoneTarget() = if (effectiveTransport() == TransportMode.DIRECT_TCP) {
     Triple(true, host.trim().lowercase(), portText.toIntOrNull()?.coerceIn(1, 65535)?.toString() ?: "3389")
@@ -5390,6 +5391,7 @@ private class ProfileEditorFormState(
       audioVolume = com.ldq.rdp.model.clampAudioVolume(audioVolume),
       redirectMicrophone = redirectMicrophone && effectiveProtocol == SessionProtocol.RDP,
       microphoneCodec = com.ldq.rdp.model.normalizeMicrophoneCodec(microphoneCodec),
+      showMicFloatingButton = showMicFloatingButton,
       muteWhenUnfocused = muteWhenUnfocused,
       blockHostInput = blockHostInput,
       useVirtualDisplay = useVirtualDisplay,
@@ -6376,6 +6378,13 @@ private fun ProfileSectionEditorFields(
           )
         } else if (isStream && !form.isStreamOnlyHost) {
           val activeMicCodec = com.ldq.rdp.model.normalizeMicrophoneCodec(form.microphoneCodec)
+          HorizontalDivider(color = HairlineBorder)
+          MinimalSwitchRow(
+            title = "显示麦克风悬浮按钮",
+            subtitle = "在远控界面显示快捷开关与实时环形音量指示",
+            checked = form.showMicFloatingButton,
+            onCheckedChange = { form.showMicFloatingButton = it },
+          )
           HorizontalDivider(color = HairlineBorder)
           Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(

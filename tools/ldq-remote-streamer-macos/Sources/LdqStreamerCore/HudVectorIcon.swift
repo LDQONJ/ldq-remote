@@ -26,6 +26,8 @@ public enum HudIconId: Int, CaseIterable, Sendable {
     case navP2P = 21
     case navNotify = 22
     case navAudio = 23
+    case micOn = 24
+    case micOff = 25
     case chevronLeft = 100
     case chevronRight = 101
     case chevronDown = 102
@@ -273,6 +275,8 @@ public enum HudVectorIcons {
         case .navFiles: return svgNavFiles
         case .navP2P: return svgNavP2P
         case .navAudio: return svgNavAudio
+        case .micOn: return svgMicOn
+        case .micOff: return svgMicOff
         case .navMore: return svgNavMore
         case .pip: return svgPip
         case .rotateScreen: return svgRotateScreen
@@ -334,6 +338,27 @@ public enum HudVectorIcons {
     ],
         fillPaths: [],
         strokeWidth: 72.53
+    )
+    private static let svgMicOn = IconSpec(
+        strokePaths: [
+        "M 369.7 262.1 A 142.3 142.3 0 0 1 654.3 262.1 V 454.3 A 142.3 142.3 0 0 1 369.7 454.3 Z",
+        "M 242.8 473.6 A 269.2 269.2 0 0 0 781.2 473.6",
+        "M 512 742.8 V 896.6",
+        "M 414.8 896.6 H 609.2",
+    ],
+        fillPaths: [],
+        strokeWidth: 69.97
+    )
+    private static let svgMicOff = IconSpec(
+        strokePaths: [
+        "M 369.7 262.1 A 142.3 142.3 0 0 1 654.3 262.1 V 454.3 A 142.3 142.3 0 0 1 369.7 454.3 Z",
+        "M 242.8 473.6 A 269.2 269.2 0 0 0 781.2 473.6",
+        "M 512 742.8 V 896.6",
+        "M 414.8 896.6 H 609.2",
+        "M 188 188 L 836 836",
+    ],
+        fillPaths: [],
+        strokeWidth: 69.97
     )
     private static let svgRefresh = IconSpec(
         strokePaths: [

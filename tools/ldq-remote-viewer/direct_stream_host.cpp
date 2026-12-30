@@ -2474,8 +2474,10 @@ void DirectStreamHost::setMicrophoneEnabled(bool enabled) {
   }
   if (!control.empty()) enqueuePacket(stream::MSG_MIC_CONTROL, std::move(control));
   if (enabled) {
+    micRawLevel_.store(0.0f, std::memory_order_relaxed);
     micThread_ = std::thread([this]() { microphoneLoop(); });
   } else {
+    micRawLevel_.store(0.0f, std::memory_order_relaxed);
     micCv_.notify_one();
     if (micThread_.joinable()) micThread_.join();
   }
@@ -2507,6 +2509,9 @@ void DirectStreamHost::microphoneLoop() {
     }
     while (microphoneState() == MicState::Streaming) {
       bool ok = capture.read([&](const uint8_t* pcm) {
+        micRawLevel_.store(
+            stream::computeMicLevelFromPcm16(pcm, ldq::mic::kFrameBytes),
+            std::memory_order_relaxed);
         if (activeCodec == ldq::mic::CODEC_OPUS) {
           const int n = opusEnc.encode(reinterpret_cast<const int16_t*>(pcm), opusBuf, sizeof(opusBuf));
           if (n <= 0) return;
@@ -2524,6 +2529,7 @@ void DirectStreamHost::microphoneLoop() {
       if (!ok && mic_.state == MicState::Streaming) mic_.state = MicState::LocalError;
     }
   }
+  micRawLevel_.store(0.0f, std::memory_order_relaxed);
   if (SUCCEEDED(hr)) CoUninitialize();
   std::vector<uint8_t> stop;
   {

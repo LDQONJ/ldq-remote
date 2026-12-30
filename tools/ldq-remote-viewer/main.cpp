@@ -282,7 +282,8 @@ void persistViewerConfigToDesktop(ViewerApp* app) {
         app->cfg.interceptSystemKeys,
         app->cfg.muteWhenUnfocused,
         app->cfg.audioVolume,
-        app->cfg.microphoneCodec);
+        app->cfg.microphoneCodec,
+        app->cfg.showMicFloatingButton);
   }
 }
 
@@ -624,6 +625,7 @@ bool isInternalHudWindow(const ViewerApp* app, HWND target) {
          target == app->hud.panelWindow() ||
          target == app->hud.capsuleWindow() ||
          target == app->hud.imeSwitchWindow() ||
+         target == app->hud.micFloatingWindow() ||
          target == app->hud.netHudWindow() ||
          target == app->hud.imePillWindow() ||
          target == app->hud.waitWindow() ||
@@ -2307,6 +2309,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (m.hasMicrophoneCodec) {
               app->cfg.microphoneCodec = normalizeViewerMicrophoneCodec(m.microphoneCodec);
             }
+            if (m.hasShowMicFloatingButton) {
+              app->cfg.showMicFloatingButton = m.showMicFloatingButton;
+            }
             app->cfg.redirectClipboard = m.redirectClipboard;
             app->cfg.lockOnDisconnect = m.lockOnDisconnect;
             if (m.hasRequireAuthBeforeConnect) {
@@ -2696,6 +2701,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     persistViewerConfigToDesktop(app.get());
     refreshHudState(app.get());
   };
+  hudCb.onToggleShowMicFloating = [&](bool enabled) {
+    app->cfg.showMicFloatingButton = enabled;
+    persistViewerConfigToDesktop(app.get());
+    refreshHudState(app.get());
+  };
+  hudCb.onQueryMicLevel = [&]() -> float {
+    return app->isDirectStream ? app->directStream.currentMicLevel() : 0.0f;
+  };
   hudCb.onToggleViewOnly = [&]() {
     app->viewOnly = !app->viewOnly;
     if (app->isDirectStream) {
@@ -3010,7 +3023,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
   app->hud.setLightTheme(app->cfg.lightTheme);
   app->hud.setUiFont(app->cfg.uiFont);
   app->interceptor.setClickResumeExcludeWindows(
-      {app->hud.capsuleWindow(), app->hud.imeSwitchWindow(), app->hud.panelWindow(), app->hud.waitWindow()});
+      {app->hud.capsuleWindow(), app->hud.imeSwitchWindow(), app->hud.micFloatingWindow(), app->hud.panelWindow(), app->hud.waitWindow()});
 
   if (!app->isDirectStream && cfg.fullscreen) {
     applyFullscreenMode(app.get(), true);

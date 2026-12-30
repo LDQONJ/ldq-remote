@@ -40,6 +40,8 @@ protocol ViewerHudActionDelegate: AnyObject {
     func hudDidToggleMicrophone(_ enabled: Bool)
     func hudDidSetAudioVolume(_ volume: Int, persist: Bool)
     func hudDidSetMicrophoneCodec(_ codec: String)
+    func hudDidToggleShowMicFloating(_ enabled: Bool)
+    func hudQueryMicLevel() -> Float
     func hudDidRequestToggleViewOnly()
     func hudDidRequestEnterFloatingPip()
     func hudDidRequestOpenFileTransfer()
@@ -713,6 +715,12 @@ final class ViewerHudController: NSObject {
     private var imeSwitchCapsule: DraggableCapsuleView!
     private var imeSwitchIcon: HudSvgIconView!
     private var imeSwitchTopConstraint: NSLayoutConstraint?
+    private var micFloatingCapsule: DraggableCapsuleView!
+    private var micFloatingCanvas: MicFloatingOrbCanvasView!
+    private var micFloatingTopConstraint: NSLayoutConstraint?
+    private var micLevelTimer: Timer?
+    private var micSmoothedLevel: Float = 0.0
+    private var micLastDrawnLevel: Float = 0.0
     private var remoteImeShown: Bool = false
     private var bottomNavBarView: AndroidBottomNavBarView!
     private var bottomNavLeadingConstraint: NSLayoutConstraint?
@@ -823,6 +831,7 @@ final class ViewerHudController: NSObject {
         buildBlockingModal()
         buildControlCapsule()
         buildImeSwitchCapsule()
+        buildMicFloatingCapsule()
         buildDrawer()
         buildToast()
         applyPalette()
@@ -847,6 +856,8 @@ final class ViewerHudController: NSObject {
     deinit {
         panelAnimTimer?.cancel()
         panelAnimTimer = nil
+        micLevelTimer?.invalidate()
+        micLevelTimer = nil
         elapsedTimer?.invalidate()
         adaptingTimeoutWork?.cancel()
         if let appResignObserver {
@@ -1059,7 +1070,15 @@ final class ViewerHudController: NSObject {
 
     func setMicrophoneState(_ state: MicrophoneState) {
         guard micState != state else { return }
+        let prev = micState
         micState = state
+        if state != .streaming {
+            micSmoothedLevel = 0.0
+            micLastDrawnLevel = 0.0
+        }
+        if case .failed(let reason) = state, prev.enabled, !isPanelOpen {
+            showToast(reason, duration: 4.0)
+        }
         syncCapsuleAppearance()
         if isPanelOpen && activeTab == .audio { rebuildCurrentTabBody() }
     }
@@ -1068,6 +1087,7 @@ final class ViewerHudController: NSObject {
         guard isViewOnly != viewOnly else { return }
         isViewOnly = viewOnly
         syncImeSwitchAppearance()
+        syncMicFloatingAppearance()
         syncBottomNavBar()
         if isPanelOpen && (activeTab == .home || activeTab == .audio) {
             rebuildCurrentTabBody()
@@ -1220,6 +1240,7 @@ final class ViewerHudController: NSObject {
         refreshModalUI()
         refreshTelemetryUI()
         syncImeSwitchAppearance()
+        syncMicFloatingAppearance()
         syncImeCompositionPill()
     }
 
@@ -1294,6 +1315,7 @@ final class ViewerHudController: NSObject {
             drawerView.isHidden = false
             controlCapsule.isHidden = true
             syncImeSwitchAppearance()
+            syncMicFloatingAppearance()
             syncImeCompositionPill()
             installEscMonitor()
             refreshModalUI()
@@ -1321,6 +1343,7 @@ final class ViewerHudController: NSObject {
         if canAnimate && wasDrawerVisible {
             controlCapsule.isHidden = false
             syncImeSwitchAppearance()
+            syncMicFloatingAppearance()
             syncImeCompositionPill()
             drawerView.ignoreHitTest = true
             externalDrawerPanel?.ignoresMouseEvents = true
@@ -1334,6 +1357,7 @@ final class ViewerHudController: NSObject {
             detachExternalPanel()
             controlCapsule.isHidden = false
             syncImeSwitchAppearance()
+            syncMicFloatingAppearance()
             syncImeCompositionPill()
         }
     }
@@ -1697,6 +1721,47 @@ final class ViewerHudController: NSObject {
 
         imeSwitchCapsule = cap
         imeSwitchIcon = icon
+    }
+
+    private func buildMicFloatingCapsule() {
+        let cap = DraggableCapsuleView()
+        cap.wantsLayer = true
+        cap.isHidden = true
+        cap.toolTip = "快速开关麦克风"
+        cap.translatesAutoresizingMaskIntoConstraints = false
+
+        let canvas = MicFloatingOrbCanvasView()
+        canvas.translatesAutoresizingMaskIntoConstraints = false
+        cap.addSubview(canvas)
+        overlayView.addSubview(cap)
+
+        let topCons = cap.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 228)
+        micFloatingTopConstraint = topCons
+
+        NSLayoutConstraint.activate([
+            topCons,
+            cap.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor, constant: -8),
+            cap.widthAnchor.constraint(equalToConstant: 40),
+            cap.heightAnchor.constraint(equalToConstant: 40),
+            canvas.topAnchor.constraint(equalTo: cap.topAnchor),
+            canvas.bottomAnchor.constraint(equalTo: cap.bottomAnchor),
+            canvas.leadingAnchor.constraint(equalTo: cap.leadingAnchor),
+            canvas.trailingAnchor.constraint(equalTo: cap.trailingAnchor),
+        ])
+
+        cap.onClick = { [weak self] in
+            guard let self else { return }
+            self.delegate?.hudDidToggleMicrophone(!self.micState.enabled)
+        }
+        cap.onHoverChanged = { [weak self] _ in
+            self?.syncMicFloatingAppearance()
+        }
+        cap.onDraggedDeltaY = { [weak self] dy in
+            self?.dragRightRailBy(deltaY: dy)
+        }
+
+        micFloatingCapsule = cap
+        micFloatingCanvas = canvas
     }
 
     private func dragRightRailBy(deltaY dy: CGFloat) {
@@ -2108,15 +2173,20 @@ final class ViewerHudController: NSObject {
 
     // MARK: - Capsule & Header Synchronization
 
+    private var isMicFloatingSupersededOnCapsule: Bool {
+        hudIsStreamSession(config) && config.isHostWindows && config.showMicFloatingButton && !isViewOnly
+    }
+
     private var isCompactControlOrb: Bool {
         if case .hidden = modalState {
-            return !interceptTempBypassed && !isAdaptingResolution && micState != .streaming
+            return !interceptTempBypassed && !isAdaptingResolution
+                && (micState != .streaming || isMicFloatingSupersededOnCapsule)
         }
         return false
     }
 
     private func capsuleDisplayText() -> String {
-        if micState == .streaming { return "控制 · 麦克风开启" }
+        if micState == .streaming && !isMicFloatingSupersededOnCapsule { return "控制 · 麦克风开启" }
         return hudBuildWaitModalPresentation(
             state: modalState,
             profileName: config.profileName,
@@ -2169,6 +2239,7 @@ final class ViewerHudController: NSObject {
             updateCapsuleGeometry()
         }
         syncImeSwitchAppearance()
+        syncMicFloatingAppearance()
     }
 
     private var shouldShowImeSwitchCapsule: Bool {
@@ -2198,6 +2269,72 @@ final class ViewerHudController: NSObject {
         imeSwitchIcon?.tintColor = HudPalette.overlayTextPrimary
     }
 
+    private var shouldShowMicFloatingCapsule: Bool {
+        let waitHidden: Bool
+        if case .hidden = modalState {
+            waitHidden = true
+        } else {
+            waitHidden = false
+        }
+        return hudIsStreamSession(config)
+            && config.isHostWindows
+            && config.showMicFloatingButton
+            && telemetry.connected
+            && !isViewOnly
+            && !isPanelOpen
+            && waitHidden
+    }
+
+    private func syncMicLevelTimer() {
+        let needTimer = shouldShowMicFloatingCapsule && micState == .streaming
+        if needTimer {
+            if micLevelTimer == nil {
+                let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+                    self?.tickMicLevelAnimation()
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                micLevelTimer = timer
+            }
+        } else {
+            micLevelTimer?.invalidate()
+            micLevelTimer = nil
+            if micState != .streaming {
+                micSmoothedLevel = 0.0
+                micLastDrawnLevel = 0.0
+            }
+        }
+    }
+
+    private func tickMicLevelAnimation() {
+        guard shouldShowMicFloatingCapsule, micState == .streaming else {
+            syncMicLevelTimer()
+            return
+        }
+        let raw = delegate?.hudQueryMicLevel() ?? 0.0
+        let target = min(1.0, max(0.0, raw))
+        let alpha: Float = (target > micSmoothedLevel) ? 0.65 : 0.25
+        micSmoothedLevel += (target - micSmoothedLevel) * alpha
+        if micSmoothedLevel < 0.015 && target < 0.015 {
+            micSmoothedLevel = 0.0
+        }
+        if abs(micSmoothedLevel - micLastDrawnLevel) >= 0.008 || (micSmoothedLevel == 0.0 && micLastDrawnLevel > 0.0) {
+            micLastDrawnLevel = micSmoothedLevel
+            micFloatingCanvas?.level = CGFloat(micSmoothedLevel)
+        }
+    }
+
+    private func syncMicFloatingAppearance() {
+        guard micFloatingCapsule != nil, micFloatingCanvas != nil else { return }
+        let show = shouldShowMicFloatingCapsule
+        micFloatingCapsule.isHidden = !show
+        syncMicLevelTimer()
+        guard show else { return }
+        micFloatingCanvas.isHovered = micFloatingCapsule.isHovered
+        micFloatingCanvas.micState = micState
+        micFloatingCanvas.level = (micState == .streaming) ? CGFloat(micSmoothedLevel) : 0.0
+        micFloatingCanvas.needsDisplay = true
+    }
+
     private func updateCapsuleGeometry() {
         let h = overlayView.bounds.height
         guard h > 80 else { return }
@@ -2206,13 +2343,15 @@ final class ViewerHudController: NSObject {
         let span = max(1, h - capH - marginV * 2)
         let capTop = marginV + span * min(max(capsuleYFraction, 0), 1)
         capsuleTopConstraint?.constant = capTop
-        imeSwitchTopConstraint?.constant = CGFloat(
+        let secondaryTop = CGFloat(
             hudComputeRightImeSwitchButtonTopOffset(
                 containerHeight: Double(h),
                 capsuleTop: Double(capTop),
                 capsuleHeight: Double(capH)
             )
         )
+        imeSwitchTopConstraint?.constant = secondaryTop
+        micFloatingTopConstraint?.constant = secondaryTop
     }
 
     private func activeScreenVisibleFrame() -> NSRect? {
@@ -5236,6 +5375,19 @@ final class ViewerHudController: NSObject {
                     self?.delegate?.hudDidToggleMicrophone(on)
                 }
 
+                let showMicFloatingRow = HudUiFactory.makeToggleRow(
+                    title: "显示麦克风悬浮按钮",
+                    subtitle: "在界面右侧显示快捷开关与实时环形音量指示",
+                    isOn: config.showMicFloatingButton,
+                    isEnabled: true,
+                    palette: palette
+                ) { [weak self] on in
+                    guard let self else { return }
+                    self.config.showMicFloatingButton = on
+                    self.delegate?.hudDidToggleShowMicFloating(on)
+                    self.syncCapsuleAppearance()
+                }
+
                 let codecWrap = NSView()
                 codecWrap.translatesAutoresizingMaskIntoConstraints = false
                 let codecStack = NSStackView()
@@ -5284,7 +5436,7 @@ final class ViewerHudController: NSObject {
                     codecStack.trailingAnchor.constraint(equalTo: codecWrap.trailingAnchor, constant: -4),
                 ])
 
-                addDividedRows([micRow, codecWrap], into: stack)
+                addDividedRows([micRow, showMicFloatingRow, codecWrap], into: stack)
             }
         }
     }
@@ -5704,5 +5856,100 @@ private final class DraggableCapsuleView: NSView {
             onClick?()
         }
         prevPointScreen = nil
+    }
+}
+
+/// Flipped CoreGraphics circular orb for the floating microphone toggle with a
+/// bottom-start clockwise green level meter integrated into its circular border.
+private final class MicFloatingOrbCanvasView: NSView {
+    var isHovered: Bool = false {
+        didSet { if oldValue != isHovered { needsDisplay = true } }
+    }
+    var micState: MicrophoneState = .off {
+        didSet { if oldValue != micState { needsDisplay = true } }
+    }
+    var level: CGFloat = 0.0 {
+        didSet { if abs(oldValue - level) >= 0.001 { needsDisplay = true } }
+    }
+
+    override var isFlipped: Bool { true }
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        _ = point
+        return nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let sz = min(bounds.width, bounds.height)
+        guard sz > 4 else { return }
+
+        let cx = bounds.midX
+        let cy = bounds.midY
+        let ringStroke: CGFloat = 2.4
+        let rFill = max(1, sz * 0.5 - 0.5)
+        let rRing = max(1, sz * 0.5 - ringStroke * 0.5)
+
+        let streaming = (micState == .streaming)
+        let waiting = (micState == .waiting || micState == .permission)
+
+        // Base dark semi-transparent circular orb
+        let bgColor = isHovered ? HudPalette.compactOrbFillHover : HudPalette.compactOrbFill
+        ctx.saveGState()
+        ctx.setFillColor(bgColor.cgColor)
+        ctx.addEllipse(in: CGRect(x: cx - rFill, y: cy - rFill, width: rFill * 2, height: rFill * 2))
+        ctx.fillPath()
+
+        // Base circular border track
+        let bdColor: NSColor
+        if streaming {
+            bdColor = NSColor(white: 1.0, alpha: isHovered ? 0.34 : 0.20)
+        } else {
+            bdColor = isHovered ? HudPalette.compactOrbBorderHover : HudPalette.compactOrbBorder
+        }
+        ctx.setStrokeColor(bdColor.cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.addEllipse(in: CGRect(x: cx - rRing, y: cy - rRing, width: rRing * 2, height: rRing * 2))
+        ctx.strokePath()
+
+        // Green clockwise ring level meter starting at 6 o'clock (bottom)
+        let clampedLevel = streaming ? min(1.0, max(0.0, level)) : 0.0
+        if streaming && clampedLevel > 0.004 {
+            ctx.setStrokeColor(HudPalette.overlaySuccess.cgColor)
+            ctx.setLineWidth(ringStroke)
+            ctx.setLineCap(.round)
+            if clampedLevel >= 0.995 {
+                ctx.addEllipse(in: CGRect(x: cx - rRing, y: cy - rRing, width: rRing * 2, height: rRing * 2))
+            } else {
+                // In a flipped (Y-down) CGContext, increasing angle (clockwise: false) sweeps visually clockwise:
+                // pi/2 (6 o'clock) -> pi (9 o'clock) -> 3*pi/2 (12 o'clock) -> 2*pi (3 o'clock).
+                let startAngle = CGFloat.pi * 0.5
+                let endAngle = startAngle + clampedLevel * 2.0 * CGFloat.pi
+                ctx.addArc(
+                    center: CGPoint(x: cx, y: cy),
+                    radius: rRing,
+                    startAngle: startAngle,
+                    endAngle: endAngle,
+                    clockwise: false
+                )
+            }
+            ctx.strokePath()
+        }
+        ctx.restoreGState()
+
+        // Centered microphone icon
+        let iconId: HudIconId = (streaming || waiting) ? .micOn : .micOff
+        let iconColor: NSColor
+        if streaming {
+            iconColor = HudPalette.overlaySuccess
+        } else if waiting {
+            iconColor = HudPalette.overlayWarning
+        } else {
+            iconColor = HudPalette.overlayTextPrimary
+        }
+        let iconSize: CGFloat = 20.0
+        let iconRect = CGRect(x: cx - iconSize * 0.5, y: cy - iconSize * 0.5, width: iconSize, height: iconSize)
+        HudVectorIcons.draw(iconId, in: ctx, rect: iconRect, color: iconColor.cgColor, isFlipped: true)
     }
 }

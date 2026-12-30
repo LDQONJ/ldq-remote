@@ -85,6 +85,7 @@ final class DesktopControlClient {
             "audioVolume": clampAudioVolume(cfg.audioVolume),
             "muteWhenUnfocused": cfg.muteWhenUnfocused,
             "microphoneCodec": normalizeMicrophoneCodec(cfg.microphoneCodec),
+            "showMicFloatingButton": cfg.showMicFloatingButton,
             "lockOnDisconnect": cfg.lockOnDisconnect,
             "blockHostInput": cfg.blockHostInput,
             "androidKeepUnlocked": cfg.isHostAndroid && cfg.androidKeepUnlocked,

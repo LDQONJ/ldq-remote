@@ -143,9 +143,10 @@ type RemoteHostProfile struct {
 	ScalePercent        int    `json:"scalePercent"` // 0 = default, or 100..500
 	RedirectAudio       bool   `json:"redirectAudio"`
 	AudioVolume         int    `json:"audioVolume"`
-	RedirectMicrophone  bool   `json:"redirectMicrophone"`
-	MicrophoneCodec     string `json:"microphoneCodec,omitempty"`
-	MuteWhenUnfocused   bool   `json:"muteWhenUnfocused"`
+	RedirectMicrophone    bool   `json:"redirectMicrophone"`
+	MicrophoneCodec       string `json:"microphoneCodec,omitempty"`
+	ShowMicFloatingButton bool   `json:"showMicFloatingButton,omitempty"`
+	MuteWhenUnfocused     bool   `json:"muteWhenUnfocused"`
 	RedirectClipboard   bool   `json:"redirectClipboard"`
 	DynamicResolution   bool   `json:"dynamicResolution"`
 	InterceptSystemKeys bool   `json:"interceptSystemKeys"`
@@ -987,9 +988,10 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			Height:              prev.Height,
 			ScalePercent:        prev.ScalePercent,
 			RedirectAudio:       prev.RedirectAudio,
-			AudioVolume:         prev.AudioVolume,
-			MicrophoneCodec:     prev.MicrophoneCodec,
-			MuteWhenUnfocused:   prev.MuteWhenUnfocused,
+			AudioVolume:           prev.AudioVolume,
+			MicrophoneCodec:       prev.MicrophoneCodec,
+			ShowMicFloatingButton: prev.ShowMicFloatingButton,
+			MuteWhenUnfocused:     prev.MuteWhenUnfocused,
 			RedirectClipboard:   prev.RedirectClipboard,
 			DynamicResolution:   prev.DynamicResolution,
 			InterceptSystemKeys: prev.InterceptSystemKeys,
@@ -2536,6 +2538,9 @@ func (a *App) applyViewerDisplayUpdateForSession(active *activeClientSession, cm
 	}
 	if cmd.MicrophoneCodec != nil {
 		updated.MicrophoneCodec = normalizeMicrophoneCodec(*cmd.MicrophoneCodec)
+	}
+	if cmd.ShowMicFloatingButton != nil {
+		updated.ShowMicFloatingButton = *cmd.ShowMicFloatingButton
 	}
 	if cmd.LockOnDisconnect != nil {
 		updated.LockOnDisconnect = *cmd.LockOnDisconnect

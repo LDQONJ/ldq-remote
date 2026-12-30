@@ -172,6 +172,7 @@ class DirectStreamEngine(
   private val sendExecutor = Executors.newSingleThreadExecutor()
   private val microphone = StreamMicrophone(sendExecutor)
   internal val microphoneState = microphone.state
+  internal val microphoneLevel = microphone.level
   private val statsScheduler = Executors.newSingleThreadScheduledExecutor()
   private var statsFuture: ScheduledFuture<*>? = null
   private var viewportSyncFuture: ScheduledFuture<*>? = null

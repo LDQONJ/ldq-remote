@@ -638,6 +638,8 @@ enum HeroIconId {
   kIconAndroidNavBack = 20,
   kIconNavP2P = 21,
   kIconNavAudio = 22,
+  kIconMicOn = 23,
+  kIconMicOff = 24,
 };
 
 constexpr UINT_PTR kTimerFloatingAutoHide = 41;
@@ -645,6 +647,7 @@ constexpr UINT_PTR kTimerFloatingAnim = 42;
 constexpr UINT_PTR kTimerPanelAnim = 43;
 constexpr UINT_PTR kTimerHeroLongPress = 44;
 constexpr UINT_PTR kTimerHeroAutoScroll = 45;
+constexpr UINT_PTR kTimerMicLevel = 46;
 
 bool parseSvgNumber(const char*& p, float& out) {
   while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
@@ -879,6 +882,8 @@ const D2DContext::CachedSvgIcon* resolveHeroSvgIcon(int iconId) {
     case kIconNavFiles: spec = &kSvgIconNavFiles; break;
     case kIconNavP2P: spec = &kSvgIconNavP2P; break;
     case kIconNavAudio: spec = &kSvgIconNavAudio; break;
+    case kIconMicOn: spec = &kSvgIconMicOn; break;
+    case kIconMicOff: spec = &kSvgIconMicOff; break;
     case kIconNavMore: spec = &kSvgIconNavMore; break;
     case kIconPip: spec = &kSvgIconPip; break;
     case kIconRotateScreen: spec = &kSvgIconRotateScreen; break;
@@ -1066,6 +1071,14 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
   wcImeSwitch.lpszClassName = L"LDQViewerImeSwitch";
   RegisterClassExW(&wcImeSwitch);
 
+  WNDCLASSEXW wcMicFloat{};
+  wcMicFloat.cbSize = sizeof(wcMicFloat);
+  wcMicFloat.lpfnWndProc = micFloatingWndProc;
+  wcMicFloat.hInstance = hInst_;
+  wcMicFloat.hCursor = LoadCursorW(nullptr, IDC_HAND);
+  wcMicFloat.lpszClassName = L"LDQViewerMicFloating";
+  RegisterClassExW(&wcMicFloat);
+
   WNDCLASSEXW wcPanel{};
   wcPanel.cbSize = sizeof(wcPanel);
   wcPanel.lpfnWndProc = panelWndProc;
@@ -1139,6 +1152,18 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
       this);
   if (!imeSwitchHwnd_) return false;
 
+  micFloatingHwnd_ = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+      L"LDQViewerMicFloating",
+      L"",
+      WS_POPUP,
+      0, 0, 40, 40,
+      ownerHwnd_,
+      nullptr,
+      hInst_,
+      this);
+  if (!micFloatingHwnd_) return false;
+
   panelHwnd_ = CreateWindowExW(
       WS_EX_LAYERED | WS_EX_TOOLWINDOW,
       L"LDQViewerHudPanel",
@@ -1200,6 +1225,12 @@ void HudOverlay::destroy() {
     panelHwnd_ = nullptr;
   }
   clearBottomNavSurface(false);
+  if (micFloatingHwnd_) {
+    KillTimer(micFloatingHwnd_, kTimerMicLevel);
+    micLevelTimerActive_ = false;
+    DestroyWindow(micFloatingHwnd_);
+    micFloatingHwnd_ = nullptr;
+  }
   if (imeSwitchHwnd_) {
     DestroyWindow(imeSwitchHwnd_);
     imeSwitchHwnd_ = nullptr;
@@ -1231,6 +1262,8 @@ void HudOverlay::syncVisibility() {
     if (imePillHwnd_) ShowWindow(imePillHwnd_, SW_HIDE);
     if (capsuleHwnd_) ShowWindow(capsuleHwnd_, SW_HIDE);
     if (imeSwitchHwnd_) ShowWindow(imeSwitchHwnd_, SW_HIDE);
+    if (micFloatingHwnd_) ShowWindow(micFloatingHwnd_, SW_HIDE);
+    syncMicLevelTimer();
     clearBottomNavSurface(true);
     if (floatingOverlayHwnd_) ShowWindow(floatingOverlayHwnd_, SW_HIDE);
     if (panelHwnd_ && !panelOpen_) ShowWindow(panelHwnd_, SW_HIDE);
@@ -1248,6 +1281,10 @@ void HudOverlay::syncVisibility() {
   if (imeSwitchHwnd_) {
     ShowWindow(imeSwitchHwnd_, shouldShowImeSwitchButton() ? SW_SHOWNOACTIVATE : SW_HIDE);
   }
+  if (micFloatingHwnd_) {
+    ShowWindow(micFloatingHwnd_, shouldShowMicFloatingButton() ? SW_SHOWNOACTIVATE : SW_HIDE);
+  }
+  syncMicLevelTimer();
   syncBottomNavSurface(true);
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
   if (imePillHwnd_) {
@@ -1270,7 +1307,7 @@ void HudOverlay::syncZOrder(bool force) {
   if (!ownerHwnd_) return;
 
   auto isOverlayHwnd = [&](HWND h) -> bool {
-    return h && (h == netHudHwnd_ || h == imePillHwnd_ || h == capsuleHwnd_ || h == imeSwitchHwnd_ || h == panelHwnd_ || h == waitHwnd_ || h == floatingOverlayHwnd_);
+    return h && (h == netHudHwnd_ || h == imePillHwnd_ || h == capsuleHwnd_ || h == imeSwitchHwnd_ || h == micFloatingHwnd_ || h == panelHwnd_ || h == waitHwnd_ || h == floatingOverlayHwnd_);
   };
   auto isTopmost = [](HWND h) -> bool {
     return h && (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -1311,11 +1348,12 @@ void HudOverlay::syncZOrder(bool force) {
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
   if (!force && topmostApplied_ == wantTopmost) {
     bool healthy = true;
-    HWND overlays[7] = {
+    HWND overlays[8] = {
         (netHudHwnd_ && IsWindowVisible(netHudHwnd_)) ? netHudHwnd_ : nullptr,
         (imePillHwnd_ && IsWindowVisible(imePillHwnd_)) ? imePillHwnd_ : nullptr,
         (capsuleHwnd_ && IsWindowVisible(capsuleHwnd_)) ? capsuleHwnd_ : nullptr,
         (imeSwitchHwnd_ && IsWindowVisible(imeSwitchHwnd_)) ? imeSwitchHwnd_ : nullptr,
+        (micFloatingHwnd_ && IsWindowVisible(micFloatingHwnd_)) ? micFloatingHwnd_ : nullptr,
         (floatingOverlayHwnd_ && IsWindowVisible(floatingOverlayHwnd_)) ? floatingOverlayHwnd_ : nullptr,
         (panelHwnd_ && (panelOpen_ || (panelAnimActive_ && panelAnimClosing_)) && IsWindowVisible(panelHwnd_)) ? panelHwnd_ : nullptr,
         (waitHwnd_ && waitActive && IsWindowVisible(waitHwnd_)) ? waitHwnd_ : nullptr,
@@ -1358,6 +1396,7 @@ void HudOverlay::syncZOrder(bool force) {
   applyZ(imePillHwnd_);
   applyZ(capsuleHwnd_);
   applyZ(imeSwitchHwnd_);
+  applyZ(micFloatingHwnd_);
   applyZ(floatingOverlayHwnd_);
   if (waitActive) {
     applyZ(waitHwnd_);
@@ -1745,9 +1784,35 @@ void HudOverlay::updateStreamStats(double fps, double rxMbps, const std::string&
 
 void HudOverlay::updateMicrophone(stream::MicState state) {
   if (micState_ == state) return;
+  const stream::MicState prev = micState_;
   micState_ = state;
+  if (state != stream::MicState::Streaming) {
+    micSmoothedLevel_ = 0.0f;
+    micLastDrawnLevel_ = 0.0f;
+  }
+  using stream::MicState;
+  if (stream::micEnabled(state) || state == MicState::Off) {
+    micToastText_.clear();
+    micToastExpireTick_ = 0;
+  } else if (stream::micEnabled(prev) && !panelOpen_) {
+    const wchar_t* errHint = nullptr;
+    switch (state) {
+      case MicState::NoCable: errHint = L"麦克风不可用 · 远端需安装并启用 VB-CABLE"; break;
+      case MicState::Busy: errHint = L"麦克风不可用 · 远端虚拟麦克风正被占用"; break;
+      case MicState::DefaultSpeaker: errHint = L"麦克风不可用 · 请将远端默认播放设备改为实际扬声器"; break;
+      case MicState::RemoteError: errHint = L"麦克风不可用 · 请检查远端虚拟音频设备"; break;
+      case MicState::LocalError: errHint = L"麦克风不可用 · 请检查本机默认麦克风和录音权限"; break;
+      case MicState::Timeout: errHint = L"麦克风不可用 · 远端未响应，请检查网络和两端版本"; break;
+      default: break;
+    }
+    if (errHint) {
+      micToastText_ = errHint;
+      micToastExpireTick_ = GetTickCount64() + 4500ULL;
+    }
+  }
   rebuildLayouts(currentDpi());
   reposition();
+  syncVisibility();
 }
 
 void HudOverlay::updateDisplayList(const stream::HostDisplayList& list) {
@@ -1806,6 +1871,14 @@ void HudOverlay::rebuildNetHudLayout(int dpi) {
   if (isAdaptingResolution_) {
     std::wstring msg = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"正在适配分辨率，画面将短暂刷新...";
     netHudLines_.push_back({msg, false, true});
+  }
+  if (!micToastText_.empty()) {
+    if (GetTickCount64() >= micToastExpireTick_) {
+      micToastText_.clear();
+      micToastExpireTick_ = 0;
+    } else {
+      netHudLines_.push_back({micToastText_, false, true});
+    }
   }
 
   auto fmt = createNetHudTextFormat(dpi);
@@ -3935,6 +4008,19 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
 
       if (isStream) {
         panelDividers_.push_back({inL, inR, innerY});
+        {
+          HitItem flSw = buildSwitchHitItem(
+              inL, inR, innerY, rowH,
+              HitItem::Action::TOGGLE_SHOW_MIC_FLOATING,
+              L"显示麦克风悬浮按钮",
+              L"在界面右侧显示快捷开关与实时环形音量指示",
+              cfg_.showMicFloatingButton,
+              true);
+          panelHits_.push_back(flSw);
+          innerY = flSw.rc.bottom;
+        }
+
+        panelDividers_.push_back({inL, inR, innerY});
         innerY += scalePx(10, dpi);
         const std::string curMicCodec = normalizeViewerMicrophoneCodec(cfg_.microphoneCodec);
         panelTexts_.push_back({{inL, innerY, inR, innerY + scalePx(18, dpi)}, L"麦克风编码", 1, 1, false});
@@ -4110,6 +4196,7 @@ void HudOverlay::repositionCapsule() {
   HudRect capRc = hud_fmt::computeRightCapsuleRect(cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, dpi);
   renderCapsule(capRc.x, capRc.y);
   repositionImeSwitchButton();
+  repositionMicFloatingButton();
 }
 
 void HudOverlay::repositionImeSwitchButton() {
@@ -4120,6 +4207,16 @@ void HudOverlay::repositionImeSwitchButton() {
   HudRect capRc = hud_fmt::computeRightCapsuleRect(cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, dpi);
   HudRect btnRc = hud_fmt::computeRightImeSwitchButtonRect(cx, cy, cw, ch, capRc, imeSwitchSize_, dpi);
   renderImeSwitchButton(btnRc.x, btnRc.y);
+}
+
+void HudOverlay::repositionMicFloatingButton() {
+  if (!micFloatingHwnd_ || !shouldShowMicFloatingButton()) return;
+  int cx = 0, cy = 0, cw = 0, ch = 0;
+  if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
+  const int dpi = currentDpi();
+  HudRect capRc = hud_fmt::computeRightCapsuleRect(cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, dpi);
+  HudRect btnRc = hud_fmt::computeRightImeSwitchButtonRect(cx, cy, cw, ch, capRc, imeSwitchSize_, dpi);
+  renderMicFloatingButton(btnRc.x, btnRc.y);
 }
 
 bool HudOverlay::queryBottomNavClientRect(RECT& outRc) const {
@@ -4958,6 +5055,129 @@ void HudOverlay::renderRightOrbButton(HWND targetHwnd, int winX, int winY, int s
 
 void HudOverlay::renderImeSwitchButton(int winX, int winY) {
   renderRightOrbButton(imeSwitchHwnd_, winX, winY, imeSwitchSize_, kIconKey, hoverImeSwitch_);
+}
+
+void HudOverlay::syncMicLevelTimer() {
+  if (!micFloatingHwnd_) return;
+  const bool ownerShown = ownerHwnd_ && ownerVisible_ && IsWindowVisible(ownerHwnd_) && !IsIconic(ownerHwnd_);
+  const bool needTimer = ownerShown && shouldShowMicFloatingButton() &&
+                         micState_ == stream::MicState::Streaming;
+  if (needTimer) {
+    if (!micLevelTimerActive_) {
+      SetTimer(micFloatingHwnd_, kTimerMicLevel, 50, nullptr);
+      micLevelTimerActive_ = true;
+    }
+  } else {
+    if (micLevelTimerActive_) {
+      KillTimer(micFloatingHwnd_, kTimerMicLevel);
+      micLevelTimerActive_ = false;
+    }
+    if (micState_ != stream::MicState::Streaming) {
+      micSmoothedLevel_ = 0.0f;
+      micLastDrawnLevel_ = 0.0f;
+    }
+  }
+}
+
+void HudOverlay::tickMicLevelAnimation() {
+  if (!shouldShowMicFloatingButton() || micState_ != stream::MicState::Streaming) {
+    syncMicLevelTimer();
+    return;
+  }
+  const float raw = callbacks_.onQueryMicLevel ? callbacks_.onQueryMicLevel() : 0.0f;
+  const float target = std::clamp(raw, 0.0f, 1.0f);
+  const float alpha = (target > micSmoothedLevel_) ? 0.65f : 0.25f;
+  micSmoothedLevel_ += (target - micSmoothedLevel_) * alpha;
+  if (micSmoothedLevel_ < 0.015f && target < 0.015f) {
+    micSmoothedLevel_ = 0.0f;
+  }
+  if (std::fabs(micSmoothedLevel_ - micLastDrawnLevel_) >= 0.008f ||
+      (micSmoothedLevel_ == 0.0f && micLastDrawnLevel_ > 0.0f)) {
+    micLastDrawnLevel_ = micSmoothedLevel_;
+    repositionMicFloatingButton();
+  }
+}
+
+void HudOverlay::renderMicFloatingButton(int winX, int winY) {
+  if (!micFloatingHwnd_ || imeSwitchSize_ <= 0) return;
+  const int sz = imeSwitchSize_;
+  const int dpi = currentDpi();
+  LayeredRenderSurface surface;
+  if (!surface.begin(sz, sz)) return;
+  ID2D1RenderTarget* rt = surface.rt.Get();
+
+  const float szf = static_cast<float>(sz);
+  const float cx = szf * 0.5f;
+  const float cy = szf * 0.5f;
+  const float ringStroke = max(2.2f, static_cast<float>(scalePx(24, dpi)) * 0.10f);
+  const float rFill = max(1.0f, cx - 0.5f);
+  const float rRing = max(1.0f, cx - ringStroke * 0.5f);
+
+  const bool streaming = (micState_ == stream::MicState::Streaming);
+  const bool waiting = (micState_ == stream::MicState::Waiting || micState_ == stream::MicState::Ready);
+  const D2D1_COLOR_F bg = hoverMicFloating_ ? rgba(76, 76, 86, 0.86f) : rgba(58, 58, 66, 0.62f);
+  const D2D1_COLOR_F bd = streaming
+      ? (hoverMicFloating_ ? rgba(255, 255, 255, 0.34f) : rgba(255, 255, 255, 0.20f))
+      : (hoverMicFloating_ ? rgba(255, 255, 255, 0.45f) : rgba(255, 255, 255, 0.28f));
+
+  ComPtr<ID2D1SolidColorBrush> bgBrush;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(bg, &bgBrush)) && bgBrush) {
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rFill, rFill), bgBrush.Get());
+  }
+  ComPtr<ID2D1SolidColorBrush> bdBrush;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(bd, &bdBrush)) && bdBrush) {
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rRing, rRing), bdBrush.Get(), 1.0f);
+  }
+
+  const float level = streaming ? std::clamp(micSmoothedLevel_, 0.0f, 1.0f) : 0.0f;
+  if (streaming && level > 0.004f) {
+    D2DContext& ctx = getD2D();
+    if (!ctx.roundStrokeStyle && ctx.d2dFactory) {
+      D2D1_STROKE_STYLE_PROPERTIES props{};
+      props.startCap = D2D1_CAP_STYLE_ROUND;
+      props.endCap = D2D1_CAP_STYLE_ROUND;
+      props.lineJoin = D2D1_LINE_JOIN_ROUND;
+      ctx.d2dFactory->CreateStrokeStyle(props, nullptr, 0, &ctx.roundStrokeStyle);
+    }
+    ComPtr<ID2D1SolidColorBrush> ringBrush;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(kOverlaySuccess, &ringBrush)) && ringBrush) {
+      if (level >= 0.995f) {
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rRing, rRing), ringBrush.Get(), ringStroke);
+      } else if (ctx.d2dFactory) {
+        constexpr float kPi = 3.14159265358979323846f;
+        const float sweep = level * 2.0f * kPi;
+        const float endAngle = kPi * 0.5f + sweep;
+        const D2D1_POINT_2F startPt = D2D1::Point2F(cx, cy + rRing);
+        const D2D1_POINT_2F endPt = D2D1::Point2F(cx + rRing * std::cos(endAngle), cy + rRing * std::sin(endAngle));
+        ComPtr<ID2D1PathGeometry> arcGeom;
+        if (SUCCEEDED(ctx.d2dFactory->CreatePathGeometry(&arcGeom)) && arcGeom) {
+          ComPtr<ID2D1GeometrySink> sink;
+          if (SUCCEEDED(arcGeom->Open(&sink)) && sink) {
+            sink->BeginFigure(startPt, D2D1_FIGURE_BEGIN_HOLLOW);
+            D2D1_ARC_SEGMENT seg{};
+            seg.point = endPt;
+            seg.size = D2D1::SizeF(rRing, rRing);
+            seg.rotationAngle = 0.0f;
+            seg.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+            seg.arcSize = (sweep > kPi) ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL;
+            sink->AddArc(seg);
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            if (SUCCEEDED(sink->Close())) {
+              rt->DrawGeometry(arcGeom.Get(), ringBrush.Get(), ringStroke, ctx.roundStrokeStyle.Get());
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const int iconId = (streaming || waiting) ? kIconMicOn : kIconMicOff;
+  const D2D1_COLOR_F iconColor = streaming
+      ? kOverlaySuccess
+      : (waiting ? kOverlayWarning : kOverlayTextPrimary);
+  drawHeroIcon(rt, iconId, cx, cy, static_cast<float>(scalePx(20, dpi)), iconColor);
+
+  surface.commit(micFloatingHwnd_, winX, winY);
 }
 
 void HudOverlay::renderCapsule(int winX, int winY) {
@@ -5996,6 +6216,15 @@ void HudOverlay::handlePanelClick(POINT pt) {
       rebuildLayouts(currentDpi());
       reposition();
       return;
+    case HitItem::Action::TOGGLE_SHOW_MIC_FLOATING:
+      cfg_.showMicFloatingButton = !cfg_.showMicFloatingButton;
+      if (callbacks_.onToggleShowMicFloating) {
+        callbacks_.onToggleShowMicFloating(cfg_.showMicFloatingButton);
+      }
+      rebuildLayouts(currentDpi());
+      reposition();
+      syncVisibility();
+      return;
     case HitItem::Action::TOGGLE_STREAM_AUDIO:
       cfg_.redirectAudio = !cfg_.redirectAudio;
       applyStreamSettingsRefresh();
@@ -6416,6 +6645,83 @@ LRESULT CALLBACK HudOverlay::imeSwitchWndProc(HWND hwnd, UINT msg, WPARAM wp, LP
     default:
       return DefWindowProcW(hwnd, msg, wp, lp);
   }
+}
+
+LRESULT CALLBACK HudOverlay::micFloatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  HudOverlay* self = reinterpret_cast<HudOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_NCCREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      self = static_cast<HudOverlay*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+      return TRUE;
+    }
+    case WM_TIMER:
+      if (self && wp == kTimerMicLevel) {
+        self->tickMicLevelAnimation();
+        return 0;
+      }
+      break;
+    case WM_MOUSEMOVE:
+      if (self) {
+        if (self->draggingMicFloating_) {
+          POINT cur{};
+          GetCursorPos(&cur);
+          int dy = cur.y - self->micFloatingDragStartScreen_.y;
+          int thresh = self->scalePx(5, self->currentDpi());
+          if (!self->micFloatingMoved_ && std::abs(dy) > thresh) {
+            self->micFloatingMoved_ = true;
+          }
+          if (self->micFloatingMoved_) {
+            self->micFloatingDragStartScreen_ = cur;
+            self->updateRightRailDragDeltaY(dy);
+          }
+          return 0;
+        }
+        if (!self->hoverMicFloating_) {
+          self->hoverMicFloating_ = true;
+          self->repositionMicFloatingButton();
+        }
+        TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+      }
+      return 0;
+    case WM_MOUSELEAVE:
+      if (self && self->hoverMicFloating_) {
+        self->hoverMicFloating_ = false;
+        self->repositionMicFloatingButton();
+      }
+      return 0;
+    case WM_LBUTTONDOWN:
+      if (self) {
+        self->draggingMicFloating_ = true;
+        self->micFloatingMoved_ = false;
+        GetCursorPos(&self->micFloatingDragStartScreen_);
+        SetCapture(hwnd);
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (self && self->draggingMicFloating_) {
+        bool didDrag = self->micFloatingMoved_;
+        self->draggingMicFloating_ = false;
+        self->micFloatingMoved_ = false;
+        ReleaseCapture();
+        if (!didDrag) {
+          POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+          RECT rc{};
+          GetClientRect(hwnd, &rc);
+          if (PtInRect(&rc, pt) && self->callbacks_.onToggleMicrophone) {
+            self->callbacks_.onToggleMicrophone(!stream::micEnabled(self->micState_));
+          }
+        }
+      }
+      return 0;
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 bool HudOverlay::handleBottomNavMouseMessage(

@@ -2,8 +2,10 @@
 
 #include <pulse/pulseaudio.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <vector>
@@ -11,6 +13,25 @@
 struct OpusEncoder;
 
 namespace ldq_viewer {
+
+// Computes normalized [0.0, 1.0] speech loudness from a 16-bit mono PCM16LE frame
+// using a -50 dBFS .. -6 dBFS logarithmic curve shared across all client platforms.
+inline float computeMicLevelFromPcm16(const uint8_t* pcmBytes, size_t len) {
+  if (!pcmBytes || len < 2) return 0.0f;
+  const size_t sampleCount = len / 2;
+  double sumSq = 0.0;
+  for (size_t i = 0; i < sampleCount; ++i) {
+    const int16_t s = static_cast<int16_t>(
+        static_cast<uint16_t>(pcmBytes[i * 2]) |
+        (static_cast<uint16_t>(pcmBytes[i * 2 + 1]) << 8));
+    const double norm = static_cast<double>(s) / 32768.0;
+    sumSq += norm * norm;
+  }
+  const double rms = std::sqrt(sumSq / static_cast<double>(sampleCount));
+  if (rms <= 1e-6) return 0.0f;
+  const double db = 20.0 * std::log10(rms);
+  return static_cast<float>(std::clamp((db + 50.0) / 44.0, 0.0, 1.0));
+}
 
 class OpusMicEncoder {
  public:

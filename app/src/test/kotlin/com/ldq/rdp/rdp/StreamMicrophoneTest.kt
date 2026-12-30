@@ -202,4 +202,26 @@ class StreamMicrophoneTest {
     assertTrue(stopped.await(2, TimeUnit.SECONDS))
     assertEquals(MicState.LOCAL_ERROR, mic.state.value)
   }
+
+  @Test fun micLevelCurveMatchesSpec() {
+    assertEquals(0f, computeMicLevelFromPcm16(ByteArray(0)), 0.0001f)
+    assertEquals(0f, computeMicLevelFromPcm16(ByteArray(640)), 0.0001f)
+
+    val midPcm = ByteArray(640)
+    for (i in 0 until 320) {
+      val s = if ((i and 1) == 0) 1840 else -1840
+      midPcm[i * 2] = (s and 0xFF).toByte()
+      midPcm[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+    }
+    val midLevel = computeMicLevelFromPcm16(midPcm)
+    assertTrue("expected midLevel in (0.50, 0.65), got $midLevel", midLevel > 0.50f && midLevel < 0.65f)
+
+    val loudPcm = ByteArray(640)
+    for (i in 0 until 320) {
+      val s = 24000
+      loudPcm[i * 2] = (s and 0xFF).toByte()
+      loudPcm[i * 2 + 1] = ((s ushr 8) and 0xFF).toByte()
+    }
+    assertEquals(1f, computeMicLevelFromPcm16(loudPcm), 0.0001f)
+  }
 }

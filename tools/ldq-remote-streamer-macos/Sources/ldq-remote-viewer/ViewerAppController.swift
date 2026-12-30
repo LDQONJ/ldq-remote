@@ -529,6 +529,16 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         controlClient?.sendSaveDisplay(config)
     }
 
+    func hudDidToggleShowMicFloating(_ enabled: Bool) {
+        config.showMicFloatingButton = enabled
+        controlClient?.sendSaveDisplay(config)
+        hudController.updateConfig(config, rebuildPanelIfOpen: false)
+    }
+
+    func hudQueryMicLevel() -> Float {
+        streamClient.currentMicLevel()
+    }
+
     func hudDidRequestToggleViewOnly() {
         isViewOnlyMode.toggle()
         if isViewOnlyMode {
@@ -1440,6 +1450,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if let micCodec = sc.microphoneCodec {
                     self.config.microphoneCodec = normalizeMicrophoneCodec(micCodec)
                     self.streamClient.setMicrophoneCodec(self.config.microphoneCodec)
+                }
+                if let showMicFloating = sc.showMicFloatingButton {
+                    self.config.showMicFloatingButton = showMicFloating
                 }
                 if let clip = sc.redirectClipboard { self.config.redirectClipboard = clip }
                 if let lock = sc.lockOnDisconnect { self.config.lockOnDisconnect = lock }

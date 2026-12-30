@@ -3179,6 +3179,11 @@ void HudPanel::rebuildAudioPage(GtkBox* content) {
             "麦克风重定向", snap_.microphoneHint, snap_.microphoneEnabled,
             snap_.connected && !snap_.viewOnly && !snap_.isFloating,
             [this](bool v) { if (cb_.onToggleMicrophone) cb_.onToggleMicrophone(v); }),
+        makeToggleRow(
+            "显示麦克风悬浮按钮",
+            "在界面右侧显示快捷开关与实时环形音量指示",
+            snap_.cfg.showMicFloatingButton, true,
+            [this](bool v) { if (cb_.onSetShowMicFloating) cb_.onSetShowMicFloating(v); }),
         codecBox,
     });
     gtk_box_pack_start(content, micCard, FALSE, FALSE, 0);

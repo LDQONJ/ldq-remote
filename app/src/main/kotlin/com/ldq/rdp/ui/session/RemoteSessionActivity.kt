@@ -1051,6 +1051,7 @@ class RemoteSessionActivity : FragmentActivity() {
             }
           },
           micState = micState,
+          micLevelProvider = { engine.microphoneLevel.value },
           onToggleMicrophone = ::toggleMicrophone,
           onToggleMute = { RemoteSessionCoordinator.toggleMute(applicationContext, session.sessionId) },
           onAudioVolumeLiveChange = { vol ->
@@ -2126,6 +2127,7 @@ private fun RemoteSessionScreen(
   onOpenAccessibilitySettings: () -> Unit,
   onOpenAppDetailsSettings: () -> Unit,
   micState: MicState,
+  micLevelProvider: () -> Float = { 0f },
   onToggleMicrophone: (Boolean) -> Unit,
   onToggleMute: () -> Unit,
   onAudioVolumeLiveChange: (Int) -> Unit = {},
@@ -2194,6 +2196,13 @@ private fun RemoteSessionScreen(
   var lastBackPressElapsedMs by remember { mutableLongStateOf(0L) }
   var backHintVisible by remember { mutableStateOf(false) }
   var backHintToken by remember { mutableIntStateOf(0) }
+  var lastObservedMicState by remember { mutableStateOf(micState) }
+  LaunchedEffect(micState, toolbarExpanded) {
+    if (lastObservedMicState.enabled && !micState.enabled && micState != MicState.OFF && !toolbarExpanded) {
+      Toast.makeText(panelContext, micState.hint, Toast.LENGTH_SHORT).show()
+    }
+    lastObservedMicState = micState
+  }
   LaunchedEffect(backHintToken) {
     if (backHintToken <= 0) return@LaunchedEffect
     delay(SESSION_BACK_CONFIRM_WINDOW_MS)
@@ -3050,6 +3059,13 @@ private fun RemoteSessionScreen(
       } else {
         0
       }
+      val showMicFloatingOrb =
+        !viewOnly &&
+          !extendState.enabled &&
+          isConnected &&
+          profile.isWindowsHost &&
+          profile.sessionProtocol == SessionProtocol.DIRECT_STREAM &&
+          profile.showMicFloatingButton
       DraggableSessionFloatingButtons(
         isConnected = isConnected,
         keyboardActive = softKeyboardActive || imeVisible,
@@ -3064,6 +3080,10 @@ private fun RemoteSessionScreen(
           toolbarExpanded = true
         },
         onToggleKeyboard = { onToggleSoftKeyboard(!(softKeyboardActive || imeVisible)) },
+        showMicButton = showMicFloatingOrb,
+        micState = micState,
+        micLevelProvider = micLevelProvider,
+        onToggleMicrophone = onToggleMicrophone,
       )
     }
 
@@ -4026,6 +4046,7 @@ internal fun MetricTile(
 internal enum class FloatingSessionButton {
   CONTROL,
   KEYBOARD,
+  MICROPHONE,
 }
 
 internal data class FloatingButtonBoundsPx(
@@ -4060,6 +4081,7 @@ internal data class FloatingSessionLayoutPx(
   val bounds: FloatingButtonBoundsPx,
   val controlPx: Pair<Float, Float>,
   val keyboardPx: Pair<Float, Float>,
+  val micPx: Pair<Float, Float> = controlPx,
 )
 
 internal fun computeFloatingButtonBoundsPx(
@@ -4212,6 +4234,9 @@ internal fun resolveFloatingSessionLayoutPx(
   keyboardYFraction: Float,
   keyboardVisible: Boolean,
   anchorButton: FloatingSessionButton = FloatingSessionButton.CONTROL,
+  micXFraction: Float = 1.0f,
+  micYFraction: Float = 0.74f,
+  micVisible: Boolean = false,
 ): FloatingSessionLayoutPx {
   val bounds = computeFloatingButtonBoundsPx(
     containerWidthPx = containerWidthPx,
@@ -4221,43 +4246,87 @@ internal fun resolveFloatingSessionLayoutPx(
   )
   val rawControl = bounds.fractionToPx(controlXFraction, controlYFraction)
   val rawKeyboard = bounds.fractionToPx(keyboardXFraction, keyboardYFraction)
-  if (!keyboardVisible) {
-    return FloatingSessionLayoutPx(
-      bounds = bounds,
-      controlPx = rawControl,
-      keyboardPx = rawKeyboard,
-    )
-  }
+  val rawMic = bounds.fractionToPx(micXFraction, micYFraction)
   val minSeparationPx = buttonSizePx + minGapPx.coerceAtLeast(0f)
-  return when (anchorButton) {
-    FloatingSessionButton.CONTROL -> {
-      val (resolvedControl, resolvedKeyboard) = resolveFloatingButtonCollisionPx(
+
+  if (!micVisible) {
+    if (!keyboardVisible) {
+      return FloatingSessionLayoutPx(
         bounds = bounds,
-        primaryPx = rawControl,
-        secondaryPx = rawKeyboard,
-        minSeparationPx = minSeparationPx,
-      )
-      FloatingSessionLayoutPx(
-        bounds = bounds,
-        controlPx = resolvedControl,
-        keyboardPx = resolvedKeyboard,
+        controlPx = rawControl,
+        keyboardPx = rawKeyboard,
+        micPx = rawMic,
       )
     }
+    return when (anchorButton) {
+      FloatingSessionButton.KEYBOARD -> {
+        val (resolvedKeyboard, resolvedControl) = resolveFloatingButtonCollisionPx(
+          bounds = bounds,
+          primaryPx = rawKeyboard,
+          secondaryPx = rawControl,
+          minSeparationPx = minSeparationPx,
+        )
+        FloatingSessionLayoutPx(
+          bounds = bounds,
+          controlPx = resolvedControl,
+          keyboardPx = resolvedKeyboard,
+          micPx = rawMic,
+        )
+      }
 
-    FloatingSessionButton.KEYBOARD -> {
-      val (resolvedKeyboard, resolvedControl) = resolveFloatingButtonCollisionPx(
-        bounds = bounds,
-        primaryPx = rawKeyboard,
-        secondaryPx = rawControl,
-        minSeparationPx = minSeparationPx,
-      )
-      FloatingSessionLayoutPx(
-        bounds = bounds,
-        controlPx = resolvedControl,
-        keyboardPx = resolvedKeyboard,
-      )
+      else -> {
+        val (resolvedControl, resolvedKeyboard) = resolveFloatingButtonCollisionPx(
+          bounds = bounds,
+          primaryPx = rawControl,
+          secondaryPx = rawKeyboard,
+          minSeparationPx = minSeparationPx,
+        )
+        FloatingSessionLayoutPx(
+          bounds = bounds,
+          controlPx = resolvedControl,
+          keyboardPx = resolvedKeyboard,
+          micPx = rawMic,
+        )
+      }
     }
   }
+
+  val positions = linkedMapOf(
+    FloatingSessionButton.CONTROL to rawControl,
+    FloatingSessionButton.KEYBOARD to rawKeyboard,
+    FloatingSessionButton.MICROPHONE to rawMic,
+  )
+  val visibleOrder = buildList {
+    add(FloatingSessionButton.CONTROL)
+    if (keyboardVisible) add(FloatingSessionButton.KEYBOARD)
+    add(FloatingSessionButton.MICROPHONE)
+  }
+  val ordered = buildList {
+    if (anchorButton in visibleOrder) add(anchorButton)
+    visibleOrder.forEach { if (it !in this) add(it) }
+  }
+  repeat(2) {
+    for (i in ordered.indices) {
+      for (j in i + 1 until ordered.size) {
+        val bi = ordered[i]
+        val bj = ordered[j]
+        val (pi, pj) = resolveFloatingButtonCollisionPx(
+          bounds = bounds,
+          primaryPx = positions.getValue(bi),
+          secondaryPx = positions.getValue(bj),
+          minSeparationPx = minSeparationPx,
+        )
+        positions[bi] = pi
+        positions[bj] = pj
+      }
+    }
+  }
+  return FloatingSessionLayoutPx(
+    bounds = bounds,
+    controlPx = positions.getValue(FloatingSessionButton.CONTROL),
+    keyboardPx = positions.getValue(FloatingSessionButton.KEYBOARD),
+    micPx = positions.getValue(FloatingSessionButton.MICROPHONE),
+  )
 }
 
 internal fun resolveFloatingAccessoryBarRevealFraction(
@@ -5027,6 +5096,10 @@ internal fun DraggableSessionFloatingButtons(
   onToggleKeyboard: () -> Unit,
   prefsKeyPrefix: String = "floating",
   topSafeMarginPx: Int = 0,
+  showMicButton: Boolean = false,
+  micState: MicState = MicState.OFF,
+  micLevelProvider: () -> Float = { 0f },
+  onToggleMicrophone: (Boolean) -> Unit = {},
 ) {
   val context = LocalContext.current
   val uiPrefs = remember(context) {
@@ -5043,6 +5116,8 @@ internal fun DraggableSessionFloatingButtons(
   val controlYKey = "${prefsKeyPrefix}_control_btn_y_fraction"
   val keyboardXKey = "${prefsKeyPrefix}_keyboard_btn_x_fraction"
   val keyboardYKey = "${prefsKeyPrefix}_keyboard_btn_y_fraction"
+  val micXKey = "${prefsKeyPrefix}_mic_btn_x_fraction"
+  val micYKey = "${prefsKeyPrefix}_mic_btn_y_fraction"
 
   var controlXFraction by remember {
     mutableFloatStateOf(uiPrefs.getFloat(controlXKey, 1.0f).coerceIn(0f, 1f))
@@ -5056,8 +5131,33 @@ internal fun DraggableSessionFloatingButtons(
   var keyboardYFraction by remember {
     mutableFloatStateOf(uiPrefs.getFloat(keyboardYKey, 0.58f).coerceIn(0f, 1f))
   }
+  var micXFraction by remember {
+    mutableFloatStateOf(uiPrefs.getFloat(micXKey, 1.0f).coerceIn(0f, 1f))
+  }
+  var micYFraction by remember {
+    mutableFloatStateOf(uiPrefs.getFloat(micYKey, 0.74f).coerceIn(0f, 1f))
+  }
   var activeDragButton by remember { mutableStateOf<FloatingSessionButton?>(null) }
   var anchorButton by remember { mutableStateOf(FloatingSessionButton.CONTROL) }
+
+  var smoothedMicLevel by remember { mutableFloatStateOf(0f) }
+  val liveMicLevelProvider = rememberUpdatedState(micLevelProvider)
+  LaunchedEffect(showMicButton, micState) {
+    if (!showMicButton || micState != MicState.STREAMING) {
+      smoothedMicLevel = 0f
+      return@LaunchedEffect
+    }
+    while (isActive) {
+      val target = liveMicLevelProvider.value().coerceIn(0f, 1f)
+      val alpha = if (target > smoothedMicLevel) 0.65f else 0.25f
+      var next = smoothedMicLevel + (target - smoothedMicLevel) * alpha
+      if (next < 0.015f && target < 0.015f) next = 0f
+      if (abs(next - smoothedMicLevel) >= 0.008f || (next == 0f && smoothedMicLevel > 0f)) {
+        smoothedMicLevel = next
+      }
+      delay(50L)
+    }
+  }
 
   val insetDensity = LocalDensity.current
   val topAndHorizontalInsets = WindowInsets.displayCutout.only(
@@ -5102,6 +5202,9 @@ internal fun DraggableSessionFloatingButtons(
       keyboardYFraction = keyboardYFraction,
       keyboardVisible = !viewOnly,
       anchorButton = activeDragButton ?: anchorButton,
+      micXFraction = micXFraction,
+      micYFraction = micYFraction,
+      micVisible = showMicButton,
     )
 
     fun handleDragStart(button: FloatingSessionButton) {
@@ -5122,6 +5225,9 @@ internal fun DraggableSessionFloatingButtons(
         keyboardYFraction = if (button == FloatingSessionButton.KEYBOARD) targetYFraction else keyboardYFraction,
         keyboardVisible = !viewOnly,
         anchorButton = button,
+        micXFraction = if (button == FloatingSessionButton.MICROPHONE) targetXFraction else micXFraction,
+        micYFraction = if (button == FloatingSessionButton.MICROPHONE) targetYFraction else micYFraction,
+        micVisible = showMicButton,
       )
       val (cXf, cYf) = resolved.bounds.pxToFraction(
         resolved.controlPx.first,
@@ -5135,11 +5241,21 @@ internal fun DraggableSessionFloatingButtons(
         keyboardXFraction,
         keyboardYFraction,
       )
+      val (mXf, mYf) = resolved.bounds.pxToFraction(
+        resolved.micPx.first,
+        resolved.micPx.second,
+        micXFraction,
+        micYFraction,
+      )
       controlXFraction = cXf
       controlYFraction = cYf
       if (!viewOnly) {
         keyboardXFraction = kXf
         keyboardYFraction = kYf
+      }
+      if (showMicButton) {
+        micXFraction = mXf
+        micYFraction = mYf
       }
     }
 
@@ -5154,6 +5270,11 @@ internal fun DraggableSessionFloatingButtons(
         editor
           .putFloat(keyboardXKey, keyboardXFraction)
           .putFloat(keyboardYKey, keyboardYFraction)
+      }
+      if (showMicButton) {
+        editor
+          .putFloat(micXKey, micXFraction)
+          .putFloat(micYKey, micYFraction)
       }
       editor.apply()
     }
@@ -5205,6 +5326,34 @@ internal fun DraggableSessionFloatingButtons(
         onClick = onToggleKeyboard,
       )
     }
+
+    if (showMicButton) {
+      val isMicStreaming = micState == MicState.STREAMING
+      val isMicWaiting = micState == MicState.WAITING
+      DraggableFloatingIconButton(
+        buttonId = FloatingSessionButton.MICROPHONE,
+        bounds = layout.bounds,
+        targetLeftPx = layout.micPx.first,
+        targetTopPx = layout.micPx.second,
+        isAnyButtonDragging = isAnyDragging,
+        glyph = if (isMicStreaming || isMicWaiting) MinimalGlyph.MIC_ON else MinimalGlyph.MIC_OFF,
+        overlayKey = "mic_button",
+        overlayRegistry = overlayRegistry,
+        containerColor = buttonBg,
+        iconTint = when {
+          isMicStreaming -> overlaySuccessColor
+          isMicWaiting -> overlayWarningColor
+          else -> overlayIconTint
+        },
+        borderColor = if (isMicStreaming) Color(0x33FFFFFF) else baseBorder,
+        levelRingProgress = if (isMicStreaming) smoothedMicLevel else 0f,
+        levelRingColor = if (isMicStreaming) overlaySuccessColor else Color.Transparent,
+        onDragStart = { handleDragStart(FloatingSessionButton.MICROPHONE) },
+        onDragTo = { xf, yf -> handleDragTo(FloatingSessionButton.MICROPHONE, xf, yf) },
+        onDragEnd = { handleDragEnd(FloatingSessionButton.MICROPHONE) },
+        onClick = { onToggleMicrophone(!micState.enabled) },
+      )
+    }
   }
 }
 
@@ -5221,6 +5370,8 @@ private fun DraggableFloatingIconButton(
   containerColor: Color,
   iconTint: Color,
   borderColor: Color,
+  levelRingProgress: Float = 0f,
+  levelRingColor: Color = Color.Transparent,
   onDragStart: () -> Unit,
   onDragTo: (xFraction: Float, yFraction: Float) -> Unit,
   onDragEnd: () -> Unit,
@@ -5364,6 +5515,25 @@ private fun DraggableFloatingIconButton(
           glyph = glyph,
           tint = iconTint,
           modifier = Modifier.size(21.dp),
+        )
+      }
+    }
+    if (levelRingColor != Color.Transparent && levelRingProgress > 0.004f) {
+      Canvas(modifier = Modifier.matchParentSize()) {
+        val strokePx = 2.4.dp.toPx()
+        val inset = strokePx * 0.5f
+        val arcSize = androidx.compose.ui.geometry.Size(
+          (size.width - strokePx).coerceAtLeast(1f),
+          (size.height - strokePx).coerceAtLeast(1f),
+        )
+        drawArc(
+          color = levelRingColor,
+          startAngle = 90f,
+          sweepAngle = levelRingProgress.coerceIn(0f, 1f) * 360f,
+          useCenter = false,
+          topLeft = Offset(inset, inset),
+          size = arcSize,
+          style = Stroke(width = strokePx, cap = StrokeCap.Round),
         )
       }
     }

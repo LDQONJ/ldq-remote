@@ -106,6 +106,7 @@ class DirectStreamHost {
   void setViewOnly(bool viewOnly);
   void setMicrophoneEnabled(bool enabled);
   stream::MicState microphoneState();
+  float currentMicLevel() const { return micRawLevel_.load(std::memory_order_relaxed); }
   bool isViewOnly() const { return viewOnly_.load(); }
   void requestIdr();
   bool syncClipboardNow();
@@ -206,6 +207,7 @@ class DirectStreamHost {
   std::condition_variable sendCv_;
   std::deque<OutboundPacket> sendQueue_;
   stream::MicrophoneSession mic_;  // guarded by sendMu_
+  std::atomic<float> micRawLevel_{0.0f};
   std::condition_variable micCv_;
   std::thread micThread_;
   void microphoneLoop();

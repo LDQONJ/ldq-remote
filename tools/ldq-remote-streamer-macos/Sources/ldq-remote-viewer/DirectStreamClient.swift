@@ -878,6 +878,10 @@ final class DirectStreamClient {
         }
     }
 
+    func currentMicLevel() -> Float {
+        microphone.currentLevel()
+    }
+
     func setMicrophoneEnabled(_ enabled: Bool) {
         guard enabled else {
             microphone.stop()

@@ -605,6 +605,8 @@ enum class MinimalGlyph {
   POWER,
   VOLUME_ON,
   VOLUME_OFF,
+  MIC_ON,
+  MIC_OFF,
   KEYBOARD,
   FLOATING_WINDOW,
   MONITOR,
@@ -648,6 +650,8 @@ fun MinimalVectorIcon(
     MinimalGlyph.POWER -> R.drawable.ic_ctrl_power
     MinimalGlyph.VOLUME_ON -> R.drawable.ic_ctrl_volume
     MinimalGlyph.VOLUME_OFF -> R.drawable.ic_ctrl_volume_muted
+    MinimalGlyph.MIC_ON -> R.drawable.ic_mic_on
+    MinimalGlyph.MIC_OFF -> R.drawable.ic_mic_off
     MinimalGlyph.KEYBOARD -> R.drawable.ic_ctrl_keyboard
     MinimalGlyph.FLOATING_WINDOW -> R.drawable.ic_ctrl_pip
     MinimalGlyph.EYE -> R.drawable.ic_ctrl_view_only

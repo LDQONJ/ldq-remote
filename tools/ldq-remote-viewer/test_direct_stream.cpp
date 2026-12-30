@@ -127,6 +127,30 @@ void testMicrophoneSession() {
   assert(audioVolumePercentToGain(100) == 1.0f);
   assert(audioVolumePercentToGain(50) > 0.30f && audioVolumePercentToGain(50) < 0.42f);
 
+  // Microphone RMS -> dB level curve (-50 dBFS .. -6 dBFS -> 0 .. 1).
+  {
+    uint8_t zeroPcm[ldq::mic::kFrameBytes]{};
+    assert(computeMicLevelFromPcm16(zeroPcm, sizeof(zeroPcm)) == 0.0f);
+    assert(computeMicLevelFromPcm16(nullptr, 0) == 0.0f);
+
+    uint8_t midPcm[ldq::mic::kFrameBytes]{};
+    for (size_t i = 0; i < ldq::mic::kFrameSamples; ++i) {
+      const int16_t s = static_cast<int16_t>((i & 1) ? 1840 : -1840);  // ~ -25 dBFS
+      midPcm[i * 2] = static_cast<uint8_t>(static_cast<uint16_t>(s) & 0xFF);
+      midPcm[i * 2 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(s) >> 8) & 0xFF);
+    }
+    const float midLvl = computeMicLevelFromPcm16(midPcm, sizeof(midPcm));
+    assert(midLvl > 0.50f && midLvl < 0.65f);
+
+    uint8_t loudPcm[ldq::mic::kFrameBytes]{};
+    for (size_t i = 0; i < ldq::mic::kFrameSamples; ++i) {
+      const int16_t s = 24000;  // > -6 dBFS
+      loudPcm[i * 2] = static_cast<uint8_t>(static_cast<uint16_t>(s) & 0xFF);
+      loudPcm[i * 2 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(s) >> 8) & 0xFF);
+    }
+    assert(computeMicLevelFromPcm16(loudPcm, sizeof(loudPcm)) == 1.0f);
+  }
+
   for (uint8_t status : {2, 3, 4, 5, 255}) {
     auto packet = mic.control(true);
     packet[4] = status;
@@ -143,8 +167,9 @@ void testStreamConfigAndPackets() {
   assert(!rdp.redirectMicrophone);
   assert(rdp.audioVolume == 100);
   assert(rdp.microphoneCodec == "pcm");
-  assert(parseViewerConfigJson(R"({"host":"localhost","port":3389,"ctrlAddr":"localhost:1234","ctrlToken":"tok","redirectAudio":false,"audioVolume":0,"redirectMicrophone":true,"microphoneCodec":"opus"})", rdp));
-  assert(!rdp.redirectAudio && rdp.audioVolume == 0 && rdp.redirectMicrophone && rdp.microphoneCodec == "opus");
+  assert(!rdp.showMicFloatingButton);
+  assert(parseViewerConfigJson(R"({"host":"localhost","port":3389,"ctrlAddr":"localhost:1234","ctrlToken":"tok","redirectAudio":false,"audioVolume":0,"redirectMicrophone":true,"microphoneCodec":"opus","showMicFloatingButton":true})", rdp));
+  assert(!rdp.redirectAudio && rdp.audioVolume == 0 && rdp.redirectMicrophone && rdp.microphoneCodec == "opus" && rdp.showMicFloatingButton);
 
   // 1. Video config encoding & VDD privacy coupling
   auto cfgNoVdd = encodeVideoConfig(2561, 1601, 200, 120, true, false, true, true, true, true, 150);
@@ -1861,6 +1886,8 @@ void testHudControlPanelSubLabels() {
   int appliedAudioVolume = -1;
   bool appliedAudioVolumePersist = false;
   std::string appliedMicCodec;
+  bool appliedShowMicFloating = false;
+  float mockMicLevel = 0.0f;
   bool muteUnfocusedCalled = false;
   bool lastMuteWhenUnfocused = false;
   bool interceptToggleCalled = false;
@@ -1890,6 +1917,8 @@ void testHudControlPanelSubLabels() {
     appliedAudioVolumePersist = persist;
   };
   cb.onSetMicrophoneCodec = [&](const std::string& codec) { appliedMicCodec = codec; };
+  cb.onToggleShowMicFloating = [&](bool enabled) { appliedShowMicFloating = enabled; };
+  cb.onQueryMicLevel = [&]() { return mockMicLevel; };
   cb.onToggleMuteWhenUnfocused = [&](bool enabled) {
     muteUnfocusedCalled = true;
     lastMuteWhenUnfocused = enabled;
@@ -2146,6 +2175,47 @@ void testHudControlPanelSubLabels() {
   assert(hud.clickPanelItemAtFractionForTest(L"播放音量滑块", 0.5f));
   assert(appliedAudioVolume >= 45 && appliedAudioVolume <= 55 && appliedAudioVolumePersist);
   assert(hud.hasPanelHitLabel(L"麦克风重定向"));
+  assert(hud.hasPanelHitLabel(L"显示麦克风悬浮按钮"));
+  assert(!hud.isPanelItemSelectedForTest(L"显示麦克风悬浮按钮"));
+  assert(hud.clickPanelItemForTest(L"显示麦克风悬浮按钮"));
+  assert(appliedShowMicFloating && hud.isPanelItemSelectedForTest(L"显示麦克风悬浮按钮"));
+  cfg.showMicFloatingButton = true;
+  hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, {});
+  // While control panel is open, mic floating orb stays hidden; closing reveals it below control orb.
+  assert(!hud.isMicFloatingButtonVisible());
+  hud.closePanel();
+  assert(hud.isMicFloatingButtonVisible());
+  assert(::IsWindowVisible(hud.micFloatingWindow()) == TRUE);
+  {
+    RECT capRc{}, micRc{};
+    assert(::GetWindowRect(hud.capsuleWindow(), &capRc));
+    assert(::GetWindowRect(hud.micFloatingWindow(), &micRc));
+    assert(micRc.top > capRc.bottom);
+    assert(micRc.right == capRc.right);
+  }
+  // Clicking the floating mic orb toggles microphone on, and control orb stays compact while streaming.
+  assert(hud.clickMicFloatingForTest() && micEnabledByUser);
+  hud.updateMicrophone(MicState::Streaming);
+  assert(hud.isCompactControlIconMode());
+  assert(hud.capsuleDisplayText() == L"控制");
+  mockMicLevel = 0.8f;
+  hud.tickMicLevelAnimationForTest();
+  assert(hud.micSmoothedLevelForTest() > 0.4f);
+  mockMicLevel = 0.0f;
+  for (int i = 0; i < 30; ++i) hud.tickMicLevelAnimationForTest();
+  assert(hud.micSmoothedLevelForTest() == 0.0f);
+  assert(hud.clickMicFloatingForTest() && !micEnabledByUser);
+  hud.updateMicrophone(MicState::Off);
+  // Hidden in viewOnly mode.
+  hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, {}, false, false, false, 0, false, false, "", false, true);
+  assert(!hud.isMicFloatingButtonVisible());
+  // Re-open panel -> 声音设置, turn off showMicFloatingButton so existing capsule-expansion assertion runs unchanged.
+  cfg.showMicFloatingButton = false;
+  hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, {});
+  assert(!hud.isMicFloatingButtonVisible());
+  hud.openControlPanel();
+  assert(hud.clickPanelItemForTest(L"声音设置"));
+  assert(!hud.isPanelItemSelectedForTest(L"显示麦克风悬浮按钮"));
   assert(hud.hasPanelHitLabel(L"PCM"));
   assert(hud.hasPanelHitLabel(L"Opus"));
   assert(hud.isPanelItemSelectedForTest(L"PCM"));

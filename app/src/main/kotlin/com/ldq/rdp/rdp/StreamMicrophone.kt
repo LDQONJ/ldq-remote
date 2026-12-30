@@ -8,8 +8,31 @@ import android.os.SystemClock
 import java.nio.ByteBuffer
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.log10
+import kotlin.math.sqrt
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Computes normalized [0.0, 1.0] speech loudness from a 16-bit mono PCM16LE frame
+ * using a -50 dBFS .. -6 dBFS logarithmic curve shared across all client platforms.
+ */
+internal fun computeMicLevelFromPcm16(pcmBytes: ByteArray): Float {
+  val sampleCount = pcmBytes.size / 2
+  if (sampleCount <= 0) return 0f
+  var sumSq = 0.0
+  for (i in 0 until sampleCount) {
+    val lo = pcmBytes[i * 2].toInt() and 0xFF
+    val hi = pcmBytes[i * 2 + 1].toInt()
+    val sample = (hi shl 8) or lo
+    val norm = sample.toDouble() / 32768.0
+    sumSq += norm * norm
+  }
+  val rms = sqrt(sumSq / sampleCount.toDouble())
+  if (rms <= 1e-6) return 0f
+  val db = 20.0 * log10(rms)
+  return ((db + 50.0) / 44.0).toFloat().coerceIn(0f, 1f)
+}
 
 internal enum class MicState(val enabled: Boolean, val hint: String) {
   OFF(false, "手机麦克风传到远端，仅本次前台会话"),
@@ -31,6 +54,8 @@ internal class StreamMicrophone(
 ) {
   private val current = MutableStateFlow(MicState.OFF)
   val state = current.asStateFlow()
+  private val levelState = MutableStateFlow(0f)
+  val level = levelState.asStateFlow()
   @Volatile private var request = 0
   @Volatile private var activeCodec = DirectStreamProtocol.MIC_CODEC_PCM
   private var deadline = 0L
@@ -50,6 +75,7 @@ internal class StreamMicrophone(
     activeCodec = normCodec
     send = write
     deadline = now() + 3000
+    levelState.value = 0f
     current.value = MicState.WAITING
     val control = if (normCodec == DirectStreamProtocol.MIC_CODEC_OPUS) {
       ByteBuffer.allocate(6).putInt(++request).put(1).put(DirectStreamProtocol.MIC_CODEC_OPUS.toByte()).array()
@@ -73,6 +99,7 @@ internal class StreamMicrophone(
 
   @Synchronized
   fun stop(reason: MicState = MicState.OFF) {
+    levelState.value = 0f
     current.value = reason
     val write = send ?: return
     send = null
@@ -143,6 +170,7 @@ internal class StreamMicrophone(
           }
         }
         if (active()) record(active) { pcm ->
+          levelState.value = computeMicLevelFromPcm16(pcm)
           val payload = if (opusEncoder != null) {
             opusEncoder.encode(pcm) ?: return@record
           } else {
@@ -162,6 +190,7 @@ internal class StreamMicrophone(
       } catch (_: Exception) {
         synchronized(this) { if (active()) stop(MicState.LOCAL_ERROR) }
       } finally {
+        levelState.value = 0f
         runCatching { opusEncoder?.close() }
       }
     }, "ldq-stream-mic").start()

@@ -190,6 +190,7 @@ struct ViewerConfig {
   bool redirectAudio = true;
   int audioVolume = 100;
   std::string microphoneCodec = "pcm";
+  bool showMicFloatingButton = false;
   bool muteWhenUnfocused = false;
   bool redirectClipboard = true;
   bool dynamicResolution = true;
@@ -895,6 +896,7 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
       }
       cfg.microphoneCodec = (low == "opus") ? "opus" : "pcm";
     }
+    else if (k == "showMicFloatingButton") cfg.showMicFloatingButton = (v == "true");
     else if (k == "muteWhenUnfocused") cfg.muteWhenUnfocused = (v == "true");
     else if (k == "redirectClipboard") cfg.redirectClipboard = (v == "true");
     else if (k == "dynamicResolution") cfg.dynamicResolution = (v == "true");
@@ -1002,6 +1004,8 @@ struct ControlMessage {
   int audioVolume = 100;
   bool hasMicrophoneCodec = false;
   std::string microphoneCodec;
+  bool hasShowMicFloatingButton = false;
+  bool showMicFloatingButton = false;
   bool hasMuteWhenUnfocused = false;
   bool muteWhenUnfocused = false;
   bool redirectClipboard = true;
@@ -1148,6 +1152,9 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
       }
       msg.microphoneCodec = (low == "opus") ? "opus" : "pcm";
       msg.hasMicrophoneCodec = true;
+    } else if (k == "showMicFloatingButton") {
+      msg.showMicFloatingButton = (v == "true");
+      msg.hasShowMicFloatingButton = true;
     } else if (k == "muteWhenUnfocused") {
       msg.muteWhenUnfocused = (v == "true");
       msg.hasMuteWhenUnfocused = true;
@@ -1304,6 +1311,7 @@ class DesktopControlClient {
     line += ",\"redirectAudio\":" + std::string(cfg.redirectAudio ? "true" : "false");
     line += ",\"audioVolume\":" + std::to_string(std::clamp(cfg.audioVolume, 0, 100));
     line += ",\"microphoneCodec\":" + json_lite::escapeString(cfg.microphoneCodec == "opus" ? "opus" : "pcm");
+    line += ",\"showMicFloatingButton\":" + std::string(cfg.showMicFloatingButton ? "true" : "false");
     line += ",\"muteWhenUnfocused\":" + std::string(cfg.muteWhenUnfocused ? "true" : "false");
     line += ",\"lockOnDisconnect\":" + std::string(cfg.lockOnDisconnect ? "true" : "false");
     line += ",\"blockHostInput\":" + std::string(cfg.blockHostInput ? "true" : "false");

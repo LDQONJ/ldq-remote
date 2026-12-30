@@ -105,4 +105,28 @@ final class MicrophoneTests: XCTestCase {
         XCTAssertEqual(normalizeMicrophoneCodec("pcm"), "pcm")
         XCTAssertEqual(normalizeMicrophoneCodec(""), "pcm")
     }
+
+    func testMicLevelCurve() {
+        XCTAssertEqual(computeMicLevelFromPcm16(Data()), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(computeMicLevelFromPcm16(Data(count: 640)), 0.0, accuracy: 0.0001)
+
+        var midPcm = Data(capacity: 640)
+        for i in 0..<320 {
+            let s: Int16 = (i % 2 == 0) ? 1840 : -1840
+            let u = UInt16(bitPattern: s)
+            midPcm.append(UInt8(u & 0xFF))
+            midPcm.append(UInt8((u >> 8) & 0xFF))
+        }
+        let midLvl = computeMicLevelFromPcm16(midPcm)
+        XCTAssertGreaterThan(midLvl, 0.50)
+        XCTAssertLessThan(midLvl, 0.65)
+
+        var loudPcm = Data(capacity: 640)
+        for _ in 0..<320 {
+            let u = UInt16(bitPattern: Int16(24000))
+            loudPcm.append(UInt8(u & 0xFF))
+            loudPcm.append(UInt8((u >> 8) & 0xFF))
+        }
+        XCTAssertEqual(computeMicLevelFromPcm16(loudPcm), 1.0, accuracy: 0.0001)
+    }
 }

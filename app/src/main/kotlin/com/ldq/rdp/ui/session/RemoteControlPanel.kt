@@ -2706,6 +2706,15 @@ internal fun RemoteSessionControlPanelCard(
                           onCheckedChange = onToggleMicrophone,
                         )
                         HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        MinimalSwitchRow(
+                          title = "显示麦克风悬浮按钮",
+                          subtitle = "在远控界面显示快捷开关与实时环形音量指示",
+                          checked = profile.showMicFloatingButton,
+                          onCheckedChange = { enabled ->
+                            onApplySettings(profile.copy(showMicFloatingButton = enabled), false)
+                          },
+                        )
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                           Text(
                             text = "麦克风编码",

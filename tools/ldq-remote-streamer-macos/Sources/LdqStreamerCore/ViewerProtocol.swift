@@ -560,6 +560,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var audioVolume: Int = 100
     public var muteWhenUnfocused: Bool = false
     public var microphoneCodec: String = "pcm"
+    public var showMicFloatingButton: Bool = false
     public var redirectClipboard: Bool = true
     public var dynamicResolution: Bool = true
     public var interceptSystemKeys: Bool = true
@@ -704,7 +705,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case host, port, username, domain, password, unlockPassword, authToken
         case transportMode, width, height, hostScreenWidth, hostScreenHeight, androidResolutionMode, linuxScaleMode
         case scalePercent, fullscreen
-        case redirectAudio, audioVolume, muteWhenUnfocused, microphoneCodec, redirectClipboard, dynamicResolution, interceptSystemKeys
+        case redirectAudio, audioVolume, muteWhenUnfocused, microphoneCodec, showMicFloatingButton, redirectClipboard, dynamicResolution, interceptSystemKeys
         case streamFps, targetBitrateMbps, preferHevc, videoEncoder, hostVideoEncoders, useVirtualDisplay, privacyScreen
         case autoUnlockWindows, lockOnDisconnect, requireAuthBeforeConnect, blockHostInput, androidKeepUnlocked, androidDimScreen, androidBottomNav, themeMode, lightTheme, uiFont
         case portForwards, autoSwitchRelay, aggressivePunch, idlePrewarmMode, punchStrength, tunnelServer, tunnelPort
@@ -741,6 +742,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         audioVolume = clampAudioVolume((try? c.decodeIfPresent(Int.self, forKey: .audioVolume)) ?? 100)
         muteWhenUnfocused = (try? c.decodeIfPresent(Bool.self, forKey: .muteWhenUnfocused)) ?? false
         microphoneCodec = normalizeMicrophoneCodec(try? c.decodeIfPresent(String.self, forKey: .microphoneCodec))
+        showMicFloatingButton = (try? c.decodeIfPresent(Bool.self, forKey: .showMicFloatingButton)) ?? false
         redirectClipboard = (try? c.decodeIfPresent(Bool.self, forKey: .redirectClipboard)) ?? true
         dynamicResolution = (try? c.decodeIfPresent(Bool.self, forKey: .dynamicResolution)) ?? true
         interceptSystemKeys = (try? c.decodeIfPresent(Bool.self, forKey: .interceptSystemKeys)) ?? true
@@ -858,6 +860,7 @@ public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var audioVolume: Int?
     public var muteWhenUnfocused: Bool?
     public var microphoneCodec: String?
+    public var showMicFloatingButton: Bool?
     public var redirectClipboard: Bool?
     public var lockOnDisconnect: Bool?
     public var requireAuthBeforeConnect: Bool?
@@ -952,6 +955,7 @@ private struct RawControlEnvelope: Decodable {
     var audioVolume: Int?
     var muteWhenUnfocused: Bool?
     var microphoneCodec: String?
+    var showMicFloatingButton: Bool?
     var redirectClipboard: Bool?
     var lockOnDisconnect: Bool?
     var requireAuthBeforeConnect: Bool?
@@ -1050,6 +1054,7 @@ public enum ViewerControlCodec {
                 audioVolume: raw.audioVolume.map { clampAudioVolume($0) },
                 muteWhenUnfocused: raw.muteWhenUnfocused,
                 microphoneCodec: raw.microphoneCodec.map { normalizeMicrophoneCodec($0) },
+                showMicFloatingButton: raw.showMicFloatingButton,
                 redirectClipboard: raw.redirectClipboard,
                 lockOnDisconnect: raw.lockOnDisconnect,
                 requireAuthBeforeConnect: raw.requireAuthBeforeConnect,
