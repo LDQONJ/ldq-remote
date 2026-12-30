@@ -1,10 +1,56 @@
 #include "microphone_capture.hpp"
 
+#include "stream_protocol.hpp"
+
+#include <opus.h>
+
 #include <algorithm>
 #include <cstring>
 #include <string_view>
 
 namespace ldq_viewer {
+
+OpusMicEncoder::~OpusMicEncoder() {
+  reset();
+}
+
+void OpusMicEncoder::reset() {
+  if (enc_) {
+    opus_encoder_destroy(enc_);
+    enc_ = nullptr;
+  }
+}
+
+bool OpusMicEncoder::init(int bitrateBps) {
+  reset();
+  int err = OPUS_OK;
+  enc_ = opus_encoder_create(16000, 1, OPUS_APPLICATION_VOIP, &err);
+  if (!enc_ || err != OPUS_OK) {
+    enc_ = nullptr;
+    return false;
+  }
+  opus_encoder_ctl(enc_, OPUS_SET_BITRATE(bitrateBps > 0 ? bitrateBps : stream::kMicOpusBitrateBps));
+  opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(stream::kMicOpusComplexity));
+  opus_encoder_ctl(enc_, OPUS_SET_VBR(1));
+  opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(0));
+  opus_encoder_ctl(enc_, OPUS_SET_DTX(0));
+  opus_encoder_ctl(enc_, OPUS_SET_SIGNAL(OPUS_SIGNAL_VOICE));
+  return true;
+}
+
+bool OpusMicEncoder::encodeFrame(const uint8_t* pcmBytes, size_t pcmSize, std::vector<uint8_t>& outPacket) {
+  if (!enc_ || !pcmBytes || pcmSize != 640) return false;
+  opus_int16 pcm[320];
+  std::memcpy(pcm, pcmBytes, sizeof(pcm));
+  outPacket.resize(stream::kMicOpusMaxFrameBytes);
+  opus_int32 n = opus_encode(enc_, pcm, 320, outPacket.data(), static_cast<opus_int32>(outPacket.size()));
+  if (n <= 0) {
+    outPacket.clear();
+    return false;
+  }
+  outPacket.resize(static_cast<size_t>(n));
+  return true;
+}
 
 MicrophoneCapture::~MicrophoneCapture() {
   stop();

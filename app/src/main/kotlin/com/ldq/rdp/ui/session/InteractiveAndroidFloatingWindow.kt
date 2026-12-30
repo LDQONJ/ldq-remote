@@ -2117,6 +2117,9 @@ class InteractiveAndroidFloatingWindow(
                 onCloseSession()
               },
               onToggleMute = { onToggleMute() },
+              onAudioVolumeLiveChange = { vol ->
+                RemoteSessionCoordinator.setAudioVolumeLive(sessionId, vol)
+              },
               onToggleMuteWhenUnfocused = { enabled ->
                 RemoteSessionCoordinator.setMuteWhenUnfocused(appContext, sessionId, enabled)
               },

@@ -7,10 +7,11 @@ call :setup_msvc || exit /b 1
 :build
 if not exist "build\stage\windows-amd64" mkdir "build\stage\windows-amd64" || exit /b 1
 if not exist "build\obj\ldq-remote-streamer" mkdir "build\obj\ldq-remote-streamer" || exit /b 1
+call tools\third_party\opus\build_win_amd64.bat || exit /b 1
 set "RC_VER_FLAGS="
 if defined LDQ_VER_MAJOR set "RC_VER_FLAGS=/dLDQ_VER_MAJOR=%LDQ_VER_MAJOR% /dLDQ_VER_MINOR=%LDQ_VER_MINOR% /dLDQ_VER_PATCH=%LDQ_VER_PATCH% /dLDQ_VER_BUILD=%LDQ_VER_BUILD%"
 rc /nologo %RC_VER_FLAGS% /fo build\obj\ldq-remote-streamer\ldq_streamer.res tools\ldq-remote-streamer\ldq_streamer.rc || exit /b 1
-cl /nologo /O2 /EHsc /std:c++20 /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo:build\obj\ldq-remote-streamer\ /Fe:build\stage\windows-amd64\ldq-remote-streamer.exe ^
+cl /nologo /O2 /EHsc /std:c++20 /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Itools\third_party\opus\include /Fo:build\obj\ldq-remote-streamer\ /Fe:build\stage\windows-amd64\ldq-remote-streamer.exe ^
   tools\ldq-remote-streamer\main.cpp ^
   tools\ldq-remote-streamer\dxgi_capture.cpp ^
   tools\ldq-remote-streamer\mf_encoder.cpp ^
@@ -18,7 +19,7 @@ cl /nologo /O2 /EHsc /std:c++20 /utf-8 /DWIN32_LEAN_AND_MEAN /DNOMINMAX /Fo:buil
   tools\ldq-remote-streamer\virtual_display.cpp ^
   tools\ldq-remote-streamer\audio_capture.cpp ^
   tools\ldq-remote-streamer\clipboard_sync.cpp ^
-  /link build\obj\ldq-remote-streamer\ldq_streamer.res d3d11.lib dxgi.lib mfplat.lib mfuuid.lib mf.lib user32.lib gdi32.lib imm32.lib ws2_32.lib ole32.lib oleaut32.lib oleacc.lib advapi32.lib setupapi.lib cfgmgr32.lib winmm.lib mmdevapi.lib wtsapi32.lib || exit /b 1
+  /link build\obj\ldq-remote-streamer\ldq_streamer.res build\obj\opus-amd64\opus.lib d3d11.lib dxgi.lib mfplat.lib mfuuid.lib mf.lib user32.lib gdi32.lib imm32.lib ws2_32.lib ole32.lib oleaut32.lib oleacc.lib advapi32.lib setupapi.lib cfgmgr32.lib winmm.lib mmdevapi.lib wtsapi32.lib || exit /b 1
 echo Built build\stage\windows-amd64\ldq-remote-streamer.exe
 exit /b 0
 

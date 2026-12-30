@@ -64,4 +64,45 @@ final class MicrophoneTests: XCTestCase {
             session.append(Data(count: 640)) { _ in XCTFail("frame after error") }
         }
     }
+
+    func testOpusControlPacketAndRoundtrip() {
+        var session = MicrophoneSession()
+        session.begin(codec: .opus)
+        XCTAssertEqual(session.authorize(session.request, now: 10), Data([0, 0, 0, 1, 1, 1]))
+        XCTAssertEqual(session.end(), Data([0, 0, 0, 1, 0]))
+
+        guard let enc = OpusMicEncoder(bitrateBps: MicCodec.opusBitrateBps),
+              let dec = OpusMicDecoder() else {
+            XCTFail("OpusMicEncoder/Decoder init failed")
+            return
+        }
+        var pcm = Data(capacity: 640)
+        for i in 0..<320 {
+            let v = Int16(12000.0 * sin(2.0 * Double.pi * 440.0 * Double(i) / 16000.0))
+            let u = UInt16(bitPattern: v)
+            pcm.append(UInt8(u & 0xFF))
+            pcm.append(UInt8((u >> 8) & 0xFF))
+        }
+        var encoded: Data?
+        for _ in 0..<3 {
+            encoded = enc.encode(pcm16le640: pcm)
+            XCTAssertNotNil(encoded)
+        }
+        guard let opusFrame = encoded else { return }
+        XCTAssertGreaterThan(opusFrame.count, 4)
+        XCTAssertLessThan(opusFrame.count, 320)
+        let decoded = dec.decode(opusFrame)
+        XCTAssertEqual(decoded?.count, 640)
+    }
+
+    func testAudioVolumeCurve() {
+        XCTAssertEqual(audioVolumePercentToGain(-5), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(audioVolumePercentToGain(0), 0.0, accuracy: 0.0001)
+        XCTAssertEqual(audioVolumePercentToGain(50), Float(0.5 * sqrt(0.5)), accuracy: 0.001)
+        XCTAssertEqual(audioVolumePercentToGain(100), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(audioVolumePercentToGain(150), 1.0, accuracy: 0.0001)
+        XCTAssertEqual(normalizeMicrophoneCodec("OPUS"), "opus")
+        XCTAssertEqual(normalizeMicrophoneCodec("pcm"), "pcm")
+        XCTAssertEqual(normalizeMicrophoneCodec(""), "pcm")
+    }
 }

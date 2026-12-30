@@ -139,6 +139,8 @@ interface RdpEngine {
 
   fun setClientAudioMuted(muted: Boolean) = Unit
 
+  fun setClientAudioVolume(volumePercent: Int) = Unit
+
   /** Updates whether this session owns user window focus for clipboard/local-side effects. */
   fun setHostFocusActive(focused: Boolean) = Unit
 

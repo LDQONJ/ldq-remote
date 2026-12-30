@@ -52,6 +52,7 @@ class DirectStreamClient {
 
   void setRttMs(double rttMs) { rttMs_.store(rttMs); }
   void setAudioPlaybackEnabled(bool enabled) { audioPlayer_.setEnabled(enabled); }
+  void setAudioVolume(int percent) { audioPlayer_.setVolume(percent); }
   void setMinimized(bool minimized) { minimized_.store(minimized); }
 
   // Copy latest decoded frame metadata/pixels for UI Cairo rendering.
@@ -73,7 +74,7 @@ class DirectStreamClient {
       int androidResMode = stream::ANDROID_RES_MODE_NONE,
       int linuxScaleMode = stream::LINUX_SCALE_MODE_NONE);
   void sendRequestIdr();
-  void sendMicrophoneControl(uint32_t request, bool enable);
+  void sendMicrophoneControl(uint32_t request, bool enable, uint8_t codec = stream::MIC_CODEC_PCM);
   void queueMicrophoneFrame(uint32_t request, const uint8_t* pcm, size_t size);
   void sendKeyEvent(uint16_t scancode, bool isDown, bool extended, bool hasNumLock = false, bool numLockOn = false);
   void queueMouseMove(uint16_t x, uint16_t y);

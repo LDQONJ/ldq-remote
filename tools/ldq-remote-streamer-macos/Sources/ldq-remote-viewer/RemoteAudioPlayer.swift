@@ -8,6 +8,7 @@ import LdqStreamerCore
 final class RemoteAudioPlayer {
     private let queue = DispatchQueue(label: "com.ldq.remote.viewer.audio")
     private var enabled: Bool = true
+    private var volumePercent: Int = 100
     private var currentInfo: DirectStreamAudioInfo?
     private var audioConverter: AudioConverterRef?
     private var audioQueue: AudioQueueRef?
@@ -39,6 +40,17 @@ final class RemoteAudioPlayer {
             self.enabled = enabled
             if !enabled {
                 self.teardownLocked()
+            }
+        }
+    }
+
+    func setVolume(_ percent: Int) {
+        let clamped = clampAudioVolume(percent)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.volumePercent = clamped
+            if let aq = self.audioQueue {
+                _ = AudioQueueSetParameter(aq, kAudioQueueParam_Volume, audioVolumePercentToGain(clamped))
             }
         }
     }
@@ -272,6 +284,7 @@ final class RemoteAudioPlayer {
             }
         }
         audioQueue = aq
+        _ = AudioQueueSetParameter(aq, kAudioQueueParam_Volume, audioVolumePercentToGain(volumePercent))
         queueStarted = false
     }
 

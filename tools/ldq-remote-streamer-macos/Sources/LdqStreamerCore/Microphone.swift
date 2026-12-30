@@ -1,3 +1,4 @@
+import CLdqOpus
 import Foundation
 
 public enum MicrophoneState: Equatable, Sendable {
@@ -21,18 +22,105 @@ public enum MicrophoneState: Equatable, Sendable {
     }
 }
 
+public final class OpusMicEncoder {
+    private var encoder: OpaquePointer?
+
+    public init?(bitrateBps: Int32 = MicCodec.opusBitrateBps) {
+        var err: Int32 = 0
+        guard let enc = opus_encoder_create(16_000, 1, OPUS_APPLICATION_VOIP, &err), err == OPUS_OK else {
+            return nil
+        }
+        guard ldq_opus_encoder_configure_voip(enc, bitrateBps, 5) == OPUS_OK else {
+            opus_encoder_destroy(enc)
+            return nil
+        }
+        self.encoder = enc
+    }
+
+    deinit {
+        if let encoder {
+            opus_encoder_destroy(encoder)
+            self.encoder = nil
+        }
+    }
+
+    public func encode(pcm16le640: Data) -> Data? {
+        guard let encoder, pcm16le640.count == 640 else { return nil }
+        var samples = [Int16](repeating: 0, count: 320)
+        pcm16le640.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            for i in 0..<320 {
+                let lo = UInt16(base.load(fromByteOffset: i * 2, as: UInt8.self))
+                let hi = UInt16(base.load(fromByteOffset: i * 2 + 1, as: UInt8.self))
+                samples[i] = Int16(bitPattern: lo | (hi << 8))
+            }
+        }
+        var out = Data(count: MicCodec.opusMaxFrameBytes)
+        let n: Int32 = out.withUnsafeMutableBytes { outRaw in
+            guard let dst = outRaw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            return samples.withUnsafeBufferPointer { src in
+                guard let srcPtr = src.baseAddress else { return -1 }
+                return opus_encode(encoder, srcPtr, 320, dst, Int32(MicCodec.opusMaxFrameBytes))
+            }
+        }
+        guard n > 0 else { return nil }
+        return out.prefix(Int(n))
+    }
+}
+
+public final class OpusMicDecoder {
+    private var decoder: OpaquePointer?
+
+    public init?() {
+        var err: Int32 = 0
+        guard let dec = opus_decoder_create(16_000, 1, &err), err == OPUS_OK else {
+            return nil
+        }
+        self.decoder = dec
+    }
+
+    deinit {
+        if let decoder {
+            opus_decoder_destroy(decoder)
+            self.decoder = nil
+        }
+    }
+
+    public func decode(_ packet: Data) -> Data? {
+        guard let decoder, !packet.isEmpty else { return nil }
+        var samples = [Int16](repeating: 0, count: 320)
+        let n: Int32 = packet.withUnsafeBytes { raw in
+            guard let src = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            return samples.withUnsafeMutableBufferPointer { dst in
+                guard let dstPtr = dst.baseAddress else { return -1 }
+                return opus_decode(decoder, src, Int32(packet.count), dstPtr, 320, 0)
+            }
+        }
+        guard n == 320 else { return nil }
+        var out = Data(capacity: 640)
+        for s in samples {
+            let u = UInt16(bitPattern: s)
+            out.append(UInt8(u & 0xFF))
+            out.append(UInt8((u >> 8) & 0xFF))
+        }
+        return out
+    }
+}
+
 // The capture queue owns this value. A delayed permission result or reply
 // from an earlier request must not open the microphone.
 public struct MicrophoneSession {
     public private(set) var state: MicrophoneState = .off
     public private(set) var request: UInt32 = 0
+    public private(set) var codec: MicCodec = .pcm
     private var deadline: Int64 = 0
     private var pcm = Data()
 
     public init() {}
 
-    public mutating func begin() {
+    public mutating func begin(codec: MicCodec = .pcm) {
         request &+= 1
+        self.codec = codec
         state = .permission
         pcm.removeAll()
     }
@@ -55,6 +143,9 @@ public struct MicrophoneSession {
         var body = Data()
         writeUInt32BE(request, into: &body)
         body.append(enabled ? 1 : 0)
+        if enabled && codec == .opus {
+            body.append(codec.rawValue)
+        }
         return body
     }
 
@@ -76,14 +167,22 @@ public struct MicrophoneSession {
         }
     }
 
-    public mutating func append(_ bytes: Data, send: (Data) -> Void) {
+    public mutating func append(_ bytes: Data, encode: ((Data) -> Data?)? = nil, send: (Data) -> Void) {
         guard state == .streaming else { return }
         pcm.append(bytes)
         while pcm.count >= 640 {
-            var frame = Data()
-            writeUInt32BE(request, into: &frame)
-            frame.append(pcm.prefix(640))
+            let rawFrame = Data(pcm.prefix(640))
             pcm.removeFirst(640)
+            let payload: Data
+            if let encode {
+                guard let encoded = encode(rawFrame), !encoded.isEmpty else { continue }
+                payload = encoded
+            } else {
+                payload = rawFrame
+            }
+            var frame = Data(capacity: 4 + payload.count)
+            writeUInt32BE(request, into: &frame)
+            frame.append(payload)
             send(frame)
         }
     }

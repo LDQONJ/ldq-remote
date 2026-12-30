@@ -13,6 +13,7 @@ enum HudTab: Int, CaseIterable {
     case more = 4
     case input = 5
     case p2p = 6
+    case audio = 7
 
     var title: String {
         switch self {
@@ -21,6 +22,7 @@ enum HudTab: Int, CaseIterable {
         case .security: return "安全与隐私"
         case .network: return "网络与线路"
         case .p2p: return "P2P 设置"
+        case .audio: return "声音设置"
         case .more: return "更多设置"
         case .input: return "键鼠与触控"
         }
@@ -36,6 +38,8 @@ protocol ViewerHudActionDelegate: AnyObject {
     func hudDidRequestPortForwards(_ rules: [ViewerPortForwardRule])
     func hudDidRequestToggleFullscreen()
     func hudDidToggleMicrophone(_ enabled: Bool)
+    func hudDidSetAudioVolume(_ volume: Int, persist: Bool)
+    func hudDidSetMicrophoneCodec(_ codec: String)
     func hudDidRequestToggleViewOnly()
     func hudDidRequestEnterFloatingPip()
     func hudDidRequestOpenFileTransfer()
@@ -779,6 +783,7 @@ final class ViewerHudController: NSObject {
     private weak var homeHeaderSubtitleLabel: NSTextField?
     private weak var homeHeaderDotView: NSView?
     private weak var liveBitrateValueLabel: NSTextField?
+    private weak var liveAudioVolumeValueLabel: NSTextField?
     private var liveMetricValueLabels: [NSTextField] = []
     private var liveMetricDetailLabels: [NSTextField] = []
     private var liveRouteRowViews: [String: RouteMonitorRowView] = [:]
@@ -1056,7 +1061,7 @@ final class ViewerHudController: NSObject {
         guard micState != state else { return }
         micState = state
         syncCapsuleAppearance()
-        if isPanelOpen && activeTab == .more { rebuildCurrentTabBody() }
+        if isPanelOpen && activeTab == .audio { rebuildCurrentTabBody() }
     }
 
     func setViewOnlyState(_ viewOnly: Bool) {
@@ -1064,7 +1069,7 @@ final class ViewerHudController: NSObject {
         isViewOnly = viewOnly
         syncImeSwitchAppearance()
         syncBottomNavBar()
-        if isPanelOpen && (activeTab == .home || activeTab == .more) {
+        if isPanelOpen && (activeTab == .home || activeTab == .audio) {
             rebuildCurrentTabBody()
         }
     }
@@ -2755,6 +2760,7 @@ final class ViewerHudController: NSObject {
     private func rebuildCurrentTabBody(preserveScroll: Bool = true) {
         let savedOriginY = drawerBodyScroll.contentView.bounds.origin.y
         liveBitrateValueLabel = nil
+        liveAudioVolumeValueLabel = nil
         liveMetricValueLabels.removeAll()
         liveMetricDetailLabels.removeAll()
         liveRouteRowViews.removeAll()
@@ -2776,6 +2782,7 @@ final class ViewerHudController: NSObject {
         case .security: buildSecurityPage()
         case .network: buildNetworkPage()
         case .p2p: buildP2PPage()
+        case .audio: buildAudioPage()
         case .more: buildMorePage()
         case .input: buildInputPage()
         }
@@ -3098,6 +3105,11 @@ final class ViewerHudController: NSObject {
             rows.append(
                 HudNavRowView(title: "P2P 设置", icon: .navP2P, palette: palette) { [weak self] in
                     self?.navigateTo(.p2p)
+                }
+            )
+            rows.append(
+                HudNavRowView(title: "声音设置", icon: .navAudio, palette: palette) { [weak self] in
+                    self?.navigateTo(.audio)
                 }
             )
             rows.append(
@@ -5126,6 +5138,157 @@ final class ViewerHudController: NSObject {
         }
     }
 
+    // MARK: - PAGE 7: 声音设置
+
+    private func buildAudioPage() {
+        let isStream = hudIsStreamSession(config)
+        let curVolume = clampAudioVolume(config.audioVolume)
+        let sliderEnabled = isStream && config.redirectAudio
+
+        addCard(paddingH: 12, paddingV: 4) { stack in
+            let audioRow = HudUiFactory.makeToggleRow(
+                title: "音频重定向",
+                subtitle: isStream ? "开启时被控端静音，音频转发到本机播放" : "传统 RDP 模式暂不支持会话内切换",
+                isOn: config.redirectAudio,
+                isEnabled: isStream,
+                palette: palette
+            ) { [weak self] on in
+                guard let self else { return }
+                self.config.redirectAudio = on
+                self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
+                self.rebuildCurrentTabBody()
+            }
+
+            let volWrap = NSView()
+            volWrap.translatesAutoresizingMaskIntoConstraints = false
+            let volStack = NSStackView()
+            volStack.orientation = .vertical
+            volStack.alignment = .leading
+            volStack.spacing = 6
+            volStack.translatesAutoresizingMaskIntoConstraints = false
+
+            let volTitleLbl = HudUiFactory.makeLabel(
+                "播放音量",
+                size: 12.5,
+                weight: .regular,
+                color: sliderEnabled ? palette.textPrimary : palette.textMuted
+            )
+            let volValLbl = HudUiFactory.makeLabel(
+                "\(curVolume)%",
+                size: 11.5,
+                weight: .medium,
+                color: sliderEnabled ? palette.textSecondary : palette.textMuted,
+                monospaced: true
+            )
+            liveAudioVolumeValueLabel = volValLbl
+            let volHeader = HudUiFactory.makeSplitRow(left: volTitleLbl, right: volValLbl)
+            let volSlider = HudMonochromeSlider(
+                value: Double(curVolume) / 100.0,
+                minValue: 0.0,
+                maxValue: 1.0,
+                isEnabled: sliderEnabled,
+                palette: palette
+            ) { [weak self] v, ended in
+                guard let self else { return }
+                let pct = clampAudioVolume(Int((v * 100.0).rounded()))
+                self.config.audioVolume = pct
+                self.liveAudioVolumeValueLabel?.stringValue = "\(pct)%"
+                self.delegate?.hudDidSetAudioVolume(pct, persist: ended)
+            }
+            volStack.addArrangedSubview(volHeader)
+            volStack.addArrangedSubview(volSlider)
+            volHeader.widthAnchor.constraint(equalTo: volStack.widthAnchor).isActive = true
+            volSlider.widthAnchor.constraint(equalTo: volStack.widthAnchor).isActive = true
+
+            volWrap.addSubview(volStack)
+            NSLayoutConstraint.activate([
+                volStack.topAnchor.constraint(equalTo: volWrap.topAnchor, constant: 8),
+                volStack.bottomAnchor.constraint(equalTo: volWrap.bottomAnchor, constant: -8),
+                volStack.leadingAnchor.constraint(equalTo: volWrap.leadingAnchor, constant: 4),
+                volStack.trailingAnchor.constraint(equalTo: volWrap.trailingAnchor, constant: -4),
+            ])
+
+            let muteUnfocusedRow = HudUiFactory.makeToggleRow(
+                title: "失焦时静音",
+                subtitle: config.redirectAudio ? "切到其他窗口时自动静音此远控窗口" : "开启音频重定向后生效；切出窗口时自动静音",
+                isOn: config.muteWhenUnfocused,
+                isEnabled: isStream,
+                palette: palette
+            ) { [weak self] on in
+                guard let self else { return }
+                self.config.muteWhenUnfocused = on
+                self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: false, saveToBridge: true)
+            }
+
+            addDividedRows([audioRow, volWrap, muteUnfocusedRow], into: stack)
+        }
+
+        if isStream && config.isHostWindows {
+            let activeCodec = normalizeMicrophoneCodec(config.microphoneCodec)
+            addCard(paddingH: 12, paddingV: 4) { stack in
+                let micRow = HudUiFactory.makeToggleRow(
+                    title: "麦克风重定向",
+                    subtitle: isViewOnly ? "请先退出仅观看" : micState.hint,
+                    isOn: micState.enabled,
+                    isEnabled: !isViewOnly,
+                    palette: palette
+                ) { [weak self] on in
+                    self?.delegate?.hudDidToggleMicrophone(on)
+                }
+
+                let codecWrap = NSView()
+                codecWrap.translatesAutoresizingMaskIntoConstraints = false
+                let codecStack = NSStackView()
+                codecStack.orientation = .vertical
+                codecStack.alignment = .leading
+                codecStack.spacing = 6
+                codecStack.translatesAutoresizingMaskIntoConstraints = false
+
+                let codecTitle = HudUiFactory.makeLabel("麦克风编码", size: 12.5, weight: .regular, color: palette.textPrimary)
+                let codecBar = HudSegmentedBar(
+                    options: [
+                        HudSegmentedBar.Option(title: "PCM", selected: activeCodec == "pcm") { [weak self] in
+                            guard let self else { return }
+                            self.config.microphoneCodec = "pcm"
+                            self.delegate?.hudDidSetMicrophoneCodec("pcm")
+                            self.rebuildCurrentTabBody()
+                        },
+                        HudSegmentedBar.Option(title: "Opus", selected: activeCodec == "opus") { [weak self] in
+                            guard let self else { return }
+                            self.config.microphoneCodec = "opus"
+                            self.delegate?.hudDidSetMicrophoneCodec("opus")
+                            self.rebuildCurrentTabBody()
+                        },
+                    ],
+                    palette: palette
+                )
+                let codecHint = HudUiFactory.makeWrappingLabel(
+                    activeCodec == "opus"
+                        ? "Opus 压缩：弱网更稳、延迟略高"
+                        : "PCM 原声：无损最低延迟",
+                    size: 11,
+                    color: palette.textMuted
+                )
+
+                codecStack.addArrangedSubview(codecTitle)
+                codecStack.addArrangedSubview(codecBar)
+                codecStack.addArrangedSubview(codecHint)
+                codecBar.widthAnchor.constraint(equalTo: codecStack.widthAnchor).isActive = true
+                codecHint.widthAnchor.constraint(equalTo: codecStack.widthAnchor).isActive = true
+
+                codecWrap.addSubview(codecStack)
+                NSLayoutConstraint.activate([
+                    codecStack.topAnchor.constraint(equalTo: codecWrap.topAnchor, constant: 8),
+                    codecStack.bottomAnchor.constraint(equalTo: codecWrap.bottomAnchor, constant: -8),
+                    codecStack.leadingAnchor.constraint(equalTo: codecWrap.leadingAnchor, constant: 4),
+                    codecStack.trailingAnchor.constraint(equalTo: codecWrap.trailingAnchor, constant: -4),
+                ])
+
+                addDividedRows([micRow, codecWrap], into: stack)
+            }
+        }
+    }
+
     // MARK: - PAGE 4: 更多设置
 
     private func buildMorePage() {
@@ -5142,29 +5305,6 @@ final class ViewerHudController: NSObject {
                 self?.refreshTelemetryUI()
             }
 
-            let audioRow = HudUiFactory.makeToggleRow(
-                title: "音频重定向",
-                subtitle: isStream ? "开启时被控端静音，音频转发到本机播放" : "传统 RDP 模式暂不支持会话内切换",
-                isOn: config.redirectAudio,
-                isEnabled: isStream,
-                palette: palette
-            ) { [weak self] on in
-                guard let self else { return }
-                self.config.redirectAudio = on
-                self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
-            }
-
-            let muteUnfocusedRow = HudUiFactory.makeToggleRow(
-                title: "失焦时静音",
-                subtitle: config.redirectAudio ? "切到其他窗口时自动静音此远控窗口" : "开启音频重定向后生效；切出窗口时自动静音",
-                isOn: config.muteWhenUnfocused,
-                palette: palette
-            ) { [weak self] on in
-                guard let self else { return }
-                self.config.muteWhenUnfocused = on
-                self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: false, saveToBridge: true)
-            }
-
             let blockRow = HudUiFactory.makeToggleRow(
                 title: "阻止被控端输入",
                 subtitle: isStream ? "开启后远控时不响应被控端物理键鼠输入" : "传统 RDP 模式暂不支持此功能",
@@ -5177,19 +5317,7 @@ final class ViewerHudController: NSObject {
                 self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
             }
 
-            var rows: [NSView] = [statsRow, audioRow]
-            if isStream && config.isHostWindows {
-                rows.append(HudUiFactory.makeToggleRow(
-                    title: "麦克风重定向",
-                    subtitle: isViewOnly ? "请先退出仅观看" : micState.hint,
-                    isOn: micState.enabled,
-                    isEnabled: !isViewOnly,
-                    palette: palette
-                ) { [weak self] on in
-                    self?.delegate?.hudDidToggleMicrophone(on)
-                })
-            }
-            addDividedRows(rows + [muteUnfocusedRow, blockRow], into: stack)
+            addDividedRows([statsRow, blockRow], into: stack)
         }
     }
 

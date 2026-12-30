@@ -34,7 +34,8 @@ final class DirectStreamClient {
     // Outbound send queue
     private let sendCond = NSCondition()
     private var sendQueue: [Data] = []
-    private var pendingMicFrame: Data?
+    private var pendingMicFrames: [Data] = []
+    private let maxPendingMicFrames = 4
     let microphone = ViewerMicrophone()
     private var sendThread: Thread?
     private var recvThread: Thread?
@@ -167,6 +168,7 @@ final class DirectStreamClient {
         self.currentStreamW = initDims.width
         self.currentStreamH = initDims.height
         self.audioPlayer.setEnabled(syncAudioPlaybackEnabledLocked())
+        self.audioPlayer.setVolume(config.audioVolume)
 
         decoder.onDecodeFailure = { [weak self] isHevc, _ in
             self?.handleDecodeFailure(isHevc: isHevc)
@@ -281,7 +283,7 @@ final class DirectStreamClient {
 
         sendCond.lock()
         sendQueue.removeAll(keepingCapacity: false)
-        pendingMicFrame = nil
+        pendingMicFrames.removeAll(keepingCapacity: false)
         sendCond.unlock()
 
         DispatchQueue.main.async { [weak self] in
@@ -354,7 +356,7 @@ final class DirectStreamClient {
 
         sendCond.lock()
         sendQueue.removeAll(keepingCapacity: false)
-        pendingMicFrame = nil
+        pendingMicFrames.removeAll(keepingCapacity: false)
         sendCond.broadcast()
         sendCond.unlock()
 
@@ -422,10 +424,36 @@ final class DirectStreamClient {
         }
         let payload = buildVideoConfigPayloadLocked(width: effectiveW, height: effectiveH)
         let audioOn = syncAudioPlaybackEnabledLocked()
+        let audioVol = config.audioVolume
         stateLock.unlock()
 
         audioPlayer.setEnabled(audioOn)
+        audioPlayer.setVolume(audioVol)
         enqueuePacket(type: MsgType.setVideoConfig.rawValue, payload: payload)
+    }
+
+    func setAudioVolume(_ percent: Int) {
+        let clamped = clampAudioVolume(percent)
+        stateLock.lock()
+        config.audioVolume = clamped
+        stateLock.unlock()
+        audioPlayer.setVolume(clamped)
+    }
+
+    func setMicrophoneCodec(_ codecName: String) {
+        let norm = normalizeMicrophoneCodec(codecName)
+        let codec = MicCodec.fromConfigName(norm)
+        stateLock.lock()
+        let changed = (config.microphoneCodec != norm)
+        config.microphoneCodec = norm
+        let ready = !stopped && sockFD >= 0 && videoInfoReceived && config.isHostWindows
+        let gen = generation
+        stateLock.unlock()
+        guard changed, ready else { return }
+        microphone.restartIfActive(codec: codec) { [weak self] in
+            guard let self else { return nil }
+            return self.makeMicSendClosure(generation: gen)
+        }
     }
 
     func selectDisplay(
@@ -827,17 +855,8 @@ final class DirectStreamClient {
 
     // MARK: - Private Send / Recv Engine
 
-    func setMicrophoneEnabled(_ enabled: Bool) {
-        guard enabled else {
-            microphone.stop()
-            return
-        }
-        stateLock.lock()
-        let ready = !stopped && sockFD >= 0 && videoInfoReceived && config.isHostWindows
-        let gen = generation
-        stateLock.unlock()
-        guard ready else { return }
-        microphone.start { [weak self] type, body in
+    private func makeMicSendClosure(generation gen: UInt64) -> (MsgType, Data) -> Void {
+        return { [weak self] type, body in
             guard let self else { return }
             self.sendCond.lock()
             defer { self.sendCond.unlock() }
@@ -847,13 +866,30 @@ final class DirectStreamClient {
             guard connected else { return }
             let packet = StreamProtocol.encodePacket(type: type.rawValue, payload: body)
             if type == .micFrame {
-                self.pendingMicFrame = packet
+                while self.pendingMicFrames.count >= self.maxPendingMicFrames {
+                    self.pendingMicFrames.removeFirst()
+                }
+                self.pendingMicFrames.append(packet)
             } else {
-                self.pendingMicFrame = nil
+                self.pendingMicFrames.removeAll(keepingCapacity: false)
                 self.sendQueue.append(packet)
             }
             self.sendCond.signal()
         }
+    }
+
+    func setMicrophoneEnabled(_ enabled: Bool) {
+        guard enabled else {
+            microphone.stop()
+            return
+        }
+        stateLock.lock()
+        let ready = !stopped && sockFD >= 0 && videoInfoReceived && config.isHostWindows
+        let gen = generation
+        let codec = MicCodec.fromConfigName(config.microphoneCodec)
+        stateLock.unlock()
+        guard ready else { return }
+        microphone.start(codec: codec, send: makeMicSendClosure(generation: gen))
     }
 
     private func enqueuePacket(type: UInt8, payload: Data = Data()) {
@@ -880,7 +916,7 @@ final class DirectStreamClient {
     private func sendThreadLoop() {
         while true {
             sendCond.lock()
-            while sendQueue.isEmpty && pendingMicFrame == nil {
+            while sendQueue.isEmpty && pendingMicFrames.isEmpty {
                 stateLock.lock()
                 let isStopped = stopped
                 stateLock.unlock()
@@ -891,9 +927,8 @@ final class DirectStreamClient {
                 sendCond.wait()
             }
             let packet: Data
-            if sendQueue.isEmpty, let frame = pendingMicFrame {
-                packet = frame
-                pendingMicFrame = nil
+            if sendQueue.isEmpty, !pendingMicFrames.isEmpty {
+                packet = pendingMicFrames.removeFirst()
             } else {
                 packet = sendQueue.removeFirst()
             }

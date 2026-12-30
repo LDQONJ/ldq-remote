@@ -58,9 +58,9 @@ enum MsgType : uint8_t {
   MSG_SET_VIDEO_ENCODER = 0x20,
   MSG_IME_STATE = 0x21,
   MSG_IME_TOGGLE = 0x22,
-  MSG_MIC_CONTROL = 0x23,  // request ID (BE32), 1=start / 0=stop
+  MSG_MIC_CONTROL = 0x23,  // request ID (BE32), 1=start / 0=stop, optional codec (0=PCM, 1=Opus)
   MSG_MIC_STATUS = 0x24,   // request ID (BE32), MicrophoneStatus
-  MSG_MIC_FRAME = 0x25,    // request ID (BE32), 20 ms PCM16LE mono at 16 kHz
+  MSG_MIC_FRAME = 0x25,    // request ID (BE32), 20 ms 16 kHz mono PCM16LE or Opus packet
 };
 
 enum VideoFlags : uint8_t {
@@ -101,6 +101,14 @@ enum AudioCodec : uint8_t {
   AUDIO_CODEC_AAC = 1,
   AUDIO_CODEC_PCM_S16 = 2,
 };
+
+inline float audioVolumePercentToGain(int percent) {
+  const int p = std::clamp(percent, 0, 100);
+  if (p <= 0) return 0.0f;
+  if (p >= 100) return 1.0f;
+  const float x = static_cast<float>(p) / 100.0f;
+  return x * std::sqrt(x);
+}
 
 enum class MicState {
   Off, Waiting, Ready, Streaming, Timeout, NoCable, Busy, DefaultSpeaker, RemoteError, LocalError,

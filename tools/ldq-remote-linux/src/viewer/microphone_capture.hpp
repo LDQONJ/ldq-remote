@@ -6,8 +6,26 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <vector>
+
+struct OpusEncoder;
 
 namespace ldq_viewer {
+
+class OpusMicEncoder {
+ public:
+  OpusMicEncoder() = default;
+  ~OpusMicEncoder();
+  OpusMicEncoder(const OpusMicEncoder&) = delete;
+  OpusMicEncoder& operator=(const OpusMicEncoder&) = delete;
+
+  bool init(int bitrateBps = 32000);
+  void reset();
+  bool encodeFrame(const uint8_t* pcmBytes, size_t pcmSize, std::vector<uint8_t>& outPacket);
+
+ private:
+  OpusEncoder* enc_ = nullptr;
+};
 
 // Capture microphone audio on PulseAudio's dedicated threaded mainloop so GTK
 // rendering stalls never delay 20 ms voice packets.

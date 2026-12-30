@@ -1381,6 +1381,19 @@ class RemoteViewerApp {
       cfg_.useVirtualDisplay = msg.useVirtualDisplay;
       cfg_.privacyScreen = msg.privacyScreen;
       cfg_.redirectAudio = msg.redirectAudio;
+      if (msg.hasAudioVolume) {
+        cfg_.audioVolume = stream::clampAudioVolume(msg.audioVolume);
+        streamClient_.setAudioVolume(cfg_.audioVolume);
+      }
+      if (msg.hasMicrophoneCodec) {
+        const std::string nextCodec = stream::normalizeMicrophoneCodec(msg.microphoneCodec);
+        const bool codecChanged = (nextCodec != stream::normalizeMicrophoneCodec(cfg_.microphoneCodec));
+        cfg_.microphoneCodec = nextCodec;
+        if (codecChanged && micTimerId_ != 0) {
+          stopMicrophone();
+          startMicrophone();
+        }
+      }
       if (msg.hasMuteWhenUnfocused) cfg_.muteWhenUnfocused = msg.muteWhenUnfocused;
       cfg_.redirectClipboard = msg.redirectClipboard;
       cfg_.lockOnDisconnect = msg.lockOnDisconnect;
@@ -1893,7 +1906,8 @@ class RemoteViewerApp {
         !hasVideoInfo_ || !streamClient_.isConnected()) return;
     micHint_ = "正在确认远端设备，可关闭取消";
     micDeadline_ = nowMs() + 3000;
-    streamClient_.sendMicrophoneControl(++micRequest_, true);
+    micActiveCodec_ = stream::micCodecCodeFromName(cfg_.microphoneCodec);
+    streamClient_.sendMicrophoneControl(++micRequest_, true, micActiveCodec_);
     micTimerId_ = g_timeout_add(50, +[](gpointer data) -> gboolean {
       auto* self = static_cast<RemoteViewerApp*>(data);
       self->pollMicrophone();
@@ -1906,6 +1920,7 @@ class RemoteViewerApp {
       g_source_remove(micTimerId_);
       micTimerId_ = 0;
       micCapture_.reset();
+      micOpusEncoder_.reset();
       streamClient_.sendMicrophoneControl(micRequest_, false);
     }
     micHint_ = reason.empty() ? "本机麦克风传到远端，仅本次会话" : reason;
@@ -1926,14 +1941,32 @@ class RemoteViewerApp {
     }
     micDeadline_ = nowMs() + 3000;
     if (micCapture_) return;
+    const bool useOpus = (micActiveCodec_ == stream::MIC_CODEC_OPUS);
+    if (useOpus) {
+      micOpusEncoder_ = std::make_unique<OpusMicEncoder>();
+      if (!micOpusEncoder_->init(stream::kMicOpusBitrateBps)) {
+        micOpusEncoder_.reset();
+        return stopMicrophone("初始化 Opus 编码器失败");
+      }
+    } else {
+      micOpusEncoder_.reset();
+    }
     micCapture_ = std::make_unique<MicrophoneCapture>();
     const uint32_t reqId = micRequest_;
     micCaptureDeadline_.store(micDeadline_);
-    if (!micCapture_->start([this, reqId](const MicrophoneCapture::Frame& frame) {
+    if (!micCapture_->start([this, reqId, useOpus](const MicrophoneCapture::Frame& frame) {
           micCaptureDeadline_.store(nowMs() + 3000);
-          streamClient_.queueMicrophoneFrame(reqId, frame.data(), frame.size());
+          if (useOpus) {
+            std::vector<uint8_t> encoded;
+            if (micOpusEncoder_ && micOpusEncoder_->encodeFrame(frame.data(), frame.size(), encoded)) {
+              streamClient_.queueMicrophoneFrame(reqId, encoded.data(), encoded.size());
+            }
+          } else {
+            streamClient_.queueMicrophoneFrame(reqId, frame.data(), frame.size());
+          }
         })) {
       micCapture_.reset();
+      micOpusEncoder_.reset();
       return stopMicrophone("请检查本机默认麦克风和录音权限");
     }
     micHint_ = "传输中，远端应用请选择 CABLE Output";
@@ -2087,9 +2120,28 @@ class RemoteViewerApp {
       pushVideoConfigToRemote(true);
       refreshHudSnapshot();
     };
+    cb.onSetAudioVolume = [this](int vol, bool persist) {
+      cfg_.audioVolume = stream::clampAudioVolume(vol);
+      streamClient_.setAudioVolume(cfg_.audioVolume);
+      if (persist) {
+        ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+        refreshHudSnapshot();
+      }
+    };
     cb.onToggleMicrophone = [this](bool en) {
       if (en) startMicrophone();
       else stopMicrophone();
+      refreshHudSnapshot();
+    };
+    cb.onSetMicrophoneCodec = [this](const std::string& codec) {
+      const std::string norm = stream::normalizeMicrophoneCodec(codec);
+      if (norm == stream::normalizeMicrophoneCodec(cfg_.microphoneCodec)) return;
+      cfg_.microphoneCodec = norm;
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      if (micTimerId_ != 0) {
+        stopMicrophone();
+        startMicrophone();
+      }
       refreshHudSnapshot();
     };
     cb.onToggleViewOnly = [this](bool en) {
@@ -3602,6 +3654,8 @@ class RemoteViewerApp {
   DesktopControlClient ctrlClient_;
   DirectStreamClient streamClient_;
   std::unique_ptr<MicrophoneCapture> micCapture_;
+  std::unique_ptr<OpusMicEncoder> micOpusEncoder_;
+  uint8_t micActiveCodec_ = stream::MIC_CODEC_PCM;
   guint micTimerId_ = 0;
   uint32_t micRequest_ = 0;
   int64_t micDeadline_ = 0;

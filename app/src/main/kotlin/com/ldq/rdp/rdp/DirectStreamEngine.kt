@@ -150,6 +150,7 @@ class DirectStreamEngine(
   @Volatile private var surfaceSwapRecoveryFuture: ScheduledFuture<*>? = null
   @Volatile private var videoInfoReceived: Boolean = false
   @Volatile private var clientAudioMuted: Boolean = false
+  @Volatile private var clientAudioVolume: Int = 100
 
   private val audioPlayer = RemoteAudioPlayer()
 
@@ -380,8 +381,21 @@ class DirectStreamEngine(
     if (!enabled) return microphone.stop()
     if (!foregroundActive || extendDisplayEnabled || !videoInfoReceived || activeProfile?.isWindowsHost != true) return
     val output = outStream ?: return
-    microphone.start { type, payload ->
+    val codec = DirectStreamProtocol.micCodecWireCode(activeProfile?.microphoneCodec)
+    microphone.start(codec) { type, payload ->
       // Keep delayed writes bound to this connection across reconnects.
+      if (output === outStream) sendPacketSync(type, payload, output)
+    }
+  }
+
+  internal fun setMicrophoneCodec(codecName: String) {
+    val norm = com.ldq.rdp.model.normalizeMicrophoneCodec(codecName)
+    val prev = com.ldq.rdp.model.normalizeMicrophoneCodec(activeProfile?.microphoneCodec)
+    activeProfile = activeProfile?.copy(microphoneCodec = norm)
+    if (norm == prev) return
+    if (!foregroundActive || extendDisplayEnabled || !videoInfoReceived || activeProfile?.isWindowsHost != true) return
+    val output = outStream ?: return
+    microphone.restartIfActive(DirectStreamProtocol.micCodecWireCode(norm)) { type, payload ->
       if (output === outStream) sendPacketSync(type, payload, output)
     }
   }
@@ -483,6 +497,8 @@ class DirectStreamEngine(
     }
     val gen = ioGeneration.incrementAndGet()
     activeProfile = profile
+    clientAudioVolume = com.ldq.rdp.model.clampAudioVolume(profile.audioVolume)
+    audioPlayer.setVolume(clientAudioVolume)
     val (initW, initH) = FloatingWindowGeometry.resolveInitialRemoteSize(profile)
     streamWidth = initW
     streamHeight = initH
@@ -1383,6 +1399,13 @@ class DirectStreamEngine(
     audioPlayer.setMuted(muted)
   }
 
+  override fun setClientAudioVolume(volumePercent: Int) {
+    val clamped = com.ldq.rdp.model.clampAudioVolume(volumePercent)
+    clientAudioVolume = clamped
+    activeProfile = activeProfile?.copy(audioVolume = clamped)
+    audioPlayer.setVolume(clamped)
+  }
+
   override fun setAutoSwitchRelay(enabled: Boolean) {
     activeProfile = activeProfile?.copy(autoSwitchRelay = enabled)
     val h = activeTunnelHandle
@@ -1843,6 +1866,7 @@ class DirectStreamEngine(
 
           DirectStreamProtocol.MSG_AUDIO_INFO -> {
             val info = DirectStreamProtocol.parseAudioInfo(pkt.payload) ?: continue
+            audioPlayer.setVolume(clientAudioVolume)
             audioPlayer.setMuted(clientAudioMuted)
             audioPlayer.configure(info)
           }

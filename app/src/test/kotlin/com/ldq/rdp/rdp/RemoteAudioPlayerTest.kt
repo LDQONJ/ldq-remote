@@ -45,4 +45,18 @@ class RemoteAudioPlayerTest {
     )
     assertEquals(listOf(10L, 11L), q.map { it.seq })
   }
+
+  @Test
+  fun audioVolumeGainCurveIsMonotonicAndClamped() {
+    assertEquals(0f, DirectStreamProtocol.audioVolumePercentToGain(-10), 0.0001f)
+    assertEquals(0f, DirectStreamProtocol.audioVolumePercentToGain(0), 0.0001f)
+    assertEquals(1f, DirectStreamProtocol.audioVolumePercentToGain(100), 0.0001f)
+    assertEquals(1f, DirectStreamProtocol.audioVolumePercentToGain(180), 0.0001f)
+    val g25 = DirectStreamProtocol.audioVolumePercentToGain(25)
+    val g50 = DirectStreamProtocol.audioVolumePercentToGain(50)
+    val g75 = DirectStreamProtocol.audioVolumePercentToGain(75)
+    assertEquals(0.125f, g25, 0.001f)
+    assertEquals(0.35355f, g50, 0.001f)
+    assert(g25 < g50 && g50 < g75 && g75 < 1f)
+  }
 }

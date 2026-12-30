@@ -885,7 +885,9 @@ data class ConnectionProfile(
   val usePointerCapture: Boolean = true,
   val interceptSystemKeys: Boolean = true,
   val redirectAudio: Boolean = true,
+  val audioVolume: Int = 100,
   val redirectMicrophone: Boolean = false,
+  val microphoneCodec: String = "pcm",
   val muteWhenUnfocused: Boolean = true,
   val blockHostInput: Boolean = false,
   val useVirtualDisplay: Boolean = true,
@@ -1364,3 +1366,8 @@ fun linuxScaleModeSubtitle(raw: String?): String = when (normalizeLinuxScaleMode
   LINUX_SCALE_MODE_FRACTIONAL -> "启用桌面高分缩放，文字更锐利；X11 下部分应用可能缩放异常且显卡占用较高"
   else -> "按逻辑分辨率等比放大，兼容全部应用且显卡占用更低（推荐）"
 }
+
+fun clampAudioVolume(percent: Int): Int = percent.coerceIn(0, 100)
+
+fun normalizeMicrophoneCodec(raw: String?): String =
+  if (raw?.trim().equals("opus", ignoreCase = true)) "opus" else "pcm"

@@ -157,6 +157,10 @@ class SwitchableRdpEngine(
     }
   }
 
+  internal fun setMicrophoneCodec(codecName: String) {
+    directStreamEngine.setMicrophoneCodec(codecName)
+  }
+
   override fun setForeground(foreground: Boolean) {
     currentEngine().setForeground(foreground)
   }
@@ -367,6 +371,10 @@ class SwitchableRdpEngine(
 
   override fun setClientAudioMuted(muted: Boolean) {
     currentEngine().setClientAudioMuted(muted)
+  }
+
+  override fun setClientAudioVolume(volumePercent: Int) {
+    directStreamEngine.setClientAudioVolume(volumePercent)
   }
 
   override fun setHostFocusActive(focused: Boolean) {

@@ -414,8 +414,10 @@ struct WasapiSink {
     return true;
   }
 
-  bool writePcm(const uint8_t* pcm, size_t bytes, bool muted) {
+  bool writePcm(const uint8_t* pcm, size_t bytes, bool muted, float gain) {
     if (!started || !client || !render || !pcm || bytes < frameBytes) return false;
+    const bool silent = muted || gain <= 0.0001f;
+    const bool unity = !silent && gain >= 0.9999f;
     size_t offset = 0;
     int retries = 0;
     while (offset + frameBytes <= bytes && retries < 20) {
@@ -438,12 +440,20 @@ struct WasapiSink {
         return false;
       }
       const size_t chunk = static_cast<size_t>(toWrite) * frameBytes;
-      if (muted) {
+      if (silent) {
         std::memset(dst, 0, chunk);
-      } else {
+      } else if (unity) {
         std::memcpy(dst, pcm + offset, chunk);
+      } else {
+        const auto* src16 = reinterpret_cast<const int16_t*>(pcm + offset);
+        auto* dst16 = reinterpret_cast<int16_t*>(dst);
+        const size_t sampleCount = chunk / sizeof(int16_t);
+        for (size_t i = 0; i < sampleCount; ++i) {
+          const int scaled = static_cast<int>(std::lround(static_cast<float>(src16[i]) * gain));
+          dst16[i] = static_cast<int16_t>(std::clamp(scaled, -32768, 32767));
+        }
       }
-      render->ReleaseBuffer(toWrite, muted ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+      render->ReleaseBuffer(toWrite, silent ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
       offset += chunk;
     }
     return true;
@@ -483,6 +493,10 @@ void RemoteAudioPlayer::enqueue(AudioFramePacket frame) {
 
 void RemoteAudioPlayer::setMuted(bool muted) {
   muted_.store(muted);
+}
+
+void RemoteAudioPlayer::setVolume(int percent) {
+  volumePercent_.store(std::clamp(percent, 0, 100));
 }
 
 void RemoteAudioPlayer::reset() {
@@ -605,14 +619,15 @@ void RemoteAudioPlayer::playbackLoop() {
     }
 
     const bool isMuted = muted_.load();
+    const float gain = audioVolumePercentToGain(volumePercent_.load());
     if (curInfo.codec == AUDIO_CODEC_PCM_S16) {
-      if (!sink.writePcm(frame.data.data(), frame.data.size(), isMuted)) {
+      if (!sink.writePcm(frame.data.data(), frame.data.size(), isMuted, gain)) {
         sink.close();
         sinkReady = false;
       }
     } else if (curInfo.codec == AUDIO_CODEC_AAC && aacDec.active) {
       if (aacDec.decodeFrame(frame.data.data(), frame.data.size(), frame.ptsUs, pcmTemp) && !pcmTemp.empty()) {
-        if (!sink.writePcm(pcmTemp.data(), pcmTemp.size(), isMuted)) {
+        if (!sink.writePcm(pcmTemp.data(), pcmTemp.size(), isMuted, gain)) {
           sink.close();
           sinkReady = false;
         }

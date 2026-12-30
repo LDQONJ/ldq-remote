@@ -4333,7 +4333,7 @@ function renderDeviceDetailCard() {
   }
   document.querySelectorAll("#ddTilesRow .dd-tile").forEach((tileBtn) => {
     const kind = tileBtn.dataset.tile;
-    const hideForHeadless = isHeadless && (kind === "DISPLAY" || kind === "INPUT");
+    const hideForHeadless = isHeadless && (kind === "DISPLAY" || kind === "INPUT" || kind === "AUDIO");
     tileBtn.classList.toggle("hidden", hideForHeadless);
     if (kind === "TERMINAL") {
       tileBtn.disabled = (!canTerminal && !termWindowOpen) || ddFileConnecting || isConnecting;
@@ -6027,8 +6027,54 @@ const REMOTE_EDITOR_SECTION_TITLES = {
   SECURITY: "安全隐私",
   NETWORK: "网络线路",
   P2P: "P2P 设置",
+  AUDIO: "声音设置",
   MORE: "更多设置",
 };
+
+function resolveRemoteEditorSubtitle(
+  sectionKey,
+  { isHeadless, isAndroidTarget, isMacTarget, isLinuxTarget, isStream, isStreamOnlyTarget }
+) {
+  switch (sectionKey) {
+    case "DISPLAY":
+      if (isAndroidTarget) return "分辨率、帧率与串流画质配置";
+      return isStream ? "虚拟屏、分辨率、帧率与串流编码配置" : "显示模式、分辨率与缩放配置";
+    case "INPUT":
+      return "键盘快捷键拦截与输入行为配置";
+    case "SECURITY":
+      if (isHeadless || isAndroidTarget) return "连接前验证与隧道安全凭据配置";
+      return isStream ? "连接验证、隐私屏、锁屏与隧道安全凭据" : "连接验证、RDP 登录凭据与隧道安全凭据";
+    case "NETWORK":
+      if (isHeadless) return "传输模式与中转节点配置";
+      return isStreamOnlyTarget ? "传输模式、自动切中继与中转节点配置" : "远控协议、传输模式与中转节点配置";
+    case "P2P":
+      return "后台连接预热策略与 NAT 穿透打洞能力配置";
+    case "AUDIO":
+      if (!isStreamOnlyTarget) {
+        return isStream
+          ? "音频重定向、播放音量与麦克风编码配置"
+          : "音频重定向、播放音量与麦克风重定向配置";
+      }
+      return "音频重定向、播放音量与失焦静音配置";
+    case "MORE":
+      return isHeadless ? "设备备注名称配置" : "设备备注名称与剪贴板同步配置";
+    default:
+      if (isHeadless) return "无桌面模式 · 隧道凭据与网络传输配置";
+      if (isAndroidTarget) return "隧道凭据与 Android 屏幕共享串流配置";
+      if (isMacTarget || isLinuxTarget) return "隧道凭据、显示参数与串流配置";
+      return "隧道凭据、RDP 登录信息与显示配置";
+  }
+}
+
+function clampAudioVolumeJS(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 100;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function normalizeMicCodecJS(raw) {
+  return String(raw || "").trim().toLowerCase() === "opus" ? "opus" : "pcm";
+}
 
 function normalizeRemoteVideoEncoderValue(raw) {
   const s = String(raw || "").trim().toLowerCase();
@@ -6155,6 +6201,9 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     scalePercent: 0,
     linuxScaleMode: "proportional",
     redirectAudio: true,
+    audioVolume: 100,
+    microphoneCodec: "pcm",
+    muteWhenUnfocused: false,
     redirectClipboard: true,
     dynamicResolution: true,
     interceptSystemKeys: true,
@@ -6233,6 +6282,8 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
     scalePercent: Number(p.scalePercent) || 0,
     streamFps: Number(p.streamFps) || 60,
     targetBitrateMbps: Number(p.targetBitrateMbps) || 0,
+    audioVolume: p.audioVolume === undefined || p.audioVolume === null ? 100 : clampAudioVolumeJS(p.audioVolume),
+    microphoneCodec: normalizeMicCodecJS(p.microphoneCodec),
     preferHevc: p.preferHevc !== false,
     videoEncoder: normalizeRemoteVideoEncoderValue(p.videoEncoder),
     hostVideoEncoders: (liveSt?.hostVideoEncoders?.detected ? liveSt.hostVideoEncoders : null) || (p.hostVideoEncoders?.detected ? p.hostVideoEncoders : null),
@@ -6271,6 +6322,10 @@ function openRemoteEditorModal(existingProfile = null, sectionKey = "ALL") {
   document.getElementById("reDynResCheck").checked = p.dynamicResolution !== false;
   document.getElementById("reInterceptKeysCheck").checked = p.interceptSystemKeys !== false;
   document.getElementById("reAudioCheck").checked = p.redirectAudio !== false;
+  const volSlider = document.getElementById("reAudioVolumeSlider");
+  if (volSlider) volSlider.value = String(editorState.audioVolume);
+  const muteUnfocusedChk = document.getElementById("reMuteWhenUnfocusedCheck");
+  if (muteUnfocusedChk) muteUnfocusedChk.checked = Boolean(p.muteWhenUnfocused);
   document.getElementById("reMicrophoneCheck").checked = p.redirectMicrophone === true;
   document.getElementById("reClipCheck").checked = p.redirectClipboard !== false;
   document.getElementById("reVirtualDisplayCheck").checked = p.useVirtualDisplay !== false;
@@ -6379,11 +6434,17 @@ function applyRemoteEditorSectionScope(sectionKey, isStream, isHeadless = false)
       allow(p2pNotice);
     }
     allow(document.getElementById("reAggressivePunchRow"));
+  } else if (sectionKey === "AUDIO") {
+    if (!isHeadless) {
+      allow(document.getElementById("reAudioCheck")?.closest(".switch-row"));
+      allow(document.getElementById("reAudioVolumeField"));
+      allow(document.getElementById("reMuteWhenUnfocusedRow"));
+      allow(document.getElementById("reMicrophoneRow"));
+      allow(document.getElementById("reMicCodecField"));
+    }
   } else if (sectionKey === "MORE") {
     allow(document.getElementById("reNameInput")?.closest(".field"));
     if (!isHeadless) {
-      allow(document.getElementById("reAudioCheck")?.closest(".switch-row"));
-      allow(document.getElementById("reMicrophoneRow"));
       allow(document.getElementById("reClipCheck")?.closest(".switch-row"));
     }
   }
@@ -6432,7 +6493,41 @@ function syncRemoteEditorUI() {
   document.getElementById("reScaleChips")?.closest(".field")?.classList.toggle("hidden", isHeadless || isAndroidTarget);
   document.getElementById("reInterceptKeysCheck")?.closest(".switch-row")?.classList.toggle("hidden", isHeadless);
   document.getElementById("reAudioCheck")?.closest(".switch-row")?.classList.toggle("hidden", isHeadless);
+  const audioOn = Boolean(document.getElementById("reAudioCheck")?.checked);
+  const audioVolField = document.getElementById("reAudioVolumeField");
+  if (audioVolField) audioVolField.classList.toggle("hidden", isHeadless);
+  const audioVolSlider = document.getElementById("reAudioVolumeSlider");
+  const audioVolVal = document.getElementById("reAudioVolumeValue");
+  const clampedVol = clampAudioVolumeJS(editorState.audioVolume);
+  editorState.audioVolume = clampedVol;
+  if (audioVolSlider) {
+    audioVolSlider.value = String(clampedVol);
+    audioVolSlider.disabled = !audioOn;
+  }
+  if (audioVolVal) audioVolVal.textContent = `${clampedVol}%`;
+  const muteUnfRow = document.getElementById("reMuteWhenUnfocusedRow");
+  const muteUnfSub = document.getElementById("reMuteWhenUnfocusedSub");
+  if (muteUnfRow) muteUnfRow.classList.toggle("hidden", isHeadless);
+  if (muteUnfSub) {
+    muteUnfSub.textContent = audioOn
+      ? "切到其他窗口时自动静音此远控窗口"
+      : "开启音频重定向后生效；切出窗口时自动静音";
+  }
   document.getElementById("reMicrophoneRow").classList.toggle("hidden", isStream || isHeadless);
+  const showMicCodec = !isHeadless && isStream && (!editorState.hostOS || editorState.hostOS === "windows");
+  const micCodecField = document.getElementById("reMicCodecField");
+  if (micCodecField) micCodecField.classList.toggle("hidden", !showMicCodec);
+  const normMicCodec = normalizeMicCodecJS(editorState.microphoneCodec);
+  editorState.microphoneCodec = normMicCodec;
+  document.querySelectorAll("#reMicCodecChips .chip").forEach((c) => {
+    c.classList.toggle("selected", c.dataset.val === normMicCodec);
+  });
+  const micCodecHint = document.getElementById("reMicCodecHint");
+  if (micCodecHint) {
+    micCodecHint.textContent = normMicCodec === "opus"
+      ? "Opus 压缩，带宽占用更低，适合弱网环境"
+      : "PCM 原声，音质更高";
+  }
   document.getElementById("reClipCheck")?.closest(".switch-row")?.classList.toggle("hidden", isHeadless);
   document.getElementById("reUnlockPassField").classList.toggle("hidden", isHeadless || isAndroidTarget || !autoUnlock);
   document.getElementById("reStreamUnlockHint").classList.toggle("hidden", isHeadless || isAndroidTarget || !isStream || !(autoUnlock && unlockPassBlank));
@@ -6477,13 +6572,14 @@ function syncRemoteEditorUI() {
 
   const edSub = document.getElementById("remoteEditorSubtitle");
   if (edSub) {
-    edSub.textContent = isHeadless
-      ? "无桌面模式 · 隧道凭据与网络传输配置"
-      : isAndroidTarget
-        ? "隧道凭据与 Android 屏幕共享串流配置"
-        : isMacTarget || isLinuxTarget
-          ? "隧道凭据、显示参数与串流配置"
-          : "隧道凭据、RDP 登录信息与显示配置";
+    edSub.textContent = resolveRemoteEditorSubtitle(editingRemoteSection, {
+      isHeadless,
+      isAndroidTarget,
+      isMacTarget,
+      isLinuxTarget,
+      isStream,
+      isStreamOnlyTarget,
+    });
   }
   const intSub = document.getElementById("reInterceptKeysSub");
   if (intSub) {
@@ -6560,8 +6656,8 @@ function syncRemoteEditorUI() {
   document.getElementById("reStreamBehaviorSection").classList.toggle("hidden", isHeadless || !isStream);
   document.getElementById("reDynResRow").classList.toggle("hidden", isHeadless || isStream || isAndroidTarget);
   document.getElementById("reAudioSub").textContent = isStream
-    ? (!isStreamOnlyTarget && !isLocalStreamOnlyController
-        ? "将被控端声音转发至本机。麦克风请在远控时通过「更多设置」开启"
+    ? (!isStreamOnlyTarget
+        ? "将被控端声音转发至本机。麦克风请在远控时通过「声音设置」开启"
         : "将被控端声音转发至本机播放")
     : "对应 Windows RDP 音频模式 audiomode:0";
 
@@ -6958,6 +7054,18 @@ function wireRemoteClientEvents() {
   document.querySelectorAll("#reStreamCodecChips .chip").forEach((c) => {
     c.onclick = () => {
       editorState.preferHevc = c.dataset.val === "true";
+      syncRemoteEditorUI();
+    };
+  });
+  document.getElementById("reAudioCheck")?.addEventListener("change", syncRemoteEditorUI);
+  document.getElementById("reAudioVolumeSlider")?.addEventListener("input", (e) => {
+    editorState.audioVolume = clampAudioVolumeJS(e.target.value);
+    const lbl = document.getElementById("reAudioVolumeValue");
+    if (lbl) lbl.textContent = `${editorState.audioVolume}%`;
+  });
+  document.querySelectorAll("#reMicCodecChips .chip").forEach((c) => {
+    c.onclick = () => {
+      editorState.microphoneCodec = normalizeMicCodecJS(c.dataset.val);
       syncRemoteEditorUI();
     };
   });
@@ -7391,7 +7499,10 @@ function wireRemoteClientEvents() {
       height: editorState.height,
       scalePercent: editorState.scalePercent,
       redirectAudio: document.getElementById("reAudioCheck").checked,
+      audioVolume: clampAudioVolumeJS(editorState.audioVolume),
+      muteWhenUnfocused: Boolean(document.getElementById("reMuteWhenUnfocusedCheck")?.checked),
       redirectMicrophone: !isStream && document.getElementById("reMicrophoneCheck").checked,
+      microphoneCodec: normalizeMicCodecJS(editorState.microphoneCodec),
       redirectClipboard: document.getElementById("reClipCheck").checked,
       dynamicResolution: document.getElementById("reDynResCheck").checked,
       interceptSystemKeys: document.getElementById("reInterceptKeysCheck").checked,

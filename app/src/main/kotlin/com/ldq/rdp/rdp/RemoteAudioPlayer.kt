@@ -26,6 +26,7 @@ class RemoteAudioPlayer {
   @Volatile private var configGeneration: Long = 0L
   @Volatile private var running: Boolean = false
   @Volatile private var muted: Boolean = false
+  @Volatile private var volumePercent: Int = 100
   @Volatile private var activeTrack: AudioTrack? = null
 
   private var playThread: Thread? = null
@@ -51,10 +52,20 @@ class RemoteAudioPlayer {
     }
   }
 
+  private fun effectiveGain(): Float =
+    if (muted) 0f else DirectStreamProtocol.audioVolumePercentToGain(volumePercent)
+
   fun setMuted(isMuted: Boolean) {
     muted = isMuted
     runCatching {
-      activeTrack?.setVolume(if (isMuted) 0f else 1f)
+      activeTrack?.setVolume(effectiveGain())
+    }
+  }
+
+  fun setVolume(percent: Int) {
+    volumePercent = com.ldq.rdp.model.clampAudioVolume(percent)
+    runCatching {
+      activeTrack?.setVolume(effectiveGain())
     }
   }
 
@@ -120,7 +131,7 @@ class RemoteAudioPlayer {
         .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
         .build()
         .apply {
-          setVolume(if (muted) 0f else 1f)
+          setVolume(effectiveGain())
           play()
         }
     }

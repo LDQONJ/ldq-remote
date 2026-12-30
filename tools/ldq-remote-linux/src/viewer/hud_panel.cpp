@@ -185,6 +185,7 @@ gboolean onPillSwitchDraw(GtkWidget* w, cairo_t* cr, gpointer data) {
 struct MonochromeSliderState {
   double value = 0.0;
   bool isLight = false;
+  bool enabled = true;
   bool dragging = false;
   bool hovered = false;
   std::function<void(double, bool)> onChange;
@@ -215,29 +216,34 @@ gboolean onSliderDraw(GtkWidget* w, cairo_t* cr, gpointer data) {
   double trR, trG, trB, bdR, bdG, bdB, acR, acG, acB;
   parseHexRgb(st->isLight ? "#E5E7EB" : "#27272E", trR, trG, trB);
   parseHexRgb(st->isLight ? "#D1D5DB" : "#3A3A44", bdR, bdG, bdB);
-  parseHexRgb(st->isLight ? (st->dragging ? "#27272A" : "#18181B")
-                          : (st->dragging ? "#FFFFFF" : "#FAFAFA"),
-              acR, acG, acB);
+  if (!st->enabled) {
+    parseHexRgb(st->isLight ? "#9CA3AF" : "#52525B", acR, acG, acB);
+  } else {
+    parseHexRgb(st->isLight ? (st->dragging ? "#27272A" : "#18181B")
+                            : (st->dragging ? "#FFFFFF" : "#FAFAFA"),
+                acR, acG, acB);
+  }
+  const double alpha = st->enabled ? 1.0 : 0.48;
 
   // Track background
   cairoRoundedRect(cr, trackL, midY - trackH * 0.5, span, trackH, trackH * 0.5);
-  cairo_set_source_rgb(cr, trR, trG, trB);
+  cairo_set_source_rgba(cr, trR, trG, trB, alpha);
   cairo_fill_preserve(cr);
-  cairo_set_source_rgb(cr, bdR, bdG, bdB);
+  cairo_set_source_rgba(cr, bdR, bdG, bdB, alpha);
   cairo_set_line_width(cr, 0.8);
   cairo_stroke(cr);
 
   // Filled active portion
   if (thumbX > trackL + 1.0) {
     cairoRoundedRect(cr, trackL, midY - trackH * 0.5, thumbX - trackL, trackH, trackH * 0.5);
-    cairo_set_source_rgb(cr, acR, acG, acB);
+    cairo_set_source_rgba(cr, acR, acG, acB, alpha);
     cairo_fill(cr);
   }
 
   // Circular thumb
   cairo_new_path(cr);
-  cairo_arc(cr, thumbX, midY, st->dragging || st->hovered ? 7.5 : thumbR, 0.0, 2.0 * 3.14159265358979323846);
-  cairo_set_source_rgb(cr, acR, acG, acB);
+  cairo_arc(cr, thumbX, midY, (st->enabled && (st->dragging || st->hovered)) ? 7.5 : thumbR, 0.0, 2.0 * 3.14159265358979323846);
+  cairo_set_source_rgba(cr, acR, acG, acB, alpha);
   cairo_fill(cr);
   return FALSE;
 }
@@ -1615,19 +1621,19 @@ GtkWidget* HudPanel::makeSegmentedBar(const std::vector<SegOption>& options) {
   return track;
 }
 
-GtkWidget* HudPanel::makeMonochromeSlider(double frac, std::function<void(double, bool)> onChange) {
+GtkWidget* HudPanel::makeMonochromeSlider(double frac, std::function<void(double, bool)> onChange, bool enabled) {
   GtkWidget* da = gtk_drawing_area_new();
   gtk_widget_set_size_request(da, -1, 24);
   gtk_widget_add_events(da, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
                                 GDK_POINTER_MOTION_MASK | GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
 
-  auto* st = new MonochromeSliderState{std::clamp(frac, 0.0, 1.0), snap_.isLightTheme, false, false, std::move(onChange)};
+  auto* st = new MonochromeSliderState{std::clamp(frac, 0.0, 1.0), snap_.isLightTheme, enabled, false, false, std::move(onChange)};
   g_signal_connect_data(da, "draw", G_CALLBACK(onSliderDraw), st,
                         +[](gpointer d, GClosure*) { delete static_cast<MonochromeSliderState*>(d); },
                         static_cast<GConnectFlags>(0));
   g_signal_connect(da, "button-press-event", G_CALLBACK(+[](GtkWidget* w, GdkEventButton* ev, gpointer data) -> gboolean {
     auto* s = static_cast<MonochromeSliderState*>(data);
-    if (!s || ev->button != 1) return FALSE;
+    if (!s || !s->enabled || ev->button != 1) return FALSE;
     s->dragging = true;
     s->value = sliderFracFromX(w, ev->x);
     gtk_widget_queue_draw(w);
@@ -1636,7 +1642,7 @@ GtkWidget* HudPanel::makeMonochromeSlider(double frac, std::function<void(double
   }), st);
   g_signal_connect(da, "motion-notify-event", G_CALLBACK(+[](GtkWidget* w, GdkEventMotion* ev, gpointer data) -> gboolean {
     auto* s = static_cast<MonochromeSliderState*>(data);
-    if (!s || !s->dragging) return FALSE;
+    if (!s || !s->enabled || !s->dragging) return FALSE;
     s->value = sliderFracFromX(w, ev->x);
     gtk_widget_queue_draw(w);
     if (s->onChange) s->onChange(s->value, false);
@@ -1644,7 +1650,7 @@ GtkWidget* HudPanel::makeMonochromeSlider(double frac, std::function<void(double
   }), st);
   g_signal_connect(da, "button-release-event", G_CALLBACK(+[](GtkWidget* w, GdkEventButton* ev, gpointer data) -> gboolean {
     auto* s = static_cast<MonochromeSliderState*>(data);
-    if (!s || ev->button != 1 || !s->dragging) return FALSE;
+    if (!s || !s->enabled || ev->button != 1 || !s->dragging) return FALSE;
     s->dragging = false;
     s->value = sliderFracFromX(w, ev->x);
     gtk_widget_queue_draw(w);
@@ -1653,12 +1659,12 @@ GtkWidget* HudPanel::makeMonochromeSlider(double frac, std::function<void(double
   }), st);
   g_signal_connect(da, "enter-notify-event", G_CALLBACK(+[](GtkWidget* w, GdkEventCrossing*, gpointer data) -> gboolean {
     auto* s = static_cast<MonochromeSliderState*>(data);
-    if (s) { s->hovered = true; gtk_widget_queue_draw(w); }
+    if (s && s->enabled) { s->hovered = true; gtk_widget_queue_draw(w); }
     return FALSE;
   }), st);
   g_signal_connect(da, "leave-notify-event", G_CALLBACK(+[](GtkWidget* w, GdkEventCrossing*, gpointer data) -> gboolean {
     auto* s = static_cast<MonochromeSliderState*>(data);
-    if (s) { s->hovered = false; gtk_widget_queue_draw(w); }
+    if (s && s->hovered) { s->hovered = false; gtk_widget_queue_draw(w); }
     return FALSE;
   }), st);
   return da;
@@ -1813,6 +1819,7 @@ void HudPanel::rebuildHeader() {
       case HudPage::Security: title = "安全与隐私"; break;
       case HudPage::Network: title = "网络与线路"; break;
       case HudPage::More: title = "更多设置"; break;
+      case HudPage::Audio: title = "声音设置"; break;
       case HudPage::Input: title = "键鼠与触控"; break;
       case HudPage::P2P: title = "P2P 设置"; break;
       default: break;
@@ -1845,6 +1852,7 @@ void HudPanel::rebuildCurrentPage(bool preserveScroll) {
   netRxValLbl_ = netRxSubLbl_ = netTxValLbl_ = netTxSubLbl_ = nullptr;
   netParamValLbl_ = netParamSubLbl_ = netInfoValLbl_ = netInfoSubLbl_ = nullptr;
   bitrateValLbl_ = nullptr;
+  audioVolValLbl_ = nullptr;
   netReachCountLbl_ = nullptr;
   liveRouteRows_.clear();
 
@@ -1884,6 +1892,7 @@ void HudPanel::rebuildCurrentPage(bool preserveScroll) {
     case HudPage::Security: rebuildSecurityPage(content); break;
     case HudPage::Network: rebuildNetworkPage(content); break;
     case HudPage::More: rebuildMorePage(content); break;
+    case HudPage::Audio: rebuildAudioPage(content); break;
     case HudPage::Input: rebuildInputPage(content); break;
     case HudPage::P2P: rebuildP2pPage(content); break;
   }
@@ -2147,6 +2156,10 @@ void HudPanel::rebuildHomePage(GtkBox* content) {
   }
   navRows.push_back(makeNavRow(kSvgIconNavP2P, "P2P 设置", [this]() {
     page_ = HudPage::P2P;
+    rebuildCurrentPage(false);
+  }));
+  navRows.push_back(makeNavRow(kSvgIconNavAudio, "声音设置", [this]() {
+    page_ = HudPage::Audio;
     rebuildCurrentPage(false);
   }));
   navRows.push_back(makeNavRow(kSvgIconNavMore, "更多设置", [this]() {
@@ -3076,6 +3089,102 @@ void HudPanel::openPortForwardDialog(const PortForwardRule* editRule, int editIn
   gtk_widget_destroy(dlg);
 }
 
+void HudPanel::rebuildAudioPage(GtkBox* content) {
+  GtkWidget* audioCard = makeCard("ldq-card-toggle", 0);
+  const int volPct = stream::clampAudioVolume(snap_.cfg.audioVolume);
+
+  GtkWidget* volBox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_margin_top(volBox, 8);
+  gtk_widget_set_margin_bottom(volBox, 8);
+  gtk_widget_set_margin_start(volBox, 2);
+  gtk_widget_set_margin_end(volBox, 2);
+
+  GtkWidget* volHdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  GtkWidget* volTitle = gtk_label_new("播放音量");
+  gtk_label_set_xalign(GTK_LABEL(volTitle), 0.0f);
+  gtk_style_context_add_class(gtk_widget_get_style_context(volTitle),
+                              snap_.cfg.redirectAudio ? "ldq-label-pri" : "ldq-label-mut");
+  gtk_box_pack_start(GTK_BOX(volHdr), volTitle, TRUE, TRUE, 0);
+
+  std::string volTxt = std::to_string(volPct) + "%";
+  audioVolValLbl_ = gtk_label_new(volTxt.c_str());
+  gtk_style_context_add_class(gtk_widget_get_style_context(audioVolValLbl_),
+                              snap_.cfg.redirectAudio ? "ldq-label-sec" : "ldq-label-mut");
+  gtk_style_context_add_class(gtk_widget_get_style_context(audioVolValLbl_), "ldq-mono");
+  gtk_box_pack_end(GTK_BOX(volHdr), audioVolValLbl_, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(volBox), volHdr, FALSE, FALSE, 0);
+
+  GtkWidget* volSlider = makeMonochromeSlider(
+      static_cast<double>(volPct) / 100.0,
+      [this](double frac, bool ended) {
+        int pct = std::clamp(static_cast<int>(std::lround(frac * 100.0)), 0, 100);
+        if (audioVolValLbl_) {
+          std::string txt = std::to_string(pct) + "%";
+          gtk_label_set_text(GTK_LABEL(audioVolValLbl_), txt.c_str());
+        }
+        if (cb_.onSetAudioVolume) cb_.onSetAudioVolume(pct, ended);
+      },
+      snap_.cfg.redirectAudio);
+  gtk_box_pack_start(GTK_BOX(volBox), volSlider, FALSE, FALSE, 0);
+
+  addDividedRows(GTK_BOX(audioCard), {
+      makeToggleRow(
+          "音频重定向",
+          "开启时被控端静音，音频转发到本机播放",
+          snap_.cfg.redirectAudio, true,
+          [this](bool v) { if (cb_.onToggleAudio) cb_.onToggleAudio(v); }),
+      volBox,
+      makeToggleRow(
+          "失焦时静音",
+          snap_.cfg.redirectAudio ? "切到其他窗口时自动静音此远控窗口" : "开启音频重定向后生效；切出窗口时自动静音",
+          snap_.cfg.muteWhenUnfocused, true,
+          [this](bool v) { if (cb_.onSetMuteWhenUnfocused) cb_.onSetMuteWhenUnfocused(v); }),
+  });
+  gtk_box_pack_start(content, audioCard, FALSE, FALSE, 0);
+
+  if (snap_.cfg.isWindowsHost()) {
+    GtkWidget* micCard = makeCard("ldq-card-toggle", 0);
+    const std::string curCodec = stream::normalizeMicrophoneCodec(snap_.cfg.microphoneCodec);
+
+    GtkWidget* codecBox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_top(codecBox, 8);
+    gtk_widget_set_margin_bottom(codecBox, 8);
+    gtk_widget_set_margin_start(codecBox, 2);
+    gtk_widget_set_margin_end(codecBox, 2);
+
+    GtkWidget* codecTitle = gtk_label_new("麦克风编码");
+    gtk_label_set_xalign(GTK_LABEL(codecTitle), 0.0f);
+    gtk_style_context_add_class(gtk_widget_get_style_context(codecTitle), "ldq-card-subtitle");
+    gtk_box_pack_start(GTK_BOX(codecBox), codecTitle, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(codecBox), makeSegmentedBar({
+        {"PCM", curCodec != "opus", true, [this]() {
+          if (cb_.onSetMicrophoneCodec) cb_.onSetMicrophoneCodec("pcm");
+        }},
+        {"Opus", curCodec == "opus", true, [this]() {
+          if (cb_.onSetMicrophoneCodec) cb_.onSetMicrophoneCodec("opus");
+        }},
+    }), FALSE, FALSE, 0);
+
+    GtkWidget* codecHint = gtk_label_new(
+        "Opus 压缩 带宽占用更低，适合弱网；PCM 原声延迟更低音质更高；切换后如麦克风开启会自动重连");
+    gtk_label_set_xalign(GTK_LABEL(codecHint), 0.0f);
+    gtk_label_set_line_wrap(GTK_LABEL(codecHint), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(codecHint), 36);
+    gtk_style_context_add_class(gtk_widget_get_style_context(codecHint), "ldq-label-mut");
+    gtk_box_pack_start(GTK_BOX(codecBox), codecHint, FALSE, FALSE, 0);
+
+    addDividedRows(GTK_BOX(micCard), {
+        makeToggleRow(
+            "麦克风重定向", snap_.microphoneHint, snap_.microphoneEnabled,
+            snap_.connected && !snap_.viewOnly && !snap_.isFloating,
+            [this](bool v) { if (cb_.onToggleMicrophone) cb_.onToggleMicrophone(v); }),
+        codecBox,
+    });
+    gtk_box_pack_start(content, micCard, FALSE, FALSE, 0);
+  }
+}
+
 void HudPanel::rebuildMorePage(GtkBox* content) {
   GtkWidget* card = makeCard("ldq-card-toggle", 0);
   addDividedRows(GTK_BOX(card), {
@@ -3084,20 +3193,6 @@ void HudPanel::rebuildMorePage(GtkBox* content) {
           "显示时长、帧率、带宽与网络延迟",
           snap_.showStatsHud, true,
           [this](bool v) { if (cb_.onSetShowStatsHud) cb_.onSetShowStatsHud(v); }),
-      makeToggleRow(
-          "音频重定向",
-          "开启时被控端静音，音频转发到本机播放",
-          snap_.cfg.redirectAudio, true,
-          [this](bool v) { if (cb_.onToggleAudio) cb_.onToggleAudio(v); }),
-      snap_.cfg.isWindowsHost() ? makeToggleRow(
-          "麦克风重定向", snap_.microphoneHint, snap_.microphoneEnabled,
-          snap_.connected && !snap_.viewOnly && !snap_.isFloating,
-          [this](bool v) { if (cb_.onToggleMicrophone) cb_.onToggleMicrophone(v); }) : nullptr,
-      makeToggleRow(
-          "失焦时静音",
-          snap_.cfg.redirectAudio ? "切到其他窗口时自动静音此远控窗口" : "开启音频重定向后生效；切出窗口时自动静音",
-          snap_.cfg.muteWhenUnfocused, true,
-          [this](bool v) { if (cb_.onSetMuteWhenUnfocused) cb_.onSetMuteWhenUnfocused(v); }),
       makeToggleRow(
           "阻止被控端输入",
           "开启后远控时不响应被控端物理键鼠输入",

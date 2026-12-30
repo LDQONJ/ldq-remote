@@ -187,6 +187,7 @@ internal enum class ControlPanelPage(val title: String) {
   NETWORK("网络与线路"),
   PORT_FORWARD_EDIT("端口映射规则"),
   P2P("P2P 设置"),
+  AUDIO("声音设置"),
   MORE("更多设置"),
 }
 
@@ -288,6 +289,7 @@ internal fun RemoteSessionControlPanelCard(
   micState: MicState = MicState.OFF,
   onToggleMicrophone: (Boolean) -> Unit = {},
   onToggleMute: () -> Unit,
+  onAudioVolumeLiveChange: (Int) -> Unit = {},
   onToggleMuteWhenUnfocused: (Boolean) -> Unit = {},
   onToggleViewOnly: () -> Unit,
   onToggleSoftKeyboard: (Boolean) -> Unit,
@@ -482,6 +484,9 @@ internal fun RemoteSessionControlPanelCard(
   var pendingVirtualDisplay by remember(profile.useVirtualDisplay) { mutableStateOf(profile.useVirtualDisplay) }
   var pendingPrivacyScreen by remember(profile.privacyScreen) { mutableStateOf(profile.privacyScreen) }
   var pendingRedirectAudio by remember(profile.redirectAudio) { mutableStateOf(profile.redirectAudio) }
+  var pendingAudioVolume by remember(profile.audioVolume) {
+    mutableIntStateOf(com.ldq.rdp.model.clampAudioVolume(profile.audioVolume))
+  }
   var pendingBlockHostInput by remember(profile.blockHostInput) { mutableStateOf(profile.blockHostInput) }
   var pendingLockOnDisconnect by remember(profile.lockOnDisconnect) { mutableStateOf(profile.lockOnDisconnect) }
   var pendingTouchInputMode by remember(profile.touchInputMode) { mutableStateOf(profile.touchInputMode) }
@@ -1156,6 +1161,12 @@ internal fun RemoteSessionControlPanelCard(
                       title = "P2P 设置",
                       leadingGlyph = MinimalGlyph.NAV_P2P,
                       onClick = { panelPage = ControlPanelPage.P2P },
+                    )
+                    HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                    PanelNavRow(
+                      title = "声音设置",
+                      leadingGlyph = MinimalGlyph.NAV_AUDIO,
+                      onClick = { panelPage = ControlPanelPage.AUDIO },
                     )
                     HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                     PanelNavRow(
@@ -2596,6 +2607,138 @@ internal fun RemoteSessionControlPanelCard(
                 }
               }
 
+              ControlPanelPage.AUDIO -> {
+                val volEnabled = !muteLocked && profile.redirectAudio
+                val activeMicCodec = com.ldq.rdp.model.normalizeMicrophoneCodec(profile.microphoneCodec)
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    color = SurfaceSubtle,
+                    border = BorderStroke(1.dp, HairlineBorder),
+                  ) {
+                    Column(
+                      modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                      verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      MinimalSwitchRow(
+                        title = "音频重定向",
+                        subtitle = "开启时被控端静音，音频转发到本机播放",
+                        checked = profile.redirectAudio,
+                        onCheckedChange = { enabled ->
+                          pendingRedirectAudio = enabled
+                          onApplySettings(profile.copy(redirectAudio = enabled), false)
+                        },
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.SpaceBetween,
+                          verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                          Text(
+                            text = "播放音量",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (volEnabled) TextPrimary else TextMuted,
+                          )
+                          Text(
+                            text = "$pendingAudioVolume%",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = FontFamily.Monospace,
+                            color = if (volEnabled) TextSecondary else TextMuted,
+                          )
+                        }
+                        MinimalSlider(
+                          value = pendingAudioVolume.toFloat(),
+                          onValueChange = { raw ->
+                            val pct = com.ldq.rdp.model.clampAudioVolume(raw.roundToInt())
+                            pendingAudioVolume = pct
+                            onAudioVolumeLiveChange(pct)
+                          },
+                          onValueChangeFinished = {
+                            if (pendingAudioVolume != profile.audioVolume) {
+                              onApplySettings(profile.copy(audioVolume = pendingAudioVolume), false)
+                            }
+                          },
+                          valueRange = 0f..100f,
+                          enabled = volEnabled,
+                        )
+                        if (muteLocked) {
+                          Text(
+                            text = "传统 RDP 模式暂不支持会话内单独调节音量",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted,
+                          )
+                        }
+                      }
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                      MinimalSwitchRow(
+                        title = "失焦时静音",
+                        subtitle = if (muteLocked) {
+                          "传统 RDP 模式受底层限制不支持单窗/失焦静音（已锁定播放），串流模式可用"
+                        } else {
+                          "切到其他应用或操作其他远控小窗时自动静音此窗口"
+                        },
+                        checked = if (muteLocked) false else profile.muteWhenUnfocused,
+                        enabled = !muteLocked,
+                        onCheckedChange = onToggleMuteWhenUnfocused,
+                      )
+                    }
+                  }
+
+                  if (profile.isWindowsHost && profile.sessionProtocol == SessionProtocol.DIRECT_STREAM && !isFloatingPopupMode) {
+                    Surface(
+                      modifier = Modifier.fillMaxWidth(),
+                      shape = RoundedCornerShape(12.dp),
+                      color = SurfaceSubtle,
+                      border = BorderStroke(1.dp, HairlineBorder),
+                    ) {
+                      Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                      ) {
+                        MinimalSwitchRow(
+                          title = "麦克风重定向",
+                          subtitle = if (viewOnly) "请先退出仅观看" else micState.hint,
+                          checked = micState.enabled,
+                          enabled = isConnected && !viewOnly,
+                          onCheckedChange = onToggleMicrophone,
+                        )
+                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                          Text(
+                            text = "麦克风编码",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextPrimary,
+                          )
+                          SegmentedControl(
+                            options = listOf("PCM", "Opus"),
+                            selectedIndex = if (activeMicCodec == "opus") 1 else 0,
+                            onSelect = { idx ->
+                              val nextCodec = if (idx == 1) "opus" else "pcm"
+                              if (nextCodec != activeMicCodec) {
+                                onApplySettings(profile.copy(microphoneCodec = nextCodec), false)
+                              }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                          )
+                          Text(
+                            text = if (activeMicCodec == "opus") {
+                              "Opus 压缩：弱网更稳、延迟略高"
+                            } else {
+                              "PCM 原声：无损最低延迟"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextMuted,
+                          )
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+
               ControlPanelPage.MORE -> {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                   Surface(
@@ -2617,38 +2760,6 @@ internal fun RemoteSessionControlPanelCard(
                         )
                         HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                       }
-                      MinimalSwitchRow(
-                        title = "音频重定向",
-                        subtitle = "开启时被控端静音，音频转发到本机播放",
-                        checked = profile.redirectAudio,
-                        onCheckedChange = { enabled ->
-                          pendingRedirectAudio = enabled
-                          onApplySettings(profile.copy(redirectAudio = enabled), false)
-                        },
-                      )
-                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
-                      if (profile.isWindowsHost && profile.sessionProtocol == SessionProtocol.DIRECT_STREAM && !isFloatingPopupMode) {
-                        MinimalSwitchRow(
-                          title = "麦克风重定向",
-                          subtitle = if (viewOnly) "请先退出仅观看" else micState.hint,
-                          checked = micState.enabled,
-                          enabled = isConnected && !viewOnly,
-                          onCheckedChange = onToggleMicrophone,
-                        )
-                        HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
-                      }
-                      MinimalSwitchRow(
-                        title = "失焦时静音",
-                        subtitle = if (muteLocked) {
-                          "传统 RDP 模式受底层限制不支持单窗/失焦静音（已锁定播放），串流模式可用"
-                        } else {
-                          "切到其他应用或操作其他远控小窗时自动静音此窗口"
-                        },
-                        checked = if (muteLocked) false else profile.muteWhenUnfocused,
-                        enabled = !muteLocked,
-                        onCheckedChange = onToggleMuteWhenUnfocused,
-                      )
-                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                       MinimalSwitchRow(
                         title = "阻止被控端输入",
                         subtitle = if (profile.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
@@ -2761,6 +2872,7 @@ internal fun RemoteSessionControlPanelCard(
                 pendingVirtualDisplay = profile.useVirtualDisplay
                 pendingPrivacyScreen = profile.privacyScreen
                 pendingRedirectAudio = profile.redirectAudio
+                pendingAudioVolume = com.ldq.rdp.model.clampAudioVolume(profile.audioVolume)
                 pendingBlockHostInput = profile.blockHostInput
                 pendingLockOnDisconnect = profile.lockOnDisconnect
                 pendingTouchInputMode = profile.touchInputMode

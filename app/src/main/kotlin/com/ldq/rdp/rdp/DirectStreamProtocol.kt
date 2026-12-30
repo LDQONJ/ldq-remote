@@ -84,6 +84,22 @@ object DirectStreamProtocol {
   const val AUDIO_CODEC_PCM_S16 = 2
   const val AUDIO_FLAG_DISCONTINUITY = 0x01
 
+  const val MIC_CODEC_PCM = 0
+  const val MIC_CODEC_OPUS = 1
+  const val MIC_OPUS_BITRATE_BPS = 32_000
+  const val MIC_OPUS_MAX_FRAME_BYTES = 1276
+
+  fun micCodecWireCode(raw: String?): Int =
+    if (com.ldq.rdp.model.normalizeMicrophoneCodec(raw) == "opus") MIC_CODEC_OPUS else MIC_CODEC_PCM
+
+  fun audioVolumePercentToGain(percent: Int): Float {
+    val p = com.ldq.rdp.model.clampAudioVolume(percent)
+    if (p <= 0) return 0f
+    if (p >= 100) return 1f
+    val x = p / 100.0
+    return (x * kotlin.math.sqrt(x)).toFloat()
+  }
+
   const val CURSOR_FLAG_VISIBLE = 0x01
   const val CURSOR_FLAG_HAS_SHAPE = 0x02
   const val CURSOR_FLAG_SHAPE_REF = 0x04

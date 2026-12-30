@@ -149,6 +149,13 @@ inline constexpr const char* kSvgStrokePathsNavP2P[] = {
 };
 inline constexpr SvgStrokeIconSpec kSvgIconNavP2P{kSvgStrokePathsNavP2P, 6, nullptr, 0, 69.97f};
 
+inline constexpr const char* kSvgStrokePathsNavAudio[] = {
+    "M 129.3 390.2 H 283.8 L 486.8 231.2 V 792.8 L 283.8 633.8 H 129.3 Z",
+    "M 637.5 360.0 A 226.3 226.3 0 0 1 637.5 664.0",
+    "M 776.9 225.7 A 414.9 414.9 0 0 1 776.9 798.3",
+};
+inline constexpr SvgStrokeIconSpec kSvgIconNavAudio{kSvgStrokePathsNavAudio, 3, nullptr, 0, 71.68f};
+
 inline constexpr const char* kSvgStrokePathsNavMore[] = {
     "M 512 119.5 L 849.1 315.7 V 708.3 L 512 904.5 L 174.9 708.3 V 315.7 Z",
     "M 384 512 A 128 128 0 1 0 640 512 A 128 128 0 1 0 384 512 Z",

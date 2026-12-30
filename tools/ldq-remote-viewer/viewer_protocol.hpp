@@ -174,7 +174,9 @@ struct ViewerConfig {
   int scalePercent = 0;  // 0 = default (100%)
   bool fullscreen = true;
   bool redirectAudio = true;
+  int audioVolume = 100;
   bool redirectMicrophone = false;
+  std::string microphoneCodec = "pcm";
   bool muteWhenUnfocused = false;
   bool redirectClipboard = true;
   bool dynamicResolution = true;
@@ -845,6 +847,20 @@ inline std::string normalizeViewerFontFamily(const std::string& raw) {
   return clean;
 }
 
+inline std::string normalizeViewerMicrophoneCodec(const std::string& raw) {
+  std::string s;
+  s.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch <= ' ') continue;
+    s.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  return (s == "opus") ? "opus" : "pcm";
+}
+
+inline int clampViewerAudioVolume(int raw) {
+  return std::clamp(raw, 0, 100);
+}
+
 inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
   return json_lite::iterateObject(line, [&](const std::string& k, const std::string& v, bool isCont, bool) {
     if (k == "ctrlAddr") cfg.ctrlAddr = v;
@@ -869,7 +885,9 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "scalePercent") cfg.scalePercent = std::atoi(v.c_str());
     else if (k == "fullscreen") cfg.fullscreen = (v == "true");
     else if (k == "redirectAudio") cfg.redirectAudio = (v == "true");
+    else if (k == "audioVolume") cfg.audioVolume = clampViewerAudioVolume(std::atoi(v.c_str()));
     else if (k == "redirectMicrophone") cfg.redirectMicrophone = (v == "true");
+    else if (k == "microphoneCodec") cfg.microphoneCodec = normalizeViewerMicrophoneCodec(v);
     else if (k == "muteWhenUnfocused") cfg.muteWhenUnfocused = (v == "true");
     else if (k == "redirectClipboard") cfg.redirectClipboard = (v == "true");
     else if (k == "dynamicResolution") cfg.dynamicResolution = (v == "true");
@@ -971,6 +989,10 @@ struct ControlMessage {
   bool useVirtualDisplay = true;
   bool privacyScreen = false;
   bool redirectAudio = true;
+  bool hasAudioVolume = false;
+  int audioVolume = 100;
+  bool hasMicrophoneCodec = false;
+  std::string microphoneCodec = "pcm";
   bool hasMuteWhenUnfocused = false;
   bool muteWhenUnfocused = false;
   bool redirectClipboard = true;
@@ -1089,6 +1111,14 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
     else if (k == "useVirtualDisplay") msg.useVirtualDisplay = (v == "true");
     else if (k == "privacyScreen") msg.privacyScreen = (v == "true");
     else if (k == "redirectAudio") msg.redirectAudio = (v == "true");
+    else if (k == "audioVolume") {
+      msg.audioVolume = clampViewerAudioVolume(std::atoi(v.c_str()));
+      msg.hasAudioVolume = true;
+    }
+    else if (k == "microphoneCodec") {
+      msg.microphoneCodec = normalizeViewerMicrophoneCodec(v);
+      msg.hasMicrophoneCodec = true;
+    }
     else if (k == "muteWhenUnfocused") {
       msg.muteWhenUnfocused = (v == "true");
       msg.hasMuteWhenUnfocused = true;
@@ -1282,20 +1312,20 @@ class DesktopControlClient {
       int scalePercent,
       bool fullscreen,
       bool interceptSystemKeys,
-      bool muteWhenUnfocused = false) {
-    char buf[320];
-    std::snprintf(
-        buf,
-        sizeof(buf),
-        "{\"cmd\":\"save_display\",\"width\":%d,\"height\":%d,\"scalePercent\":%d,\"fullscreen\":%s,"
-        "\"interceptSystemKeys\":%s,\"muteWhenUnfocused\":%s}",
-        width,
-        height,
-        scalePercent,
-        fullscreen ? "true" : "false",
-        interceptSystemKeys ? "true" : "false",
-        muteWhenUnfocused ? "true" : "false");
-    sendLine(buf);
+      bool muteWhenUnfocused = false,
+      int audioVolume = 100,
+      const std::string& microphoneCodec = "pcm") {
+    std::string line = "{\"cmd\":\"save_display\"";
+    line += ",\"width\":" + std::to_string(width);
+    line += ",\"height\":" + std::to_string(height);
+    line += ",\"scalePercent\":" + std::to_string(scalePercent);
+    line += ",\"fullscreen\":" + std::string(fullscreen ? "true" : "false");
+    line += ",\"interceptSystemKeys\":" + std::string(interceptSystemKeys ? "true" : "false");
+    line += ",\"audioVolume\":" + std::to_string(clampViewerAudioVolume(audioVolume));
+    line += ",\"microphoneCodec\":" + json_lite::escapeString(normalizeViewerMicrophoneCodec(microphoneCodec));
+    line += ",\"muteWhenUnfocused\":" + std::string(muteWhenUnfocused ? "true" : "false");
+    line += "}";
+    sendLine(line);
   }
 
   void sendSaveStreamDisplay(const ViewerConfig& cfg, bool fullscreen) {
@@ -1326,6 +1356,8 @@ class DesktopControlClient {
     line += ",\"useVirtualDisplay\":" + std::string(cfg.useVirtualDisplay ? "true" : "false");
     line += ",\"privacyScreen\":" + std::string(cfg.privacyScreen ? "true" : "false");
     line += ",\"redirectAudio\":" + std::string(cfg.redirectAudio ? "true" : "false");
+    line += ",\"audioVolume\":" + std::to_string(clampViewerAudioVolume(cfg.audioVolume));
+    line += ",\"microphoneCodec\":" + json_lite::escapeString(normalizeViewerMicrophoneCodec(cfg.microphoneCodec));
     line += ",\"muteWhenUnfocused\":" + std::string(cfg.muteWhenUnfocused ? "true" : "false");
     line += ",\"lockOnDisconnect\":" + std::string(cfg.lockOnDisconnect ? "true" : "false");
     line += ",\"blockHostInput\":" + std::string(cfg.blockHostInput ? "true" : "false");

@@ -14,7 +14,7 @@
 | **FFmpeg** (`libavcodec.so`, `libavformat.so`, `libavfilter.so`, `libavdevice.so`, `libavutil.so`, `libswresample.so`, `libswscale.so`) | `7.1.4` | LGPL-2.1-or-later | Android 端音视频解码与处理组件（构建参数 `--enable-libopenh264 --enable-libopus`，未启用 GPL 组件） |
 | **OpenSSL** (`libcrypto.so`, `libssl.so`) | `4.0.1` | Apache-2.0 | Android 原生加密与 TLS 支持库 |
 | **OpenH264** (`libopenh264.so`) | — | BSD-2-Clause | 视频编码/解码支持库（随 Android 原生库携带） |
-| **Opus** (`libopus.so`) | — | BSD-3-Clause | 音频编解码支持库（随 Android 原生库携带） |
+| **Opus** (`libopus.so`, `tools/third_party/opus`) | `1.5.2` | BSD-3-Clause | 音频与麦克风重定向 Opus 编解码库（Windows / macOS / Linux 静态链接及 Android 原生库） |
 | **libwebp / libpng / libjpeg-turbo / cJSON / uriparser / libc++_shared** | — | BSD / MIT / Zlib 等各自原协议 | FreeRDP Android 原生依赖库 |
 | **parsec-vdd.h** ([third_party/parsec-vdd.h](./tools/ldq-remote-streamer/third_party/parsec-vdd.h)) | — | BSD-2-Clause | Windows 虚拟显示器驱动通信头文件（Copyright © 2023 Nguyen Duy） |
 | **Wails** (`github.com/wailsapp/wails/v2`) | `v2.17.1` | MIT | Windows 桌面控制台框架 |

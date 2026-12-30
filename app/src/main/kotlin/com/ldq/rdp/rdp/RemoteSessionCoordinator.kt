@@ -1395,6 +1395,14 @@ object RemoteSessionCoordinator {
         active.pointerController.touchpadSensitivity = synced.mouseSensitivity.coerceIn(0.2f, 2.5f)
         active.pointerController.sensitivity = synced.physicalMouseSensitivity.coerceIn(0.2f, 2.5f)
       }
+      if (synced.audioVolume != prev.audioVolume) {
+        active.engine.setClientAudioVolume(synced.audioVolume)
+      }
+      if (com.ldq.rdp.model.normalizeMicrophoneCodec(synced.microphoneCodec) !=
+        com.ldq.rdp.model.normalizeMicrophoneCodec(prev.microphoneCodec)
+      ) {
+        active.engine.setMicrophoneCodec(synced.microphoneCodec)
+      }
       active.engine.setAutoSwitchRelay(synced.autoSwitchRelay)
       if (synced.punchStrength != prev.punchStrength || synced.punchStrengthUpdatedAtMs > prev.punchStrengthUpdatedAtMs) {
         active.engine.setPunchStrength(synced.punchStrength, synced.punchStrengthUpdatedAtMs)
@@ -1940,6 +1948,7 @@ object RemoteSessionCoordinator {
       )
       s.isMutedFlow.value = effectiveMuted
       if (supportsMute) {
+        s.engine.setClientAudioVolume(s.profile.audioVolume)
         s.engine.setClientAudioMuted(effectiveMuted)
       }
       slot.overlay?.updateMuteLocked(!supportsMute)
@@ -1975,6 +1984,13 @@ object RemoteSessionCoordinator {
       recomputeFocusAndAudioLocked(context.applicationContext)
       publishActiveSessionsLocked(context.applicationContext)
     }
+  }
+
+  fun setAudioVolumeLive(sessionId: String, volumePercent: Int) {
+    val clamped = com.ldq.rdp.model.clampAudioVolume(volumePercent)
+    val active = synchronized(lock) { sessions[sessionId]?.session } ?: return
+    if (!active.profile.supportsPerWindowMute) return
+    active.engine.setClientAudioVolume(clamped)
   }
 
   fun setMuteWhenUnfocused(context: Context, sessionId: String, enabled: Boolean) {

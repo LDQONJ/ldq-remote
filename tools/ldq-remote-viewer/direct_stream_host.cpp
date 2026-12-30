@@ -712,9 +712,10 @@ void DirectStreamHost::sendThreadLoop() {
           hasMove = true;
           break;
         }
-        if (mic_.state == stream::MicState::Streaming && !mic_.pending.empty()) {
+        if (mic_.state == stream::MicState::Streaming && !mic_.pendingFrames.empty()) {
           pkt.type = stream::MSG_MIC_FRAME;
-          pkt.payload.swap(mic_.pending);
+          pkt.payload = std::move(mic_.pendingFrames.front());
+          mic_.pendingFrames.pop_front();
           hasQueuedPkt = true;
           break;
         }
@@ -1164,7 +1165,7 @@ void DirectStreamHost::recvThreadLoop() {
   {
     std::lock_guard<std::mutex> lk(sendMu_);
     mic_.state = stream::MicState::Off;
-    mic_.pending.clear();
+    mic_.pendingFrames.clear();
     micCv_.notify_one();
   }
 
@@ -1717,11 +1718,27 @@ void DirectStreamHost::updateStreamSettings(
 
 void DirectStreamHost::syncAudioMuteState() {
   audioPlayer_.setMuted(!cfg_.redirectAudio || localFocusMuted_.load());
+  audioPlayer_.setVolume(cfg_.audioVolume);
 }
 
 void DirectStreamHost::setLocalAudioMuted(bool muted) {
   if (localFocusMuted_.exchange(muted) != muted) {
     syncAudioMuteState();
+  }
+}
+
+void DirectStreamHost::setAudioVolume(int percent) {
+  cfg_.audioVolume = clampViewerAudioVolume(percent);
+  audioPlayer_.setVolume(cfg_.audioVolume);
+}
+
+void DirectStreamHost::setMicrophoneCodec(const std::string& codec) {
+  const std::string norm = normalizeViewerMicrophoneCodec(codec);
+  if (cfg_.microphoneCodec == norm) return;
+  cfg_.microphoneCodec = norm;
+  if (stream::micEnabled(microphoneState())) {
+    setMicrophoneEnabled(false);
+    setMicrophoneEnabled(true);
   }
 }
 
@@ -1760,6 +1777,12 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
   if (msg.scalePercent >= 0 && cfg_.scalePercent != msg.scalePercent) {
     cfg_.scalePercent = msg.scalePercent;
     invalidateUiCursorCacheAndNotify();
+  }
+  if (msg.hasAudioVolume) {
+    setAudioVolume(msg.audioVolume);
+  }
+  if (msg.hasMicrophoneCodec) {
+    setMicrophoneCodec(msg.microphoneCodec);
   }
   updateStreamSettings(
       msg.streamFps > 0 ? msg.streamFps : cfg_.streamFps,
@@ -2441,9 +2464,12 @@ void DirectStreamHost::setMicrophoneEnabled(bool enabled) {
     if (micThread_.joinable()) micThread_.join();
   }
   std::vector<uint8_t> control;
+  const uint8_t desiredCodec = ldq::mic::codecCodeFromName(cfg_.microphoneCodec);
   {
     std::lock_guard<std::mutex> lk(sendMu_);
-    if (enabled || stream::micEnabled(mic_.state)) control = mic_.control(enabled);
+    if (enabled || stream::micEnabled(mic_.state)) {
+      control = mic_.control(enabled, stream::MicState::Off, desiredCodec);
+    }
     if (!enabled) mic_.state = stream::MicState::Off;
   }
   if (!control.empty()) enqueuePacket(stream::MSG_MIC_CONTROL, std::move(control));
@@ -2458,27 +2484,40 @@ void DirectStreamHost::setMicrophoneEnabled(bool enabled) {
 void DirectStreamHost::microphoneLoop() {
   using stream::MicState;
   // No device access before an explicit request and a matching host reply.
+  uint8_t activeCodec = ldq::mic::CODEC_PCM;
   {
     std::unique_lock<std::mutex> lk(sendMu_);
     micCv_.wait_for(lk, std::chrono::milliseconds(ldq::mic::kTimeoutMs),
                     [this] { return mic_.state != MicState::Waiting; });
     mic_.expire(GetTickCount64());
     if (mic_.state != MicState::Ready) return;
+    activeCodec = mic_.codec;
   }
 
   HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   {
     stream::MicrophoneCapture capture;
-    const bool started = SUCCEEDED(hr) && capture.start();
+    stream::OpusMicEncoder opusEnc;
+    uint8_t opusBuf[ldq::mic::kMaxOpusFrameBytes]{};
+    const bool codecReady = (activeCodec != ldq::mic::CODEC_OPUS) || opusEnc.init(ldq::mic::kOpusBitrateBps);
+    const bool started = SUCCEEDED(hr) && codecReady && capture.start();
     {
       std::lock_guard<std::mutex> lk(sendMu_);
       if (mic_.state == MicState::Ready) mic_.state = started ? MicState::Streaming : MicState::LocalError;
     }
     while (microphoneState() == MicState::Streaming) {
-      bool ok = capture.read([this](const uint8_t* pcm) {
-        std::lock_guard<std::mutex> lk(sendMu_);
-        mic_.queueFrame(pcm);
-        sendCv_.notify_one();
+      bool ok = capture.read([&](const uint8_t* pcm) {
+        if (activeCodec == ldq::mic::CODEC_OPUS) {
+          const int n = opusEnc.encode(reinterpret_cast<const int16_t*>(pcm), opusBuf, sizeof(opusBuf));
+          if (n <= 0) return;
+          std::lock_guard<std::mutex> lk(sendMu_);
+          mic_.queueFrame(opusBuf, static_cast<size_t>(n));
+          sendCv_.notify_one();
+        } else {
+          std::lock_guard<std::mutex> lk(sendMu_);
+          mic_.queueFrame(pcm, ldq::mic::kFrameBytes);
+          sendCv_.notify_one();
+        }
       });
       std::lock_guard<std::mutex> lk(sendMu_);
       mic_.expire(GetTickCount64());

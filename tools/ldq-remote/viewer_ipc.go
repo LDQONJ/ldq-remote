@@ -56,7 +56,9 @@ type viewerInitPayload struct {
 	ScalePercent        int                      `json:"scalePercent"`
 	Fullscreen          bool                     `json:"fullscreen"`
 	RedirectAudio       bool                     `json:"redirectAudio"`
+	AudioVolume         int                      `json:"audioVolume"`
 	RedirectMicrophone  bool                     `json:"redirectMicrophone"`
+	MicrophoneCodec     string                   `json:"microphoneCodec,omitempty"`
 	MuteWhenUnfocused   bool                     `json:"muteWhenUnfocused"`
 	RedirectClipboard   bool                     `json:"redirectClipboard"`
 	DynamicResolution   bool                     `json:"dynamicResolution"`
@@ -174,6 +176,8 @@ type viewerInboundCmd struct {
 	UseVirtualDisplay   *bool                    `json:"useVirtualDisplay,omitempty"`
 	PrivacyScreen       *bool                    `json:"privacyScreen,omitempty"`
 	RedirectAudio       *bool                    `json:"redirectAudio,omitempty"`
+	AudioVolume         *int                     `json:"audioVolume,omitempty"`
+	MicrophoneCodec     *string                  `json:"microphoneCodec,omitempty"`
 	MuteWhenUnfocused        *bool                    `json:"muteWhenUnfocused,omitempty"`
 	LockOnDisconnect         *bool                    `json:"lockOnDisconnect,omitempty"`
 	RequireAuthBeforeConnect *bool                    `json:"requireAuthBeforeConnect,omitempty"`
@@ -612,6 +616,8 @@ func (b *viewerSessionBridge) SendStreamConfig(profile RemoteHostProfile) {
 		"useVirtualDisplay": profile.UseVirtualDisplay,
 		"privacyScreen":     profile.PrivacyScreen,
 		"redirectAudio":         profile.RedirectAudio,
+		"audioVolume":           clampAudioVolume(profile.AudioVolume),
+		"microphoneCodec":       normalizeMicrophoneCodec(profile.MicrophoneCodec),
 		"muteWhenUnfocused":     profile.MuteWhenUnfocused,
 		"redirectClipboard":        profile.RedirectClipboard,
 		"lockOnDisconnect":         profile.LockOnDisconnect,
@@ -709,7 +715,9 @@ func buildViewerInitPayloadWithPrefsAndPool(profile RemoteHostProfile, targetHos
 		ScalePercent:        profile.ScalePercent,
 		Fullscreen:          profile.Fullscreen,
 		RedirectAudio:       profile.RedirectAudio,
+		AudioVolume:         clampAudioVolume(profile.AudioVolume),
 		RedirectMicrophone:  profile.redirectRDPMicrophone(),
+		MicrophoneCodec:     normalizeMicrophoneCodec(profile.MicrophoneCodec),
 		MuteWhenUnfocused:   profile.MuteWhenUnfocused,
 		RedirectClipboard:   profile.RedirectClipboard,
 		DynamicResolution:   profile.DynamicResolution,

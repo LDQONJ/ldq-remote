@@ -3761,6 +3761,7 @@ internal enum class ProfileSettingsSection(
   SECURITY("安全隐私", "安全与隐私", MinimalGlyph.NAV_SECURITY),
   NETWORK("网络线路", "网络与线路", MinimalGlyph.NAV_NETWORK),
   P2P("P2P 设置", "P2P 设置", MinimalGlyph.NAV_P2P),
+  AUDIO("声音设置", "声音设置", MinimalGlyph.NAV_AUDIO),
   MORE("更多设置", "更多设置", MinimalGlyph.NAV_MORE),
 }
 
@@ -3773,6 +3774,7 @@ internal enum class DeviceDetailTileKind {
   SETTING_SECURITY,
   SETTING_NETWORK,
   SETTING_P2P,
+  SETTING_AUDIO,
   SETTING_MORE,
 }
 
@@ -3828,6 +3830,12 @@ internal fun buildDeviceDetailTileSpecs(): List<DeviceDetailTileSpec> = listOf(
     label = ProfileSettingsSection.P2P.tileLabel,
     glyph = ProfileSettingsSection.P2P.glyph,
     section = ProfileSettingsSection.P2P,
+  ),
+  DeviceDetailTileSpec(
+    kind = DeviceDetailTileKind.SETTING_AUDIO,
+    label = ProfileSettingsSection.AUDIO.tileLabel,
+    glyph = ProfileSettingsSection.AUDIO.glyph,
+    section = ProfileSettingsSection.AUDIO,
   ),
   DeviceDetailTileSpec(
     kind = DeviceDetailTileKind.SETTING_MORE,
@@ -4512,7 +4520,11 @@ private fun DeviceDetailDialog(
             fullTileOrder
               .mapNotNull { allTileSpecsByKind[it] }
               .filterNot { spec ->
-                isHeadless && (spec.kind == DeviceDetailTileKind.SETTING_DISPLAY || spec.kind == DeviceDetailTileKind.SETTING_INPUT)
+                isHeadless && (
+                  spec.kind == DeviceDetailTileKind.SETTING_DISPLAY ||
+                    spec.kind == DeviceDetailTileKind.SETTING_INPUT ||
+                    spec.kind == DeviceDetailTileKind.SETTING_AUDIO
+                  )
               }
           }
           val isTermSupportedTarget = detailHostOs.isBlank() || detailHostOs == "windows" || detailHostOs == "darwin" || detailHostOs == "linux"
@@ -5247,6 +5259,8 @@ private class ProfileEditorFormState(
   var usePointerCapture by mutableStateOf(initial.usePointerCapture)
   var interceptSystemKeys by mutableStateOf(initial.interceptSystemKeys)
   var redirectAudio by mutableStateOf(initial.redirectAudio)
+  var audioVolume by mutableIntStateOf(com.ldq.rdp.model.clampAudioVolume(initial.audioVolume))
+  var microphoneCodec by mutableStateOf(com.ldq.rdp.model.normalizeMicrophoneCodec(initial.microphoneCodec))
   // Keep consent on the selected computer, even when editing a new profile.
   private fun microphoneTarget() = if (effectiveTransport() == TransportMode.DIRECT_TCP) {
     Triple(true, host.trim().lowercase(), portText.toIntOrNull()?.coerceIn(1, 65535)?.toString() ?: "3389")
@@ -5373,7 +5387,9 @@ private class ProfileEditorFormState(
       usePointerCapture = usePointerCapture,
       interceptSystemKeys = interceptSystemKeys,
       redirectAudio = redirectAudio,
+      audioVolume = com.ldq.rdp.model.clampAudioVolume(audioVolume),
       redirectMicrophone = redirectMicrophone && effectiveProtocol == SessionProtocol.RDP,
+      microphoneCodec = com.ldq.rdp.model.normalizeMicrophoneCodec(microphoneCodec),
       muteWhenUnfocused = muteWhenUnfocused,
       blockHostInput = blockHostInput,
       useVirtualDisplay = useVirtualDisplay,
@@ -6290,6 +6306,105 @@ private fun ProfileSectionEditorFields(
       }
     }
 
+    ProfileSettingsSection.AUDIO -> {
+      if (!form.isHeadlessHost) {
+        val isStream = form.sessionProtocol == SessionProtocol.DIRECT_STREAM
+        val volEnabled = isStream && form.redirectAudio
+        MinimalSwitchRow(
+          title = "音频重定向",
+          subtitle = "远控时被控端自动静音，声音转发到本机播放",
+          checked = form.redirectAudio,
+          onCheckedChange = { form.redirectAudio = it },
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "播放音量",
+              style = MaterialTheme.typography.labelMedium,
+              color = if (volEnabled) TextSecondary else TextMuted,
+            )
+            Text(
+              text = "${form.audioVolume}%",
+              style = MaterialTheme.typography.labelMedium,
+              fontFamily = FontFamily.Monospace,
+              color = if (volEnabled) TextSecondary else TextMuted,
+            )
+          }
+          MinimalSlider(
+            value = form.audioVolume.toFloat(),
+            onValueChange = { form.audioVolume = com.ldq.rdp.model.clampAudioVolume(it.roundToInt()) },
+            valueRange = 0f..100f,
+            enabled = volEnabled,
+          )
+          if (!isStream) {
+            Text(
+              text = "传统 RDP 模式暂不支持调节播放音量",
+              style = MaterialTheme.typography.bodySmall,
+              color = TextMuted,
+            )
+          }
+        }
+        MinimalSwitchRow(
+          title = "失焦时静音",
+          subtitle = if (isStream) {
+            "多开窗口时仅聚焦/全屏窗口出声，其余未聚焦小窗自动静音"
+          } else {
+            "传统 RDP 模式无法单独静音单窗口，固定强制播放"
+          },
+          checked = form.muteWhenUnfocused && isStream,
+          enabled = isStream,
+          onCheckedChange = { form.muteWhenUnfocused = it },
+        )
+        if (form.sessionProtocol == SessionProtocol.RDP && !form.isStreamOnlyHost) {
+          val context = LocalContext.current
+          val requestMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            form.redirectMicrophone = granted
+            if (!granted) Toast.makeText(context, "未授予麦克风权限", Toast.LENGTH_SHORT).show()
+          }
+          HorizontalDivider(color = HairlineBorder)
+          MinimalSwitchRow(
+            title = "麦克风重定向",
+            subtitle = "每次 RDP 连接时允许远端应用使用手机麦克风，重新连接后生效",
+            checked = form.redirectMicrophone,
+            onCheckedChange = { enabled ->
+              if (enabled) requestMic.launch(Manifest.permission.RECORD_AUDIO) else form.redirectMicrophone = false
+            },
+          )
+        } else if (isStream && !form.isStreamOnlyHost) {
+          val activeMicCodec = com.ldq.rdp.model.normalizeMicrophoneCodec(form.microphoneCodec)
+          HorizontalDivider(color = HairlineBorder)
+          Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+              text = "麦克风编码",
+              style = MaterialTheme.typography.bodyMedium,
+              color = TextPrimary,
+            )
+            com.ldq.rdp.ui.components.SegmentedControl(
+              options = listOf("PCM", "Opus"),
+              selectedIndex = if (activeMicCodec == "opus") 1 else 0,
+              onSelect = { idx ->
+                form.microphoneCodec = if (idx == 1) "opus" else "pcm"
+              },
+              modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+              text = if (activeMicCodec == "opus") {
+                "Opus 压缩：约 4 KB/s，弱网更稳、延迟略高"
+              } else {
+                "PCM 原声：约 32 KB/s，无损最低延迟"
+              },
+              style = MaterialTheme.typography.bodySmall,
+              color = TextMuted,
+            )
+          }
+        }
+      }
+    }
+
     ProfileSettingsSection.MORE -> {
       if (includeRemarkInMore) {
         OutlinedTextField(
@@ -6302,38 +6417,6 @@ private fun ProfileSectionEditorFields(
         )
       }
       if (!form.isHeadlessHost) {
-        MinimalSwitchRow(
-          title = "音频重定向",
-          subtitle = "远控时被控端自动静音，声音转发到本机播放",
-          checked = form.redirectAudio,
-          onCheckedChange = { form.redirectAudio = it },
-        )
-        if (form.sessionProtocol == SessionProtocol.RDP && !form.isStreamOnlyHost) {
-          val context = LocalContext.current
-          val requestMic = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            form.redirectMicrophone = granted
-            if (!granted) Toast.makeText(context, "未授予麦克风权限", Toast.LENGTH_SHORT).show()
-          }
-          MinimalSwitchRow(
-            title = "麦克风重定向",
-            subtitle = "每次 RDP 连接时允许远端应用使用手机麦克风，重新连接后生效",
-            checked = form.redirectMicrophone,
-            onCheckedChange = { enabled ->
-              if (enabled) requestMic.launch(Manifest.permission.RECORD_AUDIO) else form.redirectMicrophone = false
-            },
-          )
-        }
-        MinimalSwitchRow(
-          title = "失焦时静音",
-          subtitle = if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
-            "多开窗口时仅聚焦/全屏窗口出声，其余未聚焦小窗自动静音"
-          } else {
-            "传统 RDP 模式无法单独静音单窗口，固定强制播放"
-          },
-          checked = form.muteWhenUnfocused && form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
-          enabled = form.sessionProtocol == SessionProtocol.DIRECT_STREAM,
-          onCheckedChange = { form.muteWhenUnfocused = it },
-        )
         MinimalSwitchRow(
           title = "阻止被控端输入",
           subtitle = if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {
@@ -6623,6 +6706,21 @@ private fun ProfileEditorDialog(
           )
 
           if (!form.isHeadlessHost) {
+            HorizontalDivider(color = HairlineBorder)
+            MinimalSectionTitle(ProfileSettingsSection.AUDIO.dialogTitle)
+            ProfileSectionEditorFields(
+              section = ProfileSettingsSection.AUDIO,
+              form = form,
+              resolutionPresets = resolutionPresets,
+              relayPool = relayPool,
+              accessibilityEnabled = accessibilityEnabled,
+              multiControlEnabled = multiControlEnabled,
+              onOpenAccessibilitySettings = onOpenAccessibilitySettings,
+              onOpenPoolSettings = onOpenPoolSettings,
+              onDismissForSubAction = onDismiss,
+              onShowA11yGuide = { showA11yGuideInEditor = true },
+            )
+
             HorizontalDivider(color = HairlineBorder)
             MinimalSectionTitle(ProfileSettingsSection.MORE.dialogTitle)
             ProfileSectionEditorFields(

@@ -216,6 +216,8 @@ target_link_directories(ldq-term-viewer PRIVATE
 )
 
 # Built-in Linux DirectStream remote viewer aligned with Windows/macOS ldq-remote-viewer.
+include(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/opus/opus_sources.cmake)
+
 set(LDQ_VIEWER_SOURCES
     src/viewer/viewer_main.cpp
     src/viewer/video_decoder.cpp
@@ -282,6 +284,7 @@ target_compile_options(ldq-remote-viewer PRIVATE
 )
 
 target_link_libraries(ldq-remote-viewer PRIVATE
+    ldq_opus
     Threads::Threads
     ${GTK3_LIBRARIES}
     ${PANGOCAIRO_LIBRARIES}

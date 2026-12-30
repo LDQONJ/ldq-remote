@@ -17,6 +17,8 @@ struct HudCallbacks {
   std::function<void()> onToggleFullscreen;
   std::function<void()> onToggleViewOnly;
   std::function<void(bool enabled)> onToggleMicrophone;
+  std::function<void(int percent, bool persist)> onSetAudioVolume;
+  std::function<void(const std::string& codec)> onSetMicrophoneCodec;
   std::function<void()> onToggleFloating;
   std::function<void()> onToggleFloatingSize;
   std::function<void()> onToggleOrientation;
@@ -101,8 +103,9 @@ class HudOverlay {
   int panelAnimPadPxForTest() const { return panelAnimPadPx_; }
   int heroScrollXForTest() const { return heroScrollX_; }
   int heroMaxScrollXForTest() const { return heroMaxScrollX_; }
+  static constexpr int kMaxHudTab = 7;
   void setActiveTab(int tab) {
-    activeTab_ = (tab >= 0 && tab <= 6) ? tab : 0;
+    activeTab_ = (tab >= 0 && tab <= kMaxHudTab) ? tab : 0;
     panelScrollY_ = 0;
     heroScrollX_ = 0;
     hoverPanelIdx_ = -1;
@@ -312,7 +315,9 @@ class HudOverlay {
       TOGGLE_STREAM_VDD,
       TOGGLE_STREAM_PRIVACY,
       TOGGLE_STREAM_AUDIO,
+      SET_AUDIO_VOLUME_SLIDER,
       TOGGLE_MICROPHONE,
+      SET_MICROPHONE_CODEC,
       TOGGLE_MUTE_WHEN_UNFOCUSED,
       TOGGLE_STREAM_LOCK,
       TOGGLE_REQUIRE_AUTH,

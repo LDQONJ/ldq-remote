@@ -212,7 +212,7 @@ struct D2DContext {
     ComPtr<ID2D1PathGeometry> fillGeom;
     float strokeWidth = 0.0f;
   };
-  std::array<CachedSvgIcon, 24> svgIconCache;
+  std::array<CachedSvgIcon, 32> svgIconCache;
   ComPtr<ID2D1StrokeStyle> roundStrokeStyle;
 
   void clearSvgCache() {
@@ -637,6 +637,7 @@ enum HeroIconId {
   kIconAndroidNavHome = 19,
   kIconAndroidNavBack = 20,
   kIconNavP2P = 21,
+  kIconNavAudio = 22,
 };
 
 constexpr UINT_PTR kTimerFloatingAutoHide = 41;
@@ -877,6 +878,7 @@ const D2DContext::CachedSvgIcon* resolveHeroSvgIcon(int iconId) {
     case kIconNavNetwork: spec = &kSvgIconNavNetwork; break;
     case kIconNavFiles: spec = &kSvgIconNavFiles; break;
     case kIconNavP2P: spec = &kSvgIconNavP2P; break;
+    case kIconNavAudio: spec = &kSvgIconNavAudio; break;
     case kIconNavMore: spec = &kSvgIconNavMore; break;
     case kIconPip: spec = &kSvgIconPip; break;
     case kIconRotateScreen: spec = &kSvgIconRotateScreen; break;
@@ -1538,6 +1540,9 @@ int HudOverlay::evaluateSliderValueAt(int idx, int localX) const {
   if (item.action == HitItem::Action::SET_STREAM_BITRATE_SLIDER) {
     return hud_fmt::sliderFracToBitrateMbps(frac);
   }
+  if (item.action == HitItem::Action::SET_AUDIO_VOLUME_SLIDER) {
+    return std::clamp(static_cast<int>(std::lround(frac * 100.0f)), 0, 100);
+  }
   int minVal = 1;
   int maxVal = max(minVal + 1, item.arg2);
   return std::clamp(
@@ -1565,9 +1570,11 @@ void HudOverlay::updateSliderDrag(POINT pt, bool finish) {
       }
     }
   }
+  HitItem::Action activeAction = HitItem::Action::NONE;
   if (isSliderItem(targetIdx)) {
+    activeAction = panelHits_[static_cast<size_t>(targetIdx)].action;
     int val = evaluateSliderValueAt(targetIdx, pt.x);
-    if (panelHits_[static_cast<size_t>(targetIdx)].action == HitItem::Action::SET_STREAM_BITRATE_SLIDER &&
+    if (activeAction == HitItem::Action::SET_STREAM_BITRATE_SLIDER &&
         cfg_.targetBitrateMbps != val) {
       cfg_.targetBitrateMbps = val;
       rebuildPanelLayout(currentDpi());
@@ -1580,6 +1587,22 @@ void HudOverlay::updateSliderDrag(POINT pt, bool finish) {
           break;
         }
       }
+    } else if (activeAction == HitItem::Action::SET_AUDIO_VOLUME_SLIDER &&
+               cfg_.audioVolume != val) {
+      cfg_.audioVolume = clampViewerAudioVolume(val);
+      if (callbacks_.onSetAudioVolume) {
+        callbacks_.onSetAudioVolume(cfg_.audioVolume, false);
+      }
+      rebuildPanelLayout(currentDpi());
+      repositionPanel();
+      dragSliderIdx_ = -1;
+      for (size_t i = 0; i < panelHits_.size(); ++i) {
+        if (panelHits_[i].style == HitItem::Style::SLIDER &&
+            panelHits_[i].action == HitItem::Action::SET_AUDIO_VOLUME_SLIDER) {
+          dragSliderIdx_ = static_cast<int>(i);
+          break;
+        }
+      }
     }
   }
   if (finish) {
@@ -1588,7 +1611,15 @@ void HudOverlay::updateSliderDrag(POINT pt, bool finish) {
     if (GetCapture() == panelHwnd_) {
       ReleaseCapture();
     }
-    applyStreamSettingsRefresh();
+    if (activeAction == HitItem::Action::SET_AUDIO_VOLUME_SLIDER) {
+      if (callbacks_.onSetAudioVolume) {
+        callbacks_.onSetAudioVolume(clampViewerAudioVolume(cfg_.audioVolume), true);
+      }
+      rebuildLayouts(currentDpi());
+      reposition();
+    } else {
+      applyStreamSettingsRefresh();
+    }
   }
 }
 
@@ -1866,6 +1897,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
       else if (activeTab_ == 4) pageTitle = L"更多设置";
       else if (activeTab_ == 5) pageTitle = L"键鼠与触控";
       else if (activeTab_ == 6) pageTitle = L"P2P 设置";
+      else if (activeTab_ == 7) pageTitle = L"声音设置";
       PanelText titlePt{};
       titlePt.rc = {pad + backW + scalePx(4, dpi), hy + scalePx(2, dpi), panelW_ - pad - btnW - scalePx(4, dpi), hy + scalePx(2, dpi) + btnH};
       titlePt.text = pageTitle;
@@ -2607,7 +2639,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         int iconId;
       };
       std::vector<NavSpec> navs;
-      navs.reserve(7);
+      navs.reserve(8);
       navs.push_back({L"显示与画质", HitItem::Action::NAV_PAGE, 1, kIconNavDisplay});
       navs.push_back({L"键鼠与触控", HitItem::Action::NAV_PAGE, 5, kIconNavInput});
       navs.push_back({L"安全与隐私", HitItem::Action::NAV_PAGE, 2, kIconNavSecurity});
@@ -2616,6 +2648,7 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         navs.push_back({L"文件传输", HitItem::Action::OPEN_FILE_TRANSFER, 0, kIconNavFiles});
       }
       navs.push_back({L"P2P 设置", HitItem::Action::NAV_PAGE, 6, kIconNavP2P});
+      navs.push_back({L"声音设置", HitItem::Action::NAV_PAGE, 7, kIconNavAudio});
       navs.push_back({L"更多设置", HitItem::Action::NAV_PAGE, 4, kIconNavMore});
 
       for (const auto& spec : navs) {
@@ -3793,45 +3826,89 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
 
     panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
     cy = innerY + scalePx(12, dpi);
-  } else {
-    // --- PAGE 4: 更多设置 (Synced with Android: 左上角状态监控 + 音频重定向) ---
-    int cardStart = cy;
+  } else if (activeTab_ == 7) {
+    // --- PAGE 7: 声音设置 (音频重定向 + 播放音量 + 失焦时静音 + 麦克风重定向 & 编码) ---
     int cardPadX = scalePx(12, dpi);
-    int innerY = cy + scalePx(6, dpi);
     int rowH = scalePx(48, dpi);
 
+    // Card 1: Remote Audio Playback
     {
-      HitItem sw = buildSwitchHitItem(
-          pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
-          HitItem::Action::TOGGLE_STATS_HUD,
-          L"左上角状态监控",
-          L"显示时长、帧率、带宽与网络延迟",
-          showStatsHud_);
-      panelHits_.push_back(sw);
-      innerY = sw.rc.bottom;
+      int cardStart = cy;
+      int innerY = cy + scalePx(6, dpi);
+      const int volPct = clampViewerAudioVolume(cfg_.audioVolume);
+      const bool audioOn = cfg_.redirectAudio;
+
+      {
+        HitItem sw = buildSwitchHitItem(
+            pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
+            HitItem::Action::TOGGLE_STREAM_AUDIO,
+            L"音频重定向",
+            isStream ? L"开启时被控端静音，音频转发到本机播放" : L"传统 RDP 模式暂不支持会话内切换",
+            audioOn,
+            isStream);
+        panelHits_.push_back(sw);
+        innerY = sw.rc.bottom;
+      }
+
+      // Playback volume slider directly under 音频重定向
+      {
+        innerY += scalePx(4, dpi);
+        wchar_t volTxt[16];
+        swprintf_s(volTxt, L"%d%%", volPct);
+        const int inL = pad + cardPadX;
+        const int inR = panelW_ - pad - cardPadX;
+        panelTexts_.push_back({{inL, innerY, inR - scalePx(52, dpi), innerY + scalePx(18, dpi)},
+                               L"播放音量", 1, audioOn ? 1 : 2, false});
+        panelTexts_.push_back({{inR - scalePx(56, dpi), innerY, inR, innerY + scalePx(18, dpi)},
+                               volTxt, 4, audioOn ? 1 : 2, true});
+        innerY += scalePx(22, dpi);
+
+        int sliderH = scalePx(24, dpi);
+        HitItem slider{};
+        slider.rc = {inL, innerY, inR, innerY + sliderH};
+        slider.action = HitItem::Action::SET_AUDIO_VOLUME_SLIDER;
+        slider.style = HitItem::Style::SLIDER;
+        slider.arg1 = volPct;
+        slider.arg2 = 100;
+        slider.enabled = audioOn;
+        slider.label = L"播放音量滑块";
+        panelHits_.push_back(slider);
+        innerY += sliderH + scalePx(10, dpi);
+      }
+
+      panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+
+      {
+        const bool audioEnabled = !isStream || cfg_.redirectAudio;
+        HitItem sw = buildSwitchHitItem(
+            pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
+            HitItem::Action::TOGGLE_MUTE_WHEN_UNFOCUSED,
+            L"失焦时静音",
+            audioEnabled
+                ? L"切到其他窗口时自动静音此远控窗口"
+                : L"开启音频重定向后生效；切出窗口时自动静音",
+            cfg_.muteWhenUnfocused,
+            true);
+        panelHits_.push_back(sw);
+        innerY = sw.rc.bottom;
+      }
+
+      innerY += scalePx(6, dpi);
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      cy = innerY + scalePx(12, dpi);
     }
 
-    panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
-
-    {
-      HitItem sw = buildSwitchHitItem(
-          pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
-          HitItem::Action::TOGGLE_STREAM_AUDIO,
-          L"音频重定向",
-          isStream ? L"开启时被控端静音，音频转发到本机播放" : L"传统 RDP 模式暂不支持会话内切换",
-          cfg_.redirectAudio,
-          isStream);
-      panelHits_.push_back(sw);
-      innerY = sw.rc.bottom;
-    }
-
-    panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
-
+    // Card 2: Microphone Redirection & Codec (Windows host)
     if (cfg_.hostOs.empty() || cfg_.hostOs == "windows") {
+      int cardStart = cy;
+      int innerY = cy + scalePx(6, dpi);
+      const int inL = pad + cardPadX;
+      const int inR = panelW_ - pad - cardPadX;
+
       using stream::MicState;
       const wchar_t* hint = L"本机麦克风传到远端，仅本次会话";
       if (!isStream) {
-        hint = L"请在设备的更多设置中修改后重新连接";
+        hint = L"请在设备的声音设置中修改后重新连接";
       } else if (isViewOnly_ || isFloating_) {
         hint = L"请先退出仅观看或悬浮小窗";
       } else {
@@ -3849,26 +3926,70 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
         }
       }
       HitItem sw = buildSwitchHitItem(
-          pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
+          inL, inR, innerY, rowH,
           HitItem::Action::TOGGLE_MICROPHONE, L"麦克风重定向", hint,
           isStream ? stream::micEnabled(micState_) : cfg_.redirectMicrophone,
           isStream && isConnected_ && !isViewOnly_ && !isFloating_);
       panelHits_.push_back(sw);
       innerY = sw.rc.bottom;
-      panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+
+      if (isStream) {
+        panelDividers_.push_back({inL, inR, innerY});
+        innerY += scalePx(10, dpi);
+        const std::string curMicCodec = normalizeViewerMicrophoneCodec(cfg_.microphoneCodec);
+        panelTexts_.push_back({{inL, innerY, inR, innerY + scalePx(18, dpi)}, L"麦克风编码", 1, 1, false});
+        innerY += scalePx(22, dpi);
+
+        int segH = scalePx(32, dpi);
+        int trackPad = scalePx(3, dpi);
+        RECT trackRc{inL, innerY, inR, innerY + segH};
+        panelSegTracks_.push_back(trackRc);
+        int itemW = (inR - inL - trackPad * 2) / 2;
+        const struct { const char* val; const wchar_t* label; } codecOpts[2] = {
+            {"pcm", L"PCM"},
+            {"opus", L"Opus"},
+        };
+        for (int i = 0; i < 2; ++i) {
+          int x0 = inL + trackPad + i * itemW;
+          int x1 = (i == 1) ? (inR - trackPad) : (x0 + itemW);
+          HitItem seg{};
+          seg.rc = {x0, innerY + trackPad, x1, innerY + segH - trackPad};
+          seg.action = HitItem::Action::SET_MICROPHONE_CODEC;
+          seg.style = HitItem::Style::SEG_ITEM;
+          seg.str1 = codecOpts[i].val;
+          seg.label = codecOpts[i].label;
+          seg.selected = (curMicCodec == codecOpts[i].val);
+          panelHits_.push_back(seg);
+        }
+        innerY += segH + scalePx(6, dpi);
+
+        const wchar_t* codecDesc = (curMicCodec == "opus")
+            ? L"Opus 压缩，带宽占用低，适合弱网环境"
+            : L"PCM 原声，延迟更低音质更高，带宽占用略高";
+        int descH = max(scalePx(16, dpi),
+                        measureWrappedTextHeightPxDWrite(codecDesc, fmtSubWrapPanel.Get(), static_cast<float>(inR - inL)));
+        panelTexts_.push_back({{inL, innerY, inR, innerY + descH}, codecDesc, 2, 2, false, false, true, true});
+        innerY += descH + scalePx(6, dpi);
+      }
+
+      innerY += scalePx(4, dpi);
+      panelCards_.push_back({{pad, cardStart, panelW_ - pad, innerY}, scalePx(12, dpi), false});
+      cy = innerY + scalePx(12, dpi);
     }
+  } else {
+    // --- PAGE 4: 更多设置 ---
+    int cardStart = cy;
+    int cardPadX = scalePx(12, dpi);
+    int innerY = cy + scalePx(6, dpi);
+    int rowH = scalePx(48, dpi);
 
     {
-      const bool audioEnabled = !isStream || cfg_.redirectAudio;
       HitItem sw = buildSwitchHitItem(
           pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
-          HitItem::Action::TOGGLE_MUTE_WHEN_UNFOCUSED,
-          L"失焦时静音",
-          audioEnabled
-              ? L"切到其他窗口时自动静音此远控窗口"
-              : L"开启音频重定向后生效；切出窗口时自动静音",
-          cfg_.muteWhenUnfocused,
-          true);
+          HitItem::Action::TOGGLE_STATS_HUD,
+          L"左上角状态监控",
+          L"显示时长、帧率、带宽与网络延迟",
+          showStatsHud_);
       panelHits_.push_back(sw);
       innerY = sw.rc.bottom;
     }
@@ -5210,22 +5331,31 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
         float trackL = rc.left + thumbR;
         float trackR = rc.right - thumbR;
         float span = max(1.0f, trackR - trackL);
-        int minVal = 1;
-        int maxVal = max(minVal + 1, item.arg2);
-        float frac = (item.action == HitItem::Action::SET_STREAM_BITRATE_SLIDER)
-            ? hud_fmt::bitrateMbpsToSliderFrac(item.arg1)
-            : std::clamp(
-                  static_cast<float>(item.arg1 - minVal) / static_cast<float>(maxVal - minVal),
-                  0.0f, 1.0f);
+        float frac = 0.0f;
+        if (item.action == HitItem::Action::SET_STREAM_BITRATE_SLIDER) {
+          frac = hud_fmt::bitrateMbpsToSliderFrac(item.arg1);
+        } else if (item.action == HitItem::Action::SET_AUDIO_VOLUME_SLIDER) {
+          frac = std::clamp(static_cast<float>(item.arg1) / 100.0f, 0.0f, 1.0f);
+        } else {
+          int minVal = 1;
+          int maxVal = max(minVal + 1, item.arg2);
+          frac = std::clamp(
+              static_cast<float>(item.arg1 - minVal) / static_cast<float>(maxVal - minVal),
+              0.0f, 1.0f);
+        }
         float thumbX = trackL + frac * span;
+        D2D1_COLOR_F activeCol = item.enabled ? th.accentPrimary : th.textMuted;
+        D2D1_COLOR_F thumbCol = item.enabled
+            ? ((hover || draggingSlider_) ? th.accentPrimaryHover : th.accentPrimary)
+            : th.textMuted;
 
         D2D1_RECT_F bgTrack{trackL, midY - trackH * 0.5f, trackR, midY + trackH * 0.5f};
         fillAndStrokeRoundedRect(rt, bgTrack, trackH * 0.5f, th.appBackground, th.hairlineBorder, 1.0f);
         if (thumbX > trackL + 1.0f) {
           D2D1_RECT_F fgTrack{trackL, midY - trackH * 0.5f, thumbX, midY + trackH * 0.5f};
-          fillAndStrokeRoundedRect(rt, fgTrack, trackH * 0.5f, th.accentPrimary, rgba(0, 0, 0, 0.0f), 0.0f);
+          fillAndStrokeRoundedRect(rt, fgTrack, trackH * 0.5f, activeCol, rgba(0, 0, 0, 0.0f), 0.0f);
         }
-        fillCircle(rt, thumbX - thumbR, midY - thumbR, thumbD, (hover || draggingSlider_) ? th.accentPrimaryHover : th.accentPrimary);
+        fillCircle(rt, thumbX - thumbR, midY - thumbR, thumbD, thumbCol);
         break;
       }
       case HitItem::Style::TAB: {
@@ -5627,7 +5757,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
     case HitItem::Action::SELECT_TAB:
     case HitItem::Action::NAV_PAGE:
       if (activeTab_ != item.arg1) {
-        activeTab_ = std::clamp(item.arg1, 0, 6);
+        activeTab_ = std::clamp(item.arg1, 0, kMaxHudTab);
         panelScrollY_ = 0;
         heroScrollX_ = 0;
         hoverPanelIdx_ = -1;
@@ -5858,9 +5988,25 @@ void HudOverlay::handlePanelClick(POINT pt) {
     case HitItem::Action::TOGGLE_MICROPHONE:
       if (callbacks_.onToggleMicrophone) callbacks_.onToggleMicrophone(!stream::micEnabled(micState_));
       return;
+    case HitItem::Action::SET_MICROPHONE_CODEC:
+      cfg_.microphoneCodec = normalizeViewerMicrophoneCodec(item.str1);
+      if (callbacks_.onSetMicrophoneCodec) {
+        callbacks_.onSetMicrophoneCodec(cfg_.microphoneCodec);
+      }
+      rebuildLayouts(currentDpi());
+      reposition();
+      return;
     case HitItem::Action::TOGGLE_STREAM_AUDIO:
       cfg_.redirectAudio = !cfg_.redirectAudio;
       applyStreamSettingsRefresh();
+      return;
+    case HitItem::Action::SET_AUDIO_VOLUME_SLIDER:
+      cfg_.audioVolume = clampViewerAudioVolume(evaluateSliderValueAt(idx, pt.x));
+      if (callbacks_.onSetAudioVolume) {
+        callbacks_.onSetAudioVolume(cfg_.audioVolume, true);
+      }
+      rebuildLayouts(currentDpi());
+      reposition();
       return;
     case HitItem::Action::TOGGLE_MUTE_WHEN_UNFOCUSED:
       cfg_.muteWhenUnfocused = !cfg_.muteWhenUnfocused;

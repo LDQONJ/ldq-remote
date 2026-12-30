@@ -515,6 +515,20 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         streamClient.setMicrophoneEnabled(enabled)
     }
 
+    func hudDidSetAudioVolume(_ volume: Int, persist: Bool) {
+        config.audioVolume = clampAudioVolume(volume)
+        streamClient.setAudioVolume(config.audioVolume)
+        if persist {
+            controlClient?.sendSaveDisplay(config)
+        }
+    }
+
+    func hudDidSetMicrophoneCodec(_ codec: String) {
+        config.microphoneCodec = normalizeMicrophoneCodec(codec)
+        streamClient.setMicrophoneCodec(config.microphoneCodec)
+        controlClient?.sendSaveDisplay(config)
+    }
+
     func hudDidRequestToggleViewOnly() {
         isViewOnlyMode.toggle()
         if isViewOnlyMode {
@@ -1419,6 +1433,14 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
                 if let vd = sc.useVirtualDisplay { self.config.useVirtualDisplay = vd }
                 if let priv = sc.privacyScreen { self.config.privacyScreen = priv }
                 if let aud = sc.redirectAudio { self.config.redirectAudio = aud }
+                if let vol = sc.audioVolume {
+                    self.config.audioVolume = clampAudioVolume(vol)
+                    self.streamClient.setAudioVolume(self.config.audioVolume)
+                }
+                if let micCodec = sc.microphoneCodec {
+                    self.config.microphoneCodec = normalizeMicrophoneCodec(micCodec)
+                    self.streamClient.setMicrophoneCodec(self.config.microphoneCodec)
+                }
                 if let clip = sc.redirectClipboard { self.config.redirectClipboard = clip }
                 if let lock = sc.lockOnDisconnect { self.config.lockOnDisconnect = lock }
                 if let reqAuth = sc.requireAuthBeforeConnect { self.config.requireAuthBeforeConnect = reqAuth }

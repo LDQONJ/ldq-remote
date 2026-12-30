@@ -83,6 +83,8 @@ class DirectStreamHost {
       bool blockHostInput);
   void applyControlStreamConfig(const ControlMessage& msg);
   void setLocalAudioMuted(bool muted);
+  void setAudioVolume(int percent);
+  void setMicrophoneCodec(const std::string& codec);
 
   void onWindowResized(int clientW, int clientH, bool syncDynamicNow = false);
   bool syncWindowResolutionIfDynamic(bool forceResync = false);

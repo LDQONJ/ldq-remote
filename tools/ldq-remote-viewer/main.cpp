@@ -198,6 +198,7 @@ struct ViewerApp {
   std::string lastTelemetryNotice;
   bool transientNoticeActive = false;
   bool wasapiProcessMuted = false;
+  int wasapiProcessVolume = -1;
 
   std::mutex msgMu;
   std::vector<ControlMessage> pendingMsgs;
@@ -279,7 +280,9 @@ void persistViewerConfigToDesktop(ViewerApp* app) {
         app->cfg.scalePercent,
         app->isFullscreen,
         app->cfg.interceptSystemKeys,
-        app->cfg.muteWhenUnfocused);
+        app->cfg.muteWhenUnfocused,
+        app->cfg.audioVolume,
+        app->cfg.microphoneCodec);
   }
 }
 
@@ -681,6 +684,53 @@ bool setCurrentProcessWasapiMuted(bool muted) {
   return applied;
 }
 
+bool setCurrentProcessWasapiVolume(float gain) {
+  IMMDeviceEnumerator* enumerator = nullptr;
+  HRESULT hr = CoCreateInstance(
+      __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+      __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+  if (FAILED(hr) || !enumerator) return false;
+  IMMDevice* device = nullptr;
+  hr = enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device);
+  enumerator->Release();
+  if (FAILED(hr) || !device) return false;
+  IAudioSessionManager2* mgr = nullptr;
+  hr = device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&mgr));
+  device->Release();
+  if (FAILED(hr) || !mgr) return false;
+  IAudioSessionEnumerator* sessEnum = nullptr;
+  hr = mgr->GetSessionEnumerator(&sessEnum);
+  mgr->Release();
+  if (FAILED(hr) || !sessEnum) return false;
+  int count = 0;
+  bool applied = false;
+  const DWORD selfPid = GetCurrentProcessId();
+  const float clampedGain = std::clamp(gain, 0.0f, 1.0f);
+  if (SUCCEEDED(sessEnum->GetCount(&count))) {
+    for (int i = 0; i < count; ++i) {
+      IAudioSessionControl* ctrl = nullptr;
+      if (FAILED(sessEnum->GetSession(i, &ctrl)) || !ctrl) continue;
+      IAudioSessionControl2* ctrl2 = nullptr;
+      if (SUCCEEDED(ctrl->QueryInterface(__uuidof(IAudioSessionControl2), reinterpret_cast<void**>(&ctrl2))) && ctrl2) {
+        DWORD pid = 0;
+        if (SUCCEEDED(ctrl2->GetProcessId(&pid)) && pid == selfPid) {
+          ISimpleAudioVolume* vol = nullptr;
+          if (SUCCEEDED(ctrl->QueryInterface(__uuidof(ISimpleAudioVolume), reinterpret_cast<void**>(&vol))) && vol) {
+            if (SUCCEEDED(vol->SetMasterVolume(clampedGain, nullptr))) {
+              applied = true;
+            }
+            vol->Release();
+          }
+        }
+        ctrl2->Release();
+      }
+      ctrl->Release();
+    }
+  }
+  sessEnum->Release();
+  return applied;
+}
+
 bool computeViewerWindowFocused(const ViewerApp* app) {
   if (!app || !app->mainHwnd || !IsWindow(app->mainHwnd)) return false;
   if (IsIconic(app->mainHwnd) || !IsWindowVisible(app->mainHwnd)) return false;
@@ -693,11 +743,20 @@ bool computeViewerWindowFocused(const ViewerApp* app) {
 void syncViewerAudioMuteState(ViewerApp* app) {
   if (!app) return;
   const bool shouldFocusMute = app->cfg.muteWhenUnfocused && !computeViewerWindowFocused(app);
+  const int volPct = clampViewerAudioVolume(app->cfg.audioVolume);
   if (app->isDirectStream) {
     app->directStream.setLocalAudioMuted(shouldFocusMute);
-  } else if (app->wasapiProcessMuted != shouldFocusMute) {
-    if (setCurrentProcessWasapiMuted(shouldFocusMute) || !shouldFocusMute) {
-      app->wasapiProcessMuted = shouldFocusMute;
+    app->directStream.setAudioVolume(volPct);
+  } else {
+    if (app->wasapiProcessMuted != shouldFocusMute) {
+      if (setCurrentProcessWasapiMuted(shouldFocusMute) || !shouldFocusMute) {
+        app->wasapiProcessMuted = shouldFocusMute;
+      }
+    }
+    if (app->wasapiProcessVolume != volPct) {
+      if (setCurrentProcessWasapiVolume(stream::audioVolumePercentToGain(volPct))) {
+        app->wasapiProcessVolume = volPct;
+      }
     }
   }
 }
@@ -2242,6 +2301,12 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             app->cfg.useVirtualDisplay = m.useVirtualDisplay;
             app->cfg.privacyScreen = m.privacyScreen;
             app->cfg.redirectAudio = m.redirectAudio;
+            if (m.hasAudioVolume) {
+              app->cfg.audioVolume = clampViewerAudioVolume(m.audioVolume);
+            }
+            if (m.hasMicrophoneCodec) {
+              app->cfg.microphoneCodec = normalizeViewerMicrophoneCodec(m.microphoneCodec);
+            }
             app->cfg.redirectClipboard = m.redirectClipboard;
             app->cfg.lockOnDisconnect = m.lockOnDisconnect;
             if (m.hasRequireAuthBeforeConnect) {
@@ -2613,6 +2678,23 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (!app->isDirectStream || app->viewOnly || app->isFloating || !app->isConnected) return;
     app->directStream.setMicrophoneEnabled(enabled);
     app->hud.updateMicrophone(app->directStream.microphoneState());
+  };
+  hudCb.onSetAudioVolume = [&](int percent, bool persist) {
+    app->cfg.audioVolume = clampViewerAudioVolume(percent);
+    syncViewerAudioMuteState(app.get());
+    if (persist) {
+      persistViewerConfigToDesktop(app.get());
+      refreshHudState(app.get());
+    }
+  };
+  hudCb.onSetMicrophoneCodec = [&](const std::string& codec) {
+    app->cfg.microphoneCodec = normalizeViewerMicrophoneCodec(codec);
+    if (app->isDirectStream) {
+      app->directStream.setMicrophoneCodec(app->cfg.microphoneCodec);
+      app->hud.updateMicrophone(app->directStream.microphoneState());
+    }
+    persistViewerConfigToDesktop(app.get());
+    refreshHudState(app.get());
   };
   hudCb.onToggleViewOnly = [&]() {
     app->viewOnly = !app->viewOnly;

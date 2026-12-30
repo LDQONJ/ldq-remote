@@ -10,6 +10,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -38,6 +39,10 @@ void RemoteAudioPlayer::setEnabled(bool enabled) {
     ensureWorkerStartedLocked();
   }
   cv_.notify_one();
+}
+
+void RemoteAudioPlayer::setVolume(int percent) {
+  volumePercent_.store(stream::clampAudioVolume(percent), std::memory_order_relaxed);
 }
 
 void RemoteAudioPlayer::configure(const stream::AudioInfo& info) {
@@ -289,6 +294,7 @@ bool RemoteAudioPlayer::decodeAacToS16(const std::vector<uint8_t>& data, std::ve
 
 void RemoteAudioPlayer::workerLoop() {
   std::vector<uint8_t> pcmBuf;
+  std::vector<uint8_t> scaledBuf;
   while (true) {
     stream::AudioFramePacket pkt{};
     bool hasPkt = false;
@@ -356,6 +362,26 @@ void RemoteAudioPlayer::workerLoop() {
     }
 
     if (playPtr && playLen > 0) {
+      const int vol = volumePercent_.load(std::memory_order_relaxed);
+      if (vol < 100) {
+        scaledBuf.resize(playLen);
+        if (vol <= 0) {
+          std::memset(scaledBuf.data(), 0, playLen);
+        } else {
+          const float gain = stream::audioVolumePercentToGain(vol);
+          const size_t sampleCount = playLen / 2;
+          const auto* src = reinterpret_cast<const int16_t*>(playPtr);
+          auto* dst = reinterpret_cast<int16_t*>(scaledBuf.data());
+          for (size_t i = 0; i < sampleCount; ++i) {
+            int scaled = static_cast<int>(std::lround(static_cast<float>(src[i]) * gain));
+            dst[i] = static_cast<int16_t>(std::clamp(scaled, -32768, 32767));
+          }
+          if ((playLen & 1U) != 0) {
+            scaledBuf[playLen - 1] = 0;
+          }
+        }
+        playPtr = scaledBuf.data();
+      }
       int paErr = 0;
       if (pa_simple_write(pa_, playPtr, playLen, &paErr) < 0) {
         std::fprintf(stderr, "[ldq-viewer] pa_simple_write failed: %s\n", pa_strerror(paErr));

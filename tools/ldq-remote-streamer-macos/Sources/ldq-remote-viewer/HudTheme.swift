@@ -1595,16 +1595,25 @@ final class HudMonochromeSlider: NSView {
     private var currentValue: Double
     private let minValue: Double
     private let maxValue: Double
+    private let isEnabled: Bool
     private let palette: HudPalette
     private let onChange: (Double, Bool) -> Void
     private var dragging: Bool = false
 
     override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: 24) }
 
-    init(value: Double, minValue: Double, maxValue: Double, palette: HudPalette, onChange: @escaping (Double, Bool) -> Void) {
+    init(
+        value: Double,
+        minValue: Double,
+        maxValue: Double,
+        isEnabled: Bool = true,
+        palette: HudPalette,
+        onChange: @escaping (Double, Bool) -> Void
+    ) {
         self.minValue = minValue
         self.maxValue = maxValue
         self.currentValue = min(max(value, minValue), maxValue)
+        self.isEnabled = isEnabled
         self.palette = palette
         self.onChange = onChange
         super.init(frame: .zero)
@@ -1637,33 +1646,38 @@ final class HudMonochromeSlider: NSView {
         bgPath.lineWidth = 1
         bgPath.stroke()
 
+        let activeColor = isEnabled ? palette.accentPrimary : palette.textMuted.withAlphaComponent(0.45)
         if thumbX > trackL + 1 {
             let fgRect = NSRect(x: trackL, y: midY - trackH * 0.5, width: thumbX - trackL, height: trackH)
             let fgPath = NSBezierPath(roundedRect: fgRect, xRadius: trackH * 0.5, yRadius: trackH * 0.5)
-            palette.accentPrimary.setFill()
+            activeColor.setFill()
             fgPath.fill()
         }
 
         let thumbRect = NSRect(x: thumbX - thumbR, y: midY - thumbR, width: thumbD, height: thumbD)
         let thumbPath = NSBezierPath(ovalIn: thumbRect)
-        (dragging ? palette.accentPrimaryHover : palette.accentPrimary).setFill()
+        let thumbColor = isEnabled
+            ? (dragging ? palette.accentPrimaryHover : palette.accentPrimary)
+            : palette.textMuted.withAlphaComponent(0.55)
+        thumbColor.setFill()
         thumbPath.fill()
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
         dragging = true
         updateValue(for: event, ended: false)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard dragging else { return }
+        guard isEnabled, dragging else { return }
         updateValue(for: event, ended: false)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard dragging else { return }
+        guard isEnabled, dragging else { return }
         dragging = false
         updateValue(for: event, ended: true)
     }

@@ -3,6 +3,7 @@
 #include "protocol.hpp"
 #include "../microphone_audio.hpp"
 #include <functiondiscoverykeys_devpkey.h>
+#include <opus.h>
 
 namespace ldq {
 
@@ -19,8 +20,13 @@ class MicrophoneSink {
     if (client_) client_->Stop();
     render_.Reset();
     client_.Reset();
+    if (opus_dec_) {
+      opus_decoder_destroy(opus_dec_);
+      opus_dec_ = nullptr;
+    }
     if (lease_) CloseHandle(lease_);
     lease_ = nullptr;
+    codec_ = mic::CODEC_PCM;
     last_sample_ = 0;
   }
 
@@ -36,14 +42,20 @@ class MicrophoneSink {
     const ULONGLONG now = GetTickCount64();
     expire(now);
     if (type == MSG_MIC_CONTROL) {
-      if (body.size() != 5 || body[4] > 1) return;
+      if ((body.size() != 5 && body.size() != 6) || body[4] > 1) return;
       if (!body[4]) {
         if (request == request_) close();
+        return;
+      }
+      const uint8_t requested_codec = (body.size() == 6) ? body[5] : static_cast<uint8_t>(mic::CODEC_PCM);
+      if (requested_codec != mic::CODEC_PCM && requested_codec != mic::CODEC_OPUS) {
+        reply(request, mic::DEVICE_ERROR);
         return;
       }
       if (active() && request == request_) return;
       close();
       request_ = request;
+      codec_ = requested_codec;
       const auto result = open();
       if (result != mic::READY) close();
       last_reply_ = GetTickCount64();
@@ -51,8 +63,25 @@ class MicrophoneSink {
       reply(request, result);
       return;
     }
-    if (type != MSG_MIC_FRAME || !active() || request != request_ || body.size() != 4 + mic::kFrameBytes) return;
-    if (!write(body.data() + 4)) {
+    if (type != MSG_MIC_FRAME || !active() || request != request_) return;
+    const uint8_t* pcm_data = nullptr;
+    if (codec_ == mic::CODEC_OPUS) {
+      const size_t payload_len = body.size() - 4;
+      if (!opus_dec_ || payload_len == 0 || payload_len > mic::kMaxOpusFrameBytes) return;
+      const int decoded = opus_decode(
+          opus_dec_,
+          body.data() + 4,
+          static_cast<opus_int32>(payload_len),
+          opus_pcm_,
+          static_cast<int>(mic::kFrameSamples),
+          0);
+      if (decoded != static_cast<int>(mic::kFrameSamples)) return;
+      pcm_data = reinterpret_cast<const uint8_t*>(opus_pcm_);
+    } else {
+      if (body.size() != 4 + mic::kFrameBytes) return;
+      pcm_data = body.data() + 4;
+    }
+    if (!write(pcm_data)) {
       close();
       reply(request, mic::DEVICE_ERROR);
       return;
@@ -112,6 +141,14 @@ class MicrophoneSink {
         return mic::DEFAULT_SPEAKER;
       }
     }
+    if (codec_ == mic::CODEC_OPUS) {
+      int err = OPUS_OK;
+      opus_dec_ = opus_decoder_create(static_cast<opus_int32>(mic::kSampleRate), 1, &err);
+      if (err != OPUS_OK || !opus_dec_) {
+        opus_dec_ = nullptr;
+        return mic::DEVICE_ERROR;
+      }
+    }
     if (FAILED(mic::openClient(device.Get(), &client_)) ||
         FAILED(client_->GetService(IID_PPV_ARGS(&render_))) ||
         FAILED(client_->GetBufferSize(&capacity_)) || capacity_ < mic::kFrameSamples ||
@@ -153,9 +190,12 @@ class MicrophoneSink {
 
   Microsoft::WRL::ComPtr<IAudioClient> client_;
   Microsoft::WRL::ComPtr<IAudioRenderClient> render_;
+  OpusDecoder* opus_dec_ = nullptr;
+  int16_t opus_pcm_[mic::kFrameSamples]{};
   HANDLE lease_ = nullptr;
   UINT32 capacity_ = 0;
   uint32_t request_ = 0;
+  uint8_t codec_ = mic::CODEC_PCM;
   ULONGLONG deadline_ = 0;
   ULONGLONG last_reply_ = 0;
   int16_t last_sample_ = 0;

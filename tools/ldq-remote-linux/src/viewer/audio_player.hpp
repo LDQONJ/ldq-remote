@@ -26,6 +26,7 @@ class RemoteAudioPlayer {
   RemoteAudioPlayer& operator=(const RemoteAudioPlayer&) = delete;
 
   void setEnabled(bool enabled);
+  void setVolume(int percent);
   void configure(const stream::AudioInfo& info);
   void enqueue(stream::AudioFramePacket&& pkt);
   void stop();
@@ -41,6 +42,7 @@ class RemoteAudioPlayer {
 
   std::mutex mu_;
   std::condition_variable cv_;
+  std::atomic<int> volumePercent_{100};
   bool enabled_ = true;
   bool stopWorker_ = false;
   bool hasInfo_ = false;

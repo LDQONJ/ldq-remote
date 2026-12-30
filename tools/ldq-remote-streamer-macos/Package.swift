@@ -40,9 +40,15 @@ let package = Package(
             targets: ["ldq-term-viewer"]
         ),
     ],
+    dependencies: [
+        .package(path: "../third_party/opus"),
+    ],
     targets: [
         .target(
-            name: "LdqStreamerCore"
+            name: "LdqStreamerCore",
+            dependencies: [
+                .product(name: "CLdqOpus", package: "opus"),
+            ]
         ),
         .target(
             name: "CLdqMacVDD",

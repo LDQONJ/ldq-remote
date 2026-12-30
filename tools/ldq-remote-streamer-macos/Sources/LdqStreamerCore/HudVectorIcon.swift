@@ -25,6 +25,7 @@ public enum HudIconId: Int, CaseIterable, Sendable {
     case androidNavBack = 20
     case navP2P = 21
     case navNotify = 22
+    case navAudio = 23
     case chevronLeft = 100
     case chevronRight = 101
     case chevronDown = 102
@@ -271,6 +272,7 @@ public enum HudVectorIcons {
         case .navNetwork: return svgNavNetwork
         case .navFiles: return svgNavFiles
         case .navP2P: return svgNavP2P
+        case .navAudio: return svgNavAudio
         case .navMore: return svgNavMore
         case .pip: return svgPip
         case .rotateScreen: return svgRotateScreen
@@ -433,6 +435,15 @@ public enum HudVectorIcons {
     ],
         fillPaths: [],
         strokeWidth: 69.97
+    )
+    private static let svgNavAudio = IconSpec(
+        strokePaths: [
+        "M 129.3 390.2 H 283.8 L 486.8 231.2 V 792.8 L 283.8 633.8 H 129.3 Z",
+        "M 637.5 360.0 A 226.3 226.3 0 0 1 637.5 664.0",
+        "M 776.9 225.7 A 414.9 414.9 0 0 1 776.9 798.3",
+    ],
+        fillPaths: [],
+        strokeWidth: 71.68
     )
     private static let svgNavMore = IconSpec(
         strokePaths: [

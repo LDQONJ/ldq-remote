@@ -407,7 +407,9 @@ class ProfileRepository(
               usePointerCapture = obj.optBoolean("usePointerCapture", true),
               interceptSystemKeys = obj.optBoolean("interceptSystemKeys", true),
               redirectAudio = obj.optBoolean("redirectAudio", false),
+              audioVolume = com.ldq.rdp.model.clampAudioVolume(obj.optInt("audioVolume", 100)),
               redirectMicrophone = obj.optBoolean("redirectMicrophone", false),
+              microphoneCodec = com.ldq.rdp.model.normalizeMicrophoneCodec(obj.optString("microphoneCodec", "pcm")),
               muteWhenUnfocused = obj.optBoolean(KEY_MUTE_WHEN_UNFOCUSED, DEFAULT_MUTE_WHEN_UNFOCUSED),
               blockHostInput = obj.optBoolean("blockHostInput", false),
               useVirtualDisplay = obj.optBoolean("useVirtualDisplay", hostOs != "android"),
@@ -568,7 +570,9 @@ class ProfileRepository(
           put("usePointerCapture", profile.usePointerCapture)
           put("interceptSystemKeys", profile.interceptSystemKeys)
           put("redirectAudio", profile.redirectAudio)
+          put("audioVolume", com.ldq.rdp.model.clampAudioVolume(profile.audioVolume))
           put("redirectMicrophone", profile.redirectMicrophone)
+          put("microphoneCodec", com.ldq.rdp.model.normalizeMicrophoneCodec(profile.microphoneCodec))
           put(KEY_MUTE_WHEN_UNFOCUSED, profile.muteWhenUnfocused)
           put("blockHostInput", profile.blockHostInput)
           put("useVirtualDisplay", profile.useVirtualDisplay)

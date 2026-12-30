@@ -136,4 +136,70 @@ class StreamMicrophoneTest {
     assertTrue(done.await(2, TimeUnit.SECONDS))
     mic.stop()
   }
+
+  @Test fun opusSendsSixByteControlAndEncodedFramesAndLiveRestarts() {
+    val pcm = ByteArray(640) { (it * 7).toByte() }
+    val fakeOpus = byteArrayOf(0x78, 0x01, 0x02, 0x03, 0x04)
+    val encodedLatch = CountDownLatch(1)
+    var closedCount = 0
+    val controls = mutableListOf<ByteArray>()
+    var emittedFrame: ByteArray? = null
+
+    val mic = StreamMicrophone(
+      sender = direct,
+      now = { 0L },
+      record = { active, emit ->
+        if (active()) emit(pcm)
+      },
+      createOpusEncoder = {
+        object : MicFrameEncoder {
+          override fun encode(pcm16le: ByteArray): ByteArray = fakeOpus
+          override fun close() { closedCount++ }
+        }
+      },
+    )
+    mic.start(DirectStreamProtocol.MIC_CODEC_OPUS) { type, data ->
+      if (type == DirectStreamProtocol.MSG_MIC_CONTROL) {
+        controls += data
+      } else if (type == DirectStreamProtocol.MSG_MIC_FRAME) {
+        emittedFrame = data
+        encodedLatch.countDown()
+      }
+    }
+    assertEquals(1, controls.size)
+    assertArrayEquals(byteArrayOf(0, 0, 0, 1, 1, 1), controls.first())
+
+    mic.onStatus(byteArrayOf(0, 0, 0, 1, 1))
+    assertTrue(encodedLatch.await(2, TimeUnit.SECONDS))
+    assertArrayEquals(byteArrayOf(0, 0, 0, 1) + fakeOpus, emittedFrame)
+
+    // Live-switching back to PCM sends stop(1) + 5-byte PCM start(2)
+    mic.restartIfActive(DirectStreamProtocol.MIC_CODEC_PCM) { type, data ->
+      if (type == DirectStreamProtocol.MSG_MIC_CONTROL) controls += data
+    }
+    assertEquals(3, controls.size)
+    assertArrayEquals(byteArrayOf(0, 0, 0, 1, 0), controls[1])
+    assertArrayEquals(byteArrayOf(0, 0, 0, 2, 1), controls[2])
+    assertEquals(MicState.WAITING, mic.state.value)
+    mic.stop()
+    assertTrue(closedCount >= 1)
+  }
+
+  @Test fun opusEncoderInitFailureStopsRemoteGracefully() {
+    val stopped = CountDownLatch(1)
+    val mic = StreamMicrophone(
+      sender = direct,
+      now = { 0L },
+      record = { _, _ -> error("should not capture without encoder") },
+      createOpusEncoder = { null },
+    )
+    mic.start(DirectStreamProtocol.MIC_CODEC_OPUS) { type, data ->
+      if (type == DirectStreamProtocol.MSG_MIC_CONTROL && data.contentEquals(byteArrayOf(0, 0, 0, 1, 0))) {
+        stopped.countDown()
+      }
+    }
+    mic.onStatus(byteArrayOf(0, 0, 0, 1, 1))
+    assertTrue(stopped.await(2, TimeUnit.SECONDS))
+    assertEquals(MicState.LOCAL_ERROR, mic.state.value)
+  }
 }

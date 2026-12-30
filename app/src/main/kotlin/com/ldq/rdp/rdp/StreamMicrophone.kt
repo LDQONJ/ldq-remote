@@ -26,22 +26,49 @@ internal enum class MicState(val enabled: Boolean, val hint: String) {
 internal class StreamMicrophone(
   private val sender: Executor,
   private val now: () -> Long = { SystemClock.elapsedRealtime() },
+  private val createOpusEncoder: () -> MicFrameEncoder? = { OpusMicEncoder.create() },
   private val record: (active: () -> Boolean, emit: (ByteArray) -> Unit) -> Unit = ::recordMicrophone,
 ) {
   private val current = MutableStateFlow(MicState.OFF)
   val state = current.asStateFlow()
   @Volatile private var request = 0
+  @Volatile private var activeCodec = DirectStreamProtocol.MIC_CODEC_PCM
   private var deadline = 0L
   private var send: ((Int, ByteArray) -> Unit)? = null
 
   @Synchronized
-  fun start(write: (Int, ByteArray) -> Unit) {
+  fun start(
+    codec: Int = DirectStreamProtocol.MIC_CODEC_PCM,
+    write: (Int, ByteArray) -> Unit,
+  ) {
     if (current.value.enabled) return
+    val normCodec = if (codec == DirectStreamProtocol.MIC_CODEC_OPUS) {
+      DirectStreamProtocol.MIC_CODEC_OPUS
+    } else {
+      DirectStreamProtocol.MIC_CODEC_PCM
+    }
+    activeCodec = normCodec
     send = write
     deadline = now() + 3000
     current.value = MicState.WAITING
-    val control = ByteBuffer.allocate(5).putInt(++request).put(1).array()
+    val control = if (normCodec == DirectStreamProtocol.MIC_CODEC_OPUS) {
+      ByteBuffer.allocate(6).putInt(++request).put(1).put(DirectStreamProtocol.MIC_CODEC_OPUS.toByte()).array()
+    } else {
+      ByteBuffer.allocate(5).putInt(++request).put(1).array()
+    }
     sender.execute { write(DirectStreamProtocol.MSG_MIC_CONTROL, control) }
+  }
+
+  @Synchronized
+  fun restartIfActive(codec: Int, write: (Int, ByteArray) -> Unit) {
+    val normCodec = if (codec == DirectStreamProtocol.MIC_CODEC_OPUS) {
+      DirectStreamProtocol.MIC_CODEC_OPUS
+    } else {
+      DirectStreamProtocol.MIC_CODEC_PCM
+    }
+    if (!current.value.enabled || normCodec == activeCodec) return
+    stop()
+    start(normCodec, write)
   }
 
   @Synchronized
@@ -63,6 +90,7 @@ internal class StreamMicrophone(
     checkTimeout()
     val write = send ?: return
     val id = request
+    val sessionCodec = activeCodec
     if (packet.size != 5 || ByteBuffer.wrap(packet).int != id) return
     when (packet[4].toInt()) {
       1 -> deadline = now() + 3000
@@ -105,9 +133,22 @@ internal class StreamMicrophone(
       }
     }
     Thread({
+      var opusEncoder: MicFrameEncoder? = null
       try {
+        if (sessionCodec == DirectStreamProtocol.MIC_CODEC_OPUS) {
+          opusEncoder = createOpusEncoder()
+          if (opusEncoder == null) {
+            synchronized(this) { if (active()) stop(MicState.LOCAL_ERROR) }
+            return@Thread
+          }
+        }
         if (active()) record(active) { pcm ->
-          val frame = ByteBuffer.allocate(4 + pcm.size).putInt(id).put(pcm).array()
+          val payload = if (opusEncoder != null) {
+            opusEncoder.encode(pcm) ?: return@record
+          } else {
+            pcm
+          }
+          val frame = ByteBuffer.allocate(4 + payload.size).putInt(id).put(payload).array()
           synchronized(pendingQueue) {
             if (!active()) {
               pendingQueue.clear()
@@ -120,6 +161,8 @@ internal class StreamMicrophone(
         }
       } catch (_: Exception) {
         synchronized(this) { if (active()) stop(MicState.LOCAL_ERROR) }
+      } finally {
+        runCatching { opusEncoder?.close() }
       }
     }, "ldq-stream-mic").start()
   }

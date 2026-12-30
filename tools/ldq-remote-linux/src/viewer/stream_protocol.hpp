@@ -106,6 +106,41 @@ enum AudioFlags : uint8_t {
   AUDIO_FLAG_DISCONTINUITY = 0x01,
 };
 
+enum MicCodec : uint8_t {
+  MIC_CODEC_PCM = 0,
+  MIC_CODEC_OPUS = 1,
+};
+
+constexpr int kMicOpusBitrateBps = 32000;
+constexpr int kMicOpusComplexity = 5;
+constexpr size_t kMicOpusMaxFrameBytes = 1276;
+
+inline int clampAudioVolume(int volume) {
+  return std::clamp(volume, 0, 100);
+}
+
+inline float audioVolumePercentToGain(int volume) {
+  const int clamped = clampAudioVolume(volume);
+  if (clamped <= 0) return 0.0f;
+  if (clamped >= 100) return 1.0f;
+  const double x = static_cast<double>(clamped) / 100.0;
+  return static_cast<float>(x * std::sqrt(x));
+}
+
+inline std::string normalizeMicrophoneCodec(const std::string& raw) {
+  std::string s;
+  s.reserve(raw.size());
+  for (unsigned char ch : raw) {
+    if (ch <= ' ') continue;
+    s.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  return (s == "opus") ? "opus" : "pcm";
+}
+
+inline uint8_t micCodecCodeFromName(const std::string& raw) {
+  return normalizeMicrophoneCodec(raw) == "opus" ? MIC_CODEC_OPUS : MIC_CODEC_PCM;
+}
+
 enum SpecialAction : uint8_t {
   SPECIAL_WIN_TAP = 1,
   SPECIAL_CTRL_ALT_DEL = 2,

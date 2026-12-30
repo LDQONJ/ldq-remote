@@ -33,6 +33,7 @@ class RemoteAudioPlayer {
   void configure(const AudioInfo& info);
   void enqueue(AudioFramePacket frame);
   void setMuted(bool muted);
+  void setVolume(int percent);
   void reset();
 
  private:
@@ -45,6 +46,7 @@ class RemoteAudioPlayer {
   uint64_t configGeneration_ = 0;
   bool running_ = false;
   std::atomic<bool> muted_{false};
+  std::atomic<int> volumePercent_{100};
   std::atomic<bool> defaultDeviceChanged_{false};
   std::thread playThread_;
 };

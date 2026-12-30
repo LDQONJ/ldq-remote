@@ -557,7 +557,9 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     public var scalePercent: Int = 0
     public var fullscreen: Bool = false
     public var redirectAudio: Bool = true
+    public var audioVolume: Int = 100
     public var muteWhenUnfocused: Bool = false
+    public var microphoneCodec: String = "pcm"
     public var redirectClipboard: Bool = true
     public var dynamicResolution: Bool = true
     public var interceptSystemKeys: Bool = true
@@ -633,6 +635,8 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         if !useVirtualDisplay {
             privacyScreen = false
         }
+        audioVolume = clampAudioVolume(audioVolume)
+        microphoneCodec = normalizeMicrophoneCodec(microphoneCodec)
         videoEncoder = normalizeViewerVideoEncoder(videoEncoder)
         if isHostAndroid {
             androidResolutionMode = normalizeAndroidResolutionMode(androidResolutionMode)
@@ -700,7 +704,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         case host, port, username, domain, password, unlockPassword, authToken
         case transportMode, width, height, hostScreenWidth, hostScreenHeight, androidResolutionMode, linuxScaleMode
         case scalePercent, fullscreen
-        case redirectAudio, muteWhenUnfocused, redirectClipboard, dynamicResolution, interceptSystemKeys
+        case redirectAudio, audioVolume, muteWhenUnfocused, microphoneCodec, redirectClipboard, dynamicResolution, interceptSystemKeys
         case streamFps, targetBitrateMbps, preferHevc, videoEncoder, hostVideoEncoders, useVirtualDisplay, privacyScreen
         case autoUnlockWindows, lockOnDisconnect, requireAuthBeforeConnect, blockHostInput, androidKeepUnlocked, androidDimScreen, androidBottomNav, themeMode, lightTheme, uiFont
         case portForwards, autoSwitchRelay, aggressivePunch, idlePrewarmMode, punchStrength, tunnelServer, tunnelPort
@@ -734,7 +738,9 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
         scalePercent = (try? c.decodeIfPresent(Int.self, forKey: .scalePercent)) ?? 0
         fullscreen = (try? c.decodeIfPresent(Bool.self, forKey: .fullscreen)) ?? false
         redirectAudio = (try? c.decodeIfPresent(Bool.self, forKey: .redirectAudio)) ?? true
+        audioVolume = clampAudioVolume((try? c.decodeIfPresent(Int.self, forKey: .audioVolume)) ?? 100)
         muteWhenUnfocused = (try? c.decodeIfPresent(Bool.self, forKey: .muteWhenUnfocused)) ?? false
+        microphoneCodec = normalizeMicrophoneCodec(try? c.decodeIfPresent(String.self, forKey: .microphoneCodec))
         redirectClipboard = (try? c.decodeIfPresent(Bool.self, forKey: .redirectClipboard)) ?? true
         dynamicResolution = (try? c.decodeIfPresent(Bool.self, forKey: .dynamicResolution)) ?? true
         interceptSystemKeys = (try? c.decodeIfPresent(Bool.self, forKey: .interceptSystemKeys)) ?? true
@@ -849,7 +855,9 @@ public struct ViewerStreamConfigPayload: Codable, Equatable, Sendable {
     public var useVirtualDisplay: Bool?
     public var privacyScreen: Bool?
     public var redirectAudio: Bool?
+    public var audioVolume: Int?
     public var muteWhenUnfocused: Bool?
+    public var microphoneCodec: String?
     public var redirectClipboard: Bool?
     public var lockOnDisconnect: Bool?
     public var requireAuthBeforeConnect: Bool?
@@ -941,7 +949,9 @@ private struct RawControlEnvelope: Decodable {
     var useVirtualDisplay: Bool?
     var privacyScreen: Bool?
     var redirectAudio: Bool?
+    var audioVolume: Int?
     var muteWhenUnfocused: Bool?
+    var microphoneCodec: String?
     var redirectClipboard: Bool?
     var lockOnDisconnect: Bool?
     var requireAuthBeforeConnect: Bool?
@@ -1037,7 +1047,9 @@ public enum ViewerControlCodec {
                 useVirtualDisplay: raw.useVirtualDisplay,
                 privacyScreen: raw.privacyScreen,
                 redirectAudio: raw.redirectAudio,
+                audioVolume: raw.audioVolume.map { clampAudioVolume($0) },
                 muteWhenUnfocused: raw.muteWhenUnfocused,
+                microphoneCodec: raw.microphoneCodec.map { normalizeMicrophoneCodec($0) },
                 redirectClipboard: raw.redirectClipboard,
                 lockOnDisconnect: raw.lockOnDisconnect,
                 requireAuthBeforeConnect: raw.requireAuthBeforeConnect,

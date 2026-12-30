@@ -197,6 +197,7 @@ class DeviceListSummaryTest {
         Triple("安全隐私", "安全与隐私", MinimalGlyph.NAV_SECURITY),
         Triple("网络线路", "网络与线路", MinimalGlyph.NAV_NETWORK),
         Triple("P2P 设置", "P2P 设置", MinimalGlyph.NAV_P2P),
+        Triple("声音设置", "声音设置", MinimalGlyph.NAV_AUDIO),
         Triple("更多设置", "更多设置", MinimalGlyph.NAV_MORE),
       ),
       ProfileSettingsSection.entries.map { Triple(it.tileLabel, it.dialogTitle, it.glyph) },
@@ -207,7 +208,7 @@ class DeviceListSummaryTest {
   fun exposesFileTransferTileInDetailRowAndResolvesStandaloneTunnelAvailabilityAndRoutes() {
     val specs = buildDeviceDetailTileSpecs()
     assertEquals(
-      listOf("显示画质", "键鼠触控", "安全隐私", "网络线路", "终端", "文件传输", "端口映射", "P2P 设置", "更多设置"),
+      listOf("显示画质", "键鼠触控", "安全隐私", "网络线路", "终端", "文件传输", "端口映射", "P2P 设置", "声音设置", "更多设置"),
       specs.map { it.label },
     )
     assertEquals(MinimalGlyph.NAV_TERMINAL, specs.first { it.kind == DeviceDetailTileKind.TERMINAL }.glyph)

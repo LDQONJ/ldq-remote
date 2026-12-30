@@ -22,6 +22,7 @@ enum class HudPage {
   More = 4,
   Input = 5,
   P2P = 6,
+  Audio = 7,
 };
 
 enum class WaitModalMode {
@@ -66,7 +67,9 @@ struct HudCallbacks {
   std::function<void()> onDisconnect;
   std::function<void()> onToggleFullscreen;
   std::function<void(bool)> onToggleAudio;
+  std::function<void(int, bool)> onSetAudioVolume;
   std::function<void(bool)> onToggleMicrophone;
+  std::function<void(const std::string&)> onSetMicrophoneCodec;
   std::function<void(bool)> onToggleViewOnly;
   std::function<void()> onToggleFloating;
   std::function<void()> onRotateScreen;
@@ -165,6 +168,7 @@ class HudPanel {
   void rebuildSecurityPage(GtkBox* content);
   void rebuildNetworkPage(GtkBox* content);
   void rebuildMorePage(GtkBox* content);
+  void rebuildAudioPage(GtkBox* content);
   void rebuildInputPage(GtkBox* content);
   void rebuildP2pPage(GtkBox* content);
 
@@ -188,7 +192,7 @@ class HudPanel {
   GtkWidget* makeNavRow(const SvgStrokeIconSpec& icon, const std::string& label, std::function<void()> onClick);
   GtkWidget* makeSplitExpandRow(const std::string& title, const std::string& value, bool expanded, std::function<void()> onClick, GtkWidget** outValueLbl = nullptr);
   GtkWidget* makeSegmentedBar(const std::vector<SegOption>& options);
-  GtkWidget* makeMonochromeSlider(double frac, std::function<void(double, bool)> onChange);
+  GtkWidget* makeMonochromeSlider(double frac, std::function<void(double, bool)> onChange, bool enabled = true);
   GtkWidget* makeChip(const std::string& label, bool selected, bool enabled, std::function<void()> onClick);
   GtkWidget* makeRelayChip(const std::string& label, bool selected, std::function<void()> onClick);
   GtkWidget* makeWrapChips(const std::vector<ChipItem>& chips, int maxRowWidthPx, int gapPx = 6);
@@ -239,6 +243,7 @@ class HudPanel {
   GtkWidget* netInfoValLbl_ = nullptr;
   GtkWidget* netInfoSubLbl_ = nullptr;
   GtkWidget* bitrateValLbl_ = nullptr;
+  GtkWidget* audioVolValLbl_ = nullptr;
   GtkWidget* netReachCountLbl_ = nullptr;
   std::unordered_map<std::string, LiveRouteWidgets> liveRouteRows_;
 

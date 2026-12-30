@@ -1053,6 +1053,9 @@ class RemoteSessionActivity : FragmentActivity() {
           micState = micState,
           onToggleMicrophone = ::toggleMicrophone,
           onToggleMute = { RemoteSessionCoordinator.toggleMute(applicationContext, session.sessionId) },
+          onAudioVolumeLiveChange = { vol ->
+            RemoteSessionCoordinator.setAudioVolumeLive(session.sessionId, vol)
+          },
           onToggleMuteWhenUnfocused = { enabled ->
             RemoteSessionCoordinator.setMuteWhenUnfocused(applicationContext, session.sessionId, enabled)
           },
@@ -2125,6 +2128,7 @@ private fun RemoteSessionScreen(
   micState: MicState,
   onToggleMicrophone: (Boolean) -> Unit,
   onToggleMute: () -> Unit,
+  onAudioVolumeLiveChange: (Int) -> Unit = {},
   onToggleMuteWhenUnfocused: (Boolean) -> Unit,
   onToggleViewOnly: () -> Unit,
   onToggleScreenOrientation: () -> Unit,
@@ -3150,6 +3154,7 @@ private fun RemoteSessionScreen(
           micState = micState,
           onToggleMicrophone = onToggleMicrophone,
           onToggleMute = onToggleMute,
+          onAudioVolumeLiveChange = onAudioVolumeLiveChange,
           onToggleMuteWhenUnfocused = onToggleMuteWhenUnfocused,
           onToggleViewOnly = onToggleViewOnly,
           onToggleSoftKeyboard = onToggleSoftKeyboard,

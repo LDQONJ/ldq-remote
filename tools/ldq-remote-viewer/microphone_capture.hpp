@@ -3,27 +3,44 @@
 #include "stream_protocol.hpp"
 #include "../microphone_audio.hpp"
 
+#include <opus.h>
+
+#include <deque>
+
 namespace ldq_viewer::stream {
 
 // The request ID prevents a late reply to an earlier click from opening the mic.
 struct MicrophoneSession {
+  static constexpr size_t kMaxPendingFrames = 4;  // 80 ms cap: absorbs jitter without stalling input
+
   MicState state = MicState::Off;
   uint32_t request = 0;
+  uint8_t codec = ldq::mic::CODEC_PCM;
   ULONGLONG deadline = 0;
-  std::vector<uint8_t> pending;
+  std::deque<std::vector<uint8_t>> pendingFrames;
 
-  std::vector<uint8_t> control(bool enable, MicState stopped = MicState::Off) {
+  std::vector<uint8_t> control(
+      bool enable,
+      MicState stopped = MicState::Off,
+      uint8_t requestedCodec = ldq::mic::CODEC_PCM) {
     if (enable) {
       ++request;
+      codec = (requestedCodec == ldq::mic::CODEC_OPUS)
+                  ? static_cast<uint8_t>(ldq::mic::CODEC_OPUS)
+                  : static_cast<uint8_t>(ldq::mic::CODEC_PCM);
       state = MicState::Waiting;
       deadline = GetTickCount64() + ldq::mic::kTimeoutMs;
     } else {
       state = stopped;
     }
-    pending.clear();
-    std::vector<uint8_t> packet(5);
+    pendingFrames.clear();
+    // Send legacy 5-byte start for PCM so older hosts remain 100% compatible;
+    // send 6-byte start with codec=1 for Opus.
+    const bool includeCodec = enable && codec == ldq::mic::CODEC_OPUS;
+    std::vector<uint8_t> packet(includeCodec ? 6 : 5);
     writeU32BE(packet.data(), request);
     packet[4] = enable ? 1 : 0;
+    if (includeCodec) packet[5] = codec;
     return packet;
   }
 
@@ -46,13 +63,59 @@ struct MicrophoneSession {
     }
   }
 
-  void queueFrame(const uint8_t* pcm) {
-    if (state != MicState::Streaming) return;
-    // Keep only the newest frame. Audio must not evict keyboard/mouse packets.
-    pending.resize(4 + ldq::mic::kFrameBytes);
-    writeU32BE(pending.data(), request);
-    std::memcpy(pending.data() + 4, pcm, ldq::mic::kFrameBytes);
+  void queueFrame(const uint8_t* payload, size_t payloadBytes = ldq::mic::kFrameBytes) {
+    if (state != MicState::Streaming || !payload || payloadBytes == 0) return;
+    std::vector<uint8_t> pkt(4 + payloadBytes);
+    writeU32BE(pkt.data(), request);
+    std::memcpy(pkt.data() + 4, payload, payloadBytes);
+    while (pendingFrames.size() >= kMaxPendingFrames) {
+      pendingFrames.pop_front();
+    }
+    pendingFrames.push_back(std::move(pkt));
   }
+};
+
+class OpusMicEncoder {
+ public:
+  OpusMicEncoder() = default;
+  ~OpusMicEncoder() { reset(); }
+  OpusMicEncoder(const OpusMicEncoder&) = delete;
+  OpusMicEncoder& operator=(const OpusMicEncoder&) = delete;
+
+  bool init(int bitrateBps = ldq::mic::kOpusBitrateBps) {
+    reset();
+    int err = OPUS_OK;
+    enc_ = opus_encoder_create(static_cast<opus_int32>(ldq::mic::kSampleRate), 1, OPUS_APPLICATION_VOIP, &err);
+    if (err != OPUS_OK || !enc_) {
+      enc_ = nullptr;
+      return false;
+    }
+    opus_encoder_ctl(enc_, OPUS_SET_BITRATE(bitrateBps));
+    opus_encoder_ctl(enc_, OPUS_SET_COMPLEXITY(5));
+    opus_encoder_ctl(enc_, OPUS_SET_INBAND_FEC(0));
+    opus_encoder_ctl(enc_, OPUS_SET_DTX(0));
+    return true;
+  }
+
+  void reset() {
+    if (enc_) {
+      opus_encoder_destroy(enc_);
+      enc_ = nullptr;
+    }
+  }
+
+  int encode(const int16_t* pcm320, uint8_t* out, size_t outCap) {
+    if (!enc_ || !pcm320 || !out || outCap == 0) return -1;
+    return opus_encode(
+        enc_,
+        pcm320,
+        static_cast<int>(ldq::mic::kFrameSamples),
+        out,
+        static_cast<opus_int32>(outCap));
+  }
+
+ private:
+  OpusEncoder* enc_ = nullptr;
 };
 
 class MicrophoneCapture {

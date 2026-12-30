@@ -142,7 +142,9 @@ type RemoteHostProfile struct {
 	Height              int    `json:"height"`       // 0 = native/auto
 	ScalePercent        int    `json:"scalePercent"` // 0 = default, or 100..500
 	RedirectAudio       bool   `json:"redirectAudio"`
+	AudioVolume         int    `json:"audioVolume"`
 	RedirectMicrophone  bool   `json:"redirectMicrophone"`
+	MicrophoneCodec     string `json:"microphoneCodec,omitempty"`
 	MuteWhenUnfocused   bool   `json:"muteWhenUnfocused"`
 	RedirectClipboard   bool   `json:"redirectClipboard"`
 	DynamicResolution   bool   `json:"dynamicResolution"`
@@ -174,6 +176,7 @@ func (p *RemoteHostProfile) UnmarshalJSON(data []byte) error {
 	type alias RemoteHostProfile
 	aux := struct {
 		*alias
+		RawAudioVolume  *int    `json:"audioVolume"`
 		RawIntercept    *bool   `json:"interceptSystemKeys"`
 		RawPreferHevc   *bool   `json:"preferHevc"`
 		RawUseVdd       *bool   `json:"useVirtualDisplay"`
@@ -188,6 +191,12 @@ func (p *RemoteHostProfile) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
+	if aux.RawAudioVolume == nil {
+		p.AudioVolume = 100
+	} else {
+		p.AudioVolume = clampAudioVolume(*aux.RawAudioVolume)
+	}
+	p.MicrophoneCodec = normalizeMicrophoneCodec(p.MicrophoneCodec)
 	if aux.RawIntercept == nil {
 		p.InterceptSystemKeys = true
 	} else {
@@ -658,6 +667,8 @@ func normalizeRemoteProfile(p RemoteHostProfile) RemoteHostProfile {
 			p.ScalePercent = 500
 		}
 	}
+	p.AudioVolume = clampAudioVolume(p.AudioVolume)
+	p.MicrophoneCodec = normalizeMicrophoneCodec(p.MicrophoneCodec)
 	p.SelectedDisplayID = strings.TrimSpace(p.SelectedDisplayID)
 	if len(p.SelectedDisplayID) > 256 {
 		p.SelectedDisplayID = p.SelectedDisplayID[:256]
@@ -711,6 +722,23 @@ func normalizeClientStreamDimensions(width, height int) (int, int) {
 		h = clampEvenDimension(maxPixels/w, minH, maxH)
 	}
 	return w, h
+}
+
+func clampAudioVolume(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func normalizeMicrophoneCodec(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "opus") {
+		return "opus"
+	}
+	return "pcm"
 }
 
 func clampEvenDimension(v, minV, maxV int) int {
@@ -959,6 +987,9 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 			Height:              prev.Height,
 			ScalePercent:        prev.ScalePercent,
 			RedirectAudio:       prev.RedirectAudio,
+			AudioVolume:         prev.AudioVolume,
+			MicrophoneCodec:     prev.MicrophoneCodec,
+			MuteWhenUnfocused:   prev.MuteWhenUnfocused,
 			RedirectClipboard:   prev.RedirectClipboard,
 			DynamicResolution:   prev.DynamicResolution,
 			InterceptSystemKeys: prev.InterceptSystemKeys,
@@ -1045,6 +1076,8 @@ func mergePairedRemoteProfile(existing []RemoteHostProfile, paired *tunnel.PairH
 		Height:              0,
 		ScalePercent:        0,
 		RedirectAudio:       true,
+		AudioVolume:         100,
+		MicrophoneCodec:     "pcm",
 		RedirectClipboard:   true,
 		DynamicResolution:   !isAndroidHost,
 		InterceptSystemKeys: true,
@@ -2497,6 +2530,12 @@ func (a *App) applyViewerDisplayUpdateForSession(active *activeClientSession, cm
 	}
 	if cmd.RedirectAudio != nil {
 		updated.RedirectAudio = *cmd.RedirectAudio
+	}
+	if cmd.AudioVolume != nil {
+		updated.AudioVolume = clampAudioVolume(*cmd.AudioVolume)
+	}
+	if cmd.MicrophoneCodec != nil {
+		updated.MicrophoneCodec = normalizeMicrophoneCodec(*cmd.MicrophoneCodec)
 	}
 	if cmd.LockOnDisconnect != nil {
 		updated.LockOnDisconnect = *cmd.LockOnDisconnect

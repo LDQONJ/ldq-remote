@@ -7,15 +7,16 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
     var onState: ((MicrophoneState) -> Void)?
     private let queue = DispatchQueue(label: "com.ldq.remote.viewer.microphone")
     private var session = MicrophoneSession()
+    private var opusEncoder: OpusMicEncoder?
     private var capture: AVCaptureSession?
     private var output: AVCaptureAudioDataOutput?
     private var send: ((MsgType, Data) -> Void)?
 
-    func start(send: @escaping (MsgType, Data) -> Void) {
+    func start(codec: MicCodec = .pcm, send: @escaping (MsgType, Data) -> Void) {
         queue.async { [weak self] in
             guard let self, !self.session.state.enabled else { return }
             self.send = send
-            self.session.begin()
+            self.session.begin(codec: codec)
             self.publish()
             let id = self.session.request
             AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
@@ -40,6 +41,33 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
         queue.async { [weak self] in self?.finish(.off) }
     }
 
+    func restartIfActive(codec: MicCodec, sendFactory: @escaping () -> ((MsgType, Data) -> Void)?) {
+        queue.async { [weak self] in
+            guard let self, self.session.state.enabled, self.session.codec != codec else { return }
+            self.finish(.off)
+            guard let send = sendFactory() else { return }
+            self.send = send
+            self.session.begin(codec: codec)
+            self.publish()
+            let id = self.session.request
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] allowed in
+                guard let self else { return }
+                self.queue.async {
+                    guard self.session.request == id, self.session.state == .permission else { return }
+                    guard allowed else {
+                        self.finish(.failed("请在系统设置中允许麦克风访问"))
+                        return
+                    }
+                    if let request = self.session.authorize(id, now: monotonicMs()) {
+                        self.send?(.micControl, request)
+                        self.publish()
+                        self.watch(id)
+                    }
+                }
+            }
+        }
+    }
+
     private func watch(_ id: UInt32) {
         queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
             guard let self, self.session.request == id, self.session.state.enabled else { return }
@@ -60,6 +88,15 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
             guard self.session.state == .streaming else {
                 self.finish(self.session.state)
                 return
+            }
+            if self.session.codec == .opus {
+                guard let enc = OpusMicEncoder() else {
+                    self.finish(.failed("麦克风 Opus 编码器初始化失败"))
+                    return
+                }
+                self.opusEncoder = enc
+            } else {
+                self.opusEncoder = nil
             }
             guard self.startCapture() else {
                 self.finish(.failed("请检查本机默认麦克风和录音权限"))
@@ -101,6 +138,7 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
     private func finish(_ state: MicrophoneState) {
         if let packet = session.end(state) { send?(.micControl, packet) }
         send = nil
+        opusEncoder = nil
         output?.setSampleBufferDelegate(nil, queue: nil)
         output = nil
         capture?.stopRunning()
@@ -147,6 +185,11 @@ final class ViewerMicrophone: NSObject, AVCaptureAudioDataOutputSampleBufferDele
             }
             mono = out
         }
-        session.append(mono) { send(.micFrame, $0) }
+        if session.codec == .opus {
+            let enc = self.opusEncoder
+            session.append(mono, encode: { enc?.encode(pcm16le640: $0) }) { send(.micFrame, $0) }
+        } else {
+            session.append(mono) { send(.micFrame, $0) }
+        }
     }
 }

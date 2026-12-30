@@ -116,6 +116,7 @@ bool DirectStreamClient::start(const ViewerConfig& cfg, uint32_t initialW, uint3
     std::lock_guard<std::mutex> lk(moveMu_);
     moveState_.reset();
   }
+  audioPlayer_.setVolume(cfg.audioVolume);
   audioPlayer_.setEnabled(cfg.redirectAudio);
   ioThread_ = std::thread([this, cfg, initialW, initialH]() {
     ioLoop(cfg, initialW, initialH);
@@ -203,15 +204,20 @@ void DirectStreamClient::sendVideoConfig(
   sendPacket(stream::MSG_SET_VIDEO_CONFIG, body.data(), body.size());
 }
 
-void DirectStreamClient::sendMicrophoneControl(uint32_t request, bool enable) {
+void DirectStreamClient::sendMicrophoneControl(uint32_t request, bool enable, uint8_t codec) {
   {
     std::lock_guard<std::mutex> lk(micMu_);
     pendingMicFrames_.clear();
   }
-  uint8_t body[5]{};
+  uint8_t body[6]{};
   stream::writeU32BE(body, request);
   body[4] = enable ? 1 : 0;
-  sendPacket(stream::MSG_MIC_CONTROL, body, sizeof(body));
+  size_t len = 5;
+  if (enable && codec == stream::MIC_CODEC_OPUS) {
+    body[5] = stream::MIC_CODEC_OPUS;
+    len = 6;
+  }
+  sendPacket(stream::MSG_MIC_CONTROL, body, len);
 }
 
 void DirectStreamClient::queueMicrophoneFrame(uint32_t request, const uint8_t* pcm, size_t size) {

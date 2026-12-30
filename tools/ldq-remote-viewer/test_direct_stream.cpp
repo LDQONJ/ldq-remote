@@ -51,20 +51,25 @@ void testMicrophoneSession() {
   MicrophoneSession mic;
   uint8_t pcm[ldq::mic::kFrameBytes]{};
   mic.queueFrame(pcm);
-  assert(mic.pending.empty());
+  assert(mic.pendingFrames.empty());
   auto start = mic.control(true);
-  assert(mic.state == MicState::Waiting && start.size() == 5 && start[4] == 1);
+  assert(mic.state == MicState::Waiting && start.size() == 5 && start[4] == 1 && mic.codec == ldq::mic::CODEC_PCM);
   auto reply = start;
   reply[4] = ldq::mic::READY;
   mic.onStatus({});
   mic.onStatus({0, 0, 0, 1});
   mic.onStatus({0, 0, 0, 1, 1, 1});
   mic.queueFrame(pcm);
-  assert(mic.pending.empty() && mic.state == MicState::Waiting);
+  assert(mic.pendingFrames.empty() && mic.state == MicState::Waiting);
   auto stop = mic.control(false);
-  assert(stop[4] == 0 && readU32BE(stop.data()) == readU32BE(start.data()));
+  assert(stop.size() == 5 && stop[4] == 0 && readU32BE(stop.data()) == readU32BE(start.data()));
   mic.onStatus(reply);
   assert(mic.state == MicState::Off);
+
+  // Opus control packet carries explicit 6th codec byte (1) for backward-compatible negotiation.
+  auto opusStart = mic.control(true, MicState::Off, ldq::mic::CODEC_OPUS);
+  assert(mic.state == MicState::Waiting && opusStart.size() == 6 && opusStart[4] == 1 && opusStart[5] == ldq::mic::CODEC_OPUS);
+  mic.control(false);
 
   auto next = mic.control(true);
   mic.onStatus(reply);
@@ -76,8 +81,10 @@ void testMicrophoneSession() {
   for (int i = 0; i < 10000; ++i) {
     std::memset(pcm, i, sizeof(pcm));
     mic.queueFrame(pcm);
-    assert(mic.pending.size() == 644 && readU32BE(mic.pending.data()) == mic.request);
-    assert(std::memcmp(mic.pending.data() + 4, pcm, sizeof(pcm)) == 0);
+    assert(!mic.pendingFrames.empty() && mic.pendingFrames.size() <= MicrophoneSession::kMaxPendingFrames);
+    const auto& latest = mic.pendingFrames.back();
+    assert(latest.size() == 644 && readU32BE(latest.data()) == mic.request);
+    assert(std::memcmp(latest.data() + 4, pcm, sizeof(pcm)) == 0);
   }
   mic.onStatus(next);
   assert(mic.state == MicState::Streaming);
@@ -85,7 +92,40 @@ void testMicrophoneSession() {
   mic.onStatus(next);
   assert(mic.state == MicState::Timeout);
   mic.control(false);
-  assert(mic.pending.empty());
+  assert(mic.pendingFrames.empty());
+
+  // Verify real libopus 32 kbps encode -> decode roundtrip on a 16 kHz mono 440 Hz tone.
+  {
+    OpusMicEncoder enc;
+    assert(enc.init(ldq::mic::kOpusBitrateBps));
+    int decErr = OPUS_OK;
+    OpusDecoder* dec = opus_decoder_create(static_cast<opus_int32>(ldq::mic::kSampleRate), 1, &decErr);
+    assert(decErr == OPUS_OK && dec != nullptr);
+    int16_t src[ldq::mic::kFrameSamples]{};
+    int16_t dst[ldq::mic::kFrameSamples]{};
+    uint8_t packet[ldq::mic::kMaxOpusFrameBytes]{};
+    int lastEncoded = 0;
+    int64_t decodedEnergy = 0;
+    for (int f = 0; f < 5; ++f) {
+      for (UINT32 i = 0; i < ldq::mic::kFrameSamples; ++i) {
+        double t = static_cast<double>(f * ldq::mic::kFrameSamples + i) / static_cast<double>(ldq::mic::kSampleRate);
+        src[i] = static_cast<int16_t>(std::sin(2.0 * 3.14159265358979323846 * 440.0 * t) * 16000.0);
+      }
+      lastEncoded = enc.encode(src, packet, sizeof(packet));
+      assert(lastEncoded > 2 && lastEncoded < 256);
+      int decSamples = opus_decode(dec, packet, lastEncoded, dst, static_cast<int>(ldq::mic::kFrameSamples), 0);
+      assert(decSamples == static_cast<int>(ldq::mic::kFrameSamples));
+      if (f == 4) {
+        for (int16_t s : dst) decodedEnergy += std::abs(static_cast<int>(s));
+      }
+    }
+    assert(decodedEnergy > 500000);
+    opus_decoder_destroy(dec);
+  }
+
+  assert(audioVolumePercentToGain(0) == 0.0f);
+  assert(audioVolumePercentToGain(100) == 1.0f);
+  assert(audioVolumePercentToGain(50) > 0.30f && audioVolumePercentToGain(50) < 0.42f);
 
   for (uint8_t status : {2, 3, 4, 5, 255}) {
     auto packet = mic.control(true);
@@ -101,8 +141,10 @@ void testMicrophoneSession() {
 void testStreamConfigAndPackets() {
   ViewerConfig rdp{};
   assert(!rdp.redirectMicrophone);
-  assert(parseViewerConfigJson(R"({"host":"localhost","port":3389,"ctrlAddr":"localhost:1234","ctrlToken":"tok","redirectAudio":false,"redirectMicrophone":true})", rdp));
-  assert(!rdp.redirectAudio && rdp.redirectMicrophone);
+  assert(rdp.audioVolume == 100);
+  assert(rdp.microphoneCodec == "pcm");
+  assert(parseViewerConfigJson(R"({"host":"localhost","port":3389,"ctrlAddr":"localhost:1234","ctrlToken":"tok","redirectAudio":false,"audioVolume":0,"redirectMicrophone":true,"microphoneCodec":"opus"})", rdp));
+  assert(!rdp.redirectAudio && rdp.audioVolume == 0 && rdp.redirectMicrophone && rdp.microphoneCodec == "opus");
 
   // 1. Video config encoding & VDD privacy coupling
   auto cfgNoVdd = encodeVideoConfig(2561, 1601, 200, 120, true, false, true, true, true, true, 150);
@@ -1816,6 +1858,9 @@ void testHudControlPanelSubLabels() {
   int appliedBitrate = -1;
   bool lastBlockHostInput = false;
   bool micEnabledByUser = false;
+  int appliedAudioVolume = -1;
+  bool appliedAudioVolumePersist = false;
+  std::string appliedMicCodec;
   bool muteUnfocusedCalled = false;
   bool lastMuteWhenUnfocused = false;
   bool interceptToggleCalled = false;
@@ -1840,6 +1885,11 @@ void testHudControlPanelSubLabels() {
     lastBlockHostInput = blockInput;
   };
   cb.onToggleMicrophone = [&](bool enabled) { micEnabledByUser = enabled; };
+  cb.onSetAudioVolume = [&](int percent, bool persist) {
+    appliedAudioVolume = percent;
+    appliedAudioVolumePersist = persist;
+  };
+  cb.onSetMicrophoneCodec = [&](const std::string& codec) { appliedMicCodec = codec; };
   cb.onToggleMuteWhenUnfocused = [&](bool enabled) {
     muteUnfocusedCalled = true;
     lastMuteWhenUnfocused = enabled;
@@ -1907,7 +1957,9 @@ void testHudControlPanelSubLabels() {
   assert(hud.hasPanelHitLabel(L"键鼠与触控"));
   assert(hud.hasPanelHitLabel(L"安全与隐私"));
   assert(hud.hasPanelHitLabel(L"网络与线路"));
+  assert(hud.hasPanelHitLabel(L"声音设置"));
   assert(hud.hasPanelHitLabel(L"更多设置"));
+  assert(hud.panelHitIndexForTest(L"声音设置") < hud.panelHitIndexForTest(L"更多设置"));
   assert(!hud.hasPanelHitLabel(L"保持被控端解锁"));
   assert(!hud.hasPanelHitLabel(L"降低被控端亮度"));
 
@@ -2076,16 +2128,31 @@ void testHudControlPanelSubLabels() {
   assert(hud.panelHeaderBottomForTest() == hud.panelTitleDividerYForTest());
 
   assert(hud.clickPanelItemForTest(L"‹ 返回"));
-  assert(hud.clickPanelItemForTest(L"更多设置"));
-  assert(hud.activePage() == 4);
+  assert(hud.clickPanelItemForTest(L"P2P 设置"));
+  assert(hud.activePage() == 6);
+  assert(hud.hasPanelText(L"P2P 设置"));
+  assert(hud.clickPanelItemForTest(L"‹ 返回"));
+  assert(hud.clickPanelItemForTest(L"声音设置"));
+  assert(hud.activePage() == 7);
+  assert(!hud.hasPanelText(L"P2P 设置"));
   hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, "已启动视频串流远控", false);
   assert(!hud.hasVisibleSubpageNoticeForTest(L"已启动视频串流远控"));
   assert(hud.panelHeaderBottomForTest() == hud.panelTitleDividerYForTest());
   hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, {}, false);
-  assert(hud.hasPanelText(L"更多设置"));
-  assert(hud.hasPanelHitLabel(L"左上角状态监控"));
+  assert(hud.hasPanelText(L"声音设置"));
   assert(hud.hasPanelHitLabel(L"音频重定向"));
+  assert(hud.hasPanelHitLabel(L"播放音量滑块"));
+  assert(hud.isPanelItemEnabledForTest(L"播放音量滑块"));
+  assert(hud.clickPanelItemAtFractionForTest(L"播放音量滑块", 0.5f));
+  assert(appliedAudioVolume >= 45 && appliedAudioVolume <= 55 && appliedAudioVolumePersist);
   assert(hud.hasPanelHitLabel(L"麦克风重定向"));
+  assert(hud.hasPanelHitLabel(L"PCM"));
+  assert(hud.hasPanelHitLabel(L"Opus"));
+  assert(hud.isPanelItemSelectedForTest(L"PCM"));
+  assert(hud.clickPanelItemForTest(L"Opus"));
+  assert(appliedMicCodec == "opus" && hud.isPanelItemSelectedForTest(L"Opus"));
+  assert(hud.clickPanelItemForTest(L"PCM"));
+  assert(appliedMicCodec == "pcm" && hud.isPanelItemSelectedForTest(L"PCM"));
   assert(!hud.isPanelItemSelectedForTest(L"麦克风重定向"));
   assert(hud.clickPanelItemForTest(L"麦克风重定向") && micEnabledByUser);
   hud.updateMicrophone(MicState::Streaming);
@@ -2100,6 +2167,7 @@ void testHudControlPanelSubLabels() {
     other.hostOs = os;
     hud.updateState(other, tP2pOnly, 1920, 1080, true, false, false, false, {});
     assert(!hud.hasPanelHitLabel(L"麦克风重定向"));
+    assert(!hud.hasPanelHitLabel(L"Opus"));
   }
   other.hostOs = "windows";
   other.sessionProtocol = "RDP";
@@ -2107,13 +2175,22 @@ void testHudControlPanelSubLabels() {
   hud.updateState(other, tP2pOnly, 1920, 1080, true, false, false, false, {});
   assert(hud.isPanelItemSelectedForTest(L"麦克风重定向"));
   assert(!hud.isPanelItemEnabledForTest(L"麦克风重定向"));
+  assert(!hud.hasPanelHitLabel(L"Opus"));
   hud.updateState(cfg, tP2pOnly, 1920, 1080, true, false, false, false, {});
   assert(hud.hasPanelHitLabel(L"失焦时静音"));
-  assert(hud.hasPanelHitLabel(L"阻止被控端输入"));
   assert(hud.clickPanelItemForTest(L"失焦时静音"));
   assert(muteUnfocusedCalled && lastMuteWhenUnfocused);
   assert(hud.clickPanelItemForTest(L"失焦时静音"));
   assert(!lastMuteWhenUnfocused);
+
+  assert(hud.clickPanelItemForTest(L"‹ 返回"));
+  assert(hud.clickPanelItemForTest(L"更多设置"));
+  assert(hud.activePage() == 4);
+  assert(hud.hasPanelText(L"更多设置"));
+  assert(hud.hasPanelHitLabel(L"左上角状态监控"));
+  assert(hud.hasPanelHitLabel(L"阻止被控端输入"));
+  assert(!hud.hasPanelHitLabel(L"音频重定向"));
+  assert(!hud.hasPanelHitLabel(L"麦克风重定向"));
   assert(hud.clickPanelItemForTest(L"阻止被控端输入"));
   assert(lastBlockHostInput);
   assert(hud.clickPanelItemForTest(L"阻止被控端输入"));

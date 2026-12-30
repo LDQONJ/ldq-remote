@@ -188,6 +188,8 @@ struct ViewerConfig {
   int scalePercent = 0;
   bool fullscreen = true;
   bool redirectAudio = true;
+  int audioVolume = 100;
+  std::string microphoneCodec = "pcm";
   bool muteWhenUnfocused = false;
   bool redirectClipboard = true;
   bool dynamicResolution = true;
@@ -885,6 +887,14 @@ inline bool parseViewerConfigJson(const std::string& line, ViewerConfig& cfg) {
     else if (k == "scalePercent") cfg.scalePercent = std::atoi(v.c_str());
     else if (k == "fullscreen") cfg.fullscreen = (v == "true");
     else if (k == "redirectAudio") cfg.redirectAudio = (v == "true");
+    else if (k == "audioVolume") cfg.audioVolume = std::clamp(std::atoi(v.c_str()), 0, 100);
+    else if (k == "microphoneCodec") {
+      std::string low;
+      for (unsigned char c : v) {
+        if (c > ' ') low.push_back(static_cast<char>(std::tolower(c)));
+      }
+      cfg.microphoneCodec = (low == "opus") ? "opus" : "pcm";
+    }
     else if (k == "muteWhenUnfocused") cfg.muteWhenUnfocused = (v == "true");
     else if (k == "redirectClipboard") cfg.redirectClipboard = (v == "true");
     else if (k == "dynamicResolution") cfg.dynamicResolution = (v == "true");
@@ -988,6 +998,10 @@ struct ControlMessage {
   bool useVirtualDisplay = true;
   bool privacyScreen = false;
   bool redirectAudio = true;
+  bool hasAudioVolume = false;
+  int audioVolume = 100;
+  bool hasMicrophoneCodec = false;
+  std::string microphoneCodec;
   bool hasMuteWhenUnfocused = false;
   bool muteWhenUnfocused = false;
   bool redirectClipboard = true;
@@ -1124,6 +1138,16 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
       msg.privacyScreen = (v == "true");
     } else if (k == "redirectAudio") {
       msg.redirectAudio = (v == "true");
+    } else if (k == "audioVolume") {
+      msg.audioVolume = std::clamp(std::atoi(v.c_str()), 0, 100);
+      msg.hasAudioVolume = true;
+    } else if (k == "microphoneCodec") {
+      std::string low;
+      for (unsigned char c : v) {
+        if (c > ' ') low.push_back(static_cast<char>(std::tolower(c)));
+      }
+      msg.microphoneCodec = (low == "opus") ? "opus" : "pcm";
+      msg.hasMicrophoneCodec = true;
     } else if (k == "muteWhenUnfocused") {
       msg.muteWhenUnfocused = (v == "true");
       msg.hasMuteWhenUnfocused = true;
@@ -1278,6 +1302,8 @@ class DesktopControlClient {
     line += ",\"useVirtualDisplay\":" + std::string(cfg.useVirtualDisplay ? "true" : "false");
     line += ",\"privacyScreen\":" + std::string(cfg.privacyScreen ? "true" : "false");
     line += ",\"redirectAudio\":" + std::string(cfg.redirectAudio ? "true" : "false");
+    line += ",\"audioVolume\":" + std::to_string(std::clamp(cfg.audioVolume, 0, 100));
+    line += ",\"microphoneCodec\":" + json_lite::escapeString(cfg.microphoneCodec == "opus" ? "opus" : "pcm");
     line += ",\"muteWhenUnfocused\":" + std::string(cfg.muteWhenUnfocused ? "true" : "false");
     line += ",\"lockOnDisconnect\":" + std::string(cfg.lockOnDisconnect ? "true" : "false");
     line += ",\"blockHostInput\":" + std::string(cfg.blockHostInput ? "true" : "false");

@@ -103,6 +103,42 @@ public enum AudioFlags {
     public static let discontinuity: UInt8 = 0x01
 }
 
+public enum MicCodec: UInt8, Equatable, Sendable {
+    case pcm = 0
+    case opus = 1
+
+    public static let opusBitrateBps: Int32 = 32_000
+    public static let opusMaxFrameBytes: Int = 1276
+
+    public var configName: String {
+        switch self {
+        case .pcm: return "pcm"
+        case .opus: return "opus"
+        }
+    }
+
+    public static func fromConfigName(_ raw: String?) -> MicCodec {
+        normalizeMicrophoneCodec(raw) == "opus" ? .opus : .pcm
+    }
+}
+
+public func normalizeMicrophoneCodec(_ raw: String?) -> String {
+    let s = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return s == "opus" ? "opus" : "pcm"
+}
+
+public func clampAudioVolume(_ percent: Int) -> Int {
+    min(max(percent, 0), 100)
+}
+
+public func audioVolumePercentToGain(_ percent: Int) -> Float {
+    let p = clampAudioVolume(percent)
+    if p <= 0 { return 0.0 }
+    if p >= 100 { return 1.0 }
+    let x = Double(p) / 100.0
+    return Float(x * sqrt(x))
+}
+
 public enum CursorFlags {
     public static let visible: UInt8 = 0x01
     public static let hasShape: UInt8 = 0x02
