@@ -2775,7 +2775,7 @@ public func computeFloatingDockedX(
     winW: Double,
     workMinX: Double,
     workW: Double,
-    peekWidth: Double = 26.0
+    peekWidth: Double = 28.0
 ) -> Double {
     let safePeek = min(max(peekWidth, 16.0), max(16.0, winW * 0.5))
     switch edge {
@@ -3041,7 +3041,7 @@ public func decideFloatingReleaseTarget(
     wasDocked: FloatingDockEdge = .none,
     velocityX: Double = 0.0,
     bezelPushedEdge: FloatingDockEdge = .none,
-    peekWidth: Double = 26.0,
+    peekWidth: Double = 28.0,
     margin: Double = 12.0,
     allowLeftDock: Bool = true,
     allowRightDock: Bool = true

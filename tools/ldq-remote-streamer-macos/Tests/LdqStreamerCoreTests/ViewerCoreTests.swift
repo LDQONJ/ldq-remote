@@ -560,7 +560,7 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(innerSnap.dockEdge, .none)
         XCTAssertEqual(innerSnap.targetX, 12)
 
-        // Deliberate >= 20% overhang docks left leaving 26pt peek sliver exposed
+        // Deliberate >= 20% overhang docks left leaving 28pt peek sliver exposed
         let leftDock = decideFloatingReleaseTarget(
             currentX: -80,
             currentY: 500,
@@ -572,7 +572,7 @@ final class ViewerCoreTests: XCTestCase {
             workH: 1080
         )
         XCTAssertEqual(leftDock.dockEdge, .left)
-        XCTAssertEqual(leftDock.targetX, -334)
+        XCTAssertEqual(leftDock.targetX, -332)
 
         // High-velocity flick or bezel push docks cleanly
         let flickLeft = decideFloatingReleaseTarget(
@@ -587,7 +587,7 @@ final class ViewerCoreTests: XCTestCase {
             velocityX: -700
         )
         XCTAssertEqual(flickLeft.dockEdge, .left)
-        XCTAssertEqual(flickLeft.targetX, -334)
+        XCTAssertEqual(flickLeft.targetX, -332)
 
         let bezelRight = decideFloatingReleaseTarget(
             currentX: 1550,
@@ -601,7 +601,7 @@ final class ViewerCoreTests: XCTestCase {
             bezelPushedEdge: .right
         )
         XCTAssertEqual(bezelRight.dockEdge, .right)
-        XCTAssertEqual(bezelRight.targetX, 1894)
+        XCTAssertEqual(bezelRight.targetX, 1892)
 
         // Docked window vertical slide stays docked until pulled >= popThreshold or flicked inward
         let stayDocked = decideFloatingReleaseTarget(
@@ -617,7 +617,7 @@ final class ViewerCoreTests: XCTestCase {
             velocityX: 40
         )
         XCTAssertEqual(stayDocked.dockEdge, .left)
-        XCTAssertEqual(stayDocked.targetX, -334)
+        XCTAssertEqual(stayDocked.targetX, -332)
 
         let popOutFromPull = decideFloatingReleaseTarget(
             currentX: -260,
@@ -634,7 +634,7 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(popOutFromPull.targetX, 12)
 
         let popOutFromFlick = decideFloatingReleaseTarget(
-            currentX: -334,
+            currentX: -332,
             currentY: 200,
             winW: 360,
             winH: 202,
@@ -659,7 +659,7 @@ final class ViewerCoreTests: XCTestCase {
             workW: 1920,
             workH: 1055
         )
-        XCTAssertEqual(extremeDrag.x, -334)
+        XCTAssertEqual(extremeDrag.x, -332)
         XCTAssertEqual(extremeDrag.y, 25 + 1055 - 202)
 
         // Multi-monitor seam disables interior docking while preserving outer perimeter dock
@@ -676,7 +676,7 @@ final class ViewerCoreTests: XCTestCase {
 
         // Docked window with >85% offscreen overhang still resolves to its owning display
         let resolvedLeftDockScreen = resolveFloatingTargetScreen(
-            windowX: -334,
+            windowX: -332,
             windowY: 300,
             winW: 360,
             winH: 202,
