@@ -1,5 +1,25 @@
 package main
 
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	macAudioDriverBinaryRel         = "Contents/MacOS/LDQRemoteAudio"
+	macAudioDriverInfoPlistRel      = "Contents/Info.plist"
+	macAudioDriverContentSHAInfoKey = "LDQDriverContentSHA256"
+	// Restart AirPlayXPCHelper before coreaudiod so macOS 26.x does not keep
+	// accumulating duplicate remote-driver interruption handlers across reloads.
+	macCoreAudioReloadCmd = "(/usr/bin/killall -9 AirPlayXPCHelper >/dev/null 2>&1 || true) && /usr/bin/killall -9 coreaudiod"
+)
+
 // MacAudioDriverStatus reports local macOS virtual microphone driver readiness.
 type MacAudioDriverStatus struct {
 	State              string `json:"state"`
@@ -55,4 +75,91 @@ func classifyMacAudioDriverStatus(p macAudioDriverProbe) MacAudioDriverStatus {
 		}
 	}
 	return st
+}
+
+func sha256FileHex(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func parsePlistTopLevelString(data []byte, targetKey string) string {
+	if len(data) == 0 || targetKey == "" {
+		return ""
+	}
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	dictDepth := 0
+	expectValue := false
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if err != io.EOF {
+				return ""
+			}
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "dict":
+				dictDepth++
+				if dictDepth > 1 {
+					expectValue = false
+				}
+			case "key":
+				if dictDepth == 1 {
+					var key string
+					if err := dec.DecodeElement(&key, &t); err != nil {
+						return ""
+					}
+					expectValue = (key == targetKey)
+				}
+			case "string":
+				if dictDepth == 1 && expectValue {
+					var val string
+					if err := dec.DecodeElement(&val, &t); err != nil {
+						return ""
+					}
+					return strings.TrimSpace(val)
+				}
+			default:
+				if dictDepth == 1 && expectValue {
+					expectValue = false
+				}
+			}
+		case xml.EndElement:
+			if t.Name.Local == "dict" && dictDepth > 0 {
+				dictDepth--
+				if dictDepth == 0 {
+					return ""
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// readMacAudioDriverFingerprint returns a stable identity string for a driver bundle.
+// It prefers LDQDriverContentSHA256 from Contents/Info.plist (ignoring app version and
+// code-signature timestamps) and falls back to the raw binary SHA-256 for older bundles.
+func readMacAudioDriverFingerprint(bundleDir string) string {
+	if strings.TrimSpace(bundleDir) == "" {
+		return ""
+	}
+	binPath := filepath.Join(bundleDir, macAudioDriverBinaryRel)
+	if st, err := os.Stat(binPath); err != nil || st.IsDir() {
+		return ""
+	}
+	if plistBytes, err := os.ReadFile(filepath.Join(bundleDir, macAudioDriverInfoPlistRel)); err == nil {
+		if contentSHA := parsePlistTopLevelString(plistBytes, macAudioDriverContentSHAInfoKey); contentSHA != "" {
+			return "content:" + contentSHA
+		}
+	}
+	if binSHA := sha256FileHex(binPath); binSHA != "" {
+		return "bin:" + binSHA
+	}
+	return ""
 }

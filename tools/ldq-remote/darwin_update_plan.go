@@ -478,24 +478,41 @@ if [ -d "$FINAL_APP" ]; then
   if [ -d "$FINAL_APP/Contents/Helpers/LDQ远程终端.app" ]; then
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$FINAL_APP/Contents/Helpers/LDQ远程终端.app" >/dev/null 2>&1 || true
   fi
-  # Sync bundled CoreAudio HAL virtual microphone driver when running elevated (only restarts coreaudiod on first install or binary change).
+  # Sync bundled CoreAudio HAL virtual microphone driver when running elevated
+  # (compares deterministic LDQDriverContentSHA256 to avoid restarting coreaudiod
+  # when only app version or code-signature timestamp changed, and restarts
+  # AirPlayXPCHelper alongside coreaudiod to avoid macOS 26.x handler duplication).
   if [ "$(/usr/bin/id -u)" -eq 0 ]; then
     AUDIO_DRV_SRC="$FINAL_APP/Contents/Resources/LDQRemoteAudio.driver"
     AUDIO_DRV_DST="/Library/Audio/Plug-Ins/HAL/LDQRemoteAudio.driver"
     if [ -d "$AUDIO_DRV_SRC" ] && [ -f "$AUDIO_DRV_SRC/Contents/MacOS/LDQRemoteAudio" ]; then
-      SRC_SHA="$(/usr/bin/shasum -a 256 "$AUDIO_DRV_SRC/Contents/MacOS/LDQRemoteAudio" 2>/dev/null | /usr/bin/awk '{print $1}')"
-      DST_SHA=""
-      if [ -f "$AUDIO_DRV_DST/Contents/MacOS/LDQRemoteAudio" ]; then
-        DST_SHA="$(/usr/bin/shasum -a 256 "$AUDIO_DRV_DST/Contents/MacOS/LDQRemoteAudio" 2>/dev/null | /usr/bin/awk '{print $1}')"
+      SRC_ID=""
+      SRC_CONTENT_SHA="$(/usr/libexec/PlistBuddy -c 'Print :LDQDriverContentSHA256' "$AUDIO_DRV_SRC/Contents/Info.plist" 2>/dev/null | /usr/bin/tr -d '[:space:]' || true)"
+      if [ -n "$SRC_CONTENT_SHA" ]; then
+        SRC_ID="content:${SRC_CONTENT_SHA}"
+      else
+        SRC_BIN_SHA="$(/usr/bin/shasum -a 256 "$AUDIO_DRV_SRC/Contents/MacOS/LDQRemoteAudio" 2>/dev/null | /usr/bin/awk '{print $1}' || true)"
+        [ -n "$SRC_BIN_SHA" ] && SRC_ID="bin:${SRC_BIN_SHA}"
       fi
-      if [ -n "$SRC_SHA" ] && [ "$SRC_SHA" != "$DST_SHA" ]; then
+      DST_ID=""
+      if [ -f "$AUDIO_DRV_DST/Contents/MacOS/LDQRemoteAudio" ]; then
+        DST_CONTENT_SHA="$(/usr/libexec/PlistBuddy -c 'Print :LDQDriverContentSHA256' "$AUDIO_DRV_DST/Contents/Info.plist" 2>/dev/null | /usr/bin/tr -d '[:space:]' || true)"
+        if [ -n "$DST_CONTENT_SHA" ]; then
+          DST_ID="content:${DST_CONTENT_SHA}"
+        else
+          DST_BIN_SHA="$(/usr/bin/shasum -a 256 "$AUDIO_DRV_DST/Contents/MacOS/LDQRemoteAudio" 2>/dev/null | /usr/bin/awk '{print $1}' || true)"
+          [ -n "$DST_BIN_SHA" ] && DST_ID="bin:${DST_BIN_SHA}"
+        fi
+      fi
+      if [ -n "$SRC_ID" ] && [ "$SRC_ID" != "$DST_ID" ]; then
         /bin/mkdir -p "/Library/Audio/Plug-Ins/HAL" >/dev/null 2>&1 || true
         /bin/rm -rf "$AUDIO_DRV_DST" >/dev/null 2>&1 || true
         if /usr/bin/ditto "$AUDIO_DRV_SRC" "$AUDIO_DRV_DST" >/dev/null 2>&1; then
           /usr/sbin/chown -R root:wheel "$AUDIO_DRV_DST" >/dev/null 2>&1 || true
           /usr/bin/xattr -cr "$AUDIO_DRV_DST" >/dev/null 2>&1 || true
+          /usr/bin/killall -9 AirPlayXPCHelper >/dev/null 2>&1 || true
           /usr/bin/killall -9 coreaudiod >/dev/null 2>&1 || true
-          echo "=== synced LDQRemoteAudio.driver and reloaded coreaudiod ==="
+          echo "=== synced LDQRemoteAudio.driver and reloaded AirPlayXPCHelper + coreaudiod ==="
         fi
       fi
     fi

@@ -72,8 +72,6 @@ static int ldq_ca_probe_mac_virtual_mic(int* outLdqActive, int* outBlackHoleAvai
 import "C"
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -84,19 +82,9 @@ import (
 )
 
 const (
-	macAudioDriverBundleName   = "LDQRemoteAudio.driver"
-	macAudioDriverHALInstall   = "/Library/Audio/Plug-Ins/HAL/LDQRemoteAudio.driver"
-	macAudioDriverBinaryRel    = "Contents/MacOS/LDQRemoteAudio"
+	macAudioDriverBundleName = "LDQRemoteAudio.driver"
+	macAudioDriverHALInstall = "/Library/Audio/Plug-Ins/HAL/LDQRemoteAudio.driver"
 )
-
-func sha256FileHex(path string) string {
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) == 0 {
-		return ""
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
 
 func resolveBundledMacAudioDriverPath() string {
 	cands := make([]string, 0, 4)
@@ -119,17 +107,16 @@ func resolveBundledMacAudioDriverPath() string {
 }
 
 func probeMacAudioDriverStatus() MacAudioDriverStatus {
-	installedBin := filepath.Join(macAudioDriverHALInstall, macAudioDriverBinaryRel)
-	installedSHA := sha256FileHex(installedBin)
-	installed := installedSHA != ""
+	installedID := readMacAudioDriverFingerprint(macAudioDriverHALInstall)
+	installed := installedID != ""
 
 	bundledPath := resolveBundledMacAudioDriverPath()
-	bundledSHA := ""
+	bundledID := ""
 	if bundledPath != "" {
-		bundledSHA = sha256FileHex(filepath.Join(bundledPath, macAudioDriverBinaryRel))
+		bundledID = readMacAudioDriverFingerprint(bundledPath)
 	}
-	bundledAvail := bundledSHA != ""
-	updateAvail := installed && bundledAvail && installedSHA != bundledSHA
+	bundledAvail := bundledID != ""
+	updateAvail := installed && bundledAvail && installedID != bundledID
 
 	var ldqActive C.int
 	var bhAvail C.int
@@ -190,9 +177,10 @@ func (a *App) InstallMacAudioDriver() (MacAudioDriverActionResult, error) {
 		// If already installed on disk but not loaded by coreaudiod, offer a reload.
 		if _, err := os.Stat(filepath.Join(macAudioDriverHALInstall, macAudioDriverBinaryRel)); err == nil {
 			script := fmt.Sprintf(
-				"/usr/sbin/chown -R root:wheel %s && /usr/bin/xattr -cr %s && /usr/bin/killall -9 coreaudiod",
+				"/usr/sbin/chown -R root:wheel %s && /usr/bin/xattr -cr %s && %s",
 				shellSingleQuoteDarwin(macAudioDriverHALInstall),
 				shellSingleQuoteDarwin(macAudioDriverHALInstall),
+				macCoreAudioReloadCmd,
 			)
 			if err := runPrivilegedDarwinShell(script); err != nil {
 				return MacAudioDriverActionResult{}, err
@@ -207,12 +195,13 @@ func (a *App) InstallMacAudioDriver() (MacAudioDriverActionResult, error) {
 	}
 
 	script := fmt.Sprintf(
-		"/bin/mkdir -p /Library/Audio/Plug-Ins/HAL && /bin/rm -rf %s && /usr/bin/ditto %s %s && /usr/sbin/chown -R root:wheel %s && /usr/bin/xattr -cr %s && /usr/bin/killall -9 coreaudiod",
+		"/bin/mkdir -p /Library/Audio/Plug-Ins/HAL && /bin/rm -rf %s && /usr/bin/ditto %s %s && /usr/sbin/chown -R root:wheel %s && /usr/bin/xattr -cr %s && %s",
 		shellSingleQuoteDarwin(macAudioDriverHALInstall),
 		shellSingleQuoteDarwin(src),
 		shellSingleQuoteDarwin(macAudioDriverHALInstall),
 		shellSingleQuoteDarwin(macAudioDriverHALInstall),
 		shellSingleQuoteDarwin(macAudioDriverHALInstall),
+		macCoreAudioReloadCmd,
 	)
 	if err := runPrivilegedDarwinShell(script); err != nil {
 		return MacAudioDriverActionResult{}, err
@@ -239,8 +228,9 @@ func (a *App) UninstallMacAudioDriver() (MacAudioDriverActionResult, error) {
 		}, nil
 	}
 	script := fmt.Sprintf(
-		"/bin/rm -rf %s && /usr/bin/killall -9 coreaudiod",
+		"/bin/rm -rf %s && %s",
 		shellSingleQuoteDarwin(macAudioDriverHALInstall),
+		macCoreAudioReloadCmd,
 	)
 	if err := runPrivilegedDarwinShell(script); err != nil {
 		return MacAudioDriverActionResult{}, err

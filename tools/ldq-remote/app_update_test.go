@@ -478,6 +478,8 @@ func TestDarwinSelfUpdatePlanAndScriptGeneration(t *testing.T) {
 		darwinSelfUpdaterActiveFlag,
 		`STAGE_WORK="/private/tmp/ldq-remote-upd-run.$$"`,
 		darwinUpdaterPlistPath,
+		`LDQDriverContentSHA256`,
+		`/usr/bin/killall -9 AirPlayXPCHelper`,
 	} {
 		if !strings.Contains(script, needle) {
 			t.Fatalf("expected generated update script to contain %q", needle)

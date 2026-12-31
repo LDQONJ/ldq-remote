@@ -33,14 +33,18 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 ARCH_FLAGS=()
+CANON_ARCH=""
 case "$ARCH" in
   universal|all)
+    CANON_ARCH="universal"
     ARCH_FLAGS=(-arch arm64 -arch x86_64)
     ;;
   arm64)
+    CANON_ARCH="arm64"
     ARCH_FLAGS=(-arch arm64)
     ;;
   x86_64|amd64)
+    CANON_ARCH="x86_64"
     ARCH_FLAGS=(-arch x86_64)
     ;;
   *)
@@ -48,6 +52,19 @@ case "$ARCH" in
     exit 2
     ;;
 esac
+
+# Compute a deterministic content hash from driver inputs (excluding app version
+# stamps and code-signature timestamps) so app updates skip needless coreaudiod
+# restarts when the driver itself has not changed.
+CONTENT_SHA="$(
+  {
+    printf 'arch=%s\nmin_macos=13.0\n' "${CANON_ARCH}"
+    printf 'file=LDQRemoteAudio.c\n'
+    cat "${SCRIPT_DIR}/LDQRemoteAudio.c"
+    printf '\nfile=Info.plist\n'
+    cat "${SCRIPT_DIR}/Info.plist"
+  } | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}'
+)"
 
 BUNDLE_DIR="${OUT_DIR}/LDQRemoteAudio.driver"
 rm -rf "$BUNDLE_DIR"
@@ -59,6 +76,10 @@ if [[ -n "$CLEAN_VER" ]]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${CLEAN_VER}" "${BUNDLE_DIR}/Contents/Info.plist" >/dev/null 2>&1 || true
   /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${CLEAN_VER}" "${BUNDLE_DIR}/Contents/Info.plist" >/dev/null 2>&1 || true
 fi
+if [[ -n "$CONTENT_SHA" ]]; then
+  /usr/libexec/PlistBuddy -c "Delete :LDQDriverContentSHA256" "${BUNDLE_DIR}/Contents/Info.plist" >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c "Add :LDQDriverContentSHA256 string ${CONTENT_SHA}" "${BUNDLE_DIR}/Contents/Info.plist" >/dev/null
+fi
 
 clang -std=c11 -O2 -Wall -Wextra -Werror \
   -bundle "${ARCH_FLAGS[@]}" -mmacosx-version-min=13.0 \
@@ -67,4 +88,4 @@ clang -std=c11 -O2 -Wall -Wextra -Werror \
   -o "${BUNDLE_DIR}/Contents/MacOS/LDQRemoteAudio"
 
 chmod 0755 "${BUNDLE_DIR}/Contents/MacOS/LDQRemoteAudio"
-echo "[audio-driver] Built ${BUNDLE_DIR} (${ARCH}, version=${CLEAN_VER})"
+echo "[audio-driver] Built ${BUNDLE_DIR} (${CANON_ARCH}, version=${CLEAN_VER}, content=${CONTENT_SHA:0:12})"
