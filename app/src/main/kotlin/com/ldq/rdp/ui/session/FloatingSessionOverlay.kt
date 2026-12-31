@@ -67,6 +67,7 @@ class FloatingSessionOverlay(
   private val onCloseSession: () -> Unit,
   private val onToggleMute: () -> Unit,
   private val onReturnFullscreen: () -> Unit,
+  private val onReconnect: () -> Unit = {},
   private val onFocusChanged: (Boolean) -> Unit = {},
 ) : FloatingOverlayHandle {
   private val appContext = context.applicationContext
@@ -81,9 +82,20 @@ class FloatingSessionOverlay(
   private var transitionCoverView: ImageView? = null
   private var controlsOverlay: FrameLayout? = null
   private var edgeHandleView: ImageView? = null
+  private var statusOverlay: LinearLayout? = null
+  private var statusOverlayText: TextView? = null
+  private var statusReconnectBtn: TextView? = null
   private var muteButton: ImageButton? = null
   private var hostLabelView: TextView? = null
   private var positionAnimator: ValueAnimator? = null
+  private var undockedWidth: Int = 0
+  private var undockedHeight: Int = 0
+  private var undockedCenterY: Int = 0
+  private var isTabCollapsed: Boolean = false
+  private var connectionStatusVisible: Boolean = false
+  private var connectionStatusText: String = ""
+  private var connectionCanReconnect: Boolean = false
+  private var connectionConnecting: Boolean = false
 
   private var boundEngine: RdpEngine? = null
   private var boundSurface: Surface? = null
@@ -122,6 +134,9 @@ class FloatingSessionOverlay(
         coverRetryCount += 1
         runCatching { boundEngine?.requestKeyFrame() }
         mainHandler.postDelayed(this, COVER_IDR_RETRY_INTERVAL_MS)
+      } else {
+        awaitingFirstLiveFrame = false
+        fadeOutTransitionCover()
       }
     }
   }
@@ -343,9 +358,44 @@ class FloatingSessionOverlay(
   }
 
   private fun refreshFocusBorder() {
-    val strokeW = dpF(1.5f).roundToInt().coerceAtLeast(1)
-    val color = if (isWindowFocused) Color.argb(145, 59, 130, 246) else Color.argb(54, 255, 255, 255)
+    if (isTabCollapsed) return
+    val strokeW = dp(1)
+    val color = if (controlsVisible || dockEdge != DockEdge.NONE) {
+      Color.argb(77, 255, 255, 255)
+    } else {
+      Color.argb(46, 255, 255, 255)
+    }
     outerBgDrawable?.setStroke(strokeW, color)
+  }
+
+  private fun applyCardOrTabShape(tabEdge: DockEdge?) {
+    val root = rootView ?: return
+    val bg = outerBgDrawable ?: return
+    if (tabEdge == null || tabEdge == DockEdge.NONE) {
+      val r = dpF(10f)
+      bg.cornerRadius = r
+      bg.setColor(Color.rgb(10, 10, 12))
+      bg.setStroke(dp(1), if (controlsVisible) Color.argb(77, 255, 255, 255) else Color.argb(46, 255, 255, 255))
+      root.outlineProvider = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+          if (view.width > 0 && view.height > 0) {
+            outline.setRoundRect(0, 0, view.width, view.height, r)
+          }
+        }
+      }
+      root.invalidateOutline()
+      return
+    }
+    val r = dpF(12f)
+    bg.cornerRadii = if (tabEdge == DockEdge.LEFT) {
+      floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+    } else {
+      floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+    }
+    bg.setColor(Color.argb(224, 16, 16, 20))
+    bg.setStroke(dp(1), Color.argb(72, 255, 255, 255))
+    root.outlineProvider = ViewOutlineProvider.BACKGROUND
+    root.invalidateOutline()
   }
 
   override fun updateMuteLocked(locked: Boolean) {
@@ -374,7 +424,33 @@ class FloatingSessionOverlay(
     mainHandler.post { applyCurrentSizeAndClamp() }
   }
 
-  override fun updateConnectionStatus(connecting: Boolean, statusText: String?, canReconnect: Boolean) = Unit
+  override fun updateConnectionStatus(connecting: Boolean, statusText: String?, canReconnect: Boolean) {
+    val msg = statusText?.trim().orEmpty()
+    val visible = connecting || canReconnect || msg.isNotEmpty()
+    connectionConnecting = connecting
+    connectionStatusText = msg
+    connectionCanReconnect = canReconnect
+    connectionStatusVisible = visible
+    mainHandler.post {
+      if (visible && (canReconnect || msg.isNotEmpty()) && dockEdge != DockEdge.NONE) {
+        revealIfDocked()
+      }
+      refreshStatusOverlay()
+    }
+  }
+
+  private fun refreshStatusOverlay() {
+    val overlay = statusOverlay ?: return
+    if (!connectionStatusVisible || isTabCollapsed) {
+      overlay.visibility = View.GONE
+      return
+    }
+    statusOverlayText?.text = connectionStatusText.ifBlank {
+      if (connectionConnecting) "正在连接…" else "连接已中断"
+    }
+    statusReconnectBtn?.visibility = if (connectionCanReconnect) View.VISIBLE else View.GONE
+    overlay.visibility = View.VISIBLE
+  }
 
   override fun updateAndroidHostToggles(keepUnlocked: Boolean, dimScreen: Boolean) = Unit
 
@@ -406,11 +482,16 @@ class FloatingSessionOverlay(
     textureView = null
     controlsOverlay = null
     edgeHandleView = null
+    statusOverlay = null
+    statusOverlayText = null
+    statusReconnectBtn = null
     muteButton = null
     hostLabelView = null
     isShowing = false
     controlsVisible = false
     dockEdge = DockEdge.NONE
+    isTabCollapsed = false
+    connectionStatusVisible = false
 
     val s = boundSurface
     boundSurface = null
@@ -427,7 +508,7 @@ class FloatingSessionOverlay(
   }
 
   private fun buildOverlayViews(hostTitle: String): FrameLayout {
-    val cornerRadiusPx = dpF(6f)
+    val cornerRadiusPx = dpF(10f)
     val roundedOutlineProvider = object : ViewOutlineProvider() {
       override fun getOutline(view: View, outline: Outline) {
         if (view.width > 0 && view.height > 0) {
@@ -461,9 +542,9 @@ class FloatingSessionOverlay(
       }
     }.apply {
       val bg = GradientDrawable().apply {
-        setColor(Color.BLACK)
+        setColor(Color.rgb(10, 10, 12))
         cornerRadius = cornerRadiusPx
-        setStroke(dpF(1.5f).roundToInt().coerceAtLeast(1), Color.argb(145, 59, 130, 246))
+        setStroke(dp(1), Color.argb(46, 255, 255, 255))
       }
       outerBgDrawable = bg
       background = bg
@@ -622,20 +703,62 @@ class FloatingSessionOverlay(
       ),
     )
 
-    // Exposed peek handle shown inside the visible sliver when tucked against left/right screen edge.
-    val edgeHandle = ImageView(appContext).apply {
+    val statusBox = LinearLayout(appContext).apply {
+      orientation = LinearLayout.VERTICAL
+      gravity = Gravity.CENTER
+      setBackgroundColor(Color.argb(188, 13, 15, 21))
+      setPadding(dp(12), dp(12), dp(12), dp(12))
+      visibility = View.GONE
+    }
+    statusOverlay = statusBox
+    val statusTv = TextView(appContext).apply {
+      setTextColor(Color.rgb(0xEC, 0xEF, 0xF5))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+      gravity = Gravity.CENTER
+    }
+    statusOverlayText = statusTv
+    statusBox.addView(statusTv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+    val reconnectTv = TextView(appContext).apply {
+      text = "重新连接"
+      setTextColor(Color.rgb(0x11, 0x13, 0x19))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+      typeface = Typeface.DEFAULT_BOLD
+      setPadding(dp(12), dp(5), dp(12), dp(5))
       background = GradientDrawable().apply {
-        cornerRadius = dpF(9f)
-        setColor(Color.argb(185, 16, 16, 20))
-        setStroke(dp(1), Color.argb(72, 255, 255, 255))
+        setColor(Color.rgb(0xF5, 0xF7, 0xFB))
+        cornerRadius = dpF(999f)
       }
+      setOnClickListener { onReconnect() }
+      visibility = View.GONE
+    }
+    statusReconnectBtn = reconnectTv
+    statusBox.addView(
+      reconnectTv,
+      LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+        topMargin = dp(8)
+      },
+    )
+    outer.addView(
+      statusBox,
+      FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.MATCH_PARENT,
+      ),
+    )
+
+    // Uniform 28×84dp exposed dock tab (shown when docked or dragging past left/right edge).
+    val edgeHandle = ImageView(appContext).apply {
       scaleType = ImageView.ScaleType.CENTER_INSIDE
       visibility = View.GONE
     }
     edgeHandleView = edgeHandle
     outer.addView(
       edgeHandle,
-      FrameLayout.LayoutParams(dp(18), dp(56), Gravity.START or Gravity.CENTER_VERTICAL),
+      FrameLayout.LayoutParams(
+        FloatingWindowGeometry.defaultPeekWidthPx(density),
+        FloatingWindowGeometry.defaultPeekHeightPx(density),
+        Gravity.START or Gravity.CENTER_VERTICAL,
+      ),
     )
 
     return outer
@@ -696,8 +819,8 @@ class FloatingSessionOverlay(
 
         override fun onDoubleTap(e: MotionEvent): Boolean {
           if (dockEdge != DockEdge.NONE) {
-            dockEdge = DockEdge.NONE
-            updateEdgeHandleVisual(DockEdge.NONE, previewAlpha = 0f)
+            popOutFromDock()
+            return true
           }
           isLargeSize = !isLargeSize
           applyCurrentSizeAndClamp()
@@ -823,59 +946,159 @@ class FloatingSessionOverlay(
     )
 
     dockEdge = decision.dockEdge
-    updateEdgeHandleVisual(decision.dockEdge, previewAlpha = 1f)
-
-    val poppingOut = prevDock != DockEdge.NONE && decision.dockEdge == DockEdge.NONE
-    animateWindowTo(
+    if (decision.dockEdge != DockEdge.NONE) {
+      if (prevDock == DockEdge.NONE) {
+        undockedWidth = params.width
+        undockedHeight = params.height
+      }
+      val midY = params.y + params.height / 2
+      undockedCenterY = midY
+      val (dockW, dockH) = FloatingWindowGeometry.computeDockedWindowSize(
+        screenWidthPx = screenW,
+        screenHeightPx = screenH,
+        density = density,
+        curWidth = undockedWidth,
+        curHeight = undockedHeight,
+        peekWidthPx = peekW,
+      )
+      val targetX = FloatingWindowGeometry.dockedX(decision.dockEdge, dockW, screenW, peekW)
+      val minY = topInset.coerceAtLeast(margin)
+      val maxY = (screenH - dockH - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
+      val targetY = (midY - dockH / 2).coerceIn(minY, maxY)
+      isTabCollapsed = false
+      controlsOverlay?.visibility = View.GONE
+      controlsVisible = false
+      refreshFocusBorder()
+      updateEdgeHandleVisual(decision.dockEdge, previewAlpha = 1f)
+      animateWindowBounds(
+        targetX = targetX,
+        targetY = targetY,
+        targetW = dockW,
+        targetH = dockH,
+        useSpringPop = false,
+      )
+      return
+    }
+    val poppingOut = prevDock != DockEdge.NONE
+    updateEdgeHandleVisual(DockEdge.NONE, previewAlpha = 0f)
+    if (poppingOut) {
+      val (rw, rh) = if (undockedWidth > 0 && undockedHeight > 0) {
+        undockedWidth to undockedHeight
+      } else {
+        FloatingWindowGeometry.computeWindowSize(screenW, screenH, density, remoteWidth, remoteHeight, isLargeSize)
+      }
+      val midY = params.y + params.height / 2
+      val minX = margin
+      val maxX = (screenW - rw - margin).coerceAtLeast(minX)
+      val minY = topInset.coerceAtLeast(margin)
+      val maxY = (screenH - rh - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
+      animateWindowBounds(
+        targetX = decision.targetX.coerceIn(minX, maxX),
+        targetY = (midY - rh / 2).coerceIn(minY, maxY),
+        targetW = rw,
+        targetH = rh,
+        useSpringPop = true,
+      )
+      return
+    }
+    animateWindowBounds(
       targetX = decision.targetX,
       targetY = decision.targetY,
-      useSpringPop = poppingOut,
+      targetW = params.width,
+      targetH = params.height,
+      useSpringPop = false,
     )
   }
 
   private fun popOutFromDock() {
     val params = layoutParams ?: return
+    val prevEdge = dockEdge
+    if (prevEdge == DockEdge.NONE) return
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
     val margin = dp(12)
-    val maxY = (screenH - params.height - bottomInset.coerceAtLeast(margin))
-      .coerceAtLeast(topInset.coerceAtLeast(margin))
-    val targetY = params.y.coerceIn(topInset.coerceAtLeast(margin), maxY)
-    val targetX = if (dockEdge == DockEdge.RIGHT) {
-      (screenW - params.width - margin).coerceAtLeast(margin)
+    val (targetW, targetH) = if (undockedWidth > 0 && undockedHeight > 0) {
+      undockedWidth to undockedHeight
+    } else {
+      FloatingWindowGeometry.computeWindowSize(screenW, screenH, density, remoteWidth, remoteHeight, isLargeSize)
+    }
+    val midY = params.y + params.height / 2
+    val minY = topInset.coerceAtLeast(margin)
+    val maxY = (screenH - targetH - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
+    val targetY = (midY - targetH / 2).coerceIn(minY, maxY)
+    val targetX = if (prevEdge == DockEdge.RIGHT) {
+      (screenW - targetW - margin).coerceAtLeast(margin)
     } else {
       margin
     }
+    isTabCollapsed = false
     dockEdge = DockEdge.NONE
+    textureView?.visibility = View.VISIBLE
+    applyCardOrTabShape(null)
+    refreshStatusOverlay()
     updateEdgeHandleVisual(DockEdge.NONE, previewAlpha = 0f)
-    animateWindowTo(targetX = targetX, targetY = targetY, useSpringPop = true)
+    animateWindowBounds(
+      targetX = targetX,
+      targetY = targetY,
+      targetW = targetW,
+      targetH = targetH,
+      useSpringPop = true,
+    )
   }
 
-  private fun animateWindowTo(targetX: Int, targetY: Int, useSpringPop: Boolean) {
+  private fun animateWindowBounds(
+    targetX: Int,
+    targetY: Int,
+    targetW: Int,
+    targetH: Int,
+    useSpringPop: Boolean,
+    onEnd: (() -> Unit)? = null,
+  ) {
     val root = rootView ?: return
     val params = layoutParams ?: return
     positionAnimator?.cancel()
 
     val startX = params.x
     val startY = params.y
-    if (startX == targetX && startY == targetY) {
+    val startW = params.width
+    val startH = params.height
+    if (startX == targetX && startY == targetY && startW == targetW && startH == targetH) {
+      onEnd?.invoke()
       return
     }
 
     positionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-      duration = if (useSpringPop) 280L else 220L
-      interpolator = if (useSpringPop) {
-        OvershootInterpolator(0.85f)
-      } else {
-        DecelerateInterpolator(2.1f)
-      }
+      duration = if (useSpringPop) 300L else 260L
+      interpolator = android.view.animation.LinearInterpolator()
       addUpdateListener { anim ->
-        val f = anim.animatedValue as Float
-        params.x = (startX + (targetX - startX) * f).roundToInt()
-        params.y = (startY + (targetY - startY) * f).roundToInt()
+        val t = (anim.animatedValue as Float).coerceIn(0f, 1f)
+        val inv = 1f - t
+        val cubicOut = 1f - inv * inv * inv
+        val easeX = if (useSpringPop) {
+          val s = 0.60f
+          val u = t - 1f
+          u * u * ((s + 1f) * u + s) + 1f
+        } else {
+          cubicOut
+        }
+        params.x = (startX + (targetX - startX) * easeX).roundToInt()
+        params.y = (startY + (targetY - startY) * cubicOut).roundToInt()
+        params.width = (startW + (targetW - startW) * cubicOut).roundToInt().coerceAtLeast(1)
+        params.height = (startH + (targetH - startH) * cubicOut).roundToInt().coerceAtLeast(1)
         if (root.isAttachedToWindow) {
           runCatching { windowManager.updateViewLayout(root, params) }
         }
+      }
+      if (onEnd != null) {
+        addListener(object : android.animation.AnimatorListenerAdapter() {
+          private var canceled = false
+          override fun onAnimationCancel(animation: android.animation.Animator) {
+            canceled = true
+          }
+          override fun onAnimationEnd(animation: android.animation.Animator) {
+            if (!canceled) onEnd()
+          }
+        })
       }
       start()
     }
@@ -885,6 +1108,9 @@ class FloatingSessionOverlay(
     val root = rootView ?: return
     val params = layoutParams ?: return
     positionAnimator?.cancel()
+
+    val oldCenterX = params.x + params.width / 2
+    val oldCenterY = params.y + params.height / 2
 
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
@@ -899,51 +1125,72 @@ class FloatingSessionOverlay(
       remoteHeight = remoteHeight,
       large = isLargeSize,
     )
+    undockedWidth = newW
+    undockedHeight = newH
+
+    if (dockEdge != DockEdge.NONE) {
+      val (dockW, dockH) = FloatingWindowGeometry.computeDockedWindowSize(
+        screenWidthPx = screenW,
+        screenHeightPx = screenH,
+        density = density,
+        curWidth = newW,
+        curHeight = newH,
+        peekWidthPx = peekW,
+      )
+      val minY = topInset.coerceAtLeast(margin)
+      val maxY = (screenH - dockH - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
+      params.x = FloatingWindowGeometry.dockedX(dockEdge, dockW, screenW, peekW)
+      params.y = (oldCenterY - dockH / 2).coerceIn(minY, maxY)
+      params.width = dockW
+      params.height = dockH
+      if (root.isAttachedToWindow) {
+        runCatching { windowManager.updateViewLayout(root, params) }
+      }
+      return
+    }
+
     params.width = newW
     params.height = newH
 
     val minY = topInset.coerceAtLeast(margin)
     val maxY = (screenH - newH - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
-    val clampedY = params.y.coerceIn(minY, maxY)
-
-    if (dockEdge != DockEdge.NONE) {
-      params.x = FloatingWindowGeometry.dockedX(dockEdge, newW, screenW, peekW)
-      params.y = clampedY
-    } else {
-      val centerX = params.x + params.width / 2
-      val centerY = params.y + params.height / 2
-      val (clampedX, newClampedY) = FloatingWindowGeometry.clampPosition(
-        x = centerX - newW / 2,
-        y = centerY - newH / 2,
-        winWidth = newW,
-        winHeight = newH,
-        screenWidth = screenW,
-        screenHeight = screenH,
-        marginPx = dp(8),
-      )
-      params.x = clampedX
-      params.y = newClampedY.coerceIn(minY, maxY)
-    }
+    val (clampedX, newClampedY) = FloatingWindowGeometry.clampPosition(
+      x = oldCenterX - newW / 2,
+      y = oldCenterY - newH / 2,
+      winWidth = newW,
+      winHeight = newH,
+      screenWidth = screenW,
+      screenHeight = screenH,
+      marginPx = dp(8),
+    )
+    params.x = clampedX
+    params.y = newClampedY.coerceIn(minY, maxY)
 
     if (root.isAttachedToWindow) {
       runCatching { windowManager.updateViewLayout(root, params) }
     }
   }
 
-  private fun updateEdgeHandleVisual(edge: DockEdge, previewAlpha: Float) {
+  private fun updateEdgeHandleVisual(edge: DockEdge, previewAlpha: Float, fullTab: Boolean = false) {
+    _unused(fullTab)
     val handle = edgeHandleView ?: return
     if (edge == DockEdge.NONE || previewAlpha <= 0f) {
       handle.visibility = View.GONE
       return
     }
     val lp = (handle.layoutParams as? FrameLayout.LayoutParams) ?: return
+    lp.width = dp(18)
+    lp.height = dp(56)
+    handle.background = GradientDrawable().apply {
+      cornerRadius = dpF(9f)
+      setColor(Color.argb(200, 16, 16, 20))
+      setStroke(dp(1), Color.argb(77, 255, 255, 255))
+    }
     if (edge == DockEdge.LEFT) {
-      // Docked on left screen edge: the right edge sliver of the view remains on-screen.
       lp.gravity = Gravity.END or Gravity.CENTER_VERTICAL
       lp.marginStart = 0
       lp.marginEnd = dp(5)
     } else {
-      // Docked on right screen edge: the left edge sliver of the view remains on-screen.
       lp.gravity = Gravity.START or Gravity.CENTER_VERTICAL
       lp.marginStart = dp(5)
       lp.marginEnd = 0
@@ -954,11 +1201,14 @@ class FloatingSessionOverlay(
     handle.visibility = View.VISIBLE
   }
 
+  private fun _unused(@Suppress("UNUSED_PARAMETER") flag: Boolean) = Unit
+
   private fun setControlsVisible(visible: Boolean) {
     controlsVisible = visible
     mainHandler.removeCallbacks(autoHideRunnable)
-    controlsOverlay?.visibility = if (visible) View.VISIBLE else View.GONE
-    if (visible) {
+    controlsOverlay?.visibility = if (visible && !isTabCollapsed) View.VISIBLE else View.GONE
+    refreshFocusBorder()
+    if (visible && !isTabCollapsed) {
       scheduleAutoHide()
     }
   }

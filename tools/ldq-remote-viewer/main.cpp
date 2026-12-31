@@ -1139,17 +1139,9 @@ void fitAndMoveFloatingWindow(ViewerApp* app, int aspectW, int aspectH, bool kee
   int nextY = desiredY;
   const stream::FloatingDockEdge dockEdge = app->hud.floatingDockEdge();
   if (dockEdge != stream::FloatingDockEdge::NONE) {
-    const int peekW = stream::computeFloatingDockPeekWidthPx(dpi);
-    nextX = stream::computeFloatingDockedX(dockEdge, targetW, workX, workW, peekW);
-    int curY = desiredY;
-    if (GetWindowRect(app->mainHwnd, &wr)) {
-      curY = wr.top;
-    }
-    int unusedX = 0;
-    stream::clampFloatingPosition(workX + marginPx, curY, targetW, targetH, workX, workY, workW, workH, marginPx, 0, unusedX, nextY);
-  } else {
-    stream::clampFloatingPosition(desiredX, desiredY, targetW, targetH, workX, workY, workW, workH, marginPx, snapPx, nextX, nextY);
+    app->hud.popOutFloatingFromDock();
   }
+  stream::clampFloatingPosition(desiredX, desiredY, targetW, targetH, workX, workY, workW, workH, marginPx, snapPx, nextX, nextY);
 
   SetWindowPos(app->mainHwnd, HWND_TOPMOST, nextX, nextY, targetW, targetH, SWP_NOACTIVATE | SWP_FRAMECHANGED);
   if (app->isDirectStream) {
@@ -1198,13 +1190,15 @@ void focusViewerWindow(ViewerApp* app) {
     if (app->isDirectStream) ::SetFocus(hwnd);
     else app->rdp.focusControl();
   }
+  if (app->isFloating && app->hud.floatingDockEdge() != stream::FloatingDockEdge::NONE) {
+    app->hud.popOutFloatingFromDock();
+  }
   app->hud.syncZOrder(true);
 }
 
 void applyFloatingMode(ViewerApp* app, bool wantFloating) {
   if (!app || !app->mainHwnd || app->isFloating == wantFloating) return;
   if (wantFloating) {
-    app->hud.closePanel();
     if (app->isDirectStream) {
       app->directStream.setMicrophoneEnabled(false);
       app->interceptor.advanceReleaseGeneration();
@@ -1225,6 +1219,7 @@ void applyFloatingMode(ViewerApp* app, bool wantFloating) {
     app->isFullscreen = false;
     app->isFloatingLarge = false;
     app->isFloating = true;
+    app->hud.closePanel();
     syncAndroidBottomNavLayout(app, false, 0);
     app->hud.resetFloatingDockState();
 
@@ -3132,10 +3127,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     refreshHudState(app.get());
   };
   hudCb.onPanelClosed = [&]() {
-    if (app->isDirectStream) {
-      ::SetFocus(app->mainHwnd);
-    } else {
-      app->rdp.focusControl();
+    if (!app->isFloating) {
+      if (app->isDirectStream) {
+        ::SetFocus(app->mainHwnd);
+      } else {
+        app->rdp.focusControl();
+      }
     }
     syncInterceptAndHud(app.get());
     PostMessageW(app->mainHwnd, kMsgResyncIntercept, app->isDirectStream ? 0 : 1, 0);
@@ -3414,13 +3411,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     if (msg.message == WM_KEYDOWN && msg.wParam == VK_HOME &&
         (GetKeyState(VK_CONTROL) & 0x8000) && (GetKeyState(VK_MENU) & 0x8000) &&
         !(msg.lParam & (1 << 30))) {
+      if (app->isFloating) {
+        applyFloatingMode(app.get(), false);
+      }
       app->hud.openControlPanel();
       syncInterceptAndHud(app.get());
       continue;
     }
     if (ldq_viewer::stream::shouldTranslateStreamMessage(
             app->isDirectStream,
-            app->hud.isPanelOpen() || app->isHostUpdating,
+            app->hud.isPanelOpen() || app->isHostUpdating || app->isFloating,
             msg.message,
             msg.wParam,
             app->cfg.isAndroidHost())) {

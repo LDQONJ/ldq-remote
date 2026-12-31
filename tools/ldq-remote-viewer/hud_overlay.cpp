@@ -982,9 +982,26 @@ void drawSideChevron(ID2D1RenderTarget* rt, float cx, float cy, float size, bool
 }
 
 void queryMonitorDockAllowance(const MONITORINFO& mi, bool& allowLeft, bool& allowRight) {
-  const LONG midY = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
-  allowLeft = (MonitorFromPoint(POINT{mi.rcMonitor.left - 8, midY}, MONITOR_DEFAULTTONULL) == nullptr);
-  allowRight = (MonitorFromPoint(POINT{mi.rcMonitor.right + 8, midY}, MONITOR_DEFAULTTONULL) == nullptr);
+  struct Probe {
+    RECT cur{};
+    bool hasLeft = false;
+    bool hasRight = false;
+  } probe{mi.rcMonitor};
+  EnumDisplayMonitors(
+      nullptr, nullptr,
+      [](HMONITOR, HDC, LPRECT lprc, LPARAM dwData) -> BOOL {
+        auto* p = reinterpret_cast<Probe*>(dwData);
+        if (!lprc) return TRUE;
+        if (EqualRect(lprc, &p->cur)) return TRUE;
+        const LONG overlapY = min(p->cur.bottom, lprc->bottom) - max(p->cur.top, lprc->top);
+        if (overlapY <= 8) return TRUE;
+        if (std::abs(lprc->right - p->cur.left) <= 8) p->hasLeft = true;
+        if (std::abs(lprc->left - p->cur.right) <= 8) p->hasRight = true;
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&probe));
+  allowLeft = !probe.hasLeft;
+  allowRight = !probe.hasRight;
 }
 
 }  // namespace
@@ -1212,12 +1229,12 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
   if (!toastHwnd_) return false;
 
   floatingOverlayHwnd_ = CreateWindowExW(
-      WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+      WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
       L"LDQViewerFloatingOverlay",
       L"",
       WS_POPUP,
       0, 0, 360, 220,
-      ownerHwnd_,
+      nullptr,
       nullptr,
       hInst_,
       this);
@@ -1289,6 +1306,10 @@ void HudOverlay::destroy() {
 }
 
 void HudOverlay::syncVisibility() {
+  const bool waitActive = isWaitModalVisible() && !panelOpen_;
+  if (waitActive && isFloating_ && floatingDockEdge_ != stream::FloatingDockEdge::NONE) {
+    popOutFloatingFromDock();
+  }
   const bool ownerShown = ownerHwnd_ && ownerVisible_ && IsWindowVisible(ownerHwnd_) && !IsIconic(ownerHwnd_);
   if (!ownerShown) {
     stopPanelDockAnimation();
@@ -1307,7 +1328,6 @@ void HudOverlay::syncVisibility() {
     syncZOrder(true);
     return;
   }
-  const bool waitActive = isWaitModalVisible() && !panelOpen_;
   const bool showNet = !isFloating_ && showStatsHud_ && isConnected_ && !waitActive;
   if (netHudHwnd_) {
     ShowWindow(netHudHwnd_, showNet ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -4649,6 +4669,8 @@ void HudOverlay::resetFloatingDockState() {
   floatingDockEdge_ = stream::FloatingDockEdge::NONE;
   floatingDragDockHint_ = stream::FloatingDockEdge::NONE;
   floatingEdgeHandleAlpha_ = 0.0f;
+  floatingDockTabHover_ = false;
+  floatingOwnerHiddenForDock_ = false;
   floatingVelCount_ = 0;
 }
 
@@ -4763,61 +4785,99 @@ void HudOverlay::settleFloatingAfterDrag(float velocityX, POINT curScreen, int t
 
   floatingDockEdge_ = decision.dockEdge;
   floatingDragDockHint_ = decision.dockEdge;
+  floatingDockTabHover_ = false;
+  floatingOwnerHiddenForDock_ = false;
   floatingEdgeHandleAlpha_ = (decision.dockEdge != stream::FloatingDockEdge::NONE) ? 1.0f : 0.0f;
+  int targetW = ow;
+  int targetH = oh;
+  int targetX = decision.targetX;
+  int targetY = decision.targetY;
+  const int midY = (wr.top + wr.bottom) / 2;
   if (decision.dockEdge != stream::FloatingDockEdge::NONE) {
+    if (prevDock == stream::FloatingDockEdge::NONE) {
+      floatingUndockedW_ = ow;
+      floatingUndockedH_ = oh;
+    }
+    floatingUndockedCenterY_ = midY;
+    stream::computeFloatingDockedWindowSize(
+        workW, workH, dpi, floatingUndockedW_, floatingUndockedH_, peekW, targetW, targetH);
+    targetX = stream::computeFloatingDockedX(decision.dockEdge, targetW, workX, workW, peekW);
+    const int minY = workY + margin;
+    const int maxY = max(minY, workY + workH - targetH - margin);
+    targetY = std::clamp(midY - targetH / 2, minY, maxY);
     floatingControlsVisible_ = false;
     floatingHoverBtn_ = -1;
     if (floatingOverlayHwnd_) {
       KillTimer(floatingOverlayHwnd_, kTimerFloatingAutoHide);
     }
+  } else if (prevDock != stream::FloatingDockEdge::NONE) {
+    targetW = max(1, floatingUndockedW_);
+    targetH = max(1, floatingUndockedH_);
+    const int minX = workX + margin;
+    const int maxX = max(minX, workX + workW - targetW - margin);
+    const int minY = workY + margin;
+    const int maxY = max(minY, workY + workH - targetH - margin);
+    targetX = std::clamp(decision.targetX, minX, maxX);
+    targetY = std::clamp(midY - targetH / 2, minY, maxY);
   }
   const bool poppingOut = (prevDock != stream::FloatingDockEdge::NONE && decision.dockEdge == stream::FloatingDockEdge::NONE);
   repositionFloatingOverlay();
-  startFloatingDockAnimation(decision.targetX, decision.targetY, poppingOut);
+  startFloatingDockAnimation(targetX, targetY, targetW, targetH, poppingOut);
 }
 
 void HudOverlay::popOutFloatingFromDock() {
   if (!ownerHwnd_ || floatingDockEdge_ == stream::FloatingDockEdge::NONE) return;
+  const stream::FloatingDockEdge prevEdge = floatingDockEdge_;
   RECT wr{};
   if (!GetWindowRect(ownerHwnd_, &wr)) return;
-  const int ow = max(1, static_cast<int>(wr.right - wr.left));
-  const int oh = max(1, static_cast<int>(wr.bottom - wr.top));
+  const int ow = max(1, floatingUndockedW_ > 0 ? floatingUndockedW_ : static_cast<int>(wr.right - wr.left));
+  const int oh = max(1, floatingUndockedH_ > 0 ? floatingUndockedH_ : static_cast<int>(wr.bottom - wr.top));
+  const int midY = (wr.top + wr.bottom) / 2;
   HMONITOR hm = MonitorFromWindow(ownerHwnd_, MONITOR_DEFAULTTONEAREST);
   MONITORINFO mi{sizeof(mi)};
   if (!GetMonitorInfoW(hm, &mi)) return;
 
   const int dpi = currentDpi();
+  const int workX = mi.rcWork.left;
   const int margin = scalePx(12, dpi);
   const int minY = mi.rcWork.top + margin;
   const int maxY = max(minY, static_cast<int>(mi.rcWork.bottom) - oh - margin);
-  const int targetY = std::clamp(static_cast<int>(wr.top), minY, maxY);
-  const int targetX = (floatingDockEdge_ == stream::FloatingDockEdge::RIGHT)
-      ? max(static_cast<int>(mi.rcWork.left) + margin, static_cast<int>(mi.rcWork.right) - ow - margin)
-      : (static_cast<int>(mi.rcWork.left) + margin);
+  const int targetY = std::clamp(midY - oh / 2, minY, maxY);
+  const int targetX = (prevEdge == stream::FloatingDockEdge::RIGHT)
+      ? max(workX + margin, static_cast<int>(mi.rcWork.right) - ow - margin)
+      : (workX + margin);
 
+  floatingOwnerHiddenForDock_ = false;
   floatingDockEdge_ = stream::FloatingDockEdge::NONE;
   floatingDragDockHint_ = stream::FloatingDockEdge::NONE;
   floatingEdgeHandleAlpha_ = 0.0f;
+  floatingDockTabHover_ = false;
   repositionFloatingOverlay();
-  startFloatingDockAnimation(targetX, targetY, true);
+  startFloatingDockAnimation(targetX, targetY, ow, oh, true);
 }
 
-void HudOverlay::startFloatingDockAnimation(int targetX, int targetY, bool poppingOut) {
+void HudOverlay::startFloatingDockAnimation(int targetX, int targetY, int targetW, int targetH, bool poppingOut) {
   if (!ownerHwnd_ || !floatingOverlayHwnd_) return;
   RECT wr{};
   if (!GetWindowRect(ownerHwnd_, &wr)) return;
+  const int curW = max(1, static_cast<int>(wr.right - wr.left));
+  const int curH = max(1, static_cast<int>(wr.bottom - wr.top));
   stopFloatingDockAnimation();
-  if (wr.left == targetX && wr.top == targetY) {
+  if (wr.left == targetX && wr.top == targetY && curW == targetW && curH == targetH) {
     repositionFloatingOverlay();
     return;
   }
   floatingDockAnimActive_ = true;
   floatingAnimStartX_ = wr.left;
   floatingAnimStartY_ = wr.top;
+  floatingAnimStartW_ = curW;
+  floatingAnimStartH_ = curH;
   floatingAnimTargetX_ = targetX;
   floatingAnimTargetY_ = targetY;
+  floatingAnimTargetW_ = max(1, targetW);
+  floatingAnimTargetH_ = max(1, targetH);
   floatingAnimStartTick_ = GetTickCount64();
-  floatingAnimDurationMs_ = poppingOut ? 250 : 190;
+  floatingAnimDurationMs_ = poppingOut ? 300 : 260;
   floatingAnimSpringPop_ = poppingOut;
   SetTimer(floatingOverlayHwnd_, kTimerFloatingAnim, 15, nullptr);
 }
@@ -4855,6 +4915,56 @@ void HudOverlay::repositionFloatingOverlay() {
   renderFloatingOverlay(cx, cy);
 }
 
+static void drawDockedEdgeTab(
+    ID2D1RenderTarget* rt,
+    const D2D1_RECT_F& rc,
+    float outerRadius,
+    bool attachedLeft,
+    D2D1_COLOR_F fillCol,
+    D2D1_COLOR_F borderCol,
+    float strokeW) {
+  auto* factory = getD2D().d2dFactory.Get();
+  if (!factory || !rt) return;
+  const float w = rc.right - rc.left;
+  const float h = rc.bottom - rc.top;
+  const float r = std::clamp(outerRadius, 0.0f, min(w, h * 0.5f));
+  ComPtr<ID2D1PathGeometry> geo;
+  ComPtr<ID2D1GeometrySink> sink;
+  if (FAILED(factory->CreatePathGeometry(&geo)) || !geo || FAILED(geo->Open(&sink)) || !sink) return;
+  const float half = strokeW * 0.5f;
+  const float l = rc.left + (attachedLeft ? 0.0f : half);
+  const float ri = rc.right - (attachedLeft ? half : 0.0f);
+  const float t = rc.top + half;
+  const float b = rc.bottom - half;
+  if (attachedLeft) {
+    sink->BeginFigure({l, t}, D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine({ri - r, t});
+    sink->AddArc({{ri, t + r}, {r, r}, 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL});
+    sink->AddLine({ri, b - r});
+    sink->AddArc({{ri - r, b}, {r, r}, 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL});
+    sink->AddLine({l, b});
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+  } else {
+    sink->BeginFigure({ri, t}, D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine({l + r, t});
+    sink->AddArc({{l, t + r}, {r, r}, 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL});
+    sink->AddLine({l, b - r});
+    sink->AddArc({{l + r, b}, {r, r}, 0.0f, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL});
+    sink->AddLine({ri, b});
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+  }
+  sink->Close();
+
+  ComPtr<ID2D1SolidColorBrush> fillBr;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(fillCol, &fillBr)) && fillBr) {
+    rt->FillGeometry(geo.Get(), fillBr.Get());
+  }
+  ComPtr<ID2D1SolidColorBrush> strokeBr;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(borderCol, &strokeBr)) && strokeBr) {
+    rt->DrawGeometry(geo.Get(), strokeBr.Get(), strokeW);
+  }
+}
+
 void HudOverlay::renderFloatingOverlay(int winX, int winY) {
   if (!floatingOverlayHwnd_ || floatingW_ <= 0 || floatingH_ <= 0) return;
   const int dpi = currentDpi();
@@ -4866,11 +4976,16 @@ void HudOverlay::renderFloatingOverlay(int winX, int winY) {
   const float h = static_cast<float>(floatingH_);
   const float radius = static_cast<float>(scalePx(10, dpi));
   const D2D1_RECT_F box{0.0f, 0.0f, w, h};
-  const bool showControls = floatingControlsVisible_ && (floatingDockEdge_ == stream::FloatingDockEdge::NONE);
-  // Maintain 1/255 alpha hit surface even when controls are hidden so edge-resize,
-  // drag-to-move, hover reveal, dock-tucking, and double-click resize work uniformly.
-  const D2D1_COLOR_F scrimFill = showControls ? rgba(0, 0, 0, 0.36f) : rgba(0, 0, 0, 0.004f);
-  const D2D1_COLOR_F frameBorder = showControls ? rgba(255, 255, 255, 0.30f) : rgba(255, 255, 255, 0.18f);
+  const bool dockedState = (floatingDockEdge_ != stream::FloatingDockEdge::NONE);
+  const bool showControls = floatingControlsVisible_ && !dockedState;
+  const D2D1_COLOR_F scrimFill = dockedState
+      ? rgba(0, 0, 0, 0.42f)
+      : (showControls ? rgba(0, 0, 0, 0.36f)
+                      : ((floatingDragDockHint_ != stream::FloatingDockEdge::NONE) ? rgba(0, 0, 0, 0.26f)
+                                                                                   : rgba(0, 0, 0, 0.004f)));
+  const D2D1_COLOR_F frameBorder = (showControls || dockedState || floatingDragDockHint_ != stream::FloatingDockEdge::NONE)
+      ? rgba(255, 255, 255, 0.30f)
+      : rgba(255, 255, 255, 0.18f);
   fillAndStrokeRoundedRect(rt, box, radius, scrimFill, frameBorder, max(1.0f, static_cast<float>(scalePx(1, dpi))));
 
   if (showControls) {
@@ -4967,7 +5082,7 @@ void HudOverlay::renderFloatingOverlay(int winX, int winY) {
     }
   }
 
-  // 4. Exposed edge peek pill handle (when tucked to left/right screen edge or dragging past edge)
+  // 4. Sleek exposed pill handle centered vertically inside the 28dp docked video sliver
   const stream::FloatingDockEdge activeEdge =
       (floatingDragDockHint_ != stream::FloatingDockEdge::NONE) ? floatingDragDockHint_ : floatingDockEdge_;
   const float handleAlpha =
@@ -4975,26 +5090,28 @@ void HudOverlay::renderFloatingOverlay(int winX, int winY) {
           ? floatingEdgeHandleAlpha_
           : ((floatingDockEdge_ != stream::FloatingDockEdge::NONE) ? 1.0f : 0.0f);
   if (activeEdge != stream::FloatingDockEdge::NONE && handleAlpha > 0.01f) {
-    const float pillW = static_cast<float>(scalePx(20, dpi));
+    const float pillW = static_cast<float>(scalePx(18, dpi));
     const float pillH = static_cast<float>(
-        std::clamp(scalePx(64, dpi), scalePx(34, dpi), max(scalePx(34, dpi), floatingH_ * 2 / 3)));
+        std::clamp(scalePx(56, dpi), scalePx(28, dpi), max(scalePx(28, dpi), floatingH_ - scalePx(16, dpi))));
     const float pillInset = static_cast<float>(scalePx(5, dpi));
     const float pillY = (h - pillH) * 0.5f;
-    const float pillX = (activeEdge == stream::FloatingDockEdge::LEFT)
+    const bool attachedLeft = (activeEdge == stream::FloatingDockEdge::LEFT);
+    const float pillX = attachedLeft
         ? max(0.0f, w - pillInset - pillW)
         : min(max(0.0f, w - pillW), pillInset);
     D2D1_RECT_F pillRc{pillX, pillY, pillX + pillW, pillY + pillH};
+    const bool hot = dockedState && floatingDockTabHover_;
     fillAndStrokeRoundedRect(
         rt, pillRc, pillW * 0.5f,
-        rgba(16, 16, 20, 0.80f * handleAlpha),
-        rgba(255, 255, 255, 0.36f * handleAlpha),
+        hot ? rgba(34, 36, 44, 0.92f * handleAlpha) : rgba(16, 16, 20, 0.78f * handleAlpha),
+        hot ? rgba(255, 255, 255, 0.50f * handleAlpha) : rgba(255, 255, 255, 0.30f * handleAlpha),
         max(1.0f, static_cast<float>(scalePx(1, dpi))));
     drawSideChevron(
         rt,
         (pillRc.left + pillRc.right) * 0.5f,
         (pillRc.top + pillRc.bottom) * 0.5f,
         static_cast<float>(scalePx(11, dpi)),
-        activeEdge == stream::FloatingDockEdge::LEFT,
+        attachedLeft,
         rgba(255, 255, 255, 0.95f * handleAlpha));
   }
 
@@ -6433,7 +6550,6 @@ void HudOverlay::handlePanelClick(POINT pt) {
       reposition();
       return;
     case HitItem::Action::TOGGLE_FLOATING:
-      closePanel();
       if (callbacks_.onToggleFloating) callbacks_.onToggleFloating();
       return;
     case HitItem::Action::TOGGLE_ORIENTATION:
@@ -9332,6 +9448,16 @@ LRESULT CALLBACK HudOverlay::floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
           if (GetMonitorInfoW(hm, &mi)) {
             maxWorkW = mi.rcWork.right - mi.rcWork.left;
             maxWorkH = mi.rcWork.bottom - mi.rcWork.top;
+            if (ht == HTRIGHT || ht == HTTOPRIGHT || ht == HTBOTTOMRIGHT) {
+              maxWorkW = max(1, static_cast<int>(mi.rcWork.right - self->floatingResizeStartOwnerRc_.left));
+            } else if (ht == HTLEFT || ht == HTTOPLEFT || ht == HTBOTTOMLEFT) {
+              maxWorkW = max(1, static_cast<int>(self->floatingResizeStartOwnerRc_.right - mi.rcWork.left));
+            }
+            if (ht == HTBOTTOM || ht == HTBOTTOMLEFT || ht == HTBOTTOMRIGHT) {
+              maxWorkH = max(1, static_cast<int>(mi.rcWork.bottom - self->floatingResizeStartOwnerRc_.top));
+            } else if (ht == HTTOP || ht == HTTOPLEFT || ht == HTTOPRIGHT) {
+              maxWorkH = max(1, static_cast<int>(self->floatingResizeStartOwnerRc_.bottom - mi.rcWork.top));
+            }
           }
           const int dpi = self->currentDpi();
           const int aspectW = (self->actualW_ > 0) ? self->actualW_ : ((self->cfg_.width > 0) ? self->cfg_.width : 1920);
@@ -9367,11 +9493,12 @@ LRESULT CALLBACK HudOverlay::floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
           if (!self->floatingMoved_ && (dx * dx + dy * dy) > (thresh * thresh)) {
             self->floatingMoved_ = true;
             self->stopFloatingDockAnimation();
+            self->floatingDockTabHover_ = false;
             if (self->floatingControlsVisible_) {
               self->floatingControlsVisible_ = false;
               self->floatingHoverBtn_ = -1;
-              self->repositionFloatingOverlay();
             }
+            self->repositionFloatingOverlay();
           }
           if (self->floatingMoved_) {
             RECT ownerWr{};
@@ -9412,6 +9539,12 @@ LRESULT CALLBACK HudOverlay::floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
           if (self->floatingControlsVisible_) {
             self->hideFloatingControlsNow();
           }
+          if (!self->floatingDockTabHover_) {
+            self->floatingDockTabHover_ = true;
+            self->repositionFloatingOverlay();
+          }
+          TRACKMOUSEEVENT tme{sizeof(TRACKMOUSEEVENT), TME_LEAVE, hwnd, 0};
+          TrackMouseEvent(&tme);
           return 0;
         }
         const bool wasVisible = self->floatingControlsVisible_;
@@ -9428,6 +9561,10 @@ LRESULT CALLBACK HudOverlay::floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
       return 0;
     case WM_MOUSELEAVE:
       if (self && !self->draggingFloating_ && !self->resizingFloating_) {
+        if (self->floatingDockTabHover_) {
+          self->floatingDockTabHover_ = false;
+          self->repositionFloatingOverlay();
+        }
         self->hideFloatingControlsNow();
       }
       return 0;
@@ -9441,18 +9578,21 @@ LRESULT CALLBACK HudOverlay::floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
         const double dur = static_cast<double>(max(1, self->floatingAnimDurationMs_));
         const double rawT = static_cast<double>(now - self->floatingAnimStartTick_) / dur;
         const double t = std::clamp(rawT, 0.0, 1.0);
-        double ease = t;
+        double easeX = t;
+        const double inv = 1.0 - t;
+        const double cubicOut = 1.0 - inv * inv * inv;
         if (self->floatingAnimSpringPop_) {
           const double u = t - 1.0;
-          constexpr double kTension = 0.85;
-          ease = u * u * ((kTension + 1.0) * u + kTension) + 1.0;
+          constexpr double kTension = 0.60;
+          easeX = u * u * ((kTension + 1.0) * u + kTension) + 1.0;
         } else {
-          const double inv = 1.0 - t;
-          ease = 1.0 - inv * inv * inv;
+          easeX = cubicOut;
         }
-        const int curX = self->floatingAnimStartX_ + static_cast<int>(std::lround((self->floatingAnimTargetX_ - self->floatingAnimStartX_) * ease));
-        const int curY = self->floatingAnimStartY_ + static_cast<int>(std::lround((self->floatingAnimTargetY_ - self->floatingAnimStartY_) * t));
-        SetWindowPos(self->ownerHwnd_, HWND_TOPMOST, curX, curY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        const int curX = self->floatingAnimStartX_ + static_cast<int>(std::lround((self->floatingAnimTargetX_ - self->floatingAnimStartX_) * easeX));
+        const int curY = self->floatingAnimStartY_ + static_cast<int>(std::lround((self->floatingAnimTargetY_ - self->floatingAnimStartY_) * cubicOut));
+        const int curW = max(1, self->floatingAnimStartW_ + static_cast<int>(std::lround((self->floatingAnimTargetW_ - self->floatingAnimStartW_) * cubicOut)));
+        const int curH = max(1, self->floatingAnimStartH_ + static_cast<int>(std::lround((self->floatingAnimTargetH_ - self->floatingAnimStartH_) * cubicOut)));
+        SetWindowPos(self->ownerHwnd_, HWND_TOPMOST, curX, curY, curW, curH, SWP_NOACTIVATE);
         if (t >= 1.0) {
           self->stopFloatingDockAnimation();
           self->repositionFloatingOverlay();
@@ -9502,13 +9642,13 @@ LRESULT CALLBACK HudOverlay::floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
         }
         RECT wr{};
         GetWindowRect(self->ownerHwnd_, &wr);
+        self->floatingDragStartOwnerX_ = wr.left;
+        self->floatingDragStartOwnerY_ = wr.top;
         self->draggingFloating_ = true;
         self->floatingMoved_ = false;
         GetCursorPos(&self->floatingDragStartScreen_);
         self->floatingVelCount_ = 0;
         self->pushFloatingVelSample(self->floatingDragStartScreen_.x, GetTickCount64());
-        self->floatingDragStartOwnerX_ = wr.left;
-        self->floatingDragStartOwnerY_ = wr.top;
         SetCapture(hwnd);
       }
       return 0;
@@ -9546,10 +9686,13 @@ LRESULT CALLBACK HudOverlay::floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPA
       return 0;
     case WM_LBUTTONDBLCLK:
       if (self) {
+        if (self->floatingDockEdge_ != stream::FloatingDockEdge::NONE) {
+          self->popOutFloatingFromDock();
+          return 0;
+        }
         POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
-        const bool onDock = (self->floatingDockEdge_ != stream::FloatingDockEdge::NONE);
-        if ((onDock || (self->hitTestFloatingButton(pt) < 0 &&
-                        self->hitTestFloatingBorder(pt, self->floatingW_, self->floatingH_, self->currentDpi()) == HTCLIENT)) &&
+        if (self->hitTestFloatingButton(pt) < 0 &&
+            self->hitTestFloatingBorder(pt, self->floatingW_, self->floatingH_, self->currentDpi()) == HTCLIENT &&
             self->callbacks_.onToggleFloatingSize) {
           self->resetFloatingDockState();
           self->hideFloatingControlsNow();
@@ -9593,9 +9736,26 @@ void drawSideChevron(ID2D1RenderTarget* rt, float cx, float cy, float size, bool
 }
 
 void queryMonitorDockAllowance(const MONITORINFO& mi, bool& allowLeft, bool& allowRight) {
-  const LONG midY = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
-  allowLeft = (MonitorFromPoint(POINT{mi.rcMonitor.left - 8, midY}, MONITOR_DEFAULTTONULL) == nullptr);
-  allowRight = (MonitorFromPoint(POINT{mi.rcMonitor.right + 8, midY}, MONITOR_DEFAULTTONULL) == nullptr);
+  struct Probe {
+    RECT cur{};
+    bool hasLeft = false;
+    bool hasRight = false;
+  } probe{mi.rcMonitor};
+  EnumDisplayMonitors(
+      nullptr, nullptr,
+      [](HMONITOR, HDC, LPRECT lprc, LPARAM dwData) -> BOOL {
+        auto* p = reinterpret_cast<Probe*>(dwData);
+        if (!lprc) return TRUE;
+        if (EqualRect(lprc, &p->cur)) return TRUE;
+        const LONG overlapY = min(p->cur.bottom, lprc->bottom) - max(p->cur.top, lprc->top);
+        if (overlapY <= 8) return TRUE;
+        if (std::abs(lprc->right - p->cur.left) <= 8) p->hasLeft = true;
+        if (std::abs(lprc->left - p->cur.right) <= 8) p->hasRight = true;
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&probe));
+  allowLeft = !probe.hasLeft;
+  allowRight = !probe.hasRight;
 }
 
 }  // namespace ldq_viewer

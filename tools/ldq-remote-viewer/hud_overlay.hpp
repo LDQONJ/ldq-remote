@@ -297,6 +297,7 @@ class HudOverlay {
   }
   stream::FloatingDockEdge floatingDockEdge() const { return floatingDockEdge_; }
   void resetFloatingDockState();
+  void popOutFloatingFromDock();
   void setFloatingControlsVisibleForTest(bool visible) {
     floatingControlsVisible_ = visible;
     repositionFloatingOverlay();
@@ -529,8 +530,7 @@ class HudOverlay {
       int curX, int winW, int workX, int workW, const RECT& monRc,
       int curScreenX, int totalDx, int dpi, bool allowLeftDock, bool allowRightDock);
   void settleFloatingAfterDrag(float velocityX, POINT curScreen, int totalDx);
-  void popOutFloatingFromDock();
-  void startFloatingDockAnimation(int targetX, int targetY, bool poppingOut);
+  void startFloatingDockAnimation(int targetX, int targetY, int targetW, int targetH, bool poppingOut);
   void stopFloatingDockAnimation();
 
   void rebuildLayouts(int dpi);
@@ -758,11 +758,20 @@ class HudOverlay {
   stream::FloatingDockEdge floatingDockEdge_ = stream::FloatingDockEdge::NONE;
   stream::FloatingDockEdge floatingDragDockHint_ = stream::FloatingDockEdge::NONE;
   float floatingEdgeHandleAlpha_ = 0.0f;
+  bool floatingDockTabHover_ = false;
+  bool floatingOwnerHiddenForDock_ = false;
+  int floatingUndockedW_ = 360;
+  int floatingUndockedH_ = 220;
+  int floatingUndockedCenterY_ = 0;
   bool floatingDockAnimActive_ = false;
   int floatingAnimStartX_ = 0;
   int floatingAnimStartY_ = 0;
+  int floatingAnimStartW_ = 0;
+  int floatingAnimStartH_ = 0;
   int floatingAnimTargetX_ = 0;
   int floatingAnimTargetY_ = 0;
+  int floatingAnimTargetW_ = 0;
+  int floatingAnimTargetH_ = 0;
   ULONGLONG floatingAnimStartTick_ = 0;
   int floatingAnimDurationMs_ = 200;
   bool floatingAnimSpringPop_ = false;

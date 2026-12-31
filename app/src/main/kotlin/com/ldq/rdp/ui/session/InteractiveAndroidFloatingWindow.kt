@@ -629,20 +629,19 @@ class InteractiveAndroidFloatingWindow(
       ),
     )
 
-    // Exposed peek handle shown inside the visible screen-edge sliver when tucked off-screen.
+    // Uniform 28×84dp exposed dock tab (shown when tucked off-screen or dragging past edge).
     val edgeHandle = ImageView(appContext).apply {
-      background = GradientDrawable().apply {
-        cornerRadius = dpF(9f)
-        setColor(Color.argb(192, 16, 16, 20))
-        setStroke(dp(1), Color.argb(72, 255, 255, 255))
-      }
       scaleType = ImageView.ScaleType.CENTER_INSIDE
       visibility = View.GONE
     }
     edgeHandleView = edgeHandle
     card.addView(
       edgeHandle,
-      FrameLayout.LayoutParams(dp(18), dp(56), Gravity.START or Gravity.CENTER_VERTICAL),
+      FrameLayout.LayoutParams(
+        FloatingWindowGeometry.defaultPeekWidthPx(density),
+        FloatingWindowGeometry.defaultPeekHeightPx(density),
+        Gravity.START or Gravity.CENTER_VERTICAL,
+      ),
     )
 
     outer.addView(
@@ -1729,35 +1728,35 @@ class InteractiveAndroidFloatingWindow(
     val (screenW, screenH) = currentScreenSizePx()
     val (topInset, bottomInset) = currentVerticalInsetsPx()
     val peekW = FloatingWindowGeometry.defaultPeekWidthPx(density)
-    val dockBounds = FloatingWindowGeometry.computeDockedMiniatureBounds(
-      edge = edge,
-      anchorCenterY = anchorCenterY,
-      expandedWidth = expandedWidth,
-      expandedHeight = expandedHeight,
+    val (dockW, dockH) = FloatingWindowGeometry.computeDockedWindowSize(
       screenWidthPx = screenW,
       screenHeightPx = screenH,
-      topInsetPx = topInset,
-      bottomInsetPx = bottomInset,
       density = density,
-      remoteWidth = remoteWidth,
-      remoteHeight = remoteHeight,
-      chromeHeightPx = 0,
-      scaleFactor = DOCKED_SCALE_FACTOR,
+      curWidth = expandedWidth,
+      curHeight = expandedHeight,
       peekWidthPx = peekW,
     )
+    val margin = dp(12)
+    val minY = topInset.coerceAtLeast(margin)
+    val maxY = (screenH - dockH - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
+    val dockX = FloatingWindowGeometry.dockedX(edge, dockW, screenW, peekW)
+    val dockY = (anchorCenterY - dockH / 2).coerceIn(minY, maxY)
 
     dockEdge = edge
     syncDockedChromeVisibility()
     setRootBleedPx(0)
+    applyOuterShape()
     refreshHandlePillVisual()
     refreshEdgeHandleVisual()
     refreshStatusOverlay()
     animateWindowBounds(
-      targetX = dockBounds.x,
-      targetY = dockBounds.y,
-      targetW = dockBounds.width,
-      targetH = dockBounds.height,
+      targetX = dockX,
+      targetY = dockY,
+      targetW = dockW,
+      targetH = dockH,
       useSpring = false,
+      durationMs = 260L,
+      useEaseOut = true,
     )
   }
 
@@ -1805,6 +1804,7 @@ class InteractiveAndroidFloatingWindow(
 
     dockEdge = DockEdge.NONE
     syncDockedChromeVisibility()
+    applyOuterShape()
     // Apply outer touch bleed before starting the ease-out transition so settled bounds never jump in onEnd.
     setRootBleedPx(dp(OUTER_GESTURE_BLEED_DP))
     refreshHandlePillVisual()
@@ -1849,27 +1849,22 @@ class InteractiveAndroidFloatingWindow(
     if (dockEdge != DockEdge.NONE) {
       syncDockedChromeVisibility()
       val peekW = FloatingWindowGeometry.defaultPeekWidthPx(density)
-      val dockBounds = FloatingWindowGeometry.computeDockedMiniatureBounds(
-        edge = dockEdge,
-        anchorCenterY = vis.y + vis.height / 2,
-        expandedWidth = expandedWidth,
-        expandedHeight = expandedHeight,
+      val (dockW, dockH) = FloatingWindowGeometry.computeDockedWindowSize(
         screenWidthPx = screenW,
         screenHeightPx = screenH,
-        topInsetPx = topInset,
-        bottomInsetPx = bottomInset,
         density = density,
-        remoteWidth = remoteWidth,
-        remoteHeight = remoteHeight,
-        chromeHeightPx = 0,
-        scaleFactor = DOCKED_SCALE_FACTOR,
+        curWidth = expandedWidth,
+        curHeight = expandedHeight,
         peekWidthPx = peekW,
       )
+      val margin = dp(12)
+      val minY = topInset.coerceAtLeast(margin)
+      val maxY = (screenH - dockH - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
       setRootBleedPx(0)
-      params.x = dockBounds.x
-      params.y = dockBounds.y
-      params.width = dockBounds.width
-      params.height = dockBounds.height
+      params.x = FloatingWindowGeometry.dockedX(dockEdge, dockW, screenW, peekW)
+      params.y = (vis.y + vis.height / 2 - dockH / 2).coerceIn(minY, maxY)
+      params.width = dockW
+      params.height = dockH
       if (root.isAttachedToWindow) {
         runCatching { windowManager.updateViewLayout(root, params) }
       }
@@ -2492,6 +2487,7 @@ class InteractiveAndroidFloatingWindow(
 
   private fun syncDockedChromeVisibility() {
     val isDocked = dockEdge != DockEdge.NONE
+    contentColumn?.visibility = View.VISIBLE
     handleBar?.visibility = if (isDocked) View.GONE else View.VISIBLE
     bottomNavBar?.visibility = if (!isDocked && bottomNavEnabled) View.VISIBLE else View.GONE
   }
@@ -2508,6 +2504,13 @@ class InteractiveAndroidFloatingWindow(
       return
     }
     val lp = (handle.layoutParams as? FrameLayout.LayoutParams) ?: return
+    lp.width = dp(18)
+    lp.height = dp(56)
+    handle.background = GradientDrawable().apply {
+      cornerRadius = dpF(9f)
+      setColor(Color.argb(200, 16, 16, 20))
+      setStroke(dp(1), Color.argb(77, 255, 255, 255))
+    }
     if (activeEdge == DockEdge.LEFT) {
       lp.gravity = Gravity.END or Gravity.CENTER_VERTICAL
       lp.marginStart = 0
@@ -3123,8 +3126,11 @@ class InteractiveAndroidFloatingWindow(
 
   private fun applyOuterShape() {
     val card = popupCardView ?: return
+    val bg = outerBgDrawable
     val r = dpF(OUTER_CORNER_DP)
-    outerBgDrawable?.cornerRadius = r
+    bg?.cornerRadius = r
+    bg?.setColor(Color.rgb(0x16, 0x18, 0x1E))
+    bg?.setStroke(dp(1), Color.argb(64, 255, 255, 255))
     card.outlineProvider = object : ViewOutlineProvider() {
       override fun getOutline(view: View, outline: Outline) {
         if (view.width > 0 && view.height > 0) {

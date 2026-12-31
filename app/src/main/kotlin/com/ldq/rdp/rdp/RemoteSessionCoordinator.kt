@@ -232,6 +232,58 @@ object FloatingWindowGeometry {
 
   fun defaultPeekWidthPx(density: Float): Int = (28f * density.coerceAtLeast(1f)).roundToInt()
 
+  fun defaultPeekHeightPx(density: Float): Int = (84f * density.coerceAtLeast(1f)).roundToInt()
+
+  fun computeDockedWindowSize(
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    density: Float,
+    curWidth: Int,
+    curHeight: Int,
+    peekWidthPx: Int = defaultPeekWidthPx(density),
+  ): Pair<Int, Int> {
+    val safeCurW = curWidth.coerceAtLeast(1)
+    val safeCurH = curHeight.coerceAtLeast(1)
+    val (_, refH) = computeWindowSize(
+      screenWidthPx = screenWidthPx,
+      screenHeightPx = screenHeightPx,
+      density = density,
+      remoteWidth = 16,
+      remoteHeight = 9,
+      large = false,
+    )
+    if (safeCurH <= refH) {
+      return safeCurW to safeCurH
+    }
+    val scale = refH.toFloat() / safeCurH.toFloat()
+    val minW = (peekWidthPx * 2).coerceAtLeast(80)
+    return (safeCurW * scale).roundToInt().coerceAtLeast(minW) to refH
+  }
+
+  fun computeUniformDockTabBounds(
+    edge: DockEdge,
+    anchorCenterY: Int,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    density: Float,
+    marginPx: Int = (12f * density.coerceAtLeast(1f)).roundToInt(),
+  ): WindowBounds {
+    val safeScreenW = screenWidthPx.coerceAtLeast(320)
+    val safeScreenH = screenHeightPx.coerceAtLeast(320)
+    val safeMargin = marginPx.coerceAtLeast(0)
+    val peekW = defaultPeekWidthPx(density)
+    val maxAvailH = (safeScreenH - topInsetPx.coerceAtLeast(safeMargin) - bottomInsetPx.coerceAtLeast(safeMargin))
+      .coerceAtLeast(32)
+    val peekH = defaultPeekHeightPx(density).coerceIn(32, maxAvailH)
+    val minY = topInsetPx.coerceAtLeast(safeMargin)
+    val maxY = (safeScreenH - peekH - bottomInsetPx.coerceAtLeast(safeMargin)).coerceAtLeast(minY)
+    val targetY = (anchorCenterY - peekH / 2).coerceIn(minY, maxY)
+    val targetX = if (edge == DockEdge.RIGHT) (safeScreenW - peekW) else 0
+    return WindowBounds(x = targetX, y = targetY, width = peekW, height = peekH)
+  }
+
   fun dockedX(
     edge: DockEdge,
     winWidth: Int,
@@ -1706,6 +1758,7 @@ object RemoteSessionCoordinator {
         onCloseSession = { disconnectAndClose(appCtx, sid) },
         onToggleMute = { toggleMute(appCtx, sid) },
         onReturnFullscreen = { launchFullscreenFromFloating(appCtx, sid) },
+        onReconnect = { reconnectSession(sid) },
         onFocusChanged = { focused ->
           if (focused) onFloatingWindowFocused(sid) else onFloatingWindowUnfocused(sid)
         },

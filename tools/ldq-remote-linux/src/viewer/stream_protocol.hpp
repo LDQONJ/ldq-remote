@@ -638,6 +638,190 @@ inline void computeFloatingWindowSize(
   outH = std::max(80, h);
 }
 
+enum class FloatingDockEdge {
+  NONE = 0,
+  LEFT = 1,
+  RIGHT = 2,
+};
+
+struct FloatingDockDecision {
+  int targetX = 0;
+  int targetY = 0;
+  FloatingDockEdge dockEdge = FloatingDockEdge::NONE;
+};
+
+inline int computeFloatingDockPeekWidthPx(double scaleFactor) {
+  const double density = std::max(1.0, scaleFactor);
+  return static_cast<int>(std::lround(28.0 * density));
+}
+
+inline int computeFloatingDockPeekHeightPx(double scaleFactor) {
+  const double density = std::max(1.0, scaleFactor);
+  return static_cast<int>(std::lround(84.0 * density));
+}
+
+inline void computeFloatingDockedWindowSize(
+    int workW,
+    int workH,
+    double scaleFactor,
+    int curW,
+    int curH,
+    int peekWidthPx,
+    int& outW,
+    int& outH) {
+  const int safeCurW = std::max(1, curW);
+  const int safeCurH = std::max(1, curH);
+  int refW = 320;
+  int refH = 180;
+  computeFloatingWindowSize(workW, workH, scaleFactor, 16, 9, false, refW, refH);
+  if (safeCurH <= refH) {
+    outW = safeCurW;
+    outH = safeCurH;
+    return;
+  }
+  const double scale = static_cast<double>(refH) / static_cast<double>(safeCurH);
+  const int minW = std::max(80, peekWidthPx * 2);
+  outH = refH;
+  outW = std::max(minW, static_cast<int>(std::lround(static_cast<double>(safeCurW) * scale)));
+}
+
+inline void computeFloatingDockTabRect(
+    FloatingDockEdge edge,
+    int anchorCenterY,
+    int workX,
+    int workY,
+    int workW,
+    int workH,
+    int peekWidthPx,
+    int peekHeightPx,
+    int marginPx,
+    int& outX,
+    int& outY) {
+  const int safeMargin = std::max(0, marginPx);
+  const int safePeekH = std::min(std::max(32, peekHeightPx), std::max(32, workH - safeMargin * 2));
+  const int minY = workY + safeMargin;
+  const int maxY = std::max(minY, workY + workH - safePeekH - safeMargin);
+  outY = std::clamp(anchorCenterY - safePeekH / 2, minY, maxY);
+  outX = (edge == FloatingDockEdge::RIGHT) ? (workX + workW - peekWidthPx) : workX;
+}
+
+inline int computeFloatingDockedX(
+    FloatingDockEdge edge,
+    int winW,
+    int workX,
+    int workW,
+    int peekWidthPx) {
+  const int safePeek = std::clamp(peekWidthPx, 16, std::max(16, winW / 2));
+  switch (edge) {
+    case FloatingDockEdge::LEFT:
+      return workX - (winW - safePeek);
+    case FloatingDockEdge::RIGHT:
+      return workX + workW - safePeek;
+    case FloatingDockEdge::NONE:
+    default:
+      return workX;
+  }
+}
+
+inline void clampFloatingDragPosition(
+    int x,
+    int y,
+    int winW,
+    int winH,
+    int workX,
+    int workY,
+    int workW,
+    int workH,
+    int marginPx,
+    int peekWidthPx,
+    bool allowLeftDock,
+    bool allowRightDock,
+    int& outX,
+    int& outY) {
+  const int margin = std::max(0, marginPx);
+  const int safePeek = std::clamp(peekWidthPx, 16, std::max(16, winW / 2));
+  const int minX = allowLeftDock ? (workX - (winW - safePeek)) : (workX + margin);
+  const int maxX = allowRightDock
+      ? std::max(minX, workX + workW - safePeek)
+      : std::max(minX, workX + workW - winW - margin);
+  const int minY = workY + margin;
+  const int maxY = std::max(minY, workY + workH - winH - margin);
+  outX = std::clamp(x, minX, maxX);
+  outY = std::clamp(y, minY, maxY);
+}
+
+inline FloatingDockDecision decideFloatingReleaseTarget(
+    int currentX,
+    int currentY,
+    float velocityX,
+    FloatingDockEdge wasDocked,
+    int winW,
+    int winH,
+    int workX,
+    int workY,
+    int workW,
+    int workH,
+    int peekWidthPx,
+    int marginPx,
+    double scaleFactor,
+    bool allowLeftDock,
+    bool allowRightDock) {
+  const double density = std::max(1.0, scaleFactor);
+  const int safePeek = std::clamp(peekWidthPx, 16, std::max(16, winW / 2));
+  const int margin = std::max(0, marginPx);
+  const int minY = workY + margin;
+  const int maxY = std::max(minY, workY + workH - winH - margin);
+  const int clampedY = std::clamp(currentY, minY, maxY);
+
+  const int minInsideX = workX + margin;
+  const int maxInsideX = std::max(minInsideX, workX + workW - winW - margin);
+  const int restLeftX = computeFloatingDockedX(FloatingDockEdge::LEFT, winW, workX, workW, safePeek);
+  const int restRightX = computeFloatingDockedX(FloatingDockEdge::RIGHT, winW, workX, workW, safePeek);
+  const int pullOutDist = std::min(
+      static_cast<int>(std::lround(winW * 0.22)),
+      static_cast<int>(std::lround(56.0 * density)));
+  const float popOutVelocity = static_cast<float>(450.0 * density);
+
+  if (wasDocked == FloatingDockEdge::LEFT) {
+    const bool pulledInward = currentX >= restLeftX + pullOutDist;
+    const bool flickedInward = velocityX >= popOutVelocity && currentX > restLeftX + static_cast<int>(std::lround(8.0 * density));
+    if (pulledInward || flickedInward) {
+      return {std::clamp(currentX, minInsideX, maxInsideX), clampedY, FloatingDockEdge::NONE};
+    }
+    return {restLeftX, clampedY, FloatingDockEdge::LEFT};
+  }
+  if (wasDocked == FloatingDockEdge::RIGHT) {
+    const bool pulledInward = currentX <= restRightX - pullOutDist;
+    const bool flickedInward = velocityX <= -popOutVelocity && currentX < restRightX - static_cast<int>(std::lround(8.0 * density));
+    if (pulledInward || flickedInward) {
+      return {std::clamp(currentX, minInsideX, maxInsideX), clampedY, FloatingDockEdge::NONE};
+    }
+    return {restRightX, clampedY, FloatingDockEdge::RIGHT};
+  }
+
+  const int hideOverlap = std::max(static_cast<int>(std::lround(36.0 * density)), static_cast<int>(std::lround(winW * 0.20)));
+  const float flickDockVel = static_cast<float>(620.0 * density);
+  if (allowLeftDock &&
+      (currentX <= workX - hideOverlap ||
+       (velocityX <= -flickDockVel && currentX <= workX + static_cast<int>(std::lround(workW * 0.16))))) {
+    return {restLeftX, clampedY, FloatingDockEdge::LEFT};
+  }
+  if (allowRightDock &&
+      ((currentX + winW) >= (workX + workW + hideOverlap) ||
+       (velocityX >= flickDockVel && (currentX + winW) >= (workX + static_cast<int>(std::lround(workW * 0.84)))))) {
+    return {restRightX, clampedY, FloatingDockEdge::RIGHT};
+  }
+
+  const int snapThreshold = static_cast<int>(std::lround(24.0 * density));
+  int targetX = std::clamp(currentX, minInsideX, maxInsideX);
+  if (targetX - minInsideX <= snapThreshold) {
+    targetX = minInsideX;
+  } else if (maxInsideX - targetX <= snapThreshold) {
+    targetX = maxInsideX;
+  }
+  return {targetX, clampedY, FloatingDockEdge::NONE};
+}
+
 constexpr int ANDROID_RES_MODE_NONE = 0;
 constexpr int ANDROID_RES_MODE_AUTO = 1;
 constexpr int ANDROID_RES_MODE_1280 = 2;

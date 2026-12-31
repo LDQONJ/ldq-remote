@@ -1077,7 +1077,61 @@ struct FloatingDockDecision {
 
 inline int computeFloatingDockPeekWidthPx(int dpi) {
   const double density = std::max(1.0, static_cast<double>(dpi > 0 ? dpi : 96) / 96.0);
-  return static_cast<int>(std::lround(30.0 * density));
+  return static_cast<int>(std::lround(28.0 * density));
+}
+
+inline int computeFloatingDockPeekHeightPx(int dpi) {
+  const double density = std::max(1.0, static_cast<double>(dpi > 0 ? dpi : 96) / 96.0);
+  return static_cast<int>(std::lround(84.0 * density));
+}
+
+inline void computeFloatingDockedWindowSize(
+    int workW,
+    int workH,
+    int dpi,
+    int curW,
+    int curH,
+    int peekWidthPx,
+    int& outW,
+    int& outH) {
+  const int safeCurW = std::max(1, curW);
+  const int safeCurH = std::max(1, curH);
+  int refW = 320;
+  int refH = 180;
+  computeFloatingWindowSize(workW, workH, dpi, 16, 9, false, refW, refH);
+  if (safeCurH <= refH) {
+    outW = safeCurW;
+    outH = safeCurH;
+    return;
+  }
+  const double scale = static_cast<double>(refH) / static_cast<double>(safeCurH);
+  const int minW = std::max(80, peekWidthPx * 2);
+  outH = refH;
+  outW = std::max(minW, static_cast<int>(std::lround(static_cast<double>(safeCurW) * scale)));
+}
+
+inline void computeFloatingDockTabRect(
+    FloatingDockEdge edge,
+    int anchorCenterY,
+    int workX,
+    int workY,
+    int workW,
+    int workH,
+    int peekWidthPx,
+    int peekHeightPx,
+    int marginPx,
+    int& outX,
+    int& outY) {
+  const int safeMargin = std::max(0, marginPx);
+  const int safePeekH = std::min(std::max(32, peekHeightPx), std::max(32, workH - safeMargin * 2));
+  const int minY = workY + safeMargin;
+  const int maxY = std::max(minY, workY + workH - safePeekH - safeMargin);
+  outY = std::clamp(anchorCenterY - safePeekH / 2, minY, maxY);
+  if (edge == FloatingDockEdge::RIGHT) {
+    outX = workX + workW - peekWidthPx;
+  } else {
+    outX = workX;
+  }
 }
 
 inline int computeFloatingDockedX(

@@ -1223,32 +1223,52 @@ class RemoteViewerApp {
     releaseAllHeldKeys();
     updateShortcutInterceptState();
     hudPanel_.close();
+    preFloatingFullscreen_ = fullscreen_;
     if (fullscreen_) {
       gtk_window_unfullscreen(GTK_WINDOW(mainWin_));
       fullscreen_ = false;
+      cfg_.fullscreen = false;
+      if (headerBar_) gtk_widget_set_visible(headerBar_, TRUE);
+      syncWindowRoundedState();
     }
 
     stopMicrophone();
     if (toastArea_) gtk_widget_hide(toastArea_);
     isFloating_ = true;
-    int workW = 1920, workH = 1080;
-    queryMonitorWorkArea(workW, workH);
+    pipDockEdge_ = stream::FloatingDockEdge::NONE;
+    pipDragDockHint_ = stream::FloatingDockEdge::NONE;
+    pipTabCollapsed_ = false;
+    pipTabHover_ = false;
+    pipDragging_ = false;
+    pipMoved_ = false;
+    pipVelCount_ = 0;
+
+    GdkRectangle work{0, 0, 1920, 1080};
+    queryPipWorkArea(work);
+    const double scale = mainWin_ ? std::max(1.0, static_cast<double>(gtk_widget_get_scale_factor(mainWin_))) : 1.0;
     int rw = lastVideoW_ > 0 ? lastVideoW_ : (cfg_.hostScreenWidth > 0 ? cfg_.hostScreenWidth : 1920);
     int rh = lastVideoH_ > 0 ? lastVideoH_ : (cfg_.hostScreenHeight > 0 ? cfg_.hostScreenHeight : 1080);
     int pipW = 480, pipH = 270;
-    stream::computeFloatingWindowSize(workW, workH, 1.0, rw, rh, pipLarge_, pipW, pipH);
+    stream::computeFloatingWindowSize(work.width, work.height, scale, rw, rh, pipLarge_, pipW, pipH);
+    pipUndockedW_ = pipW;
+    pipUndockedH_ = pipH;
 
     pipWin_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_window_set_title(GTK_WINDOW(pipWin_), "LDQ 悬浮小窗");
     gtk_window_set_decorated(GTK_WINDOW(pipWin_), FALSE);
     gtk_window_set_keep_above(GTK_WINDOW(pipWin_), TRUE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(pipWin_), TRUE);
+    gtk_window_set_skip_pager_hint(GTK_WINDOW(pipWin_), TRUE);
     gtk_window_set_resizable(GTK_WINDOW(pipWin_), TRUE);
     gtk_window_set_default_size(GTK_WINDOW(pipWin_), pipW, pipH);
-    gtk_widget_set_size_request(pipWin_, 200, 120);
+    applyPipAspectHints(pipWin_, rw, rh, true);
 
     GdkScreen* scr = gtk_widget_get_screen(pipWin_);
-    GdkVisual* rgbaVis = scr ? gdk_screen_get_rgba_visual(scr) : nullptr;
-    if (rgbaVis) gtk_widget_set_visual(pipWin_, rgbaVis);
+    if (scr && gdk_screen_is_composited(scr)) {
+      if (GdkVisual* rgbaVis = gdk_screen_get_rgba_visual(scr)) {
+        gtk_widget_set_visual(pipWin_, rgbaVis);
+      }
+    }
     gtk_widget_set_app_paintable(pipWin_, TRUE);
 
     pipCanvas_ = gtk_drawing_area_new();
@@ -1264,21 +1284,47 @@ class RemoteViewerApp {
     }), this);
     g_signal_connect(pipCanvas_, "draw", G_CALLBACK(onPipDraw), this);
     g_signal_connect(pipCanvas_, "motion-notify-event", G_CALLBACK(onPipMotion), this);
-    g_signal_connect(pipCanvas_, "leave-notify-event", G_CALLBACK(onPipLeave), this);
     g_signal_connect(pipCanvas_, "button-press-event", G_CALLBACK(onPipButtonPress), this);
+    g_signal_connect(pipCanvas_, "button-release-event", G_CALLBACK(onPipButtonRelease), this);
+    g_signal_connect(pipCanvas_, "leave-notify-event", G_CALLBACK(onPipLeave), this);
 
+    const int margin = 12;
+    const int initX = work.x + work.width - pipW - margin;
+    const int initY = work.y + work.height - pipH - margin;
+    pipUndockedCenterY_ = initY + pipH / 2;
+    gtk_window_move(GTK_WINDOW(pipWin_), initX, initY);
     gtk_widget_show_all(pipWin_);
+    if (!isWaylandDisplay()) {
+      gtk_window_move(GTK_WINDOW(pipWin_), initX, initY);
+    }
     gtk_widget_hide(mainWin_);
+    syncLocalAudioMuteState();
   }
 
   void exitFloatingMode() {
     if (!isFloating_) return;
+    const bool restoreFs = preFloatingFullscreen_;
+    preFloatingFullscreen_ = false;
     isFloating_ = false;
     pipHover_ = false;
     pipHoverBtn_ = -1;
+    pipDockEdge_ = stream::FloatingDockEdge::NONE;
+    pipDragDockHint_ = stream::FloatingDockEdge::NONE;
+    pipTabCollapsed_ = false;
+    pipTabHover_ = false;
+    pipDragging_ = false;
+    pipMoved_ = false;
     if (pipAutoHideTimerId_ != 0) {
       g_source_remove(pipAutoHideTimerId_);
       pipAutoHideTimerId_ = 0;
+    }
+    if (pipDockSettleTimerId_ != 0) {
+      g_source_remove(pipDockSettleTimerId_);
+      pipDockSettleTimerId_ = 0;
+    }
+    if (pipAnimTimerId_ != 0) {
+      g_source_remove(pipAnimTimerId_);
+      pipAnimTimerId_ = 0;
     }
     if (pipWin_) {
       gtk_widget_destroy(pipWin_);
@@ -1287,9 +1333,16 @@ class RemoteViewerApp {
     }
     if (mainWin_) {
       gtk_widget_show(mainWin_);
+      if (restoreFs) {
+        applyFullscreen(true, false);
+      } else {
+        if (headerBar_) gtk_widget_set_visible(headerBar_, TRUE);
+        syncWindowRoundedState();
+      }
       gtk_window_present(GTK_WINDOW(mainWin_));
       gtk_widget_grab_focus(canvasArea_);
     }
+    syncLocalAudioMuteState();
     scheduleDynamicResize(true);
     refreshHudSnapshot();
     updateShortcutInterceptState();
@@ -1411,6 +1464,7 @@ class RemoteViewerApp {
     cb.onAwaitingConsent = [this, gen](const stream::HostAwaitingConsentInfo& ci) {
       runOnMainThread([this, gen, ci]() {
         if (gen != streamGen_) return;
+        if (isFloating_) exitFloatingMode();
         awaitingConsent_ = true;
         reconnecting_ = false;
         autoRetryPaused_ = true;
@@ -1607,6 +1661,9 @@ class RemoteViewerApp {
       }
     } else if (msg.cmd == "focus") {
       if (isFloating_ && pipWin_) {
+        if (pipTabCollapsed_) {
+          expandPipFromDockTab(true);
+        }
         presentGtkWindow(pipWin_);
       } else if (mainWin_) {
         presentGtkWindow(mainWin_);
@@ -1633,6 +1690,7 @@ class RemoteViewerApp {
   }
 
   void enterHostUpdatingState(const std::string& subtitle) {
+    if (isFloating_) exitFloatingMode();
     releaseAllHeldKeys();
     stopMicrophone();
     hostUpdating_ = true;
@@ -1648,6 +1706,7 @@ class RemoteViewerApp {
   }
 
   void enterReconnectingState(const std::string& subtitle) {
+    if (isFloating_) exitFloatingMode();
     stopMicrophone();
     reconnecting_ = true;
     autoRetryPaused_ = false;
@@ -1663,6 +1722,7 @@ class RemoteViewerApp {
   }
 
   void enterSessionEndedState(const std::string& reason, const std::string& by, const std::string& msg) {
+    if (isFloating_) exitFloatingMode();
     releaseAllHeldKeys();
     stopMicrophone();
     sessionEnded_ = true;
@@ -2209,7 +2269,7 @@ class RemoteViewerApp {
   // ---------- Audio Focus Mute & Shortcut Intercept ----------
 
   void syncLocalAudioMuteState() {
-    bool mutedByFocus = cfg_.muteWhenUnfocused && (!hasFocus_ || isMinimized_);
+    bool mutedByFocus = cfg_.muteWhenUnfocused && !isFloating_ && (!hasFocus_ || isMinimized_);
     streamClient_.setAudioPlaybackEnabled(cfg_.redirectAudio && !mutedByFocus);
   }
 
@@ -3304,6 +3364,356 @@ class RemoteViewerApp {
 
   // ---------- Floating PiP Rendering & Pointer Handlers ----------
 
+  void queryPipWorkArea(GdkRectangle& outWork, int probeX = INT32_MIN, int probeY = INT32_MIN) const {
+    outWork = {0, 0, 1920, 1080};
+    GdkDisplay* disp = gdk_display_get_default();
+    if (!disp) return;
+    GdkMonitor* mon = nullptr;
+    if (probeX != INT32_MIN && probeY != INT32_MIN) {
+      mon = gdk_display_get_monitor_at_point(disp, probeX, probeY);
+    }
+    if (!mon && pipWin_ && gtk_widget_get_window(pipWin_)) {
+      mon = gdk_display_get_monitor_at_window(disp, gtk_widget_get_window(pipWin_));
+    }
+    if (!mon && mainWin_ && gtk_widget_get_window(mainWin_)) {
+      mon = gdk_display_get_monitor_at_window(disp, gtk_widget_get_window(mainWin_));
+    }
+    if (!mon) mon = gdk_display_get_primary_monitor(disp);
+    if (!mon) mon = gdk_display_get_monitor(disp, 0);
+    if (mon) {
+      gdk_monitor_get_workarea(mon, &outWork);
+    }
+  }
+
+  void queryPipDockAllowance(int probeX, int probeY, bool& allowLeft, bool& allowRight) const {
+    allowLeft = true;
+    allowRight = true;
+    GdkDisplay* disp = gdk_display_get_default();
+    if (!disp) return;
+    GdkMonitor* curMon = gdk_display_get_monitor_at_point(disp, probeX, probeY);
+    if (!curMon) return;
+    GdkRectangle cur{};
+    gdk_monitor_get_geometry(curMon, &cur);
+    const int n = gdk_display_get_n_monitors(disp);
+    for (int i = 0; i < n; ++i) {
+      GdkMonitor* otherMon = gdk_display_get_monitor(disp, i);
+      if (!otherMon || otherMon == curMon) continue;
+      GdkRectangle oth{};
+      gdk_monitor_get_geometry(otherMon, &oth);
+      const int overlapY = std::min(cur.y + cur.height, oth.y + oth.height) - std::max(cur.y, oth.y);
+      if (overlapY <= 8) continue;
+      if (std::abs((oth.x + oth.width) - cur.x) <= 8) allowLeft = false;
+      if (std::abs(oth.x - (cur.x + cur.width)) <= 8) allowRight = false;
+    }
+  }
+
+  static void applyPipAspectHints(GtkWidget* win, int rw, int rh, bool lockAspect) {
+    if (!win) return;
+    GdkGeometry hints{};
+    hints.min_width = 160;
+    hints.min_height = 100;
+    int mask = GDK_HINT_MIN_SIZE;
+    if (lockAspect && rw > 0 && rh > 0) {
+      const double aspect = std::clamp(static_cast<double>(rw) / static_cast<double>(rh), 0.35, 3.2);
+      hints.min_aspect = aspect;
+      hints.max_aspect = aspect;
+      mask |= GDK_HINT_ASPECT;
+    } else {
+      hints.min_width = 20;
+      hints.min_height = 32;
+    }
+    gtk_window_set_geometry_hints(GTK_WINDOW(win), nullptr, &hints, static_cast<GdkWindowHints>(mask));
+  }
+
+  static GdkWindowEdge hitTestPipEdge(double x, double y, int pw, int ph) {
+    const double edge = 8.0;
+    const bool l = x < edge;
+    const bool r = x >= pw - edge;
+    const bool t = y < edge;
+    const bool b = y >= ph - edge;
+    if (t && l) return GDK_WINDOW_EDGE_NORTH_WEST;
+    if (t && r) return GDK_WINDOW_EDGE_NORTH_EAST;
+    if (b && l) return GDK_WINDOW_EDGE_SOUTH_WEST;
+    if (b && r) return GDK_WINDOW_EDGE_SOUTH_EAST;
+    if (l) return GDK_WINDOW_EDGE_WEST;
+    if (r) return GDK_WINDOW_EDGE_EAST;
+    if (t) return GDK_WINDOW_EDGE_NORTH;
+    if (b) return GDK_WINDOW_EDGE_SOUTH;
+    return static_cast<GdkWindowEdge>(-1);
+  }
+
+  static void drawPipDockedEdgeTab(
+      cairo_t* cr,
+      double x,
+      double y,
+      double w,
+      double h,
+      double outerR,
+      bool attachedLeft,
+      double alpha,
+      bool hot) {
+    constexpr double kPi = 3.14159265358979323846;
+    const double r = std::clamp(outerR, 0.0, std::min(w, h * 0.5));
+    const double half = 0.5;
+    const double l = x + (attachedLeft ? 0.0 : half);
+    const double ri = x + w - (attachedLeft ? half : 0.0);
+    const double t = y + half;
+    const double b = y + h - half;
+
+    cairo_new_path(cr);
+    if (attachedLeft) {
+      cairo_move_to(cr, l, t);
+      cairo_line_to(cr, ri - r, t);
+      cairo_arc(cr, ri - r, t + r, r, -kPi * 0.5, 0.0);
+      cairo_line_to(cr, ri, b - r);
+      cairo_arc(cr, ri - r, b - r, r, 0.0, kPi * 0.5);
+      cairo_line_to(cr, l, b);
+      cairo_close_path(cr);
+    } else {
+      cairo_move_to(cr, ri, t);
+      cairo_line_to(cr, l + r, t);
+      cairo_arc_negative(cr, l + r, t + r, r, -kPi * 0.5, kPi);
+      cairo_line_to(cr, l, b - r);
+      cairo_arc_negative(cr, l + r, b - r, r, kPi, kPi * 0.5);
+      cairo_line_to(cr, ri, b);
+      cairo_close_path(cr);
+    }
+
+    if (hot) {
+      cairo_set_source_rgba(cr, 34.0 / 255.0, 36.0 / 255.0, 44.0 / 255.0, 0.94 * alpha);
+    } else {
+      cairo_set_source_rgba(cr, 16.0 / 255.0, 16.0 / 255.0, 20.0 / 255.0, 0.88 * alpha);
+    }
+    cairo_fill_preserve(cr);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, (hot ? 0.48 : 0.28) * alpha);
+    cairo_set_line_width(cr, 1.0);
+    cairo_stroke(cr);
+
+    // Centered chevron (> on left dock, < on right dock).
+    const double cx = x + w * 0.5;
+    const double cy = y + h * 0.5;
+    const double sz = 12.0;
+    const double dx = sz * 0.26;
+    const double dy = sz * 0.44;
+    const double dir = attachedLeft ? 1.0 : -1.0;
+    cairo_new_path(cr);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_width(cr, 1.9);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.95 * alpha);
+    cairo_move_to(cr, cx - dir * dx, cy - dy);
+    cairo_line_to(cr, cx + dir * dx, cy);
+    cairo_line_to(cr, cx - dir * dx, cy + dy);
+    cairo_stroke(cr);
+  }
+
+  void pushPipVelSample(int screenX, int64_t nowMsVal) {
+    if (pipVelCount_ > 0 && pipVelSamples_[pipVelCount_ - 1].ms == nowMsVal) {
+      pipVelSamples_[pipVelCount_ - 1].x = screenX;
+      return;
+    }
+    constexpr int kCap = 6;
+    if (pipVelCount_ < kCap) {
+      pipVelSamples_[pipVelCount_++] = {screenX, nowMsVal};
+    } else {
+      for (int i = 1; i < kCap; ++i) pipVelSamples_[i - 1] = pipVelSamples_[i];
+      pipVelSamples_[kCap - 1] = {screenX, nowMsVal};
+    }
+  }
+
+  float computePipVelocityX(int curScreenX, int64_t nowMsVal) const {
+    if (pipVelCount_ <= 0) return 0.0f;
+    int refIdx = 0;
+    for (int i = pipVelCount_ - 1; i >= 0; --i) {
+      if (nowMsVal >= pipVelSamples_[i].ms && (nowMsVal - pipVelSamples_[i].ms) <= 120) {
+        refIdx = i;
+      } else if (nowMsVal - pipVelSamples_[i].ms > 120) {
+        break;
+      }
+    }
+    const int64_t dt = nowMsVal - pipVelSamples_[refIdx].ms;
+    if (dt < 8) return 0.0f;
+    return static_cast<float>(curScreenX - pipVelSamples_[refIdx].x) * 1000.0f / static_cast<float>(dt);
+  }
+
+  void stopPipDockSettleTimer() {
+    if (pipDockSettleTimerId_ != 0) {
+      g_source_remove(pipDockSettleTimerId_);
+      pipDockSettleTimerId_ = 0;
+    }
+    if (pipAnimTimerId_ != 0) {
+      g_source_remove(pipAnimTimerId_);
+      pipAnimTimerId_ = 0;
+    }
+  }
+
+  void startPipFrameAnimation(int targetX, int targetY, int targetW, int targetH, bool poppingOut, stream::FloatingDockEdge animEdge) {
+    if (!pipWin_) return;
+    stopPipDockSettleTimer();
+    int sx = 0, sy = 0, sw = pipUndockedW_, sh = pipUndockedH_;
+    gtk_window_get_position(GTK_WINDOW(pipWin_), &sx, &sy);
+    gtk_window_get_size(GTK_WINDOW(pipWin_), &sw, &sh);
+    pipAnimStartX_ = sx;
+    pipAnimStartY_ = sy;
+    pipAnimStartW_ = std::max(1, sw);
+    pipAnimStartH_ = std::max(1, sh);
+    pipAnimTargetX_ = targetX;
+    pipAnimTargetY_ = targetY;
+    pipAnimTargetW_ = std::max(1, targetW);
+    pipAnimTargetH_ = std::max(1, targetH);
+    pipAnimStartMs_ = nowMs();
+    pipAnimDurationMs_ = poppingOut ? 300 : 260;
+    pipAnimSpringPop_ = poppingOut;
+    pipAnimDockEdge_ = animEdge;
+    pipAnimating_ = true;
+    pipAnimTimerId_ = g_timeout_add(16, +[](gpointer data) -> gboolean {
+      auto* self = static_cast<RemoteViewerApp*>(data);
+      if (!self->isFloating_ || !self->pipWin_ || !self->pipAnimating_) {
+        self->pipAnimTimerId_ = 0;
+        self->pipAnimating_ = false;
+        return G_SOURCE_REMOVE;
+      }
+      const double rawT = static_cast<double>(nowMs() - self->pipAnimStartMs_) / static_cast<double>(std::max(1, self->pipAnimDurationMs_));
+      const double t = std::clamp(rawT, 0.0, 1.0);
+      const double inv = 1.0 - t;
+      const double cubicOut = 1.0 - inv * inv * inv;
+      double easeX = cubicOut;
+      if (self->pipAnimSpringPop_) {
+        const double u = t - 1.0;
+        constexpr double kTension = 0.60;
+        easeX = u * u * ((kTension + 1.0) * u + kTension) + 1.0;
+      }
+      const int curW = std::max(1, self->pipAnimStartW_ + static_cast<int>(std::lround((self->pipAnimTargetW_ - self->pipAnimStartW_) * cubicOut)));
+      const int curH = std::max(1, self->pipAnimStartH_ + static_cast<int>(std::lround((self->pipAnimTargetH_ - self->pipAnimStartH_) * cubicOut)));
+      const int curY = self->pipAnimStartY_ + static_cast<int>(std::lround((self->pipAnimTargetY_ - self->pipAnimStartY_) * cubicOut));
+      int curX = self->pipAnimStartX_ + static_cast<int>(std::lround((self->pipAnimTargetX_ - self->pipAnimStartX_) * easeX));
+      if (!self->pipAnimSpringPop_ && self->pipAnimDockEdge_ == stream::FloatingDockEdge::RIGHT) {
+        curX = self->pipAnimTargetX_ + self->pipAnimTargetW_ - curW;
+      } else if (!self->pipAnimSpringPop_ && self->pipAnimDockEdge_ == stream::FloatingDockEdge::LEFT) {
+        curX = self->pipAnimTargetX_;
+      }
+      gtk_window_resize(GTK_WINDOW(self->pipWin_), curW, curH);
+      if (GdkWindow* gw = gtk_widget_get_window(self->pipWin_)) {
+        gdk_window_move_resize(gw, curX, curY, curW, curH);
+      } else {
+        gtk_window_move(GTK_WINDOW(self->pipWin_), curX, curY);
+      }
+      if (self->pipCanvas_) gtk_widget_queue_draw(self->pipCanvas_);
+      if (t >= 1.0) {
+        self->pipAnimating_ = false;
+        self->pipAnimTimerId_ = 0;
+        self->pipAnimDockEdge_ = stream::FloatingDockEdge::NONE;
+        if (self->pipTabCollapsed_) {
+          self->pipDockTargetX_ = self->pipAnimTargetX_;
+          self->pipDockTargetY_ = self->pipAnimTargetY_;
+          self->pipDockTargetW_ = self->pipAnimTargetW_;
+          self->pipDockTargetH_ = self->pipAnimTargetH_;
+        }
+        gtk_window_resize(GTK_WINDOW(self->pipWin_), self->pipAnimTargetW_, self->pipAnimTargetH_);
+        if (GdkWindow* gw = gtk_widget_get_window(self->pipWin_)) {
+          gdk_window_move_resize(gw, self->pipAnimTargetX_, self->pipAnimTargetY_,
+                                 self->pipAnimTargetW_, self->pipAnimTargetH_);
+        } else {
+          gtk_window_move(GTK_WINDOW(self->pipWin_), self->pipAnimTargetX_, self->pipAnimTargetY_);
+        }
+        if (self->pipCanvas_) gtk_widget_queue_draw(self->pipCanvas_);
+        return G_SOURCE_REMOVE;
+      }
+      return G_SOURCE_CONTINUE;
+    }, this);
+  }
+
+  void collapsePipToDockTab(stream::FloatingDockEdge edge) {
+    if (!pipWin_ || edge == stream::FloatingDockEdge::NONE) return;
+    stopPipDockSettleTimer();
+    int wx = 0, wy = 0, ww = pipUndockedW_, wh = pipUndockedH_;
+    gtk_window_get_position(GTK_WINDOW(pipWin_), &wx, &wy);
+    gtk_window_get_size(GTK_WINDOW(pipWin_), &ww, &wh);
+    if (!pipTabCollapsed_) {
+      pipUndockedW_ = std::max(160, ww);
+      pipUndockedH_ = std::max(100, wh);
+      pipUndockedCenterY_ = wy + wh / 2;
+    }
+    GdkRectangle work{0, 0, 1920, 1080};
+    queryPipWorkArea(work, wx + ww / 2, wy + wh / 2);
+    const double scale = std::max(1.0, static_cast<double>(gtk_widget_get_scale_factor(pipWin_)));
+    const int peekW = stream::computeFloatingDockPeekWidthPx(scale);
+    int dockW = pipUndockedW_, dockH = pipUndockedH_;
+    stream::computeFloatingDockedWindowSize(
+        work.width, work.height, scale, pipUndockedW_, pipUndockedH_, peekW, dockW, dockH);
+    const int margin = 12;
+    const int minY = work.y + margin;
+    const int maxY = std::max(minY, work.y + work.height - dockH - margin);
+    const int ty = std::clamp(pipUndockedCenterY_ - dockH / 2, minY, maxY);
+    const int tx = (edge == stream::FloatingDockEdge::RIGHT) ? (work.x + work.width - peekW) : work.x;
+
+    pipDockEdge_ = edge;
+    pipDragDockHint_ = edge;
+    pipTabCollapsed_ = true;
+    pipTabHover_ = false;
+    pipHover_ = false;
+    pipHoverBtn_ = -1;
+    pipDockedFullW_ = dockW;
+    pipDockedFullH_ = dockH;
+    pipDockTargetX_ = tx;
+    pipDockTargetY_ = ty;
+    pipDockTargetW_ = peekW;
+    pipDockTargetH_ = dockH;
+    if (pipAutoHideTimerId_ != 0) {
+      g_source_remove(pipAutoHideTimerId_);
+      pipAutoHideTimerId_ = 0;
+    }
+    // Clear aspect/min hints BEFORE animating down to (peekW, dockH) so Mutter X11
+    // smoothly shrinks the exposed live video sliver to the uniform landscape height.
+    gtk_widget_set_size_request(pipWin_, peekW, std::min(dockH, 80));
+    applyPipAspectHints(pipWin_, 0, 0, false);
+    startPipFrameAnimation(tx, ty, peekW, dockH, false, edge);
+    if (pipCanvas_) gtk_widget_queue_draw(pipCanvas_);
+  }
+
+  void expandPipFromDockTab(bool moveInside) {
+    if (!pipWin_) return;
+    stopPipDockSettleTimer();
+    const stream::FloatingDockEdge prevEdge = pipDockEdge_;
+    int wx = 0, wy = 0;
+    gtk_window_get_position(GTK_WINDOW(pipWin_), &wx, &wy);
+    GdkRectangle work{0, 0, 1920, 1080};
+    queryPipWorkArea(work, wx + 14, wy + 42);
+    const int ow = std::max(160, pipUndockedW_);
+    const int oh = std::max(100, pipUndockedH_);
+    const int margin = 12;
+    const int minY = work.y + margin;
+    const int maxY = std::max(minY, work.y + work.height - oh - margin);
+    const int targetY = std::clamp(pipUndockedCenterY_ - oh / 2, minY, maxY);
+    const int targetX = moveInside
+        ? ((prevEdge == stream::FloatingDockEdge::RIGHT)
+               ? std::max(work.x + margin, work.x + work.width - ow - margin)
+               : (work.x + margin))
+        : ((prevEdge == stream::FloatingDockEdge::RIGHT)
+               ? std::max(work.x, work.x + work.width - ow)
+               : work.x);
+
+    int rw = lastVideoW_ > 0 ? lastVideoW_ : (cfg_.hostScreenWidth > 0 ? cfg_.hostScreenWidth : 1920);
+    int rh = lastVideoH_ > 0 ? lastVideoH_ : (cfg_.hostScreenHeight > 0 ? cfg_.hostScreenHeight : 1080);
+    pipTabCollapsed_ = false;
+    pipTabHover_ = false;
+    pipDockEdge_ = moveInside ? stream::FloatingDockEdge::NONE : prevEdge;
+    pipDragDockHint_ = pipDockEdge_;
+    gtk_widget_set_size_request(pipWin_, 160, 100);
+    applyPipAspectHints(pipWin_, rw, rh, true);
+    if (moveInside) {
+      startPipFrameAnimation(targetX, targetY, ow, oh, true, prevEdge);
+    } else {
+      gtk_window_resize(GTK_WINDOW(pipWin_), ow, oh);
+      if (GdkWindow* gwin = gtk_widget_get_window(pipWin_)) {
+        gdk_window_move_resize(gwin, targetX, targetY, ow, oh);
+      } else {
+        gtk_window_move(GTK_WINDOW(pipWin_), targetX, targetY);
+      }
+    }
+    if (pipCanvas_) gtk_widget_queue_draw(pipCanvas_);
+  }
+
   static void computePipButtonMetrics(int pw, int ph, double& btnSize, double& pad, double& gap) {
     btnSize = std::clamp(std::min(static_cast<double>(pw) * 0.14, static_cast<double>(ph) * 0.26), 28.0, 38.0);
     pad = (pw < 220) ? 8.0 : 10.0;
@@ -3336,6 +3746,79 @@ class RemoteViewerApp {
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
+    const bool drawDockedSliver = (self->pipTabCollapsed_ && self->pipDockEdge_ != stream::FloatingDockEdge::NONE) ||
+                                  (self->pipAnimating_ && self->pipAnimDockEdge_ != stream::FloatingDockEdge::NONE);
+    if (drawDockedSliver) {
+      const stream::FloatingDockEdge edge =
+          self->pipAnimating_ ? self->pipAnimDockEdge_ : self->pipDockEdge_;
+      const bool attachedLeft = (edge == stream::FloatingDockEdge::LEFT);
+      drawRoundedRectPath(cr, 0.5, 0.5, pw - 1.0, ph - 1.0, 10.0);
+      cairo_save(cr);
+      cairo_clip(cr);
+      cairo_set_source_rgb(cr, 0.04, 0.04, 0.05);
+      cairo_paint(cr);
+      if (!self->uiFrame_.bgr0.empty() && self->uiFrame_.width > 0 && self->uiFrame_.height > 0) {
+        const int fullW = std::max(pw, self->pipAnimating_ ? std::max(self->pipDockedFullW_, self->pipUndockedW_) : self->pipDockedFullW_);
+        const int fullH = std::max(1, ph);
+        auto fit = stream::computeAspectFitRect(fullW, fullH, self->uiFrame_.width, self->uiFrame_.height);
+        const double offsetX = attachedLeft ? static_cast<double>(pw - fullW) : 0.0;
+        cairo_surface_t* img = cairo_image_surface_create_for_data(
+            self->uiFrame_.bgr0.data(), CAIRO_FORMAT_RGB24, self->uiFrame_.width, self->uiFrame_.height, self->uiFrame_.stride);
+        if (cairo_surface_status(img) == CAIRO_STATUS_SUCCESS) {
+          cairo_save(cr);
+          cairo_translate(cr, offsetX + fit.x, fit.y);
+          cairo_scale(cr, static_cast<double>(fit.w) / self->uiFrame_.width, static_cast<double>(fit.h) / self->uiFrame_.height);
+          cairo_set_source_surface(cr, img, 0.0, 0.0);
+          cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+          cairo_paint(cr);
+          cairo_restore(cr);
+        }
+        cairo_surface_destroy(img);
+      }
+      cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, self->pipTabCollapsed_ ? 0.42 : 0.26);
+      cairo_paint(cr);
+
+      // Sleek pill handle centered vertically inside the exposed video sliver
+      const double pillW = 18.0;
+      const double pillH = std::min(56.0, std::max(28.0, static_cast<double>(ph) - 16.0));
+      const double pillInset = 5.0;
+      const double pillY = (ph - pillH) * 0.5;
+      const double pillX = attachedLeft
+          ? std::max(0.0, static_cast<double>(pw) - pillInset - pillW)
+          : std::min(std::max(0.0, static_cast<double>(pw) - pillW), pillInset);
+      drawRoundedRectPath(cr, pillX, pillY, pillW, pillH, pillW * 0.5);
+      const bool hot = self->pipTabCollapsed_ && self->pipTabHover_;
+      if (hot) cairo_set_source_rgba(cr, 34.0 / 255.0, 36.0 / 255.0, 44.0 / 255.0, 0.92);
+      else cairo_set_source_rgba(cr, 16.0 / 255.0, 16.0 / 255.0, 20.0 / 255.0, 0.78);
+      cairo_fill_preserve(cr);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hot ? 0.50 : 0.30);
+      cairo_set_line_width(cr, 1.0);
+      cairo_stroke(cr);
+
+      const double cx = pillX + pillW * 0.5;
+      const double cy = pillY + pillH * 0.5;
+      const double sz = 11.0;
+      const double dx = sz * 0.26;
+      const double dy = sz * 0.44;
+      const double dir = attachedLeft ? 1.0 : -1.0;
+      cairo_new_path(cr);
+      cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+      cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+      cairo_set_line_width(cr, 1.8);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.95);
+      cairo_move_to(cr, cx - dir * dx, cy - dy);
+      cairo_line_to(cr, cx + dir * dx, cy);
+      cairo_line_to(cr, cx - dir * dx, cy + dy);
+      cairo_stroke(cr);
+      cairo_restore(cr);
+
+      drawRoundedRectPath(cr, 0.5, 0.5, pw - 1.0, ph - 1.0, 10.0);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.30);
+      cairo_set_line_width(cr, 1.0);
+      cairo_stroke(cr);
+      return FALSE;
+    }
+
     drawRoundedRectPath(cr, 0.5, 0.5, pw - 1.0, ph - 1.0, 10.0);
     cairo_save(cr);
     cairo_clip(cr);
@@ -3351,27 +3834,26 @@ class RemoteViewerApp {
         cairo_translate(cr, fit.x, fit.y);
         cairo_scale(cr, static_cast<double>(fit.w) / self->uiFrame_.width, static_cast<double>(fit.h) / self->uiFrame_.height);
         cairo_set_source_surface(cr, img, 0.0, 0.0);
-        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_FAST);
+        cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
         cairo_paint(cr);
         cairo_restore(cr);
       }
       cairo_surface_destroy(img);
     }
 
-    if (self->pipHover_) {
+    if (self->pipHover_ && !self->pipDragging_) {
       cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.36);
       cairo_paint(cr);
 
       double btnSz = 32.0, pad = 10.0, gap = 8.0;
       computePipButtonMetrics(pw, ph, btnSz, pad, gap);
       const double r = btnSz * 0.5;
-      const double iconSz = btnSz * 0.54;
       const double closeCx = pad + r;
       const double closeCy = pad + r;
       const double restoreCx = pw - pad - r;
       const double muteCx = restoreCx - btnSz - gap;
 
-      auto drawCircleBtn = [&](double cx, double cy, int idx, bool isClose, const SvgStrokeIconSpec& icon) {
+      auto drawCircleBase = [&](double cx, double cy, int idx, bool isClose) {
         const bool hot = (self->pipHoverBtn_ == idx);
         cairo_new_path(cr);
         cairo_arc(cr, cx, cy, r - 0.5, 0.0, 2.0 * 3.14159265358979323846);
@@ -3386,33 +3868,192 @@ class RemoteViewerApp {
         cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hot ? 0.52 : 0.24);
         cairo_set_line_width(cr, 1.0);
         cairo_stroke(cr);
-        svg_cairo::drawSvgIcon(cr, icon, cx - iconSz * 0.5, cy - iconSz * 0.5, iconSz, 1.0, 1.0, 1.0, 0.96);
       };
-      drawCircleBtn(closeCx, closeCy, 0, true, kSvgIconPower);
-      drawCircleBtn(muteCx, closeCy, 1, false, self->cfg_.redirectAudio ? kSvgIconAudioOn : kSvgIconAudioOff);
-      drawCircleBtn(restoreCx, closeCy, 2, false, kSvgIconFullscreen);
 
+      // Top-left Close / Disconnect button (× matching Windows/macOS/Android)
+      drawCircleBase(closeCx, closeCy, 0, true);
+      {
+        const double arm = btnSz * 0.22;
+        cairo_new_path(cr);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_set_line_width(cr, std::max(2.0, btnSz * 0.065));
+        cairo_set_source_rgba(cr, 250.0 / 255.0, 250.0 / 255.0, 250.0 / 255.0, 0.96);
+        cairo_move_to(cr, closeCx - arm, closeCy - arm);
+        cairo_line_to(cr, closeCx + arm, closeCy + arm);
+        cairo_move_to(cr, closeCx + arm, closeCy - arm);
+        cairo_line_to(cr, closeCx - arm, closeCy + arm);
+        cairo_stroke(cr);
+      }
+
+      // Top-right Audio toggle
+      drawCircleBase(muteCx, closeCy, 1, false);
+      {
+        const double iconSz = btnSz * 0.54;
+        svg_cairo::drawSvgIcon(
+            cr,
+            self->cfg_.redirectAudio ? kSvgIconAudioOn : kSvgIconAudioOff,
+            muteCx - iconSz * 0.5, closeCy - iconSz * 0.5, iconSz, 1.0, 1.0, 1.0, 0.96);
+      }
+
+      // Top-right Restore main window (monitor + mini-PiP + top-left expand arrow)
+      drawCircleBase(restoreCx, closeCy, 2, false);
+      {
+        const double s = btnSz * 0.62;
+        const double x0 = restoreCx - s * 0.5;
+        const double y0 = closeCy - s * 0.5;
+        const double sw = std::max(1.6, s * 0.09);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        cairo_set_source_rgba(cr, 250.0 / 255.0, 250.0 / 255.0, 250.0 / 255.0, 0.96);
+        cairo_set_line_width(cr, sw);
+        drawRoundedRectPath(cr, x0 + s * 0.14, y0 + s * 0.20, s * 0.72, s * 0.54, s * 0.08);
+        cairo_stroke(cr);
+        drawRoundedRectPath(cr, x0 + s * 0.50, y0 + s * 0.46, s * 0.40, s * 0.38, s * 0.07);
+        cairo_fill(cr);
+        cairo_new_path(cr);
+        cairo_move_to(cr, x0 + s * 0.27, y0 + s * 0.33);
+        cairo_line_to(cr, x0 + s * 0.45, y0 + s * 0.50);
+        cairo_move_to(cr, x0 + s * 0.27, y0 + s * 0.33);
+        cairo_line_to(cr, x0 + s * 0.40, y0 + s * 0.33);
+        cairo_move_to(cr, x0 + s * 0.27, y0 + s * 0.33);
+        cairo_line_to(cr, x0 + s * 0.27, y0 + s * 0.46);
+        cairo_stroke(cr);
+      }
+
+      // Bottom-left ellipsized host label with configured UI font
       PangoLayout* layout = pango_cairo_create_layout(cr);
-      PangoFontDescription* desc = pango_font_description_from_string("Noto Sans CJK SC 9.5");
+      std::string fontStr = self->cfg_.uiFont.empty() ? "Noto Sans CJK SC" : self->cfg_.uiFont;
+      PangoFontDescription* desc = pango_font_description_from_string((fontStr + " Semi-Bold 9.5").c_str());
       pango_layout_set_font_description(layout, desc);
+      pango_layout_set_width(layout, std::max(40, pw - static_cast<int>(pad * 2.0)) * PANGO_SCALE);
+      pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
       std::string name = !self->cfg_.profileName.empty() ? self->cfg_.profileName : self->cfg_.host;
-      self->drawOutlinedMonoText(cr, layout, name, 10.0, ph - 24.0, 0.96, 0.96, 0.97);
+      if (name.empty()) name = "LDQ远程";
+      self->drawOutlinedMonoText(cr, layout, name, pad, ph - pad - 18.0, 0.96, 0.96, 0.97);
       pango_font_description_free(desc);
       g_object_unref(layout);
+    }
+
+    if (self->pipDragDockHint_ != stream::FloatingDockEdge::NONE) {
+      const double pillW = 18.0;
+      const double pillH = std::min(56.0, std::max(28.0, static_cast<double>(ph) - 16.0));
+      const double pillInset = 5.0;
+      const double pillY = (ph - pillH) * 0.5;
+      const bool attachedLeft = (self->pipDragDockHint_ == stream::FloatingDockEdge::LEFT);
+      const double pillX = attachedLeft
+          ? std::max(0.0, static_cast<double>(pw) - pillInset - pillW)
+          : pillInset;
+      drawRoundedRectPath(cr, pillX, pillY, pillW, pillH, pillW * 0.5);
+      cairo_set_source_rgba(cr, 16.0 / 255.0, 16.0 / 255.0, 20.0 / 255.0, 0.78 * 0.78);
+      cairo_fill_preserve(cr);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.30 * 0.78);
+      cairo_set_line_width(cr, 1.0);
+      cairo_stroke(cr);
+      const double cx = pillX + pillW * 0.5;
+      const double cy = pillY + pillH * 0.5;
+      const double sz = 11.0;
+      const double dx = sz * 0.26;
+      const double dy = sz * 0.44;
+      const double dir = attachedLeft ? 1.0 : -1.0;
+      cairo_new_path(cr);
+      cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+      cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+      cairo_set_line_width(cr, 1.8);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.95 * 0.78);
+      cairo_move_to(cr, cx - dir * dx, cy - dy);
+      cairo_line_to(cr, cx + dir * dx, cy);
+      cairo_line_to(cr, cx - dir * dx, cy + dy);
+      cairo_stroke(cr);
     }
     cairo_restore(cr);
 
     drawRoundedRectPath(cr, 0.5, 0.5, pw - 1.0, ph - 1.0, 10.0);
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, self->pipHover_ ? 0.30 : 0.18);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, (self->pipHover_ || self->pipDragging_ || self->pipDragDockHint_ != stream::FloatingDockEdge::NONE) ? 0.30 : 0.18);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
     return FALSE;
+  }
+
+  static void updatePipCursorForPoint(GtkWidget* w, double x, double y, int pw, int ph, bool tabCollapsed) {
+    GdkWindow* gwin = gtk_widget_get_window(w);
+    if (!gwin) return;
+    GdkDisplay* disp = gdk_window_get_display(gwin);
+    const char* name = "default";
+    if (tabCollapsed) {
+      name = "pointer";
+    } else {
+      switch (hitTestPipEdge(x, y, pw, ph)) {
+        case GDK_WINDOW_EDGE_NORTH_WEST:
+        case GDK_WINDOW_EDGE_SOUTH_EAST: name = "nwse-resize"; break;
+        case GDK_WINDOW_EDGE_NORTH_EAST:
+        case GDK_WINDOW_EDGE_SOUTH_WEST: name = "nesw-resize"; break;
+        case GDK_WINDOW_EDGE_WEST:
+        case GDK_WINDOW_EDGE_EAST: name = "ew-resize"; break;
+        case GDK_WINDOW_EDGE_NORTH:
+        case GDK_WINDOW_EDGE_SOUTH: name = "ns-resize"; break;
+        default: break;
+      }
+    }
+    if (GdkCursor* cur = gdk_cursor_new_from_name(disp, name)) {
+      gdk_window_set_cursor(gwin, cur);
+      g_object_unref(cur);
+    }
   }
 
   static gboolean onPipMotion(GtkWidget* w, GdkEventMotion* ev, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
     const int pw = gtk_widget_get_allocated_width(w);
     const int ph = gtk_widget_get_allocated_height(w);
+    if (self->pipDragging_ && self->pipWin_) {
+      const double dx = ev->x_root - self->pipDragStartRootX_;
+      const double dy = ev->y_root - self->pipDragStartRootY_;
+      self->pushPipVelSample(static_cast<int>(ev->x_root), nowMs());
+      if (!self->pipMoved_ && (dx * dx + dy * dy) > 16.0) {
+        self->pipMoved_ = true;
+        if (self->pipTabCollapsed_) {
+          self->expandPipFromDockTab(false);
+          gtk_window_get_position(GTK_WINDOW(self->pipWin_), &self->pipDragStartWinX_, &self->pipDragStartWinY_);
+        }
+        self->pipHover_ = false;
+        self->pipHoverBtn_ = -1;
+      }
+      if (self->pipMoved_) {
+        int curW = pw, curH = ph;
+        gtk_window_get_size(GTK_WINDOW(self->pipWin_), &curW, &curH);
+        const int rawX = self->pipDragStartWinX_ + static_cast<int>(std::lround(dx));
+        const int rawY = self->pipDragStartWinY_ + static_cast<int>(std::lround(dy));
+        GdkRectangle work{0, 0, 1920, 1080};
+        self->queryPipWorkArea(work, static_cast<int>(ev->x_root), static_cast<int>(ev->y_root));
+        bool allowL = true, allowR = true;
+        self->queryPipDockAllowance(static_cast<int>(ev->x_root), static_cast<int>(ev->y_root), allowL, allowR);
+        const int peekW = stream::computeFloatingDockPeekWidthPx(1.0);
+        int cx = rawX, cy = rawY;
+        stream::clampFloatingDragPosition(
+            rawX, rawY, curW, curH,
+            work.x, work.y, work.width, work.height,
+            12, peekW, allowL, allowR, cx, cy);
+        const int hideOverlap = std::max(36, static_cast<int>(std::lround(curW * 0.20)));
+        const bool bezelLeft = allowL && ev->x_root <= work.x + 6.0 && dx <= -18.0;
+        const bool bezelRight = allowR && ev->x_root >= work.x + work.width - 6.0 && dx >= 18.0;
+        stream::FloatingDockEdge nextHint = stream::FloatingDockEdge::NONE;
+        if (allowL && (cx <= work.x - hideOverlap || bezelLeft)) nextHint = stream::FloatingDockEdge::LEFT;
+        else if (allowR && (cx + curW >= work.x + work.width + hideOverlap || bezelRight)) nextHint = stream::FloatingDockEdge::RIGHT;
+        self->pipDragDockHint_ = nextHint;
+        gtk_window_move(GTK_WINDOW(self->pipWin_), cx, cy);
+        gtk_widget_queue_draw(w);
+      }
+      return TRUE;
+    }
+
+    if (self->pipTabCollapsed_) {
+      updatePipCursorForPoint(w, ev->x, ev->y, pw, ph, true);
+      if (!self->pipTabHover_) {
+        self->pipTabHover_ = true;
+        gtk_widget_queue_draw(w);
+      }
+      return FALSE;
+    }
+
     double btnSz = 32.0, pad = 10.0, gap = 8.0;
     computePipButtonMetrics(pw, ph, btnSz, pad, gap);
     const double r = btnSz * 0.5 + 2.0;
@@ -3429,6 +4070,17 @@ class RemoteViewerApp {
     else if (hit(muteCx)) nextBtn = 1;
     else if (hit(restoreCx)) nextBtn = 2;
 
+    if (nextBtn >= 0) {
+      if (GdkWindow* gwin = gtk_widget_get_window(w)) {
+        if (GdkCursor* cur = gdk_cursor_new_from_name(gdk_window_get_display(gwin), "pointer")) {
+          gdk_window_set_cursor(gwin, cur);
+          g_object_unref(cur);
+        }
+      }
+    } else {
+      updatePipCursorForPoint(w, ev->x, ev->y, pw, ph, false);
+    }
+
     const bool changed = !self->pipHover_ || (nextBtn != self->pipHoverBtn_);
     self->pipHover_ = true;
     self->pipHoverBtn_ = nextBtn;
@@ -3439,8 +4091,10 @@ class RemoteViewerApp {
 
   static gboolean onPipLeave(GtkWidget* w, GdkEventCrossing*, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
+    if (self->pipDragging_) return FALSE;
     self->pipHover_ = false;
     self->pipHoverBtn_ = -1;
+    self->pipTabHover_ = false;
     if (self->pipAutoHideTimerId_ != 0) {
       g_source_remove(self->pipAutoHideTimerId_);
       self->pipAutoHideTimerId_ = 0;
@@ -3452,6 +4106,25 @@ class RemoteViewerApp {
   static gboolean onPipButtonPress(GtkWidget* w, GdkEventButton* ev, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
     if (ev->button != 1) return FALSE;
+    if (self->pipTabCollapsed_) {
+      if (ev->type == GDK_2BUTTON_PRESS) {
+        self->expandPipFromDockTab(true);
+        return TRUE;
+      }
+      if (!self->isWaylandDisplay()) {
+        self->pipDragging_ = true;
+        self->pipMoved_ = false;
+        self->pipDragStartRootX_ = ev->x_root;
+        self->pipDragStartRootY_ = ev->y_root;
+        gtk_window_get_position(GTK_WINDOW(self->pipWin_), &self->pipDragStartWinX_, &self->pipDragStartWinY_);
+        self->pipVelCount_ = 0;
+        self->pushPipVelSample(static_cast<int>(ev->x_root), nowMs());
+        return TRUE;
+      }
+      self->expandPipFromDockTab(true);
+      return TRUE;
+    }
+
     const int pw = gtk_widget_get_allocated_width(w);
     const int ph = gtk_widget_get_allocated_height(w);
     double btnSz = 32.0, pad = 10.0, gap = 8.0;
@@ -3483,23 +4156,101 @@ class RemoteViewerApp {
     }
     if (ev->type == GDK_2BUTTON_PRESS) {
       self->pipLarge_ = !self->pipLarge_;
-      int workW = 1920, workH = 1080;
-      self->queryMonitorWorkArea(workW, workH);
-      int rw = self->lastVideoW_ > 0 ? self->lastVideoW_ : 1920;
-      int rh = self->lastVideoH_ > 0 ? self->lastVideoH_ : 1080;
+      GdkRectangle work{0, 0, 1920, 1080};
+      self->queryPipWorkArea(work);
+      const double scale = std::max(1.0, static_cast<double>(gtk_widget_get_scale_factor(self->pipWin_)));
+      int rw = self->lastVideoW_ > 0 ? self->lastVideoW_ : (self->cfg_.hostScreenWidth > 0 ? self->cfg_.hostScreenWidth : 1920);
+      int rh = self->lastVideoH_ > 0 ? self->lastVideoH_ : (self->cfg_.hostScreenHeight > 0 ? self->cfg_.hostScreenHeight : 1080);
       int nw = 480, nh = 270;
-      stream::computeFloatingWindowSize(workW, workH, 1.0, rw, rh, self->pipLarge_, nw, nh);
+      stream::computeFloatingWindowSize(work.width, work.height, scale, rw, rh, self->pipLarge_, nw, nh);
+      int wx = 0, wy = 0, ww = pw, wh = ph;
+      gtk_window_get_position(GTK_WINDOW(self->pipWin_), &wx, &wy);
+      gtk_window_get_size(GTK_WINDOW(self->pipWin_), &ww, &wh);
+      const int cx = wx + ww / 2;
+      const int cyMid = wy + wh / 2;
+      const int margin = 12;
+      const int nx = std::clamp(cx - nw / 2, work.x + margin, std::max(work.x + margin, work.x + work.width - nw - margin));
+      const int ny = std::clamp(cyMid - nh / 2, work.y + margin, std::max(work.y + margin, work.y + work.height - nh - margin));
+      self->pipUndockedW_ = nw;
+      self->pipUndockedH_ = nh;
+      self->pipUndockedCenterY_ = ny + nh / 2;
       gtk_window_resize(GTK_WINDOW(self->pipWin_), nw, nh);
+      gtk_window_move(GTK_WINDOW(self->pipWin_), nx, ny);
       return TRUE;
     }
-    const double edge = 10.0;
-    if (ev->x >= pw - edge && ev->y >= ph - edge) {
-      gtk_window_begin_resize_drag(GTK_WINDOW(self->pipWin_), GDK_WINDOW_EDGE_SOUTH_EAST,
+    GdkWindowEdge edge = hitTestPipEdge(ev->x, ev->y, pw, ph);
+    if (static_cast<int>(edge) >= 0) {
+      gtk_window_begin_resize_drag(GTK_WINDOW(self->pipWin_), edge,
                                    static_cast<gint>(ev->button), static_cast<gint>(ev->x_root),
                                    static_cast<gint>(ev->y_root), ev->time);
-    } else {
+      return TRUE;
+    }
+    if (self->isWaylandDisplay()) {
       gtk_window_begin_move_drag(GTK_WINDOW(self->pipWin_), static_cast<gint>(ev->button),
                                  static_cast<gint>(ev->x_root), static_cast<gint>(ev->y_root), ev->time);
+      return TRUE;
+    }
+    self->pipDragging_ = true;
+    self->pipMoved_ = false;
+    self->pipDragStartRootX_ = ev->x_root;
+    self->pipDragStartRootY_ = ev->y_root;
+    gtk_window_get_position(GTK_WINDOW(self->pipWin_), &self->pipDragStartWinX_, &self->pipDragStartWinY_);
+    self->pipVelCount_ = 0;
+    self->pushPipVelSample(static_cast<int>(ev->x_root), nowMs());
+    return TRUE;
+  }
+
+  static gboolean onPipButtonRelease(GtkWidget* w, GdkEventButton* ev, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (ev->button != 1 || !self->pipDragging_) return FALSE;
+    const bool didDrag = self->pipMoved_;
+    const float vx = didDrag ? self->computePipVelocityX(static_cast<int>(ev->x_root), nowMs()) : 0.0f;
+    self->pipDragging_ = false;
+    self->pipMoved_ = false;
+    if (!didDrag) {
+      if (self->pipTabCollapsed_) {
+        self->expandPipFromDockTab(true);
+      } else {
+        self->pipHover_ = !self->pipHover_;
+        if (self->pipHover_) self->schedulePipControlsAutoHide();
+        gtk_widget_queue_draw(w);
+      }
+      return TRUE;
+    }
+
+    int wx = 0, wy = 0, ww = self->pipUndockedW_, wh = self->pipUndockedH_;
+    gtk_window_get_position(GTK_WINDOW(self->pipWin_), &wx, &wy);
+    gtk_window_get_size(GTK_WINDOW(self->pipWin_), &ww, &wh);
+    GdkRectangle work{0, 0, 1920, 1080};
+    self->queryPipWorkArea(work, static_cast<int>(ev->x_root), static_cast<int>(ev->y_root));
+    bool allowL = true, allowR = true;
+    self->queryPipDockAllowance(static_cast<int>(ev->x_root), static_cast<int>(ev->y_root), allowL, allowR);
+    const int peekW = stream::computeFloatingDockPeekWidthPx(1.0);
+    auto decision = stream::decideFloatingReleaseTarget(
+        wx, wy, vx, self->pipDockEdge_,
+        ww, wh, work.x, work.y, work.width, work.height,
+        peekW, 12, 1.0, allowL, allowR);
+    if (self->pipDockEdge_ == stream::FloatingDockEdge::NONE && decision.dockEdge == stream::FloatingDockEdge::NONE) {
+      const double totalDx = ev->x_root - self->pipDragStartRootX_;
+      if (allowL && ev->x_root <= work.x + 6.0 && totalDx <= -18.0) {
+        decision.dockEdge = stream::FloatingDockEdge::LEFT;
+      } else if (allowR && ev->x_root >= work.x + work.width - 6.0 && totalDx >= 18.0) {
+        decision.dockEdge = stream::FloatingDockEdge::RIGHT;
+      }
+    }
+    self->pipDragDockHint_ = decision.dockEdge;
+    if (decision.dockEdge != stream::FloatingDockEdge::NONE) {
+      self->pipUndockedW_ = std::max(160, ww);
+      self->pipUndockedH_ = std::max(100, wh);
+      self->pipUndockedCenterY_ = decision.targetY + wh / 2;
+      self->collapsePipToDockTab(decision.dockEdge);
+    } else {
+      self->pipDockEdge_ = stream::FloatingDockEdge::NONE;
+      self->pipUndockedW_ = std::max(160, ww);
+      self->pipUndockedH_ = std::max(100, wh);
+      self->pipUndockedCenterY_ = decision.targetY + wh / 2;
+      gtk_window_move(GTK_WINDOW(self->pipWin_), decision.targetX, decision.targetY);
+      gtk_widget_queue_draw(w);
     }
     return TRUE;
   }
@@ -4152,6 +4903,7 @@ class RemoteViewerApp {
     if (restoreIdleId_ != 0) { g_source_remove(restoreIdleId_); restoreIdleId_ = 0; }
     if (toastAnimTimerId_ != 0) { g_source_remove(toastAnimTimerId_); toastAnimTimerId_ = 0; }
     if (pipAutoHideTimerId_ != 0) { g_source_remove(pipAutoHideTimerId_); pipAutoHideTimerId_ = 0; }
+    stopPipDockSettleTimer();
     if (sizingEdge_ != 0) finishActiveAspectResize();
     gdk_event_handler_set(+[](GdkEvent* ev, gpointer) { gtk_main_do_event(ev); }, nullptr, nullptr);
     if (clipboard_ && clipSignalId_ != 0) {
@@ -4279,10 +5031,52 @@ class RemoteViewerApp {
   bool hasFocus_ = true;
   bool viewOnly_ = false;
   bool isFloating_ = false;
+  bool preFloatingFullscreen_ = false;
   bool pipLarge_ = false;
   bool pipHover_ = false;
   int pipHoverBtn_ = -1;
+  bool pipTabCollapsed_ = false;
+  bool pipTabHover_ = false;
+  bool pipDragging_ = false;
+  bool pipMoved_ = false;
+  double pipDragStartRootX_ = 0.0;
+  double pipDragStartRootY_ = 0.0;
+  int pipDragStartWinX_ = 0;
+  int pipDragStartWinY_ = 0;
+  int pipUndockedW_ = 480;
+  int pipUndockedH_ = 270;
+  int pipUndockedCenterY_ = 540;
+  stream::FloatingDockEdge pipDockEdge_ = stream::FloatingDockEdge::NONE;
+  stream::FloatingDockEdge pipDragDockHint_ = stream::FloatingDockEdge::NONE;
+  struct PipVelSample {
+    int x = 0;
+    int64_t ms = 0;
+  };
+  PipVelSample pipVelSamples_[6]{};
+  int pipVelCount_ = 0;
   guint pipAutoHideTimerId_ = 0;
+  guint pipDockSettleTimerId_ = 0;
+  guint pipAnimTimerId_ = 0;
+  bool pipAnimating_ = false;
+  int pipAnimStartX_ = 0;
+  int pipAnimStartY_ = 0;
+  int pipAnimStartW_ = 0;
+  int pipAnimStartH_ = 0;
+  int pipAnimTargetX_ = 0;
+  int pipAnimTargetY_ = 0;
+  int pipAnimTargetW_ = 0;
+  int pipAnimTargetH_ = 0;
+  int64_t pipAnimStartMs_ = 0;
+  int pipAnimDurationMs_ = 260;
+  bool pipAnimSpringPop_ = false;
+  stream::FloatingDockEdge pipAnimDockEdge_ = stream::FloatingDockEdge::NONE;
+  int pipDockedFullW_ = 480;
+  int pipDockedFullH_ = 270;
+  int pipDockTargetX_ = 0;
+  int pipDockTargetY_ = 0;
+  int pipDockTargetW_ = 28;
+  int pipDockTargetH_ = 84;
+  int pipDockSettleTicks_ = 0;
   bool showStatsHud_ = true;
   bool hasVideoInfo_ = false;
   bool isAdaptingResolution_ = false;

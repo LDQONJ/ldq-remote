@@ -100,6 +100,16 @@ private final class FloatingOverlayView: NSView {
     var controlsAlpha: CGFloat = 0.0 {
         didSet { needsDisplay = true }
     }
+    var isTabCollapsed: Bool = false {
+        didSet {
+            if oldValue != isTabCollapsed { needsDisplay = true }
+        }
+    }
+    var tabHover: Bool = false {
+        didSet {
+            if oldValue != tabHover { needsDisplay = true }
+        }
+    }
     var activeDockEdge: FloatingDockEdge = .none {
         didSet { needsDisplay = true }
     }
@@ -311,7 +321,7 @@ private final class FloatingOverlayView: NSView {
             let veilAlpha: CGFloat = activeDockEdge != .none ? 0.42 : 0.26
             NSColor.black.withAlphaComponent(veilAlpha).setFill()
             bounds.fill()
-            drawPeekPill(edge: effectiveDock, docked: activeDockEdge != .none, in: ctx)
+            drawDockedPillHandle(edge: effectiveDock, docked: activeDockEdge != .none, hot: tabHover, in: ctx)
         } else if controlsAlpha > 0.01 {
             NSColor.black.withAlphaComponent(0.36 * controlsAlpha).setFill()
             bounds.fill()
@@ -433,28 +443,22 @@ private final class FloatingOverlayView: NSView {
         ctx.restoreGState()
     }
 
-    private func drawPeekPill(edge: FloatingDockEdge, docked: Bool, in ctx: CGContext) {
+    private func drawDockedPillHandle(edge: FloatingDockEdge, docked: Bool, hot: Bool, in ctx: CGContext) {
         let alpha: CGFloat = docked ? 1.0 : 0.78
-        let pillW: CGFloat = 20.0
+        let pillW: CGFloat = 18.0
         let pillH: CGFloat = min(56.0, max(28.0, bounds.height - 16.0))
+        let pillInset: CGFloat = 5.0
         let pillY = (bounds.height - pillH) * 0.5
-        let pillX: CGFloat
-
-        switch edge {
-        case .left:
-            let onScreenAnchorX = min(bounds.width - 23.0, max(0.0, peekBezelOffsetInView) + 3.0)
-            pillX = min(max(0.0, onScreenAnchorX), max(0.0, bounds.width - pillW - 3.0))
-        case .right:
-            let onScreenRightLimit = bounds.width - max(0.0, peekBezelOffsetInView)
-            let anchorX = max(3.0, onScreenRightLimit - pillW - 3.0)
-            pillX = min(max(3.0, anchorX), max(3.0, bounds.width - pillW))
-        case .none:
-            return
-        }
-
+        let attachedLeft = (edge == .left)
+        let pillX: CGFloat = attachedLeft
+            ? max(0.0, bounds.width - pillInset - pillW)
+            : min(max(0.0, bounds.width - pillW), pillInset)
         let pillRect = NSRect(x: pillX, y: pillY, width: pillW, height: pillH)
         let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: pillW * 0.5, yRadius: pillW * 0.5)
-        NSColor.black.withAlphaComponent(0.72 * alpha).setFill()
+        let fill = (docked && hot)
+            ? NSColor(calibratedRed: 34.0 / 255.0, green: 36.0 / 255.0, blue: 44.0 / 255.0, alpha: 0.92 * alpha)
+            : NSColor(calibratedRed: 16.0 / 255.0, green: 16.0 / 255.0, blue: 20.0 / 255.0, alpha: 0.78 * alpha)
+        fill.setFill()
         pillPath.fill()
 
         let strokePath = NSBezierPath(
@@ -463,12 +467,11 @@ private final class FloatingOverlayView: NSView {
             yRadius: (pillW - 1.0) * 0.5
         )
         strokePath.lineWidth = 1.0
-        NSColor.white.withAlphaComponent(0.28 * alpha).setStroke()
+        NSColor.white.withAlphaComponent(((docked && hot) ? 0.50 : 0.30) * alpha).setStroke()
         strokePath.stroke()
 
-        // Inward chevron (> when docked left, < when docked right), shared with Windows/Android.
         HudVectorIcons.draw(
-            edge == .left ? .chevronRight : .chevronLeft,
+            attachedLeft ? .chevronRight : .chevronLeft,
             in: ctx,
             rect: CGRect(x: pillRect.midX - 5.5, y: pillRect.midY - 5.5, width: 11.0, height: 11.0),
             color: NSColor.white.withAlphaComponent(0.95 * alpha).cgColor,
@@ -494,18 +497,21 @@ final class ViewerFloatingWindowController: NSObject {
 
     private var activeDockEdge: FloatingDockEdge = .none
     private var previewDockEdge: FloatingDockEdge = .none
+    private var isTabCollapsed: Bool = false
+    private var undockedSize: NSSize = NSSize(width: 360, height: 202)
+    private var undockedCenterY: Double = 0.0
 
     // Controls scrim fade & auto-hide timers
     private var targetControlsAlpha: CGFloat = 0.0
     private var controlsFadeTimer: Timer?
     private var controlsAutoHideTimer: Timer?
 
-    // Position spring / cubic-ease animation timer
+    // Frame spring / cubic-ease animation timer
     private var positionAnimTimer: Timer?
-    private var animStartOrigin: NSPoint = .zero
-    private var animTargetOrigin: NSPoint = .zero
+    private var animStartFrame: NSRect = .zero
+    private var animTargetFrame: NSRect = .zero
     private var animStartTime: TimeInterval = 0
-    private var animDuration: TimeInterval = 0.22
+    private var animDuration: TimeInterval = 0.26
     private var animUseSpring: Bool = false
     private var animCompletion: (() -> Void)?
 
@@ -526,7 +532,8 @@ final class ViewerFloatingWindowController: NSObject {
     private var resizeInitialRect: FloatingRect = FloatingRect(x: 0, y: 0, width: 320, height: 180)
     private var velocitySamples: [(time: TimeInterval, x: Double)] = []
 
-    private let peekWidth: Double = 26.0
+    private let peekWidth: Double = 28.0
+    private let peekHeight: Double = 84.0
     private let screenMargin: Double = 12.0
 
     var isVisible: Bool {
@@ -587,6 +594,7 @@ final class ViewerFloatingWindowController: NSObject {
         }
         overlayView.onMouseExitedOverlay = { [weak self] in
             guard let self else { return }
+            self.overlayView.tabHover = false
             if case .idle = self.interactionMode, self.activeDockEdge == .none {
                 self.setControlsVisible(false, restartAutoHide: false)
             }
@@ -622,8 +630,14 @@ final class ViewerFloatingWindowController: NSObject {
 
         activeDockEdge = .none
         previewDockEdge = .none
+        isTabCollapsed = false
+        mtkView.isHidden = false
+        rootView.layer?.cornerRadius = 10.0
+        rootView.layer?.backgroundColor = NSColor(calibratedWhite: 0.05, alpha: 1.0).cgColor
         overlayView.activeDockEdge = .none
         overlayView.previewDockEdge = .none
+        overlayView.isTabCollapsed = false
+        overlayView.tabHover = false
         overlayView.isDraggingOrResizing = false
 
         let entries = currentScreenEntries()
@@ -649,12 +663,18 @@ final class ViewerFloatingWindowController: NSObject {
             targetFrame = fallbackWork
         }
 
-        let targetSize = computeFloatingWindowSize(
-            workWidth: targetFrame.workW,
-            workHeight: targetFrame.workH,
-            streamAspectRatio: streamAspect,
-            large: isLargeSize
-        )
+        let targetSize: (width: Double, height: Double)
+        if !lastVisibleFrame.isEmpty {
+            targetSize = (width: Double(lastVisibleFrame.width), height: Double(lastVisibleFrame.height))
+        } else {
+            let computed = computeFloatingWindowSize(
+                workWidth: targetFrame.workW,
+                workHeight: targetFrame.workH,
+                streamAspectRatio: streamAspect,
+                large: isLargeSize
+            )
+            targetSize = (width: computed.width, height: computed.height)
+        }
 
         let rawX: Double
         let rawY: Double
@@ -690,8 +710,14 @@ final class ViewerFloatingWindowController: NSObject {
         interactionMode = .idle
         activeDockEdge = .none
         previewDockEdge = .none
+        isTabCollapsed = false
+        mtkView.isHidden = false
+        rootView.layer?.cornerRadius = 10.0
+        rootView.layer?.backgroundColor = NSColor(calibratedWhite: 0.05, alpha: 1.0).cgColor
         overlayView.activeDockEdge = .none
         overlayView.previewDockEdge = .none
+        overlayView.isTabCollapsed = false
+        overlayView.tabHover = false
         overlayView.hoverTarget = .none
         overlayView.pressedTarget = .none
         overlayView.isDraggingOrResizing = false
@@ -706,16 +732,20 @@ final class ViewerFloatingWindowController: NSObject {
 
         guard let target = resolveTargetEntry(for: panel.frame) else { return }
         let frame = target.frame
-        let currentW = max(200.0, Double(panel.frame.width))
+        let currentW = isTabCollapsed ? max(200.0, Double(undockedSize.width)) : max(200.0, Double(panel.frame.width))
         let aspect = min(max(newAspect, 0.35), 3.2)
         var newH = (currentW / aspect).rounded()
         var newW = currentW
-        let maxH = frame.workH * (isLargeSize ? 0.78 : 0.58)
+        let maxH = frame.workH * (isLargeSize ? 0.78 : 0.52)
         if newH > maxH {
             newH = maxH.rounded()
             newW = (newH * aspect).rounded()
         }
         newH = max(80.0, newH)
+        if isTabCollapsed {
+            undockedSize = NSSize(width: newW, height: newH)
+            return
+        }
 
         let targetX: Double
         if activeDockEdge != .none {
@@ -780,23 +810,44 @@ final class ViewerFloatingWindowController: NSObject {
         let clampedY = min(max(Double(currentRect.origin.y), minY), maxY)
 
         if activeDockEdge == .left && allowance.allowLeft {
-            let x = computeFloatingDockedX(
-                edge: .left, winW: winW, workMinX: target.workX, workW: target.workW, peekWidth: peekWidth
-            )
-            panel.setFrameOrigin(NSPoint(x: x, y: clampedY))
-            updatePeekOffsetInOverlay(forX: x, winW: winW, targetFrame: target, edge: .left)
+            if isTabCollapsed {
+                let tab = computeFloatingDockTabRect(
+                    edge: .left, anchorCenterY: undockedCenterY,
+                    workMinX: target.workX, workMinY: target.workY,
+                    workW: target.workW, workH: target.workH,
+                    peekWidth: peekWidth, peekHeight: peekHeight, margin: screenMargin
+                )
+                panel.setFrame(NSRect(x: tab.x, y: tab.y, width: tab.width, height: tab.height), display: true)
+            } else {
+                let x = computeFloatingDockedX(
+                    edge: .left, winW: winW, workMinX: target.workX, workW: target.workW, peekWidth: peekWidth
+                )
+                panel.setFrameOrigin(NSPoint(x: x, y: clampedY))
+                updatePeekOffsetInOverlay(forX: x, winW: winW, targetFrame: target, edge: .left)
+            }
             return
         }
         if activeDockEdge == .right && allowance.allowRight {
-            let x = computeFloatingDockedX(
-                edge: .right, winW: winW, workMinX: target.workX, workW: target.workW, peekWidth: peekWidth
-            )
-            panel.setFrameOrigin(NSPoint(x: x, y: clampedY))
-            updatePeekOffsetInOverlay(forX: x, winW: winW, targetFrame: target, edge: .right)
+            if isTabCollapsed {
+                let tab = computeFloatingDockTabRect(
+                    edge: .right, anchorCenterY: undockedCenterY,
+                    workMinX: target.workX, workMinY: target.workY,
+                    workW: target.workW, workH: target.workH,
+                    peekWidth: peekWidth, peekHeight: peekHeight, margin: screenMargin
+                )
+                panel.setFrame(NSRect(x: tab.x, y: tab.y, width: tab.width, height: tab.height), display: true)
+            } else {
+                let x = computeFloatingDockedX(
+                    edge: .right, winW: winW, workMinX: target.workX, workW: target.workW, peekWidth: peekWidth
+                )
+                panel.setFrameOrigin(NSPoint(x: x, y: clampedY))
+                updatePeekOffsetInOverlay(forX: x, winW: winW, targetFrame: target, edge: .right)
+            }
             return
         }
 
         // Clamp completely back on-screen if external screen detached or seam changed.
+        expandFromCollapsedTabIfNeeded(targetFrame: target, edge: activeDockEdge)
         activeDockEdge = .none
         previewDockEdge = .none
         overlayView.activeDockEdge = .none
@@ -894,9 +945,27 @@ final class ViewerFloatingWindowController: NSObject {
         guard case .idle = interactionMode else { return }
         let target = overlayView.hitTestLocalPoint(localPoint)
         overlayView.hoverTarget = target
-        if activeDockEdge == .none {
+        if isTabCollapsed {
+            overlayView.tabHover = true
+        } else if activeDockEdge == .none {
             setControlsVisible(true, restartAutoHide: true)
         }
+    }
+
+    private func collapseToDockTab(edge: FloatingDockEdge, targetFrame: FloatingScreenFrame) {
+        _ = edge
+        _ = targetFrame
+    }
+
+    private func expandFromCollapsedTabIfNeeded(targetFrame: FloatingScreenFrame, edge: FloatingDockEdge) {
+        _ = targetFrame
+        _ = edge
+        isTabCollapsed = false
+        mtkView.isHidden = false
+        rootView.layer?.cornerRadius = 10.0
+        rootView.layer?.backgroundColor = NSColor(calibratedWhite: 0.05, alpha: 1.0).cgColor
+        overlayView.isTabCollapsed = false
+        overlayView.tabHover = false
     }
 
     private func handleMouseDown(event: NSEvent, localPoint: NSPoint) {
@@ -972,6 +1041,10 @@ final class ViewerFloatingWindowController: NSObject {
         case .dragging:
             if !dragMoved && hypot(dx, dy) < 4.0 {
                 return
+            }
+            if !dragMoved && isTabCollapsed, let target = resolveTargetEntry(for: panel.frame) {
+                expandFromCollapsedTabIfNeeded(targetFrame: target.frame, edge: dragStartedDockEdge)
+                dragStartPanelOrigin = panel.frame.origin
             }
             dragMoved = true
             recordVelocitySample(time: event.timestamp, x: Double(mouseScreen.x))
@@ -1156,17 +1229,60 @@ final class ViewerFloatingWindowController: NSObject {
 
         activeDockEdge = decision.dockEdge
         overlayView.activeDockEdge = decision.dockEdge
+        let midY = Double(rect.midY)
+        var targetW = winW
+        var targetH = winH
+        var targetX = decision.targetX
+        var targetY = decision.targetY
+        if decision.dockEdge != .none {
+            if dragStartedDockEdge == .none {
+                undockedSize = rect.size
+            }
+            undockedCenterY = midY
+            let docked = computeFloatingDockedWindowSize(
+                workWidth: target.frame.workW,
+                workHeight: target.frame.workH,
+                curWidth: Double(undockedSize.width),
+                curHeight: Double(undockedSize.height),
+                peekWidth: peekWidth
+            )
+            targetW = docked.width
+            targetH = docked.height
+            targetX = computeFloatingDockedX(
+                edge: decision.dockEdge,
+                winW: targetW,
+                workMinX: target.frame.workX,
+                workW: target.frame.workW,
+                peekWidth: peekWidth
+            )
+            let minY = target.frame.workY + screenMargin
+            let maxY = max(minY, target.frame.workMaxY - targetH - screenMargin)
+            targetY = min(max(midY - targetH * 0.5, minY), maxY)
+        } else if dragStartedDockEdge != .none {
+            targetW = max(200.0, Double(undockedSize.width))
+            targetH = max(80.0, Double(undockedSize.height))
+            let minX = target.frame.workX + screenMargin
+            let maxX = max(minX, target.frame.workMaxX - targetW - screenMargin)
+            let minY = target.frame.workY + screenMargin
+            let maxY = max(minY, target.frame.workMaxY - targetH - screenMargin)
+            targetX = min(max(decision.targetX, minX), maxX)
+            targetY = min(max(midY - targetH * 0.5, minY), maxY)
+        }
         updatePeekOffsetInOverlay(
-            forX: decision.targetX,
-            winW: winW,
+            forX: targetX,
+            winW: targetW,
             targetFrame: target.frame,
             edge: decision.dockEdge
         )
 
         let spring = (dragStartedDockEdge != .none && decision.dockEdge == .none)
-        animatePanelOrigin(
-            to: NSPoint(x: decision.targetX, y: decision.targetY),
-            duration: spring ? 0.25 : 0.20,
+        let targetRect = NSRect(x: targetX, y: targetY, width: targetW, height: targetH)
+        if decision.dockEdge != .none {
+            setControlsVisible(false, restartAutoHide: false)
+        }
+        animatePanelFrame(
+            to: targetRect,
+            duration: spring ? 0.30 : 0.26,
             useSpring: spring
         ) { [weak self] in
             guard let self else { return }
@@ -1182,27 +1298,28 @@ final class ViewerFloatingWindowController: NSObject {
 
     private func popOutFromDock() {
         guard activeDockEdge != .none else { return }
-        let rect = panel.frame
-        let winW = Double(rect.width)
-        let winH = Double(rect.height)
-        guard let target = resolveTargetEntry(for: rect) else { return }
+        let edge = activeDockEdge
+        let curRect = panel.frame
+        guard let target = resolveTargetEntry(for: curRect) else { return }
         let frame = target.frame
+        let winW = max(200.0, Double(undockedSize.width))
+        let winH = max(80.0, Double(undockedSize.height))
 
         let minX = frame.workX + screenMargin
         let maxX = max(minX, frame.workMaxX - winW - screenMargin)
-        let targetX = (activeDockEdge == .left) ? minX : maxX
+        let targetX = (edge == .left) ? minX : maxX
         let minY = frame.workY + screenMargin
         let maxY = max(minY, frame.workMaxY - winH - screenMargin)
-        let targetY = min(max(Double(rect.origin.y), minY), maxY)
+        let targetY = min(max(Double(curRect.midY) - winH * 0.5, minY), maxY)
 
         activeDockEdge = .none
         previewDockEdge = .none
         overlayView.activeDockEdge = .none
         overlayView.previewDockEdge = .none
 
-        animatePanelOrigin(
-            to: NSPoint(x: targetX, y: targetY),
-            duration: 0.25,
+        animatePanelFrame(
+            to: NSRect(x: targetX, y: targetY, width: winW, height: winH),
+            duration: 0.30,
             useSpring: true
         ) { [weak self] in
             guard let self else { return }
@@ -1310,21 +1427,24 @@ final class ViewerFloatingWindowController: NSObject {
         controlsFadeTimer = timer
     }
 
-    private func animatePanelOrigin(
-        to target: NSPoint,
+    private func animatePanelFrame(
+        to target: NSRect,
         duration: TimeInterval,
         useSpring: Bool,
         completion: (() -> Void)?
     ) {
         stopPositionAnimation()
-        let start = panel.frame.origin
-        if hypot(Double(target.x - start.x), Double(target.y - start.y)) < 1.0 {
-            panel.setFrameOrigin(target)
+        let start = panel.frame
+        if abs(target.origin.x - start.origin.x) < 1.0 &&
+            abs(target.origin.y - start.origin.y) < 1.0 &&
+            abs(target.size.width - start.size.width) < 1.0 &&
+            abs(target.size.height - start.size.height) < 1.0 {
+            panel.setFrame(target, display: true)
             completion?()
             return
         }
-        animStartOrigin = start
-        animTargetOrigin = target
+        animStartFrame = start
+        animTargetFrame = target
         animStartTime = ProcessInfo.processInfo.systemUptime
         animDuration = max(0.08, duration)
         animUseSpring = useSpring
@@ -1340,24 +1460,27 @@ final class ViewerFloatingWindowController: NSObject {
     private func stepPositionAnimation() {
         let now = ProcessInfo.processInfo.systemUptime
         let t = min(1.0, max(0.0, (now - animStartTime) / animDuration))
-        let eased: Double
+        let inv = 1.0 - t
+        let cubicOut = 1.0 - inv * inv * inv
+        let easeX: Double
         if animUseSpring {
-            let s = 0.85
+            let s = 0.60
             let u = t - 1.0
-            eased = u * u * ((s + 1.0) * u + s) + 1.0
+            easeX = u * u * ((s + 1.0) * u + s) + 1.0
         } else {
-            let inv = 1.0 - t
-            eased = 1.0 - inv * inv * inv
+            easeX = cubicOut
         }
 
-        let x = Double(animStartOrigin.x) + (Double(animTargetOrigin.x) - Double(animStartOrigin.x)) * eased
-        let y = Double(animStartOrigin.y) + (Double(animTargetOrigin.y) - Double(animStartOrigin.y)) * eased
-        panel.setFrameOrigin(NSPoint(x: x, y: y))
+        let x = Double(animStartFrame.origin.x) + (Double(animTargetFrame.origin.x) - Double(animStartFrame.origin.x)) * easeX
+        let y = Double(animStartFrame.origin.y) + (Double(animTargetFrame.origin.y) - Double(animStartFrame.origin.y)) * cubicOut
+        let w = max(1.0, Double(animStartFrame.size.width) + (Double(animTargetFrame.size.width) - Double(animStartFrame.size.width)) * cubicOut)
+        let h = max(1.0, Double(animStartFrame.size.height) + (Double(animTargetFrame.size.height) - Double(animStartFrame.size.height)) * cubicOut)
+        panel.setFrame(NSRect(x: x, y: y, width: w, height: h), display: true)
 
         if t >= 1.0 {
             let done = animCompletion
             stopPositionAnimation()
-            panel.setFrameOrigin(animTargetOrigin)
+            panel.setFrame(animTargetFrame, display: true)
             done?()
         }
     }

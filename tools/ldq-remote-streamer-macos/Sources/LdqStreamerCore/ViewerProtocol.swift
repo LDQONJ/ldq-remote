@@ -2937,6 +2937,49 @@ public func resolveActiveFloatingScreenIndices(displayNames: [String]) -> [Int] 
 }
 
 /// Clamps live floating window drag origin (AppKit bottom-left coordinates) so outer screen edges always leave at least `peekWidth` on-screen horizontally and keep the window inside the work area vertically.
+public func computeFloatingDockedWindowSize(
+    workWidth: Double,
+    workHeight: Double,
+    curWidth: Double,
+    curHeight: Double,
+    peekWidth: Double = 28.0
+) -> (width: Double, height: Double) {
+    let safeW = max(1.0, curWidth)
+    let safeH = max(1.0, curHeight)
+    let ref = computeFloatingWindowSize(
+        workWidth: workWidth,
+        workHeight: workHeight,
+        streamAspectRatio: 16.0 / 9.0,
+        large: false
+    )
+    if safeH <= ref.height {
+        return (width: safeW, height: safeH)
+    }
+    let scale = ref.height / safeH
+    let minW = max(80.0, peekWidth * 2.0)
+    return (width: max(minW, (safeW * scale).rounded()), height: ref.height)
+}
+
+public func computeFloatingDockTabRect(
+    edge: FloatingDockEdge,
+    anchorCenterY: Double,
+    workMinX: Double,
+    workMinY: Double,
+    workW: Double,
+    workH: Double,
+    peekWidth: Double = 28.0,
+    peekHeight: Double = 84.0,
+    margin: Double = 12.0
+) -> FloatingRect {
+    let safeMargin = max(0.0, margin)
+    let safePeekH = min(max(32.0, peekHeight), max(32.0, workH - safeMargin * 2.0))
+    let minY = workMinY + safeMargin
+    let maxY = max(minY, workMinY + workH - safePeekH - safeMargin)
+    let targetY = min(max(anchorCenterY - safePeekH * 0.5, minY), maxY)
+    let targetX = (edge == .right) ? (workMinX + workW - peekWidth) : workMinX
+    return FloatingRect(x: targetX, y: targetY, width: peekWidth, height: safePeekH)
+}
+
 public func clampFloatingDragPosition(
     x: Double,
     y: Double,
@@ -2946,15 +2989,15 @@ public func clampFloatingDragPosition(
     workMinY: Double,
     workW: Double,
     workH: Double,
-    peekWidth: Double = 26.0,
+    peekWidth: Double = 28.0,
     allowLeftDock: Bool = true,
     allowRightDock: Bool = true,
     allowTopOverflow: Bool = false,
     allowBottomOverflow: Bool = false
 ) -> (x: Double, y: Double) {
     let safePeek = min(max(peekWidth, 16.0), max(16.0, winW * 0.5))
-    let minX = allowLeftDock ? (workMinX - (winW - safePeek)) : (workMinX - winW + safePeek)
-    let maxX = allowRightDock ? (workMinX + workW - safePeek) : (workMinX + workW - safePeek + winW)
+    let minX = allowLeftDock ? (workMinX - (winW - safePeek)) : workMinX
+    let maxX = allowRightDock ? (workMinX + workW - safePeek) : max(minX, workMinX + workW - winW)
     let minY = allowBottomOverflow ? (workMinY - winH + safePeek) : workMinY
     let maxY = max(minY, allowTopOverflow ? (workMinY + workH - safePeek) : (workMinY + workH - winH))
     return (

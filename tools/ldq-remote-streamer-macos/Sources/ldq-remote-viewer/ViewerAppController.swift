@@ -1267,6 +1267,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         streamClient.onHostUpdating = { [weak self] in
             guard let self, !self.isSessionEndedState else { return }
+            if self.inPipMode {
+                self.exitFloatingPipMode()
+            }
             self.cancelStreamAutoRecover()
             self.isHostUpdatingState = true
             self.hasReceivedFirstFrame = false
@@ -1280,6 +1283,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         streamClient.onAwaitingConsent = { [weak self] hostName, _ in
             guard let self, !self.hasVideoInfo, !self.isSessionEndedState, !self.isHostUpdatingState else { return }
+            if self.inPipMode {
+                self.exitFloatingPipMode()
+            }
             self.cancelStreamAutoRecover()
             let target = hostName.isEmpty ? self.config.profileName : hostName
             let msg = target.isEmpty ? "等待对方确认屏幕共享…" : "等待 \(target) 确认屏幕共享…"
@@ -1287,6 +1293,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         streamClient.onSessionEnded = { [weak self] reason, by in
             guard let self else { return }
+            if self.inPipMode {
+                self.exitFloatingPipMode()
+            }
             self.cancelStreamAutoRecover()
             self.isSessionEndedState = true
             self.isHostUpdatingState = false
@@ -1301,7 +1310,11 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             self.hudController.setModalState(.sessionEnded(reason: reason, by: by, message: ""))
         }
         streamClient.onStreamTransportDropped = { [weak self] _ in
-            self?.scheduleStreamAutoRecoverIfNeeded(delay: 1.8)
+            guard let self else { return }
+            if self.inPipMode {
+                self.exitFloatingPipMode()
+            }
+            self.scheduleStreamAutoRecoverIfNeeded(delay: 1.8)
         }
         streamClient.onResolutionAdaptingChanged = { [weak self] adapting in
             self?.hudController.setAdaptingResolution(adapting)
@@ -1608,9 +1621,12 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
 
     // MARK: - Window Modes, Menus & Helpers
 
+    private var prePipFullscreen: Bool = false
+
     private func enterFloatingPipMode() {
         streamClient.setMicrophoneEnabled(false)
         captureNormalContentSize()
+        prePipFullscreen = isFullscreenMode
         inPipMode = true
         syncAndroidBottomNavLayout(resizeWindowDelta: false, prevReservePoints: 0)
         canvasView.clearAllInputState()
@@ -1637,6 +1653,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     private func exitFloatingPipMode() {
+        let shouldRestoreFullscreen = prePipFullscreen
+        prePipFullscreen = false
         inPipMode = false
         syncAndroidBottomNavLayout(resizeWindowDelta: false, prevReservePoints: 0)
         let snapshot = floatingController.renderer?.snapshotCurrentPixelBuffer()
@@ -1648,6 +1666,9 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         mainWindow.makeKeyAndOrderFront(nil)
         mainWindow.makeFirstResponder(canvasView)
         NSApp.activate(ignoringOtherApps: true)
+        if shouldRestoreFullscreen {
+            setBorderlessFullscreen(true, persistToBridge: false)
+        }
         updateWindowAspectConstraint()
         reportCanvasViewportSize()
         syncInterceptorAndWindowSize()
@@ -1886,10 +1907,10 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     private func computeAudioWindowFocused() -> Bool {
-        guard NSApp.isActive else { return false }
         if inPipMode {
-            return NSApp.keyWindow != nil
+            return true
         }
+        guard NSApp.isActive else { return false }
         return mainWindow != nil && !mainWindow.isMiniaturized && NSApp.keyWindow != nil
     }
 
@@ -2453,10 +2474,17 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     @objc private func menuToggleFullscreen() {
+        if inPipMode {
+            prePipFullscreen = false
+            exitFloatingPipMode()
+        }
         toggleBorderlessFullscreen(persistToBridge: true)
     }
 
     @objc private func menuTogglePanel() {
+        if inPipMode {
+            exitFloatingPipMode()
+        }
         hudController.togglePanel()
     }
 
