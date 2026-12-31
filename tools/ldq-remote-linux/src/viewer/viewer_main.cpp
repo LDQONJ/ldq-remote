@@ -11,6 +11,9 @@
 
 #include <cairo.h>
 #include <gtk/gtk.h>
+#ifdef GDK_WINDOWING_X11
+#include <gdk/gdkx.h>
+#endif
 #include <pango/pangocairo.h>
 
 #ifdef LDQ_HAVE_WAYLAND_SHORTCUTS_INHIBIT
@@ -40,6 +43,21 @@
 
 namespace ldq_viewer {
 namespace {
+
+void presentGtkWindow(GtkWidget* win) {
+  if (!win) return;
+  GtkWindow* gw = GTK_WINDOW(win);
+  gtk_window_deiconify(gw);
+  gtk_widget_show(win);
+#ifdef GDK_WINDOWING_X11
+  GdkWindow* gdkWin = gtk_widget_get_window(win);
+  if (gdkWin && GDK_IS_X11_WINDOW(gdkWin)) {
+    gtk_window_present_with_time(gw, gdk_x11_get_server_time(gdkWin));
+    return;
+  }
+#endif
+  gtk_window_present(gw);
+}
 
 int64_t nowMs() {
   using namespace std::chrono;
@@ -1589,10 +1607,9 @@ class RemoteViewerApp {
       }
     } else if (msg.cmd == "focus") {
       if (isFloating_ && pipWin_) {
-        gtk_window_present(GTK_WINDOW(pipWin_));
+        presentGtkWindow(pipWin_);
       } else if (mainWin_) {
-        gtk_window_deiconify(GTK_WINDOW(mainWin_));
-        gtk_window_present(GTK_WINDOW(mainWin_));
+        presentGtkWindow(mainWin_);
         gtk_widget_grab_focus(canvasArea_);
       }
     } else if (msg.cmd == "close") {

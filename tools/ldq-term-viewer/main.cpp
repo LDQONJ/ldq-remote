@@ -145,6 +145,11 @@ static bool forwardFocusToExistingLocal(const std::string& focusSessionId) {
   cds.dwData = kLocalFocusCopyDataTag;
   cds.cbData = static_cast<DWORD>(focusSessionId.size());
   cds.lpData = focusSessionId.empty() ? nullptr : const_cast<char*>(focusSessionId.data());
+  DWORD targetPid = 0;
+  GetWindowThreadProcessId(existing, &targetPid);
+  if (targetPid != 0) {
+    AllowSetForegroundWindow(targetPid);
+  }
   DWORD_PTR res = 0;
   SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
                       SMTO_ABORTIFHUNG | SMTO_NORMAL, 1500, &res);
@@ -913,10 +918,36 @@ private:
     }
   }
 
+  void bringTermWindowToFront() {
+    if (!hwnd_ || !IsWindow(hwnd_)) return;
+    if (IsIconic(hwnd_)) {
+      ShowWindow(hwnd_, SW_RESTORE);
+    } else if (!IsWindowVisible(hwnd_)) {
+      ShowWindow(hwnd_, SW_SHOW);
+    }
+
+    if (GetForegroundWindow() != hwnd_) {
+      const DWORD curTid = GetCurrentThreadId();
+      const HWND fgHwnd = GetForegroundWindow();
+      const DWORD fgTid = fgHwnd ? GetWindowThreadProcessId(fgHwnd, nullptr) : 0;
+      const bool attached = (fgTid != 0 && fgTid != curTid) && AttachThreadInput(curTid, fgTid, TRUE);
+      BringWindowToTop(hwnd_);
+      SetForegroundWindow(hwnd_);
+      if (attached) {
+        AttachThreadInput(curTid, fgTid, FALSE);
+      }
+    }
+
+    if (GetForegroundWindow() != hwnd_) {
+      SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+      SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+      BringWindowToTop(hwnd_);
+      SetForegroundWindow(hwnd_);
+    }
+  }
+
   void focusOrQueueSession(const std::string& sid) {
-    if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-    ShowWindow(hwnd_, SW_SHOW);
-    SetForegroundWindow(hwnd_);
+    bringTermWindowToFront();
     if (sid.empty()) return;
     for (const auto& t : tabs_) {
       if (t->sessionId == sid) {
@@ -3069,9 +3100,7 @@ private:
         if (ev == NIN_BALLOONUSERCLICK || ev == WM_LBUTTONUP) {
           uint32_t targetTab = trayNotifyTabId_;
           removeTrayNotifyIcon();
-          if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-          ShowWindow(hwnd, SW_SHOW);
-          SetForegroundWindow(hwnd);
+          bringTermWindowToFront();
           stopWindowFlash();
           if (targetTab != 0 && getTab(targetTab)) {
             activateTab(targetTab);

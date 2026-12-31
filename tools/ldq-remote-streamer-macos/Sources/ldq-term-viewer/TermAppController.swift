@@ -437,7 +437,12 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     private func focusOrQueueSession(_ sid: String) {
-        window?.makeKeyAndOrderFront(nil)
+        if let win = window {
+            if win.isMiniaturized {
+                win.deminiaturize(nil)
+            }
+            win.makeKeyAndOrderFront(nil)
+        }
         NSApp.activate(ignoringOtherApps: true)
         guard !sid.isEmpty else { return }
         if let target = tabs.first(where: { $0.sessionId == sid }) {

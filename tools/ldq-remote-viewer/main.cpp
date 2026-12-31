@@ -1162,6 +1162,45 @@ void fitAndMoveFloatingWindow(ViewerApp* app, int aspectW, int aspectH, bool kee
   app->hud.reposition();
 }
 
+void focusViewerWindow(ViewerApp* app) {
+  if (!app || !app->mainHwnd || !IsWindow(app->mainHwnd)) return;
+  HWND hwnd = app->mainHwnd;
+  if (IsIconic(hwnd)) {
+    ShowWindow(hwnd, SW_RESTORE);
+  } else if (!IsWindowVisible(hwnd)) {
+    ShowWindow(hwnd, (app->startMaximized && !app->isFullscreen && !app->isFloating) ? SW_SHOWMAXIMIZED : SW_SHOW);
+  }
+
+  if (app->isFloating) {
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  }
+
+  if (GetForegroundWindow() != hwnd) {
+    const DWORD curTid = GetCurrentThreadId();
+    const HWND fgHwnd = GetForegroundWindow();
+    const DWORD fgTid = fgHwnd ? GetWindowThreadProcessId(fgHwnd, nullptr) : 0;
+    const bool attached = (fgTid != 0 && fgTid != curTid) && AttachThreadInput(curTid, fgTid, TRUE);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    if (attached) {
+      AttachThreadInput(curTid, fgTid, FALSE);
+    }
+  }
+
+  if (GetForegroundWindow() != hwnd && !app->isFloating) {
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+  }
+
+  if (!app->isFloating && !app->hud.isPanelOpen() && !app->isHostUpdating && !app->isReconnecting) {
+    if (app->isDirectStream) ::SetFocus(hwnd);
+    else app->rdp.focusControl();
+  }
+  app->hud.syncZOrder(true);
+}
+
 void applyFloatingMode(ViewerApp* app, bool wantFloating) {
   if (!app || !app->mainHwnd || app->isFloating == wantFloating) return;
   if (wantFloating) {
@@ -2437,6 +2476,8 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
               app->cfg.uiFont = nextFont;
               app->hud.setUiFont(app->cfg.uiFont);
             }
+          } else if (m.cmd == "focus") {
+            focusViewerWindow(app);
           } else if (m.cmd == "close") {
             app->userClosed = true;
             saveLastWindowGeometry(app);

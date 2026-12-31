@@ -9,6 +9,9 @@
 #include <cairo.h>
 #include <gio/gio.h>
 #include <gtk/gtk.h>
+#ifdef GDK_WINDOWING_X11
+#include <gdk/gdkx.h>
+#endif
 #include <pango/pangocairo.h>
 #include <pango/pangofc-fontmap.h>
 
@@ -40,6 +43,21 @@
 
 namespace ldq::termui {
 namespace {
+
+void presentGtkWindow(GtkWidget* win) {
+  if (!win) return;
+  GtkWindow* gw = GTK_WINDOW(win);
+  gtk_window_deiconify(gw);
+  gtk_widget_show(win);
+#ifdef GDK_WINDOWING_X11
+  GdkWindow* gdkWin = gtk_widget_get_window(win);
+  if (gdkWin && GDK_IS_X11_WINDOW(gdkWin)) {
+    gtk_window_present_with_time(gw, gdk_x11_get_server_time(gdkWin));
+    return;
+  }
+#endif
+  gtk_window_present(gw);
+}
 
 std::string codepointToUtf8(uint32_t cp) {
   std::string out;
@@ -1511,7 +1529,7 @@ class TermViewerApp {
           std::unique_ptr<std::pair<TermViewerApp*, std::string>> p(
               static_cast<std::pair<TermViewerApp*, std::string>*>(data));
           if (!p->first->shutting_down_) {
-            if (p->first->window_) gtk_window_present(GTK_WINDOW(p->first->window_));
+            if (p->first->window_) presentGtkWindow(p->first->window_);
             if (!p->second.empty()) p->first->focusOrAttachSession(p->second);
           }
           return G_SOURCE_REMOVE;
@@ -3898,7 +3916,7 @@ class TermViewerApp {
         }
         self->clearWindowUrgency();
         if (self->window_) {
-          gtk_window_present_with_time(GTK_WINDOW(self->window_), GDK_CURRENT_TIME);
+          presentGtkWindow(self->window_);
         }
       }
     } else if (std::strcmp(signal_name, "NotificationClosed") == 0) {
@@ -5529,7 +5547,7 @@ class TermViewerApp {
       return;
     }
     if (msg_type == kMsgFocus) {
-      if (window_) gtk_window_present(GTK_WINDOW(window_));
+      if (window_) presentGtkWindow(window_);
       return;
     }
     if (msg_type == kMsgClose) {

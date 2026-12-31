@@ -144,7 +144,14 @@ func (a *App) OpenRemoteTerminalWindow(profileID string) error {
 	// If a terminal window for this profile is already open, focus it instead of duplicating.
 	b.mu.Lock()
 	if existing, ok := b.windows[id]; ok && existing != nil {
+		pid := 0
+		if existing.cmd != nil && existing.cmd.Process != nil {
+			pid = existing.cmd.Process.Pid
+		}
 		b.mu.Unlock()
+		if pid > 0 {
+			allowProcessForeground(pid)
+		}
 		existing.sendControlEvent(map[string]any{"type": "focus"})
 		return nil
 	}

@@ -2709,7 +2709,14 @@ func (a *App) FocusRemoteHost(id string) bool {
 	}
 	a.focusedSessionID = sessionKeyForProfileID(active.profile.ID)
 	bridge := active.viewerBridge
+	viewerPID := 0
+	if active.rdpCmd != nil && active.rdpCmd.Process != nil {
+		viewerPID = active.rdpCmd.Process.Pid
+	}
 	a.clientMu.Unlock()
+	if viewerPID > 0 {
+		allowProcessForeground(viewerPID)
+	}
 	bridge.SendFocus()
 	return true
 }
