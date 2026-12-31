@@ -7832,6 +7832,9 @@ function wireRemoteClientEvents() {
       }
       closePairRemoteModal();
       closeVddGuideModal();
+      if (pendingDockOpenPaths.length > 0 && !isAnyBlockingModalOpen()) {
+        clearPendingDockOpenFiles();
+      }
     }
   });
 }
@@ -8010,6 +8013,7 @@ async function bootstrap() {
       // Ignore startup pending dock files failure.
     }
   }
+  initGlobalClipboardQuickSendPaste();
   void refreshAppUpdateStatus();
   document.addEventListener("visibilitychange", () => {
     if (isUiVisibleForPolling()) {
@@ -10364,6 +10368,9 @@ const quickSendUiByProfileId = new Map();
 let quickSendPollTimer = null;
 let quickDropHoveredProfileId = "";
 let pendingDockOpenPaths = [];
+let pendingDockOpenSource = "";
+let clipboardPasteInFlight = false;
+let lastClipboardPasteTriggerMs = 0;
 let quickDragClientX = 0;
 let quickDragClientY = 0;
 let quickScrollRafId = 0;
@@ -10671,6 +10678,72 @@ function formatDockPendingBaseName(path) {
   return idx >= 0 ? s.slice(idx + 1) : s;
 }
 
+function isAnyBlockingModalOpen() {
+  return Boolean(document.querySelector(".modal-backdrop:not(.hidden)"));
+}
+
+function isMacHostPlatform() {
+  if (currentSnapshot?.hostOs === "darwin") return true;
+  return /mac/i.test(navigator.platform || navigator.userAgent || "");
+}
+
+function isPasteShortcutTargetEditable(el) {
+  if (!el || !(el instanceof Element)) return false;
+  if (window.LdqEditMenu?.isTextControlElement?.(el)) return true;
+  return Boolean(el.closest?.("input, textarea, [contenteditable='true'], [contenteditable='']"));
+}
+
+function shouldHandleGlobalClipboardPaste(ev) {
+  if (ev?.defaultPrevented) return false;
+  if (isAnyBlockingModalOpen()) return false;
+  if (isPasteShortcutTargetEditable(ev?.target)) return false;
+  if (isPasteShortcutTargetEditable(document.activeElement)) return false;
+  return true;
+}
+
+async function tryEnterClipboardQuickSendMode() {
+  const now = Date.now();
+  if (clipboardPasteInFlight || (now - lastClipboardPasteTriggerMs) < 250) {
+    return;
+  }
+  const reader = appApi()?.ReadClipboardFilesOrImage;
+  if (!reader) return;
+  clipboardPasteInFlight = true;
+  lastClipboardPasteTriggerMs = now;
+  try {
+    const res = await reader();
+    const paths = Array.isArray(res?.paths) ? res.paths : [];
+    if (paths.length === 0) return;
+    const source = res?.kind === "image" ? "clipboard-image" : "clipboard-files";
+    setPendingDockOpenFiles(paths, source);
+  } catch (err) {
+    const msg = String(err?.message || err || "").trim();
+    if (msg) showToast(`读取剪贴板失败: ${msg}`, true);
+  } finally {
+    clipboardPasteInFlight = false;
+  }
+}
+
+function initGlobalClipboardQuickSendPaste() {
+  if (document.body?.dataset.clipboardQuickSendWired === "1") return;
+  if (document.body) document.body.dataset.clipboardQuickSendWired = "1";
+
+  document.addEventListener("keydown", (ev) => {
+    const key = String(ev.key || "").toLowerCase();
+    if (key !== "v" || ev.altKey || ev.shiftKey) return;
+    const isMac = isMacHostPlatform();
+    const modOk = isMac ? (ev.metaKey && !ev.ctrlKey) : (ev.ctrlKey && !ev.metaKey);
+    if (!modOk) return;
+    if (!shouldHandleGlobalClipboardPaste(ev)) return;
+    void tryEnterClipboardQuickSendMode();
+  });
+
+  document.addEventListener("paste", (ev) => {
+    if (!shouldHandleGlobalClipboardPaste(ev)) return;
+    void tryEnterClipboardQuickSendMode();
+  });
+}
+
 function renderDockPendingFilesBanner() {
   const banner = document.getElementById("dockPendingFilesBanner");
   const titleEl = document.getElementById("dockPendingFilesTitle");
@@ -10685,7 +10758,17 @@ function renderDockPendingFilesBanner() {
   const first = formatDockPendingBaseName(pendingDockOpenPaths[0]) || "文件";
   const count = pendingDockOpenPaths.length;
   if (titleEl) {
-    titleEl.textContent = count > 1 ? `已接收 ${count} 个待发送文件（${first} 等）` : `已接收待发送文件：${first}`;
+    if (pendingDockOpenSource === "clipboard-image") {
+      titleEl.textContent = count > 1
+        ? `已从剪贴板读取 ${count} 张待发送图片（${first} 等）`
+        : `已从剪贴板读取待发送图片：${first}`;
+    } else if (pendingDockOpenSource === "clipboard-files") {
+      titleEl.textContent = count > 1
+        ? `已从剪贴板读取 ${count} 个待发送文件（${first} 等）`
+        : `已从剪贴板读取待发送文件：${first}`;
+    } else {
+      titleEl.textContent = count > 1 ? `已接收 ${count} 个待发送文件（${first} 等）` : `已接收待发送文件：${first}`;
+    }
   }
   if (subEl) {
     subEl.textContent = "点击下方任意可用设备，即可直接发送到对方下载目录";
@@ -10693,11 +10776,12 @@ function renderDockPendingFilesBanner() {
   banner.classList.remove("hidden");
 }
 
-function setPendingDockOpenFiles(paths) {
+function setPendingDockOpenFiles(paths, source = "") {
   const next = Array.isArray(paths)
     ? paths.map((p) => String(p || "").trim()).filter(Boolean)
     : [];
   pendingDockOpenPaths = [...new Set(next)];
+  pendingDockOpenSource = pendingDockOpenPaths.length > 0 ? String(source || "") : "";
   renderDockPendingFilesBanner();
   if (pendingDockOpenPaths.length > 0 && !isRemoteTabActive()) {
     switchTab("remote");
@@ -10708,6 +10792,7 @@ function setPendingDockOpenFiles(paths) {
 function clearPendingDockOpenFiles() {
   if (pendingDockOpenPaths.length === 0) return;
   pendingDockOpenPaths = [];
+  pendingDockOpenSource = "";
   renderDockPendingFilesBanner();
   syncAllQuickSendCardsInDom();
   try {
