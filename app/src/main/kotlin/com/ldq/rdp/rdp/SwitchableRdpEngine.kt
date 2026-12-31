@@ -354,6 +354,10 @@ class SwitchableRdpEngine(
     currentEngine().syncClipboardToRemote()
   }
 
+  override fun forceSyncClipboardToRemote() {
+    currentEngine().forceSyncClipboardToRemote()
+  }
+
   override fun sendCtrlAltDel() {
     currentEngine().sendCtrlAltDel()
   }
@@ -381,6 +385,11 @@ class SwitchableRdpEngine(
   override fun setHostFocusActive(focused: Boolean) {
     freeRdpEngine.setHostFocusActive(focused)
     directStreamEngine.setHostFocusActive(focused)
+  }
+
+  override fun setRedirectClipboard(enabled: Boolean) {
+    freeRdpEngine.setRedirectClipboard(enabled)
+    directStreamEngine.setRedirectClipboard(enabled)
   }
 
   override fun setAutoSwitchRelay(enabled: Boolean) {

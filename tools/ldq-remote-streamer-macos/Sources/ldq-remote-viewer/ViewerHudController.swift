@@ -41,6 +41,7 @@ protocol ViewerHudActionDelegate: AnyObject {
     func hudDidSetAudioVolume(_ volume: Int, persist: Bool)
     func hudDidSetMicrophoneCodec(_ codec: String)
     func hudDidToggleShowMicFloating(_ enabled: Bool)
+    func hudDidToggleRedirectClipboard(_ enabled: Bool)
     func hudQueryMicLevel() -> Float
     func hudDidRequestToggleViewOnly()
     func hudDidRequestEnterFloatingPip()
@@ -5517,6 +5518,18 @@ final class ViewerHudController: NSObject {
                 self?.refreshTelemetryUI()
             }
 
+            let clipRow = HudUiFactory.makeToggleRow(
+                title: "剪贴板同步",
+                subtitle: isStream ? "允许本机与被控端双向同步剪贴板" : "传统 RDP 模式暂不支持实时切换（请在连接前设置）",
+                isOn: isStream && config.redirectClipboard,
+                isEnabled: isStream,
+                palette: palette
+            ) { [weak self] on in
+                guard let self else { return }
+                self.config.redirectClipboard = on
+                self.delegate?.hudDidToggleRedirectClipboard(on)
+            }
+
             let blockRow = HudUiFactory.makeToggleRow(
                 title: "阻止被控端输入",
                 subtitle: isStream ? "开启后远控时不响应被控端物理键鼠输入" : "传统 RDP 模式暂不支持此功能",
@@ -5529,7 +5542,7 @@ final class ViewerHudController: NSObject {
                 self.delegate?.hudDidUpdateConfig(self.config, sendToRemote: true, saveToBridge: true)
             }
 
-            addDividedRows([statsRow, blockRow], into: stack)
+            addDividedRows([statsRow, clipRow, blockRow], into: stack)
         }
     }
 

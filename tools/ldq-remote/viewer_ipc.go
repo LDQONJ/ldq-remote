@@ -181,6 +181,7 @@ type viewerInboundCmd struct {
 	MicrophoneCodec       *string                  `json:"microphoneCodec,omitempty"`
 	ShowMicFloatingButton *bool                    `json:"showMicFloatingButton,omitempty"`
 	MuteWhenUnfocused     *bool                    `json:"muteWhenUnfocused,omitempty"`
+	RedirectClipboard     *bool                    `json:"redirectClipboard,omitempty"`
 	LockOnDisconnect         *bool                    `json:"lockOnDisconnect,omitempty"`
 	RequireAuthBeforeConnect *bool                    `json:"requireAuthBeforeConnect,omitempty"`
 	BlockHostInput           *bool                    `json:"blockHostInput,omitempty"`

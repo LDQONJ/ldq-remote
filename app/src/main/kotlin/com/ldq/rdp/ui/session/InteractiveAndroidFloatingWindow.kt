@@ -2153,6 +2153,9 @@ class InteractiveAndroidFloatingWindow(
               onToggleMuteWhenUnfocused = { enabled ->
                 RemoteSessionCoordinator.setMuteWhenUnfocused(appContext, sessionId, enabled)
               },
+              onToggleRedirectClipboard = { enabled ->
+                RemoteSessionCoordinator.setRedirectClipboard(appContext, sessionId, enabled)
+              },
               onToggleViewOnly = {
                 RemoteSessionCoordinator.toggleViewOnly(sessionId)
                 refreshBottomNavVisualState()

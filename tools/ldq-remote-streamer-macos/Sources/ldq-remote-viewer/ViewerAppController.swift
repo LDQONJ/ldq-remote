@@ -539,6 +539,13 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         hudController.updateConfig(config, rebuildPanelIfOpen: false)
     }
 
+    func hudDidToggleRedirectClipboard(_ enabled: Bool) {
+        config.redirectClipboard = enabled
+        streamClient.setRedirectClipboard(enabled)
+        controlClient?.sendSaveDisplay(config)
+        hudController.updateConfig(config, rebuildPanelIfOpen: false)
+    }
+
     func hudQueryMicLevel() -> Float {
         streamClient.currentMicLevel()
     }

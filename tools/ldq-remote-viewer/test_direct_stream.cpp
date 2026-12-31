@@ -1891,6 +1891,8 @@ void testHudControlPanelSubLabels() {
   float mockMicLevel = 0.0f;
   bool muteUnfocusedCalled = false;
   bool lastMuteWhenUnfocused = false;
+  bool redirectClipboardCalled = false;
+  bool lastRedirectClipboard = true;
   bool interceptToggleCalled = false;
   bool lastInterceptEnabled = true;
   bool resumeTempCalled = false;
@@ -1923,6 +1925,10 @@ void testHudControlPanelSubLabels() {
   cb.onToggleMuteWhenUnfocused = [&](bool enabled) {
     muteUnfocusedCalled = true;
     lastMuteWhenUnfocused = enabled;
+  };
+  cb.onToggleRedirectClipboard = [&](bool enabled) {
+    redirectClipboardCalled = true;
+    lastRedirectClipboard = enabled;
   };
   cb.onSwitchRoute = [&](const std::string& kind, const std::string& addr) {
     switchedRouteKind = kind;
@@ -2286,9 +2292,14 @@ void testHudControlPanelSubLabels() {
   assert(hud.activePage() == 4);
   assert(hud.hasPanelText(L"更多设置"));
   assert(hud.hasPanelHitLabel(L"左上角状态监控"));
+  assert(hud.hasPanelHitLabel(L"剪贴板同步"));
   assert(hud.hasPanelHitLabel(L"阻止被控端输入"));
   assert(!hud.hasPanelHitLabel(L"音频重定向"));
   assert(!hud.hasPanelHitLabel(L"麦克风重定向"));
+  assert(hud.clickPanelItemForTest(L"剪贴板同步"));
+  assert(redirectClipboardCalled && !lastRedirectClipboard);
+  assert(hud.clickPanelItemForTest(L"剪贴板同步"));
+  assert(lastRedirectClipboard);
   assert(hud.clickPanelItemForTest(L"阻止被控端输入"));
   assert(lastBlockHostInput);
   assert(hud.clickPanelItemForTest(L"阻止被控端输入"));

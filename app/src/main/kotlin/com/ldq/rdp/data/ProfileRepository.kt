@@ -412,6 +412,7 @@ class ProfileRepository(
               microphoneCodec = com.ldq.rdp.model.normalizeMicrophoneCodec(obj.optString("microphoneCodec", "pcm")),
               showMicFloatingButton = obj.optBoolean("showMicFloatingButton", false),
               muteWhenUnfocused = obj.optBoolean(KEY_MUTE_WHEN_UNFOCUSED, DEFAULT_MUTE_WHEN_UNFOCUSED),
+              redirectClipboard = obj.optBoolean(KEY_REDIRECT_CLIPBOARD, DEFAULT_REDIRECT_CLIPBOARD),
               blockHostInput = obj.optBoolean("blockHostInput", false),
               useVirtualDisplay = obj.optBoolean("useVirtualDisplay", hostOs != "android"),
               privacyScreen = obj.optBoolean("privacyScreen", !isStreamOnly),
@@ -576,6 +577,7 @@ class ProfileRepository(
           put("microphoneCodec", com.ldq.rdp.model.normalizeMicrophoneCodec(profile.microphoneCodec))
           put("showMicFloatingButton", profile.showMicFloatingButton)
           put(KEY_MUTE_WHEN_UNFOCUSED, profile.muteWhenUnfocused)
+          put(KEY_REDIRECT_CLIPBOARD, profile.redirectClipboard)
           put("blockHostInput", profile.blockHostInput)
           put("useVirtualDisplay", profile.useVirtualDisplay)
           put("privacyScreen", profile.privacyScreen)
@@ -1326,6 +1328,8 @@ class ProfileRepository(
 
     private const val KEY_MUTE_WHEN_UNFOCUSED = "muteWhenUnfocused"
     private const val DEFAULT_MUTE_WHEN_UNFOCUSED = true
+    private const val KEY_REDIRECT_CLIPBOARD = "redirectClipboard"
+    private const val DEFAULT_REDIRECT_CLIPBOARD = true
     private const val KEY_OVERLAY_DISCOVERY_ENABLED = "overlay_discovery_enabled"
     private const val KEY_METERED_MODE = "metered_mode"
 
@@ -1367,6 +1371,16 @@ class ProfileRepository(
         ?: return DEFAULT_MUTE_WHEN_UNFOCUSED
       return parsed[KEY_MUTE_WHEN_UNFOCUSED]?.toString()?.toBooleanStrictOrNull()
         ?: DEFAULT_MUTE_WHEN_UNFOCUSED
+    }
+
+    internal fun encodeRedirectClipboardJson(profile: com.ldq.rdp.model.ConnectionProfile): String =
+      "{\"$KEY_REDIRECT_CLIPBOARD\":${profile.redirectClipboard}}"
+
+    internal fun decodeRedirectClipboardJson(rawJson: String): Boolean {
+      val parsed = runCatching { TunnelClientManager.parseJsonObject(rawJson) }.getOrNull()
+        ?: return DEFAULT_REDIRECT_CLIPBOARD
+      return parsed[KEY_REDIRECT_CLIPBOARD]?.toString()?.toBooleanStrictOrNull()
+        ?: DEFAULT_REDIRECT_CLIPBOARD
     }
 
     internal fun applyAndroidHostToggles(

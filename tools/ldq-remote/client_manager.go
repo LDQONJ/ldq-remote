@@ -2560,6 +2560,9 @@ func (a *App) applyViewerDisplayUpdateForSession(active *activeClientSession, cm
 	if cmd.MuteWhenUnfocused != nil {
 		updated.MuteWhenUnfocused = *cmd.MuteWhenUnfocused
 	}
+	if cmd.RedirectClipboard != nil {
+		updated.RedirectClipboard = *cmd.RedirectClipboard
+	}
 	if cmd.BlockHostInput != nil {
 		updated.BlockHostInput = *cmd.BlockHostInput
 	}

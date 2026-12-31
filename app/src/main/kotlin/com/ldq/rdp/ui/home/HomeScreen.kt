@@ -1883,6 +1883,11 @@ fun HomeScreen(
     val updated = profiles.map { if (it.id == cleanSaved.id) cleanSaved else it }
     profiles = updated
     repository.saveProfiles(updated)
+    if (cleanSaved.redirectClipboard != current.redirectClipboard) {
+      RemoteSessionCoordinator.getSession(cleanSaved.id)?.let { live ->
+        RemoteSessionCoordinator.setRedirectClipboard(context, live.sessionId, cleanSaved.redirectClipboard)
+      }
+    }
     if (cleanSaved.punchStrength != current.punchStrength || cleanSaved.punchStrengthUpdatedAtMs > current.punchStrengthUpdatedAtMs) {
       val live = RemoteSessionCoordinator.getSession(cleanSaved.id)
       if (live != null) {
@@ -5275,6 +5280,7 @@ private class ProfileEditorFormState(
     set(value) { allowedMicrophoneTarget = if (value) microphoneTarget() else null }
 
   var muteWhenUnfocused by mutableStateOf(initial.muteWhenUnfocused)
+  var redirectClipboard by mutableStateOf(initial.redirectClipboard)
   var blockHostInput by mutableStateOf(initial.blockHostInput)
   var useVirtualDisplay by mutableStateOf(initial.useVirtualDisplay)
   var privacyScreen by mutableStateOf(initial.privacyScreen)
@@ -5396,6 +5402,7 @@ private class ProfileEditorFormState(
       microphoneCodec = com.ldq.rdp.model.normalizeMicrophoneCodec(microphoneCodec),
       showMicFloatingButton = showMicFloatingButton,
       muteWhenUnfocused = muteWhenUnfocused,
+      redirectClipboard = redirectClipboard,
       blockHostInput = blockHostInput,
       useVirtualDisplay = useVirtualDisplay,
       privacyScreen = privacyScreen && useVirtualDisplay,
@@ -6429,6 +6436,18 @@ private fun ProfileSectionEditorFields(
         )
       }
       if (!form.isHeadlessHost) {
+        val targetOsLabel = when {
+          form.isAndroidHost -> "Android"
+          form.isMacOsHost -> "Mac"
+          form.isLinuxHost -> "Linux"
+          else -> "Windows"
+        }
+        MinimalSwitchRow(
+          title = "剪贴板同步",
+          subtitle = "允许本机与被控端 $targetOsLabel 双向同步剪贴板",
+          checked = form.redirectClipboard,
+          onCheckedChange = { form.redirectClipboard = it },
+        )
         MinimalSwitchRow(
           title = "阻止被控端输入",
           subtitle = if (form.sessionProtocol == SessionProtocol.DIRECT_STREAM) {

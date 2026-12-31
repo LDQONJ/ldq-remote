@@ -395,6 +395,7 @@ final class DirectStreamClient {
         stateLock.lock()
         let oldDynamic = config.dynamicResolution
         let oldAndroidAuto = config.isHostAndroid && normalizeAndroidResolutionMode(config.androidResolutionMode) == "auto"
+        let oldRedirectClip = config.redirectClipboard
         config = newConfig
         if newConfig.preferHevc && hevcHardwareSupported {
             hevcFailed = false
@@ -429,7 +430,24 @@ final class DirectStreamClient {
 
         audioPlayer.setEnabled(audioOn)
         audioPlayer.setVolume(audioVol)
+        if !oldRedirectClip && newConfig.redirectClipboard {
+            DispatchQueue.main.async { [weak self] in
+                self?.seedLocalClipboardBaseline()
+            }
+        }
         enqueuePacket(type: MsgType.setVideoConfig.rawValue, payload: payload)
+    }
+
+    func setRedirectClipboard(_ enabled: Bool) {
+        stateLock.lock()
+        let oldRedirectClip = config.redirectClipboard
+        config.redirectClipboard = enabled
+        stateLock.unlock()
+        if !oldRedirectClip && enabled {
+            DispatchQueue.main.async { [weak self] in
+                self?.seedLocalClipboardBaseline()
+            }
+        }
     }
 
     func setAudioVolume(_ percent: Int) {
@@ -813,7 +831,7 @@ final class DirectStreamClient {
         let allowClip = config.redirectClipboard
         let isHostWin = config.isHostWindows
         stateLock.unlock()
-        guard allowClip else { return }
+        guard force || allowClip else { return }
 
         let pb = NSPasteboard.general
         let cc = pb.changeCount
@@ -1467,6 +1485,10 @@ final class DirectStreamClient {
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.stateLock.lock()
+            let stillAllowed = self.config.redirectClipboard
+            self.stateLock.unlock()
+            guard stillAllowed else { return }
             self.clipLock.lock()
             if bounded == self.lastSyncedClipboardLf {
                 self.clipLock.unlock()

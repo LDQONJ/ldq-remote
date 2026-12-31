@@ -1005,6 +1005,7 @@ struct ControlMessage {
   bool showMicFloatingButton = false;
   bool hasMuteWhenUnfocused = false;
   bool muteWhenUnfocused = false;
+  bool hasRedirectClipboard = false;
   bool redirectClipboard = true;
   bool lockOnDisconnect = false;
   bool hasRequireAuthBeforeConnect = false;
@@ -1137,7 +1138,10 @@ inline bool parseControlMessageJson(const std::string& line, ControlMessage& msg
       msg.muteWhenUnfocused = (v == "true");
       msg.hasMuteWhenUnfocused = true;
     }
-    else if (k == "redirectClipboard") msg.redirectClipboard = (v == "true");
+    else if (k == "redirectClipboard") {
+      msg.redirectClipboard = (v == "true");
+      msg.hasRedirectClipboard = true;
+    }
     else if (k == "lockOnDisconnect") msg.lockOnDisconnect = (v == "true");
     else if (k == "requireAuthBeforeConnect") {
       msg.requireAuthBeforeConnect = (v == "true");
@@ -1376,6 +1380,7 @@ class DesktopControlClient {
     line += ",\"microphoneCodec\":" + json_lite::escapeString(normalizeViewerMicrophoneCodec(cfg.microphoneCodec));
     line += ",\"showMicFloatingButton\":" + std::string(cfg.showMicFloatingButton ? "true" : "false");
     line += ",\"muteWhenUnfocused\":" + std::string(cfg.muteWhenUnfocused ? "true" : "false");
+    line += ",\"redirectClipboard\":" + std::string(cfg.redirectClipboard ? "true" : "false");
     line += ",\"lockOnDisconnect\":" + std::string(cfg.lockOnDisconnect ? "true" : "false");
     line += ",\"blockHostInput\":" + std::string(cfg.blockHostInput ? "true" : "false");
     line += ",\"androidKeepUnlocked\":" + std::string(keepUnlocked ? "true" : "false");

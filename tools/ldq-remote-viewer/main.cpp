@@ -2390,7 +2390,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (m.hasShowMicFloatingButton) {
               app->cfg.showMicFloatingButton = m.showMicFloatingButton;
             }
-            app->cfg.redirectClipboard = m.redirectClipboard;
+            if (m.hasRedirectClipboard) {
+              app->cfg.redirectClipboard = m.redirectClipboard;
+            }
             app->cfg.lockOnDisconnect = m.lockOnDisconnect;
             if (m.hasRequireAuthBeforeConnect) {
               app->cfg.requireAuthBeforeConnect = m.requireAuthBeforeConnect;
@@ -3042,6 +3044,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     app->cfg.muteWhenUnfocused = enabled;
     persistViewerConfigToDesktop(app.get());
     syncViewerAudioMuteState(app.get());
+    refreshHudState(app.get());
+  };
+  hudCb.onToggleRedirectClipboard = [&](bool enabled) {
+    app->cfg.redirectClipboard = enabled;
+    if (app->isDirectStream) {
+      app->directStream.setRedirectClipboard(enabled);
+    }
+    persistViewerConfigToDesktop(app.get());
     refreshHudState(app.get());
   };
   hudCb.onToggleRequireAuth = [&](bool enabled) {

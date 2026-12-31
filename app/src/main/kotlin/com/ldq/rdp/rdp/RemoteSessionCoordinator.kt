@@ -2345,6 +2345,20 @@ object RemoteSessionCoordinator {
     }
   }
 
+  fun setRedirectClipboard(context: Context, sessionId: String, enabled: Boolean) {
+    val slot = synchronized(lock) { sessions[sessionId] } ?: return
+    val updated = slot.session.profile.copy(redirectClipboard = enabled)
+    slot.session.profile = updated
+    slot.session.profileFlow.value = updated
+    slot.session.engine.setRedirectClipboard(enabled)
+    slot.session.scope.launch(Dispatchers.IO) {
+      runCatching { slot.session.repository.upsertProfile(updated) }
+    }
+    synchronized(lock) {
+      publishActiveSessionsLocked(context.applicationContext)
+    }
+  }
+
   fun setViewOnly(sessionId: String, enabled: Boolean) {
     synchronized(lock) {
       sessions[sessionId]?.session?.isViewOnlyFlow?.value = enabled

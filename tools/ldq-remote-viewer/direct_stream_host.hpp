@@ -85,6 +85,7 @@ class DirectStreamHost {
   void setLocalAudioMuted(bool muted);
   void setAudioVolume(int percent);
   void setMicrophoneCodec(const std::string& codec);
+  void setRedirectClipboard(bool enabled);
 
   void onWindowResized(int clientW, int clientH, bool syncDynamicNow = false);
   bool syncWindowResolutionIfDynamic(bool forceResync = false);
@@ -146,6 +147,7 @@ class DirectStreamHost {
   static constexpr UINT kMsgSyncControllerImeState = WM_APP + 67;
   static constexpr UINT kMsgToggleControllerIme = WM_APP + 68;
   static constexpr UINT_PTR kTimerImeToggleVerify = 0x4C44;
+  static constexpr UINT_PTR kTimerClipboardRetry = 0x4C45;
 
   bool connectSocket(const std::string& host, int port, std::string& errOut);
   void stopNetworkThreads(bool sendLockIfConfigured);
@@ -175,8 +177,9 @@ class DirectStreamHost {
   void resetRemoteCursorState();
   void handleRemoteClipboardPacket(const uint8_t* data, size_t len);
   bool syncLocalClipboardToRemote(bool force);
-  bool readLocalClipboardUtf8(std::string& out);
-  bool writeLocalClipboardUtf8(const std::string& utf8);
+  bool readLocalClipboardUtf8(std::string& out, bool* outLocked = nullptr, DWORD* outErr = nullptr,
+                              int maxAttempts = 3, DWORD retrySleepMs = 4);
+  bool writeLocalClipboardUtf8(const std::string& utf8, DWORD* outErr = nullptr);
   void maybeEmitStatsTick();
   void computeTargetStreamDimensions(uint32_t& outW, uint32_t& outH) const;
   void computeCurrentViewportDimensions(uint32_t& outW, uint32_t& outH) const;
@@ -247,6 +250,9 @@ class DirectStreamHost {
   std::vector<uint32_t> heldKeys_;  // encoded as (scan << 1) | (ext ? 1 : 0)
 
   std::mutex clipMu_;
+  std::atomic<bool> redirectClipboard_{true};
+  std::atomic<DWORD> lastLocalClipSeq_{0};
+  int clipRetryCount_ = 0;
   std::string lastRemoteClipKey_;
   std::string lastSyncedLocalClipKey_;
 

@@ -291,6 +291,7 @@ internal fun RemoteSessionControlPanelCard(
   onToggleMute: () -> Unit,
   onAudioVolumeLiveChange: (Int) -> Unit = {},
   onToggleMuteWhenUnfocused: (Boolean) -> Unit = {},
+  onToggleRedirectClipboard: (Boolean) -> Unit = {},
   onToggleViewOnly: () -> Unit,
   onToggleSoftKeyboard: (Boolean) -> Unit,
   onEnterOrExitFloating: () -> Unit,
@@ -2792,6 +2793,13 @@ internal fun RemoteSessionControlPanelCard(
                         )
                         HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                       }
+                      MinimalSwitchRow(
+                        title = "剪贴板同步",
+                        subtitle = "允许本机与被控端双向同步剪贴板",
+                        checked = profile.redirectClipboard,
+                        onCheckedChange = onToggleRedirectClipboard,
+                      )
+                      HorizontalDivider(color = HairlineBorder.copy(alpha = 0.65f))
                       MinimalSwitchRow(
                         title = "阻止被控端输入",
                         subtitle = if (profile.sessionProtocol == SessionProtocol.DIRECT_STREAM) {

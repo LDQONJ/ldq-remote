@@ -1135,6 +1135,9 @@ class RemoteSessionActivity : FragmentActivity() {
           onToggleMuteWhenUnfocused = { enabled ->
             RemoteSessionCoordinator.setMuteWhenUnfocused(applicationContext, session.sessionId, enabled)
           },
+          onToggleRedirectClipboard = { enabled ->
+            RemoteSessionCoordinator.setRedirectClipboard(applicationContext, session.sessionId, enabled)
+          },
           onToggleViewOnly = {
             val next = RemoteSessionCoordinator.toggleViewOnly(session.sessionId)
             applyEffectiveViewOnly(next)
@@ -2335,6 +2338,7 @@ private fun RemoteSessionScreen(
   onToggleMute: () -> Unit,
   onAudioVolumeLiveChange: (Int) -> Unit = {},
   onToggleMuteWhenUnfocused: (Boolean) -> Unit,
+  onToggleRedirectClipboard: (Boolean) -> Unit,
   onToggleViewOnly: () -> Unit,
   onToggleScreenOrientation: () -> Unit,
   onEnterFloatingWindow: () -> Unit,
@@ -3435,6 +3439,7 @@ private fun RemoteSessionScreen(
           onToggleMute = onToggleMute,
           onAudioVolumeLiveChange = onAudioVolumeLiveChange,
           onToggleMuteWhenUnfocused = onToggleMuteWhenUnfocused,
+          onToggleRedirectClipboard = onToggleRedirectClipboard,
           onToggleViewOnly = onToggleViewOnly,
           onToggleSoftKeyboard = onToggleSoftKeyboard,
           onEnterOrExitFloating = onEnterFloatingWindow,

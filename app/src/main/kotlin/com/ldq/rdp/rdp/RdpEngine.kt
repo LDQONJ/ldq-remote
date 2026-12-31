@@ -144,6 +144,8 @@ interface RdpEngine {
   /** Updates whether this session owns user window focus for clipboard/local-side effects. */
   fun setHostFocusActive(focused: Boolean) = Unit
 
+  fun setRedirectClipboard(enabled: Boolean) = Unit
+
   fun setAutoSwitchRelay(enabled: Boolean) = Unit
 
   fun setAggressivePunch(enabled: Boolean) = Unit

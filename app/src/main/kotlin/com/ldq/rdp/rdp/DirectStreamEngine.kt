@@ -72,9 +72,10 @@ class DirectStreamEngine(
   private var initialClipboardHandled: Boolean = false
   @Volatile private var foregroundActive: Boolean = false
   @Volatile private var hostFocusActive: Boolean = true
+  @Volatile private var redirectClipboardEnabled: Boolean = true
   private var clipListenerRegistered: Boolean = false
   private val primaryClipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
-    if (hostFocusActive && socket?.isConnected == true && videoInfoReceived) {
+    if (redirectClipboardEnabled && hostFocusActive && socket?.isConnected == true && videoInfoReceived) {
       syncClipboardToRemoteInternal(force = false)
     }
   }
@@ -398,7 +399,7 @@ class DirectStreamEngine(
     if (!foreground) microphone.stop()
     foregroundActive = foreground
     updateClipboardListenerRegistration(
-      register = foreground && hostFocusActive && socket?.isConnected == true && videoInfoReceived,
+      register = redirectClipboardEnabled && foreground && hostFocusActive && socket?.isConnected == true && videoInfoReceived,
     )
     // Only force a CBR IDR keyframe when the decoder actually reset or stopped; hot-swapped live
     // decoders preserve sharp reference buffers across floating <-> fullscreen transitions.
@@ -410,7 +411,25 @@ class DirectStreamEngine(
   override fun setHostFocusActive(focused: Boolean) {
     hostFocusActive = focused
     updateClipboardListenerRegistration(
-      register = foregroundActive && focused && socket?.isConnected == true && videoInfoReceived,
+      register = redirectClipboardEnabled && foregroundActive && focused && socket?.isConnected == true && videoInfoReceived,
+    )
+  }
+
+  override fun setRedirectClipboard(enabled: Boolean) {
+    val wasEnabled = redirectClipboardEnabled
+    redirectClipboardEnabled = enabled
+    if (enabled && !wasEnabled) {
+      // Seed baseline on false -> true so text copied while disabled is not pushed immediately.
+      val curKey = readLocalClipboardText()?.let { DirectStreamProtocol.normalizeClipboardLf(it) }.orEmpty()
+      synchronized(clipboardLock) {
+        if (curKey.isNotEmpty()) {
+          lastSyncedLocalKey = curKey
+        }
+        initialClipboardHandled = true
+      }
+    }
+    updateClipboardListenerRegistration(
+      register = enabled && foregroundActive && hostFocusActive && socket?.isConnected == true && videoInfoReceived,
     )
   }
 
@@ -476,6 +495,7 @@ class DirectStreamEngine(
     }
     val inHostUpdateRecovery = hostUpdateRecovery.isActive()
     disconnectInternal(resetAutoFailover = !isAutoFailover)
+    redirectClipboardEnabled = profile.redirectClipboard
     synchronized(clipboardLock) {
       lastRemoteClipboardKey = null
       lastSyncedLocalKey = null
@@ -1272,6 +1292,10 @@ class DirectStreamEngine(
   }
 
   private fun handleInitialConnectClipboard() {
+    if (!redirectClipboardEnabled) {
+      synchronized(clipboardLock) { initialClipboardHandled = true }
+      return
+    }
     if (!hostFocusActive || socket?.isConnected != true || !videoInfoReceived) return
     val clip = runCatching { clipboardManager?.primaryClip }.getOrNull() ?: run {
       synchronized(clipboardLock) { initialClipboardHandled = true }
@@ -1320,6 +1344,7 @@ class DirectStreamEngine(
 
   private fun syncClipboardToRemoteInternal(force: Boolean) {
     if (socket?.isConnected != true || !videoInfoReceived) return
+    if (!force && !redirectClipboardEnabled) return
     if (!force && synchronized(clipboardLock) { !initialClipboardHandled }) {
       handleInitialConnectClipboard()
       return
@@ -1341,6 +1366,7 @@ class DirectStreamEngine(
   }
 
   private fun handleRemoteClipboardPacket(payload: ByteArray) {
+    if (!redirectClipboardEnabled) return
     val text = DirectStreamProtocol.parseClipboardText(payload) ?: return
     val key = DirectStreamProtocol.normalizeClipboardLf(text)
     if (key.isEmpty()) return
@@ -1822,7 +1848,7 @@ class DirectStreamEngine(
               _sessionState.value = nextConnected
             }
             if (isFirstVideoInfo) {
-              if (foregroundActive && hostFocusActive) {
+              if (redirectClipboardEnabled && foregroundActive && hostFocusActive) {
                 updateClipboardListenerRegistration(register = true)
               }
               mainHandler.post { handleInitialConnectClipboard() }

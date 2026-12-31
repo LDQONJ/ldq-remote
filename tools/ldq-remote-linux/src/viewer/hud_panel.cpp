@@ -3545,6 +3545,11 @@ void HudPanel::rebuildMorePage(GtkBox* content) {
           snap_.showStatsHud, true,
           [this](bool v) { if (cb_.onSetShowStatsHud) cb_.onSetShowStatsHud(v); }),
       makeToggleRow(
+          "剪贴板同步",
+          "允许本机与被控端双向同步剪贴板",
+          snap_.cfg.redirectClipboard, true,
+          [this](bool v) { if (cb_.onSetRedirectClipboard) cb_.onSetRedirectClipboard(v); }),
+      makeToggleRow(
           "阻止被控端输入",
           "开启后远控时不响应被控端物理键鼠输入",
           snap_.cfg.blockHostInput, true,

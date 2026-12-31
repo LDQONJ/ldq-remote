@@ -84,6 +84,7 @@ final class DesktopControlClient {
             "redirectAudio": cfg.redirectAudio,
             "audioVolume": clampAudioVolume(cfg.audioVolume),
             "muteWhenUnfocused": cfg.muteWhenUnfocused,
+            "redirectClipboard": cfg.redirectClipboard,
             "microphoneCodec": normalizeMicrophoneCodec(cfg.microphoneCodec),
             "showMicFloatingButton": cfg.showMicFloatingButton,
             "lockOnDisconnect": cfg.lockOnDisconnect,

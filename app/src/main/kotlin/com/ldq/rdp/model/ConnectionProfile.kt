@@ -890,6 +890,7 @@ data class ConnectionProfile(
   val microphoneCodec: String = "pcm",
   val showMicFloatingButton: Boolean = false,
   val muteWhenUnfocused: Boolean = true,
+  val redirectClipboard: Boolean = true,
   val blockHostInput: Boolean = false,
   val useVirtualDisplay: Boolean = true,
   val privacyScreen: Boolean = true,

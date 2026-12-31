@@ -452,6 +452,25 @@ class ProfileRepositoryMigrationTest {
   }
 
   @Test
+  fun redirectClipboardJsonRoundTripDefaultsTrueAndPreservesExplicitFalse() {
+    assertTrue(ProfileRepository.decodeRedirectClipboardJson("{}"))
+
+    val falseProfile = com.ldq.rdp.model.ConnectionProfile(
+      id = "p-clip-off",
+      name = "Stream PC",
+      host = "10.0.0.9",
+      sessionProtocol = SessionProtocol.DIRECT_STREAM,
+      redirectClipboard = false,
+    )
+    val encodedFalse = ProfileRepository.encodeRedirectClipboardJson(falseProfile)
+    assertFalse(ProfileRepository.decodeRedirectClipboardJson(encodedFalse))
+
+    val trueProfile = falseProfile.copy(redirectClipboard = true)
+    val encodedTrue = ProfileRepository.encodeRedirectClipboardJson(trueProfile)
+    assertTrue(ProfileRepository.decodeRedirectClipboardJson(encodedTrue))
+  }
+
+  @Test
   fun mergePairedProfileAndFilterPeerUnpairRespectPeerPairedAtMs() {
     val hostFp = "1111111111111111111111111111111111111111111111111111111111111111"
     val cliFp = "2222222222222222222222222222222222222222222222222222222222222222"

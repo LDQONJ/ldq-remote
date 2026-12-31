@@ -2112,7 +2112,16 @@ class RemoteViewerApp {
         queueCanvasRedraw();
       }
       if (msg.hasMuteWhenUnfocused) cfg_.muteWhenUnfocused = msg.muteWhenUnfocused;
-      cfg_.redirectClipboard = msg.redirectClipboard;
+      if (msg.hasRedirectClipboard) {
+        const bool prevClip = cfg_.redirectClipboard;
+        cfg_.redirectClipboard = msg.redirectClipboard;
+        if (cfg_.redirectClipboard && !prevClip && clipboard_) {
+          if (gchar* txt = gtk_clipboard_wait_for_text(clipboard_)) {
+            lastSyncedLocalClipKey_ = stream::normalizeClipboardLf(txt);
+            g_free(txt);
+          }
+        }
+      }
       cfg_.lockOnDisconnect = msg.lockOnDisconnect;
       if (msg.hasRequireAuthBeforeConnect) cfg_.requireAuthBeforeConnect = msg.requireAuthBeforeConnect;
       cfg_.blockHostInput = msg.blockHostInput;
@@ -3282,6 +3291,19 @@ class RemoteViewerApp {
     cb.onSetMuteWhenUnfocused = [this](bool en) {
       cfg_.muteWhenUnfocused = en;
       syncLocalAudioMuteState();
+      ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
+      refreshHudSnapshot();
+    };
+    cb.onSetRedirectClipboard = [this](bool en) {
+      const bool prev = cfg_.redirectClipboard;
+      cfg_.redirectClipboard = en;
+      if (en && !prev && clipboard_) {
+        // Seed baseline on false -> true so text copied while disabled is not pushed immediately.
+        if (gchar* txt = gtk_clipboard_wait_for_text(clipboard_)) {
+          lastSyncedLocalClipKey_ = stream::normalizeClipboardLf(txt);
+          g_free(txt);
+        }
+      }
       ctrlClient_.sendSaveStreamDisplay(cfg_, fullscreen_);
       refreshHudSnapshot();
     };

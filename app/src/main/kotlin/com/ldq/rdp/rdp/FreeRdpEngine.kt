@@ -225,6 +225,7 @@ class FreeRdpEngine(
       hostUpdateRecovery.cancel()
     }
     val inHostUpdateRecovery = hostUpdateRecovery.isActive()
+    redirectClipboardEnabled = profile.redirectClipboard
     manualDisconnect = false
     isFreeRdpReconnecting = false
     authCancelledDueToMissingCreds = false
@@ -683,6 +684,7 @@ class FreeRdpEngine(
   }
 
   private fun syncClipboardToRemoteInternal(force: Boolean) {
+    if (!force && !redirectClipboardEnabled) return
     val inst = instancePtr
     if (inst == 0L) return
     val clip = clipboardManager?.primaryClip ?: return
@@ -1081,11 +1083,28 @@ class FreeRdpEngine(
     return 0
   }
 
+  @Volatile private var redirectClipboardEnabled: Boolean = true
+
   override fun setHostFocusActive(focused: Boolean) {
     hostFocusActive = focused
   }
 
+  override fun setRedirectClipboard(enabled: Boolean) {
+    val wasEnabled = redirectClipboardEnabled
+    redirectClipboardEnabled = enabled
+    if (enabled && !wasEnabled) {
+      val cur = clipboardManager?.primaryClip
+        ?.takeIf { it.itemCount > 0 }
+        ?.let { runCatching { it.getItemAt(0).coerceToText(appContext)?.toString() }.getOrNull() }
+        .orEmpty()
+      if (cur.isNotEmpty()) {
+        lastSyncedLocalClipboard = cur
+      }
+    }
+  }
+
   override fun onRemoteClipboardChanged(data: String?) {
+    if (!redirectClipboardEnabled) return
     val text = data ?: return
     if (!hostFocusActive) return
     lastRemoteClipboardText = text
@@ -1400,7 +1419,7 @@ class FreeRdpEngine(
         "+themes",
         "+fonts",
         if (lowBandwidthMode) "-aero" else "+aero",
-        "/clipboard",
+        if (profile.redirectClipboard) "/clipboard" else "-clipboard",
         "/disp",
         if (profile.redirectAudio) "/audio-mode:0" else "/audio-mode:2",
         "/auto-reconnect",

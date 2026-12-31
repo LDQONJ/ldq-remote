@@ -233,6 +233,7 @@ bool DirectStreamHost::createAndConnect(
 
   hwnd_ = hwnd;
   cfg_ = cfg;
+  redirectClipboard_.store(cfg_.redirectClipboard);
   callbacks_ = std::move(callbacks);
   h264FallbackAttempted_ = false;
   uiTextInputAcc_.reset();
@@ -249,7 +250,10 @@ bool DirectStreamHost::createAndConnect(
   pendingImeToggleDesired_ = stream::IME_MODE_UNKNOWN;
   if (hwnd_) {
     ::KillTimer(hwnd_, kTimerImeToggleVerify);
+    ::KillTimer(hwnd_, kTimerClipboardRetry);
   }
+  clipRetryCount_ = 0;
+  lastLocalClipSeq_.store(0);
   {
     std::lock_guard<std::mutex> lk(caretMu_);
     remoteCaretValid_ = false;
@@ -483,7 +487,10 @@ void DirectStreamHost::reconnect(const std::string& host, int port) {
   pendingImeToggleDesired_ = stream::IME_MODE_UNKNOWN;
   if (hwnd_) {
     ::KillTimer(hwnd_, kTimerImeToggleVerify);
+    ::KillTimer(hwnd_, kTimerClipboardRetry);
   }
+  clipRetryCount_ = 0;
+  lastLocalClipSeq_.store(0);
   releaseAllHeldKeys();
   stopNetworkThreads(false);
   videoInfoReceived_.store(false);
@@ -534,7 +541,10 @@ void DirectStreamHost::disconnect(bool sendLockIfConfigured) {
   pendingImeToggleDesired_ = stream::IME_MODE_UNKNOWN;
   if (hwnd_) {
     ::KillTimer(hwnd_, kTimerImeToggleVerify);
+    ::KillTimer(hwnd_, kTimerClipboardRetry);
   }
+  clipRetryCount_ = 0;
+  lastLocalClipSeq_.store(0);
   {
     std::lock_guard<std::mutex> lk(caretMu_);
     remoteCaretValid_ = false;
@@ -563,7 +573,10 @@ void DirectStreamHost::disconnect(bool sendLockIfConfigured) {
   }
   if (hwnd_) {
     ::KillTimer(hwnd_, kTimerImeToggleVerify);
+    ::KillTimer(hwnd_, kTimerClipboardRetry);
   }
+  clipRetryCount_ = 0;
+  lastLocalClipSeq_.store(0);
   pendingImeToggleVerify_ = false;
   pendingImeToggleDesired_ = stream::IME_MODE_UNKNOWN;
   releaseControllerTsf();
@@ -868,13 +881,17 @@ void DirectStreamHost::recvThreadLoop() {
                                  info.isHevc ? "HEVC" : "H.264",
                                  info.discreteResolution);
         }
-        if (firstInfo && cfg_.redirectClipboard) {
+        if (firstInfo && redirectClipboard_.load()) {
           std::string initClip;
-          if (readLocalClipboardUtf8(initClip) && !initClip.empty()) {
-            std::string key = stream::normalizeClipboardLf(initClip);
-            {
-              std::lock_guard<std::mutex> lk(clipMu_);
-              lastSyncedLocalClipKey_ = key;
+          bool locked = false;
+          if (readLocalClipboardUtf8(initClip, &locked)) {
+            lastLocalClipSeq_.store(::GetClipboardSequenceNumber());
+            if (!initClip.empty()) {
+              std::string key = stream::normalizeClipboardLf(initClip);
+              {
+                std::lock_guard<std::mutex> lk(clipMu_);
+                lastSyncedLocalClipKey_ = key;
+              }
             }
           }
         }
@@ -1027,7 +1044,7 @@ void DirectStreamHost::recvThreadLoop() {
       }
 
       case stream::MSG_CLIPBOARD_TEXT: {
-        if (cfg_.redirectClipboard && !body.empty()) {
+        if (redirectClipboard_.load() && !body.empty()) {
           handleRemoteClipboardPacket(body.data(), body.size());
         }
         break;
@@ -1693,7 +1710,15 @@ void DirectStreamHost::updateStreamSettings(
   cfg_.privacyScreen = useVirtualDisplay && privacyScreen;
   const bool prevRedirectAudio = cfg_.redirectAudio;
   cfg_.redirectAudio = redirectAudio;
+  const bool prevRedirectClip = redirectClipboard_.exchange(redirectClipboard);
   cfg_.redirectClipboard = redirectClipboard;
+  if (redirectClipboard && !prevRedirectClip) {
+    std::string initClip;
+    if (readLocalClipboardUtf8(initClip) && !initClip.empty()) {
+      std::lock_guard<std::mutex> lk(clipMu_);
+      lastSyncedLocalClipKey_ = stream::normalizeClipboardLf(initClip);
+    }
+  }
   cfg_.lockOnDisconnect = lockOnDisconnect;
   cfg_.blockHostInput = blockHostInput;
   syncAudioMuteState();
@@ -1791,7 +1816,7 @@ void DirectStreamHost::applyControlStreamConfig(const ControlMessage& msg) {
       msg.useVirtualDisplay,
       msg.privacyScreen,
       msg.redirectAudio,
-      msg.redirectClipboard,
+      msg.hasRedirectClipboard ? msg.redirectClipboard : cfg_.redirectClipboard,
       msg.lockOnDisconnect,
       msg.blockHostInput);
   if (!cfg_.isAndroidHost() &&
@@ -1995,6 +2020,11 @@ void DirectStreamHost::onFocusChanged(bool focused) {
   }
   if (cfg_.isAndroidHost()) {
     syncControllerImeState(hwnd_, focused && !viewOnly_.load());
+  }
+  if (focused && redirectClipboard_.load() && videoInfoReceived_.load()) {
+    if (::GetClipboardSequenceNumber() != lastLocalClipSeq_.load()) {
+      syncLocalClipboardToRemote(false);
+    }
   }
 }
 
@@ -2569,9 +2599,40 @@ std::string DirectStreamHost::currentCodecTag() const {
   return activeIsHevc_.load() ? "HEVC" : "H.264";
 }
 
-bool DirectStreamHost::readLocalClipboardUtf8(std::string& out) {
+static bool openClipboardWithRetry(HWND owner, int maxAttempts, DWORD retrySleepMs, DWORD* outErr) {
+  DWORD lastErr = 0;
+  const int attempts = std::max(1, maxAttempts);
+  for (int i = 0; i < attempts; ++i) {
+    if (::OpenClipboard(owner)) {
+      if (outErr) *outErr = 0;
+      return true;
+    }
+    lastErr = ::GetLastError();
+    if (i + 1 < attempts && retrySleepMs > 0) {
+      ::Sleep(retrySleepMs);
+    }
+  }
+  if (outErr) *outErr = lastErr;
+  return false;
+}
+
+bool DirectStreamHost::readLocalClipboardUtf8(
+    std::string& out,
+    bool* outLocked,
+    DWORD* outErr,
+    int maxAttempts,
+    DWORD retrySleepMs) {
   out.clear();
-  if (!::OpenClipboard(hwnd_)) return false;
+  if (outLocked) *outLocked = false;
+  if (outErr) *outErr = 0;
+  DWORD err = 0;
+  if (!openClipboardWithRetry(hwnd_, maxAttempts, retrySleepMs, &err)) {
+    if (outErr) *outErr = err;
+    logViewer("[clipboard] OpenClipboard(read) failed err=%lu attempts=%d",
+              static_cast<unsigned long>(err), maxAttempts);
+    return false;
+  }
+  if (outLocked) *outLocked = true;
   HANDLE hMem = ::GetClipboardData(CF_UNICODETEXT);
   bool ok = false;
   if (hMem) {
@@ -2590,7 +2651,8 @@ bool DirectStreamHost::readLocalClipboardUtf8(std::string& out) {
   return ok;
 }
 
-bool DirectStreamHost::writeLocalClipboardUtf8(const std::string& utf8) {
+bool DirectStreamHost::writeLocalClipboardUtf8(const std::string& utf8, DWORD* outErr) {
+  if (outErr) *outErr = 0;
   std::string crlf = stream::normalizeClipboardCrLf(utf8);
   int wlen = ::MultiByteToWideChar(CP_UTF8, 0, crlf.data(), static_cast<int>(crlf.size()), nullptr, 0);
   if (wlen < 0) return false;
@@ -2607,12 +2669,17 @@ bool DirectStreamHost::writeLocalClipboardUtf8(const std::string& utf8) {
   dst[wlen] = L'\0';
   ::GlobalUnlock(hMem);
 
-  if (!::OpenClipboard(hwnd_)) {
+  DWORD err = 0;
+  if (!openClipboardWithRetry(hwnd_, 6, 10, &err)) {
+    if (outErr) *outErr = err;
+    logViewer("[clipboard] OpenClipboard(write) failed err=%lu", static_cast<unsigned long>(err));
     ::GlobalFree(hMem);
     return false;
   }
   ::EmptyClipboard();
   if (!::SetClipboardData(CF_UNICODETEXT, hMem)) {
+    err = ::GetLastError();
+    if (outErr) *outErr = err;
     ::CloseClipboard();
     ::GlobalFree(hMem);
     return false;
@@ -2625,19 +2692,46 @@ void DirectStreamHost::handleRemoteClipboardPacket(const uint8_t* data, size_t l
   std::string text(reinterpret_cast<const char*>(data), len);
   std::string key = stream::normalizeClipboardLf(text);
   if (key.empty()) return;
+  std::string prevRemote;
+  std::string prevLocal;
   {
     std::lock_guard<std::mutex> lk(clipMu_);
     if (key == lastRemoteClipKey_) return;
+    prevRemote = lastRemoteClipKey_;
+    prevLocal = lastSyncedLocalClipKey_;
     lastRemoteClipKey_ = key;
     lastSyncedLocalClipKey_ = key;
   }
-  writeLocalClipboardUtf8(text);
+  if (!writeLocalClipboardUtf8(text)) {
+    std::lock_guard<std::mutex> lk(clipMu_);
+    if (lastRemoteClipKey_ == key) lastRemoteClipKey_ = prevRemote;
+    if (lastSyncedLocalClipKey_ == key) lastSyncedLocalClipKey_ = prevLocal;
+    return;
+  }
+  lastLocalClipSeq_.store(::GetClipboardSequenceNumber());
 }
 
 bool DirectStreamHost::syncLocalClipboardToRemote(bool force) {
-  if (!cfg_.redirectClipboard || !videoInfoReceived_.load()) return false;
+  if ((!force && !redirectClipboard_.load()) || !videoInfoReceived_.load()) return false;
   std::string text;
-  if (!readLocalClipboardUtf8(text) || text.empty()) return false;
+  bool locked = false;
+  DWORD clipErr = 0;
+  const bool gotText = readLocalClipboardUtf8(text, &locked, &clipErr, force ? 5 : 3, 4);
+  if (!locked) {
+    // Another viewer/streamer/app transiently holds the exclusive Win32 clipboard lock.
+    // Retry asynchronously so multi-window WM_CLIPBOARDUPDATE broadcasts never drop a copy.
+    if (!force && hwnd_ && ::IsWindow(hwnd_) && clipRetryCount_ < 12) {
+      ++clipRetryCount_;
+      ::SetTimer(hwnd_, kTimerClipboardRetry, 25, nullptr);
+    }
+    return false;
+  }
+  clipRetryCount_ = 0;
+  if (hwnd_ && ::IsWindow(hwnd_)) {
+    ::KillTimer(hwnd_, kTimerClipboardRetry);
+  }
+  lastLocalClipSeq_.store(::GetClipboardSequenceNumber());
+  if (!gotText || text.empty()) return false;
   std::string key = stream::normalizeClipboardLf(text);
   if (key.empty()) return false;
   {
@@ -2647,6 +2741,19 @@ bool DirectStreamHost::syncLocalClipboardToRemote(bool force) {
   }
   enqueuePacket(stream::MSG_CLIPBOARD_TEXT, stream::encodeClipboardPayload(text));
   return true;
+}
+
+void DirectStreamHost::setRedirectClipboard(bool enabled) {
+  const bool prev = redirectClipboard_.exchange(enabled);
+  cfg_.redirectClipboard = enabled;
+  if (enabled && !prev) {
+    // Seed baseline on false -> true so text copied while disabled is not pushed immediately.
+    std::string initClip;
+    if (readLocalClipboardUtf8(initClip) && !initClip.empty()) {
+      std::lock_guard<std::mutex> lk(clipMu_);
+      lastSyncedLocalClipKey_ = stream::normalizeClipboardLf(initClip);
+    }
+  }
 }
 
 bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT& lres, bool panelOpen) {
@@ -2942,6 +3049,12 @@ bool DirectStreamHost::handleWindowMessage(HWND hwnd, UINT msg, WPARAM wp, LPARA
       return true;
 
     case WM_TIMER:
+      if (wp == kTimerClipboardRetry) {
+        ::KillTimer(hwnd, kTimerClipboardRetry);
+        syncLocalClipboardToRemote(false);
+        lres = 0;
+        return true;
+      }
       if (wp == kTimerImeToggleVerify) {
         ::KillTimer(hwnd, kTimerImeToggleVerify);
         if (pendingImeToggleVerify_) {

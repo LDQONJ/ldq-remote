@@ -104,6 +104,7 @@ struct HudCallbacks {
   std::function<void()> onResumeIntercept;
   std::function<void(bool)> onSetShowStatsHud;
   std::function<void(bool)> onSetMuteWhenUnfocused;
+  std::function<void(bool)> onSetRedirectClipboard;
   std::function<void(bool)> onSetBlockHostInput;
   std::function<void()> onWaitModalCancel;
   std::function<void()> onWaitModalRetry;

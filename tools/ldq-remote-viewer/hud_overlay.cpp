@@ -4204,6 +4204,20 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
     {
       HitItem sw = buildSwitchHitItem(
           pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
+          HitItem::Action::TOGGLE_REDIRECT_CLIPBOARD,
+          L"剪贴板同步",
+          isStream ? L"允许本机与被控端双向同步剪贴板" : L"传统 RDP 模式暂不支持实时切换（请在连接前设置）",
+          isStream && cfg_.redirectClipboard,
+          isStream);
+      panelHits_.push_back(sw);
+      innerY = sw.rc.bottom;
+    }
+
+    panelDividers_.push_back({pad + cardPadX, panelW_ - pad - cardPadX, innerY});
+
+    {
+      HitItem sw = buildSwitchHitItem(
+          pad + cardPadX, panelW_ - pad - cardPadX, innerY, rowH,
           HitItem::Action::TOGGLE_STREAM_BLOCK_INPUT,
           L"阻止被控端输入",
           isStream ? L"开启后远控时不响应被控端物理键鼠输入" : L"传统 RDP 模式暂不支持此功能",
@@ -6713,6 +6727,14 @@ void HudOverlay::handlePanelClick(POINT pt) {
       cfg_.muteWhenUnfocused = !cfg_.muteWhenUnfocused;
       if (callbacks_.onToggleMuteWhenUnfocused) {
         callbacks_.onToggleMuteWhenUnfocused(cfg_.muteWhenUnfocused);
+      }
+      rebuildLayouts(currentDpi());
+      reposition();
+      return;
+    case HitItem::Action::TOGGLE_REDIRECT_CLIPBOARD:
+      cfg_.redirectClipboard = !cfg_.redirectClipboard;
+      if (callbacks_.onToggleRedirectClipboard) {
+        callbacks_.onToggleRedirectClipboard(cfg_.redirectClipboard);
       }
       rebuildLayouts(currentDpi());
       reposition();

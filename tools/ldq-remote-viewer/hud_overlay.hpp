@@ -47,6 +47,7 @@ struct HudCallbacks {
   std::function<void(const std::vector<PortForwardRule>& rules)> onApplyPortForwards;
   std::function<void(bool enabled)> onToggleIntercept;
   std::function<void(bool enabled)> onToggleMuteWhenUnfocused;
+  std::function<void(bool enabled)> onToggleRedirectClipboard;
   std::function<void(bool enabled)> onToggleRequireAuth;
   std::function<void()> onResumeTempIntercept;
   std::function<void()> onRetryReconnect;
@@ -337,6 +338,7 @@ class HudOverlay {
       TOGGLE_ANDROID_DIM_SCREEN,
       TOGGLE_ANDROID_BOTTOM_NAV,
       SYNC_CLIPBOARD,
+      TOGGLE_REDIRECT_CLIPBOARD,
       RECONNECT_SESSION,
       DISCONNECT,
       SET_RES,
