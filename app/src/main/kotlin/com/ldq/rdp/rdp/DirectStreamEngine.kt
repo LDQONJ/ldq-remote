@@ -306,39 +306,32 @@ class DirectStreamEngine(
       val infoH = streamHeight
       val isHevc = activeIsHevc
       val codec = mediaCodec
-      if (videoInfoReceived && socket?.isConnected == true && codec == null) {
-        initOrResetDecoder(infoW, infoH, isHevc)
+      if (videoInfoReceived && socket?.isConnected == true && (codec == null || boundCodecSurface !== surface)) {
+        // Cross-Surface transitions (TextureView <-> SurfaceView) on Qualcomm C2 low-latency
+        // decoders can stall or stay black after setOutputSurface() due to consumer gralloc/pool
+        // mismatch or stale pre-swap output buffers. Request an IDR upfront so network RTT
+        // overlaps with a clean decoder rebind directly onto the target Surface.
         requestIdr()
-      } else if (codec != null && boundCodecSurface !== surface) {
-        val swapOk = runCatching {
-          codec.setOutputSurface(surface)
-          boundCodecSurface = surface
-        }.isSuccess
-        if (!swapOk) {
-          initOrResetDecoder(infoW, infoH, isHevc)
-          requestIdr()
-        } else if (videoInfoReceived && socket?.isConnected == true) {
-          // Some hardware decoders (e.g. Qualcomm HEVC low-latency) do not emit a frame onto a
-          // freshly swapped TextureView surface until an IDR arrives on a slow/static stream.
-          // Probe briefly so healthy hot-swaps keep reference buffers with zero extra IDR.
-          surfaceSwapRecoveryFuture?.cancel(false)
-          surfaceSwapRecoveryFuture = runCatching {
-            statsScheduler.schedule({
-              if (this.surface === surface && boundCodecSurface === surface &&
-                lastNotifiedRenderedSurface !== surface && socket?.isConnected == true
-              ) {
-                requestIdrThrottled(400L)
-              }
-            }, SURFACE_SWAP_IDR_CHECK_MS, TimeUnit.MILLISECONDS)
-          }.getOrNull()
-        }
+        initOrResetDecoder(infoW, infoH, isHevc)
+        surfaceSwapRecoveryFuture?.cancel(false)
+        surfaceSwapRecoveryFuture = runCatching {
+          statsScheduler.schedule({
+            if (this.surface === surface && boundCodecSurface === surface &&
+              lastNotifiedRenderedSurface !== surface && socket?.isConnected == true
+            ) {
+              requestIdrThrottled(450L)
+            }
+          }, SURFACE_SWAP_IDR_CHECK_MS, TimeUnit.MILLISECONDS)
+        }.getOrNull()
       }
     }
   }
 
   override fun detachSurface(ownerSurface: Surface) {
-    if (this.surface === ownerSurface || this.boundCodecSurface === ownerSurface) {
-      attachSurface(null, 0, 0)
+    synchronized(decoderLock) {
+      if (this.surface === ownerSurface || this.boundCodecSurface === ownerSurface) {
+        attachSurface(null, 0, 0)
+      }
     }
   }
 
@@ -2107,11 +2100,23 @@ class DirectStreamEngine(
     }
   }
 
+  private fun notifySurfaceRendered(targetSurface: Surface) {
+    if (this.surface === targetSurface && boundCodecSurface === targetSurface &&
+      lastNotifiedRenderedSurface !== targetSurface
+    ) {
+      lastNotifiedRenderedSurface = targetSurface
+      surfaceFrameRenderedListener?.invoke(targetSurface)
+    }
+  }
+
   private fun initOrResetDecoder(width: Int, height: Int, isHevc: Boolean) {
     synchronized(decoderLock) {
       val targetSurface = surface ?: return
       if (!targetSurface.isValid) return
 
+      needIdrAfterConfig = true
+      videoSeqGate = VideoSequenceGateState(needIdr = true, lastFedSeq = -1L)
+      decoderNeedsReset.set(false)
       releaseDecoder()
 
       val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
@@ -2130,13 +2135,19 @@ class DirectStreamEngine(
           val format = MediaFormat.createVideoFormat(mime, width, height)
           applyMoonlightLowLatencyOptions(format, codec.codecInfo, tryNumber)
           codec.configure(format, targetSurface, null, 0)
+          runCatching {
+            codec.setOnFrameRenderedListener(
+              { _, _, _ -> notifySurfaceRendered(targetSurface) },
+              mainHandler,
+            )
+          }
           codec.start()
 
           mediaCodec = codec
           decoderConfiguredHevc = isHevc
           boundCodecSurface = targetSurface
           decoderRunning.set(true)
-          renderThread = Thread({ renderOutputLoop(codec) }, "ldq-stream-render").apply { start() }
+          renderThread = Thread({ renderOutputLoop(codec, targetSurface) }, "ldq-stream-render").apply { start() }
           val lowLatCaps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             runCatching {
               codec.codecInfo.getCapabilitiesForType(mime)
@@ -2190,13 +2201,15 @@ class DirectStreamEngine(
     renderThread?.interrupt()
     renderThread = null
     synchronized(decoderLock) {
-      mediaCodec?.let { codec ->
-        runCatching { codec.stop() }
-        runCatching { codec.release() }
-      }
+      val oldCodec = mediaCodec
       mediaCodec = null
       decoderConfiguredHevc = false
       boundCodecSurface = null
+      oldCodec?.let { codec ->
+        runCatching { codec.setOnFrameRenderedListener(null, null) }
+        runCatching { codec.stop() }
+        runCatching { codec.release() }
+      }
     }
   }
 
@@ -2227,9 +2240,14 @@ class DirectStreamEngine(
         videoSeqGate = VideoSequenceGateState(needIdr = true, lastFedSeq = -1L)
         return
       }
-      videoSeqGate = VideoSequenceGateState(needIdr = true, lastFedSeq = -1L)
-      initOrResetDecoder(streamWidth, streamHeight, frame.isHevc)
-      codec = mediaCodec ?: return
+      synchronized(decoderLock) {
+        if (mediaCodec == null && surface != null) {
+          videoSeqGate = VideoSequenceGateState(needIdr = true, lastFedSeq = -1L)
+          initOrResetDecoder(streamWidth, streamHeight, frame.isHevc)
+        }
+        codec = mediaCodec
+      }
+      if (codec == null) return
     }
 
     val curGate = videoSeqGate.let { if (needIdrAfterConfig && !it.needIdr) it.copy(needIdr = true) else it }
@@ -2283,17 +2301,20 @@ class DirectStreamEngine(
       }
       codec.queueInputBuffer(idx, 0, frame.bitstream.size, frame.ptsUs, flags)
     } catch (t: Throwable) {
-      Log.w(TAG, "feedDecoder error: ${t.message}")
-      needIdrAfterConfig = true
-      videoSeqGate = nextGate.copy(needIdr = true)
-      decoderNeedsReset.set(true)
-      requestIdr()
+      if (mediaCodec === codec) {
+        Log.w(TAG, "feedDecoder error: ${t.message}")
+        needIdrAfterConfig = true
+        videoSeqGate = nextGate.copy(needIdr = true)
+        decoderNeedsReset.set(true)
+        requestIdr()
+      }
     }
   }
 
-  private fun renderOutputLoop(codec: MediaCodec) {
+  private fun renderOutputLoop(codec: MediaCodec, targetSurface: Surface) {
     val info = MediaCodec.BufferInfo()
-    while (decoderRunning.get()) {
+    var renderFallbackScheduled = false
+    while (decoderRunning.get() && mediaCodec === codec) {
       try {
         var idx = codec.dequeueOutputBuffer(info, 16_000L)
         if (idx < 0) continue
@@ -2312,10 +2333,11 @@ class DirectStreamEngine(
           }
         }
         codec.releaseOutputBuffer(latestIdx, System.nanoTime())
-        val renderedTarget = boundCodecSurface
-        if (renderedTarget != null && renderedTarget !== lastNotifiedRenderedSurface) {
-          lastNotifiedRenderedSurface = renderedTarget
-          surfaceFrameRenderedListener?.invoke(renderedTarget)
+        if (!renderFallbackScheduled && lastNotifiedRenderedSurface !== targetSurface) {
+          renderFallbackScheduled = true
+          // Primary notification comes from MediaCodec.OnFrameRenderedListener once SurfaceFlinger
+          // latches the decoded frame; this brief fallback handles devices that omit that callback.
+          mainHandler.postDelayed({ notifySurfaceRendered(targetSurface) }, 120L)
         }
         val renderNowMs = SystemClock.elapsedRealtime()
         val prevRenderMs = lastRenderElapsedMs
@@ -2334,7 +2356,7 @@ class DirectStreamEngine(
       } catch (_: InterruptedException) {
         break
       } catch (t: Throwable) {
-        if (decoderRunning.get()) {
+        if (decoderRunning.get() && mediaCodec === codec) {
           Log.w(TAG, "renderOutputLoop exception: ${t.message}")
           decoderNeedsReset.set(true)
         }
@@ -2630,7 +2652,7 @@ class DirectStreamEngine(
     private const val STREAM_DIRECT_TCP_PORT = 34890
     private const val INITIAL_HANDSHAKE_TIMEOUT_MS = 20000
     private const val RECOVERY_HANDSHAKE_TIMEOUT_MS = INITIAL_HANDSHAKE_TIMEOUT_MS
-    private const val SURFACE_SWAP_IDR_CHECK_MS = 280L
+    private const val SURFACE_SWAP_IDR_CHECK_MS = 500L
     private const val MAX_RECOVERY_SAME_TUNNEL_RETRIES = 3
     internal const val MAX_TRANSIENT_RECONNECT_ATTEMPTS = 5
     private const val DEFAULT_STREAM_BITRATE_MBPS = 15

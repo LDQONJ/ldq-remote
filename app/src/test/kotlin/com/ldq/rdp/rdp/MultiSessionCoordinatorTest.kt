@@ -11,6 +11,59 @@ import org.junit.Test
 class MultiSessionCoordinatorTest {
 
   @Test
+  fun computePreferredAnchorPositionReusesPreviousMiniWindowSlotAndClamps() {
+    // Exact same-size swap keeps pixel-identical coordinates instead of jumping across screen.
+    val prevTopRight = FloatingWindowGeometry.WindowBounds(1900, 96, 876, 548)
+    val (sameX, sameY) = FloatingWindowGeometry.computePreferredAnchorPosition(
+      preferredBounds = prevTopRight,
+      fallbackDefaultX = 1900,
+      fallbackDefaultY = 96,
+      winWidth = 876,
+      winHeight = 548,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      marginPx = 24,
+    )
+    assertEquals(1900, sameX)
+    assertEquals(96, sameY)
+
+    // Different-size swap centers on previous window and clamps safely inside insets/margins.
+    val prevLarge = FloatingWindowGeometry.WindowBounds(1800, 60, 976, 610)
+    val (clampedX, clampedY) = FloatingWindowGeometry.computePreferredAnchorPosition(
+      preferredBounds = prevLarge,
+      fallbackDefaultX = 1900,
+      fallbackDefaultY = 96,
+      winWidth = 1100,
+      winHeight = 680,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      marginPx = 24,
+    )
+    assertTrue(clampedX >= 24 && clampedX + 1100 <= 2800 - 24)
+    assertTrue(clampedY >= 48 && clampedY + 680 <= 1752 - 48)
+
+    // Null anchor falls back to clamped default position.
+    val (fallbackX, fallbackY) = FloatingWindowGeometry.computePreferredAnchorPosition(
+      preferredBounds = null,
+      fallbackDefaultX = 1900,
+      fallbackDefaultY = 96,
+      winWidth = 876,
+      winHeight = 548,
+      screenWidthPx = 2800,
+      screenHeightPx = 1752,
+      topInsetPx = 48,
+      bottomInsetPx = 48,
+      marginPx = 24,
+    )
+    assertEquals(1900, fallbackX)
+    assertEquals(96, fallbackY)
+  }
+
+  @Test
   fun computeStaggeredFloatingPositionKeepsDefaultWhenUnoccupied() {
     val occupied = emptyList<FloatingWindowGeometry.WindowBounds>()
     val (x, y) = FloatingWindowGeometry.computeStaggeredFloatingPosition(

@@ -207,6 +207,7 @@ class InteractiveAndroidFloatingWindow(
   private var pendingTransitionCover: Bitmap? = null
   @Volatile private var awaitingFirstLiveFrame: Boolean = false
   @Volatile private var hasRenderedLiveFrame: Boolean = false
+  private var coverRetryCount: Int = 0
 
   private var currentHostTitle: String = "手机"
   private var remoteWidth: Int = 1080
@@ -242,10 +243,23 @@ class InteractiveAndroidFloatingWindow(
     }
   }
 
-  private val coverTimeoutRunnable = Runnable {
-    if (awaitingFirstLiveFrame) {
-      awaitingFirstLiveFrame = false
-      fadeOutTransitionCover()
+  private val coverTimeoutRunnable: Runnable = object : Runnable {
+    override fun run() {
+      if (!isShowing || hasRenderedLiveFrame) {
+        if (awaitingFirstLiveFrame) {
+          awaitingFirstLiveFrame = false
+          fadeOutTransitionCover()
+        }
+        return
+      }
+      if (coverRetryCount < MAX_COVER_IDR_RETRIES) {
+        coverRetryCount += 1
+        runCatching { boundEngine?.requestKeyFrame() }
+        mainHandler.postDelayed(this, COVER_IDR_RETRY_INTERVAL_MS)
+      } else {
+        awaitingFirstLiveFrame = false
+        fadeOutTransitionCover()
+      }
     }
   }
 
@@ -258,6 +272,11 @@ class InteractiveAndroidFloatingWindow(
     return currentVisualBounds()
   }
 
+  override fun currentUndockedWindowBounds(): FloatingWindowGeometry.WindowBounds? {
+    if (dockEdge != DockEdge.NONE) return null
+    return currentWindowBounds()
+  }
+
   @SuppressLint("ClickableViewAccessibility")
   override fun show(
     engine: RdpEngine,
@@ -268,6 +287,7 @@ class InteractiveAndroidFloatingWindow(
     muteLocked: Boolean,
     initialSnapshot: Bitmap?,
     occupiedBounds: List<FloatingWindowGeometry.WindowBounds>,
+    preferredBounds: FloatingWindowGeometry.WindowBounds?,
   ) {
     this.remoteWidth = remoteWidth.coerceAtLeast(1)
     this.remoteHeight = remoteHeight.coerceAtLeast(1)
@@ -299,6 +319,7 @@ class InteractiveAndroidFloatingWindow(
 
     boundEngine = engine
     hasRenderedLiveFrame = false
+    coverRetryCount = 0
     val validSnapshot = initialSnapshot?.takeIf { !it.isRecycled }
     pendingTransitionCover = validSnapshot
     awaitingFirstLiveFrame = validSnapshot != null
@@ -330,8 +351,20 @@ class InteractiveAndroidFloatingWindow(
     val margin = dp(16)
     val minY = topInset.coerceAtLeast(margin)
     val maxY = (screenH - expandedHeight - bottomInset.coerceAtLeast(margin)).coerceAtLeast(minY)
-    val defaultX = (screenW - expandedWidth - dp(24)).coerceAtLeast(margin)
-    val defaultY = ((screenH - expandedHeight) / 2).coerceIn(minY, maxY)
+    val fallbackDefaultX = (screenW - expandedWidth - dp(24)).coerceAtLeast(margin)
+    val fallbackDefaultY = ((screenH - expandedHeight) / 2).coerceIn(minY, maxY)
+    val (defaultX, defaultY) = FloatingWindowGeometry.computePreferredAnchorPosition(
+      preferredBounds = preferredBounds,
+      fallbackDefaultX = fallbackDefaultX,
+      fallbackDefaultY = fallbackDefaultY,
+      winWidth = expandedWidth,
+      winHeight = expandedHeight,
+      screenWidthPx = screenW,
+      screenHeightPx = screenH,
+      topInsetPx = topInset,
+      bottomInsetPx = bottomInset,
+      marginPx = margin,
+    )
     val (initialX, initialY) = FloatingWindowGeometry.computeStaggeredFloatingPosition(
       defaultX = defaultX,
       defaultY = defaultY,
@@ -391,6 +424,7 @@ class InteractiveAndroidFloatingWindow(
     if (awaitingFirstLiveFrame && cover.drawable != null) return
     pendingTransitionCover = snapshot
     awaitingFirstLiveFrame = true
+    coverRetryCount = 0
     cover.animate().cancel()
     cover.setImageBitmap(snapshot)
     cover.alpha = 1f
@@ -525,6 +559,7 @@ class InteractiveAndroidFloatingWindow(
     pendingTransitionCover = null
     awaitingFirstLiveFrame = false
     hasRenderedLiveFrame = false
+    coverRetryCount = 0
 
     val view = rootView
     rootView = null
@@ -3432,6 +3467,8 @@ class InteractiveAndroidFloatingWindow(
     private const val PANEL_ANIM_PAD_DP = 6
     private const val TRANSITION_COVER_FADE_MS = 45L
     private const val TRANSITION_COVER_TIMEOUT_MS = 800L
+    private const val COVER_IDR_RETRY_INTERVAL_MS = 1000L
+    private const val MAX_COVER_IDR_RETRIES = 10
 
     private const val PANEL_FLAGS_VISIBLE =
       WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or

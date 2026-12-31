@@ -347,8 +347,11 @@ class RemoteSessionActivity : FragmentActivity() {
     get() = session.pointerController
   private lateinit var profile: ConnectionProfile
   private lateinit var profileRepository: ProfileRepository
+  private val activeSessionState = mutableStateOf<RemoteSessionCoordinator.ActiveSession?>(null)
   private var surfaceView: RdpSurfaceView? = null
   private var cursorOverlayView: CursorOverlayView? = null
+  private var isActivityResumed = false
+  private var recreatingForSessionSwitch = false
   private val hasPointerCaptureState = mutableStateOf(false)
   private val cursorSuppressedByDirectTouchState = mutableStateOf(false)
   private val renderSurfaceResetEpochState = mutableIntStateOf(0)
@@ -436,6 +439,28 @@ class RemoteSessionActivity : FragmentActivity() {
   private val fullscreenHostCallback = object : RemoteSessionCoordinator.FullscreenActivityHost {
     override val sessionId: String
       get() = session.sessionId
+
+    override fun isResumedForInPlaceSwitch(): Boolean =
+      isActivityResumed &&
+        !isFinishing &&
+        !isDestroyed &&
+        !recreatingForSessionSwitch &&
+        !extendUiState.value.enabled &&
+        ::session.isInitialized
+
+    override fun switchToSessionInPlace(targetSessionId: String): Boolean {
+      if (!isResumedForInPlaceSwitch()) return false
+      val next = RemoteSessionCoordinator.getSession(targetSessionId)
+        ?.takeIf { !it.isExtendMode }
+        ?: return false
+      if (next === session) {
+        if (session.isFloatingFlow.value) {
+          restoreFromFloatingToFullscreen()
+        }
+        return true
+      }
+      return bindSessionInPlace(next, alreadyRestoredByCoordinator = true)
+    }
 
     override fun finishHost() {
       runOnUiThread {
@@ -651,6 +676,7 @@ class RemoteSessionActivity : FragmentActivity() {
     }
 
     activeProfileState.value = profile
+    activeSessionState.value = session
     cursorSuppressedByDirectTouchState.value = profile.usesNativeMultiTouch
     hasOverlayPermissionState.value = Settings.canDrawOverlays(this)
     RemoteSessionCoordinator.attachFullscreenHost(fullscreenHostCallback)
@@ -664,7 +690,7 @@ class RemoteSessionActivity : FragmentActivity() {
     window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
     attachInputBridge(forceAttach = true)
-    installSurfaceFrameRenderedListener()
+    installSurfaceFrameRenderedListener(session)
     if (BuildConfig.DEBUG) {
       val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -685,34 +711,39 @@ class RemoteSessionActivity : FragmentActivity() {
 
     setContent {
       LdqRemoteTheme {
+        val currentSession = activeSessionState.value ?: return@LdqRemoteTheme
+        key(currentSession.sessionId, currentSession.createdAtMs) {
+        val currentEngine = currentSession.engine
+        val currentPointerController = currentSession.pointerController
         val pointerCaptured by hasPointerCaptureState
         val cursorSuppressedByDirectTouch by cursorSuppressedByDirectTouchState
         val renderSurfaceResetEpoch by renderSurfaceResetEpochState
         val hasOverlayPerm by hasOverlayPermissionState
-        val syncedProfile by session.profileFlow.collectAsStateWithLifecycle()
+        val syncedProfile by currentSession.profileFlow.collectAsStateWithLifecycle()
         val currentProfile = syncedProfile
-        val remoteDesktopSize by session.desktopSizeFlow.collectAsStateWithLifecycle()
+        val remoteDesktopSize by currentSession.desktopSizeFlow.collectAsStateWithLifecycle()
+        val connectedSinceElapsedMs by currentSession.connectedSinceElapsedMsFlow.collectAsStateWithLifecycle()
         val a11yRunning by RdpInputSessionBridge.accessibilityServiceRunning.collectAsStateWithLifecycle()
         val a11yBypassed by RdpInputSessionBridge.accessibilityBypassed.collectAsStateWithLifecycle()
         val multiControlEnabled by multiControlEnabledState
-        val sessionState by engine.sessionState.collectAsStateWithLifecycle()
-        val stats by engine.connectionStats.collectAsStateWithLifecycle()
-        val micState by engine.microphoneState.collectAsStateWithLifecycle()
-        val displayList by engine.displayList.collectAsStateWithLifecycle()
-        val encoderList by engine.encoderList.collectAsStateWithLifecycle()
-        val caretState by engine.caretState.collectAsStateWithLifecycle()
-        val remoteImeState by engine.remoteImeState.collectAsStateWithLifecycle()
-        val pendingCertPrompt by engine.pendingCertPrompt.collectAsStateWithLifecycle()
-        val isMuted by session.isMutedFlow.collectAsStateWithLifecycle()
-        val muteLocked by session.muteLockedFlow.collectAsStateWithLifecycle()
-        val sessionViewOnly by session.isViewOnlyFlow.collectAsStateWithLifecycle()
-        val isFloatingMode by session.isFloatingFlow.collectAsState()
-        val pendingFullscreenModal by session.pendingFullscreenModalFlow.collectAsStateWithLifecycle()
-        val fullscreenTransitionSnapshot by session.fullscreenTransitionSnapshotFlow.collectAsState()
-        val pausedSessionBackdrop by session.pausedSessionBackdropFlow.collectAsState()
-        val sessionToastEvent by session.toastFlow.collectAsStateWithLifecycle()
-        val androidKeepUnlocked by session.androidKeepUnlockedFlow.collectAsStateWithLifecycle()
-        val androidDimScreen by session.androidDimScreenFlow.collectAsStateWithLifecycle()
+        val sessionState by currentEngine.sessionState.collectAsStateWithLifecycle()
+        val stats by currentEngine.connectionStats.collectAsStateWithLifecycle()
+        val micState by currentEngine.microphoneState.collectAsStateWithLifecycle()
+        val displayList by currentEngine.displayList.collectAsStateWithLifecycle()
+        val encoderList by currentEngine.encoderList.collectAsStateWithLifecycle()
+        val caretState by currentEngine.caretState.collectAsStateWithLifecycle()
+        val remoteImeState by currentEngine.remoteImeState.collectAsStateWithLifecycle()
+        val pendingCertPrompt by currentEngine.pendingCertPrompt.collectAsStateWithLifecycle()
+        val isMuted by currentSession.isMutedFlow.collectAsStateWithLifecycle()
+        val muteLocked by currentSession.muteLockedFlow.collectAsStateWithLifecycle()
+        val sessionViewOnly by currentSession.isViewOnlyFlow.collectAsStateWithLifecycle()
+        val isFloatingMode by currentSession.isFloatingFlow.collectAsState()
+        val pendingFullscreenModal by currentSession.pendingFullscreenModalFlow.collectAsStateWithLifecycle()
+        val fullscreenTransitionSnapshot by currentSession.fullscreenTransitionSnapshotFlow.collectAsState()
+        val pausedSessionBackdrop by currentSession.pausedSessionBackdropFlow.collectAsState()
+        val sessionToastEvent by currentSession.toastFlow.collectAsStateWithLifecycle()
+        val androidKeepUnlocked by currentSession.androidKeepUnlockedFlow.collectAsStateWithLifecycle()
+        val androidDimScreen by currentSession.androidDimScreenFlow.collectAsStateWithLifecycle()
         val renderedTransitionSnapshotId by renderedTransitionSnapshotIdState
         val activeKeyboardMode by activeKeyboardModeState
         val preferredScreenKeyboard by preferredScreenKeyboardState
@@ -730,14 +761,14 @@ class RemoteSessionActivity : FragmentActivity() {
           applyEffectiveViewOnly(effectiveViewOnly)
         }
 
-        LaunchedEffect(engine, curExtendState.enabled) {
+        LaunchedEffect(currentEngine, curExtendState.enabled) {
           if (!curExtendState.enabled) return@LaunchedEffect
-          engine.extendControlEvents.collect { ev ->
+          currentEngine.extendControlEvents.collect { ev ->
             when (ev.action) {
               "disconnect" -> {
                 Toast.makeText(this@RemoteSessionActivity, "电脑端已断开无线副屏", Toast.LENGTH_SHORT).show()
                 manualDisconnect = true
-                RemoteSessionCoordinator.disconnectAndClose(applicationContext, session.sessionId)
+                RemoteSessionCoordinator.disconnectAndClose(applicationContext, currentSession.sessionId)
                 finish()
               }
               "update" -> {
@@ -780,7 +811,7 @@ class RemoteSessionActivity : FragmentActivity() {
                 if (nextOrient != prev.orientation || nextCutout != prev.adaptiveCutout) {
                   applyExtendWindowConfiguration(nextOrient, nextCutout)
                 }
-                engine.updateDirectStreamConfig(
+                currentEngine.updateDirectStreamConfig(
                   width = nextW,
                   height = nextH,
                   fps = nextFps,
@@ -799,10 +830,11 @@ class RemoteSessionActivity : FragmentActivity() {
         }
 
         RemoteSessionScreen(
-          sessionId = session.sessionId,
+          sessionId = currentSession.sessionId,
           profile = currentProfile,
           remoteWidth = remoteDesktopSize.first,
           remoteHeight = remoteDesktopSize.second,
+          connectedSinceElapsedMs = connectedSinceElapsedMs,
           sessionState = sessionState,
           stats = stats,
           extendState = curExtendState,
@@ -936,8 +968,8 @@ class RemoteSessionActivity : FragmentActivity() {
             val marginPx = 4f * ctx.resources.displayMetrics.density
               RdpSurfaceView(
                 context = ctx,
-                engine = engine,
-                pointerController = pointerController,
+                engine = currentEngine,
+                pointerController = currentPointerController,
                 pointerCaptureEnabled = currentProfile.usePointerCapture && !curExtendState.enabled && !currentProfile.isAndroidHost,
                 initialTouchInputMode = if (curExtendState.enabled) {
                   if (curExtendState.touchTab == 0 && !curExtendState.virtualMouse) TouchInputMode.DIRECT_TOUCH
@@ -982,10 +1014,10 @@ class RemoteSessionActivity : FragmentActivity() {
                   }
                 },
                 onSurfaceAttached = {
-                  RemoteSessionCoordinator.completeFloatingOverlayHandoff(session.sessionId)
+                  RemoteSessionCoordinator.completeFloatingOverlayHandoff(currentSession.sessionId)
                 },
                 onPointerInputSourceChanged = { isDirectTouch ->
-                  val cur = session.profileFlow.value
+                  val cur = currentSession.profileFlow.value
                   val suppressed = isDirectTouch && cur.usesNativeMultiTouch
                   if (cursorSuppressedByDirectTouchState.value != suppressed) {
                     cursorSuppressedByDirectTouchState.value = suppressed
@@ -994,16 +1026,20 @@ class RemoteSessionActivity : FragmentActivity() {
                 },
                 onAndroidEdgeNavAction = { action ->
                   if (!isEffectiveViewOnly()) {
-                    engine.sendSpecialAction(action)
+                    currentEngine.sendSpecialAction(action)
                   }
                 },
-                shouldAllowSurfaceAttach = { !session.isFloatingFlow.value },
+                shouldAllowSurfaceAttach = {
+                  !currentSession.isFloatingFlow.value &&
+                    ::session.isInitialized &&
+                    session === currentSession
+                },
               ).also { sv ->
                 surfaceView = sv
                 val curViewOnly = if (curExtendState.enabled) {
                   curExtendState.viewOnly
                 } else {
-                  session.isViewOnlyFlow.value
+                  currentSession.isViewOnlyFlow.value
                 }
                 sv.setViewOnlyMode(curViewOnly)
                 sv.setMacOsHost(currentProfile.isMacOsHost)
@@ -1039,7 +1075,12 @@ class RemoteSessionActivity : FragmentActivity() {
             CursorOverlayView(ctx).also { overlay ->
               overlay.setSuppressedByDirectTouch(cursorSuppressedByDirectTouchState.value)
               cursorOverlayView = overlay
-              attachCursorListener(overlay)
+              attachCursorListener(overlay, currentSession)
+            }
+          },
+          onReleaseCursorView = { view ->
+            if (cursorOverlayView === view) {
+              cursorOverlayView = null
             }
           },
           onSetOverlayCaptureSuspended = { suspended ->
@@ -1125,7 +1166,10 @@ class RemoteSessionActivity : FragmentActivity() {
           pausedSessionBackdrop = pausedSessionBackdrop,
           renderedTransitionSnapshotId = renderedTransitionSnapshotId,
           onClearTransitionSnapshot = { snapId ->
-            RemoteSessionCoordinator.clearFullscreenTransitionSnapshot(session.sessionId, snapId)
+            RemoteSessionCoordinator.clearFullscreenTransitionSnapshot(currentSession.sessionId, snapId)
+          },
+          onRequestKeyFrame = {
+            currentEngine.requestKeyFrame()
           },
           onSendWinKey = { if (!isEffectiveViewOnly()) engine.sendWinKeyTap() },
           onSendCtrlAltDel = { if (!isEffectiveViewOnly()) engine.sendCtrlAltDel() },
@@ -1287,7 +1331,7 @@ class RemoteSessionActivity : FragmentActivity() {
           val shortId = prompt.fingerprint.take(12)
           val prevShortId = prompt.previousFingerprint.take(12)
           AlertDialog(
-            onDismissRequest = { engine.respondToDirectCertPrompt(false) },
+            onDismissRequest = { currentEngine.respondToDirectCertPrompt(false) },
             properties = DialogProperties(
               dismissOnBackPress = true,
               dismissOnClickOutside = false,
@@ -1305,16 +1349,17 @@ class RemoteSessionActivity : FragmentActivity() {
               )
             },
             confirmButton = {
-              Button(onClick = { engine.respondToDirectCertPrompt(true) }) {
+              Button(onClick = { currentEngine.respondToDirectCertPrompt(true) }) {
                 Text(if (prompt.isChanged) "仍然连接" else "信任并连接")
               }
             },
             dismissButton = {
-              TextButton(onClick = { engine.respondToDirectCertPrompt(false) }) {
+              TextButton(onClick = { currentEngine.respondToDirectCertPrompt(false) }) {
                 Text("取消")
               }
             },
           )
+        }
         }
       }
     }
@@ -1350,6 +1395,24 @@ class RemoteSessionActivity : FragmentActivity() {
         sessionEndedOrError = sessionEndedOrError,
       )
     ) {
+      if (canSwitchSessionInPlaceOnNewIntent(extendRequested = extendRequested, currentIsExtend = extendUiState.value.enabled)) {
+        val nextSession = resolveTargetSessionForInPlaceNewIntent(
+          resumeActive = resumeActive,
+          requestedSessionId = requestedSessionId,
+          requestedProfileId = requestedProfileId,
+        )
+        if (nextSession != null) {
+          if (nextSession === session) {
+            if (session.isFloatingFlow.value) {
+              restoreFromFloatingToFullscreen()
+            }
+            RemoteSessionCoordinator.onFullscreenSessionFocused(session.sessionId, hasFocus = hasWindowFocus())
+          } else {
+            bindSessionInPlace(nextSession, alreadyRestoredByCoordinator = false)
+          }
+          return
+        }
+      }
       val cleanRequestedSessionId = requestedSessionId?.takeIf { it.isNotBlank() }
       val cleanRequestedProfileId = requestedProfileId?.takeIf { it.isNotBlank() }
       val switchingToDifferentSession =
@@ -1363,6 +1426,7 @@ class RemoteSessionActivity : FragmentActivity() {
           keepFullscreenSessionId = cleanRequestedSessionId,
         )
       }
+      recreatingForSessionSwitch = true
       surfaceView?.releasePointerCaptureForTransition("new_intent_recreate")
       recreate()
       return
@@ -1376,10 +1440,93 @@ class RemoteSessionActivity : FragmentActivity() {
     }
   }
 
+  private fun resolveTargetSessionForInPlaceNewIntent(
+    resumeActive: Boolean,
+    requestedSessionId: String?,
+    requestedProfileId: String?,
+  ): RemoteSessionCoordinator.ActiveSession? {
+    val cleanSessionId = requestedSessionId?.takeIf { it.isNotBlank() }
+    if (resumeActive) {
+      return (cleanSessionId?.let { RemoteSessionCoordinator.getSession(it) }
+        ?: RemoteSessionCoordinator.getFullscreenSession()
+        ?: RemoteSessionCoordinator.getFallbackActiveSession())
+        ?.takeIf { !it.isExtendMode }
+    }
+    val cleanProfileId = requestedProfileId?.takeIf { it.isNotBlank() } ?: return null
+    val targetProfile = profileRepository.findById(cleanProfileId) ?: return null
+    return RemoteSessionCoordinator.startOrAttach(
+      context = applicationContext,
+      requestedProfile = targetProfile,
+      resumeExistingOnly = false,
+      extendOptions = null,
+    )
+  }
+
+  private fun bindSessionInPlace(
+    nextSession: RemoteSessionCoordinator.ActiveSession,
+    alreadyRestoredByCoordinator: Boolean,
+  ): Boolean {
+    if (isFinishing || isDestroyed || !::session.isInitialized) return false
+    val prevSession = session
+    val prevEngine = prevSession.engine
+
+    pendingMicSession = null
+    prevEngine.setMicrophoneEnabled(false)
+    setActiveKeyboardMode(ActiveScreenKeyboardMode.NONE)
+    surfaceView?.releasePointerCaptureForTransition("in_place_switch")
+    surfaceView = null
+    cursorOverlayView = null
+    hasPointerCaptureState.value = false
+    accessoryKeyController.releaseAll()
+    pcKeyboardController.releaseAll()
+    localTextInputFocused = false
+    prevEngine.setSurfaceFrameRenderedListener(null)
+    prevEngine.setCursorListener(null)
+    RdpInputSessionBridge.detachSession(prevEngine)
+
+    session = nextSession
+    profile = nextSession.profile
+    extendUiState.value = ExtendUiState(enabled = false)
+    activeProfileState.value = profile
+    cursorSuppressedByDirectTouchState.value = profile.usesNativeMultiTouch
+    liveCursorState.value = CursorVisualState(visible = false)
+    renderedTransitionSnapshotIdState.longValue = 0L
+
+    if (!alreadyRestoredByCoordinator &&
+      (nextSession.isFloatingFlow.value || RemoteSessionCoordinator.fullscreenSessionId.value != nextSession.sessionId)
+    ) {
+      RemoteSessionCoordinator.beginRestoreFromFloatingToFullscreen(applicationContext, nextSession.sessionId)
+    }
+
+    applyNormalOrientation(
+      resolveInitialNormalOrientationPortrait(
+        isAndroidHost = profile.isAndroidHost,
+        profileWidth = profile.width,
+        profileHeight = profile.height,
+        hasLaunchPortraitExtra = false,
+        launchPortrait = false,
+        currentConfigPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT,
+      ),
+    )
+    configureImmersiveFullscreen()
+    installSurfaceFrameRenderedListener(nextSession)
+    attachInputBridge(forceAttach = true)
+    RemoteSessionCoordinator.onFullscreenSessionFocused(nextSession.sessionId, hasFocus = hasWindowFocus())
+
+    activeSessionState.value = nextSession
+
+    if (RemoteSessionCoordinator.hasPendingFullscreenBridge()) {
+      pendingBridgeDismiss = true
+      scheduleDismissFullscreenBridgeIfFocused()
+    }
+    return true
+  }
+
   override fun onResume() {
     super.onResume()
+    isActivityResumed = true
     floatingTransitionInFlight = false
-    if (!::session.isInitialized) return
+    if (recreatingForSessionSwitch || !::session.isInitialized) return
     hasOverlayPermissionState.value = Settings.canDrawOverlays(this)
     configureImmersiveFullscreen()
     if (session.isFloatingFlow.value) {
@@ -1429,9 +1576,12 @@ class RemoteSessionActivity : FragmentActivity() {
   }
 
   override fun onPause() {
+    isActivityResumed = false
     pendingBridgeDismiss = false
     mainHandler.removeCallbacks(bridgeDismissRunnable)
-    RemoteSessionCoordinator.dismissFullscreenTransitionBridge()
+    if (!recreatingForSessionSwitch) {
+      RemoteSessionCoordinator.dismissFullscreenTransitionBridge()
+    }
     if (::session.isInitialized) {
       engine.setMicrophoneEnabled(false)
       surfaceView?.releasePointerCaptureForTransition("pause")
@@ -1520,9 +1670,12 @@ class RemoteSessionActivity : FragmentActivity() {
   }
 
   override fun onDestroy() {
+    isActivityResumed = false
     pendingBridgeDismiss = false
     mainHandler.removeCallbacks(bridgeDismissRunnable)
-    RemoteSessionCoordinator.dismissFullscreenTransitionBridge()
+    if (!recreatingForSessionSwitch) {
+      RemoteSessionCoordinator.dismissFullscreenTransitionBridge()
+    }
     profilePersistExecutor.shutdown()
     debugNetemReceiver?.let { receiver ->
       runCatching { unregisterReceiver(receiver) }
@@ -1543,21 +1696,31 @@ class RemoteSessionActivity : FragmentActivity() {
     super.onDestroy()
   }
 
-  private fun attachCursorListener(overlay: CursorOverlayView) {
-    engine.setCursorListener { cursorState ->
+  private fun attachCursorListener(
+    overlay: CursorOverlayView,
+    targetSession: RemoteSessionCoordinator.ActiveSession = session,
+  ) {
+    targetSession.engine.setCursorListener { cursorState ->
+      if (!::session.isInitialized || session !== targetSession) return@setCursorListener
       overlay.updateCursor(cursorState)
       liveCursorState.value = cursorState
     }
   }
 
-  private fun installSurfaceFrameRenderedListener() {
-    engine.setSurfaceFrameRenderedListener { renderedSurface ->
+  private fun installSurfaceFrameRenderedListener(
+    targetSession: RemoteSessionCoordinator.ActiveSession = session,
+  ) {
+    targetSession.engine.setSurfaceFrameRenderedListener { renderedSurface ->
       runOnUiThread {
+        if (!::session.isInitialized || session !== targetSession) return@runOnUiThread
         val sv = surfaceView ?: return@runOnUiThread
-        val snap = session.fullscreenTransitionSnapshotFlow.value ?: return@runOnUiThread
+        val snap = targetSession.fullscreenTransitionSnapshotFlow.value ?: return@runOnUiThread
         if (sv.holder.surface === renderedSurface) {
           sv.postOnAnimation {
-            if (session.fullscreenTransitionSnapshotFlow.value?.id == snap.id) {
+            if (::session.isInitialized &&
+              session === targetSession &&
+              targetSession.fullscreenTransitionSnapshotFlow.value?.id == snap.id
+            ) {
               renderedTransitionSnapshotIdState.longValue = snap.id
             }
           }
@@ -2024,7 +2187,7 @@ class RemoteSessionActivity : FragmentActivity() {
     private const val KEY_PC_KEYBOARD_PORTRAIT_EXPANDED = "pc_keyboard_portrait_expanded"
     private const val KEY_PC_KEYBOARD_TABLET_SIDE_NUMPAD = "pc_keyboard_tablet_side_numpad"
     private const val ACTION_DEBUG_SET_NETEM = "com.ldq.rdp.DEBUG_SET_NETEM"
-    private const val FLOATING_SNAPSHOT_COPY_TIMEOUT_MS = 90L
+    private const val FLOATING_SNAPSHOT_COPY_TIMEOUT_MS = 150L
     private const val FULLSCREEN_BRIDGE_SETTLE_DELAY_MS = 85L
 
     fun createIntent(context: Context, profileId: String): Intent =
@@ -2105,6 +2268,7 @@ private fun RemoteSessionScreen(
   profile: ConnectionProfile,
   remoteWidth: Int,
   remoteHeight: Int,
+  connectedSinceElapsedMs: Long = 0L,
   sessionState: RdpSessionState,
   stats: ConnectionStats,
   extendState: ExtendUiState,
@@ -2159,6 +2323,7 @@ private fun RemoteSessionScreen(
   onCreateSurfaceView: (Context) -> RdpSurfaceView,
   onReleaseSurfaceView: (RdpSurfaceView) -> Unit,
   onCreateCursorView: (Context) -> CursorOverlayView,
+  onReleaseCursorView: (CursorOverlayView) -> Unit = {},
   onSetOverlayCaptureSuspended: (Boolean) -> Unit,
   onLocalTextInputFocusChanged: (Boolean) -> Unit,
   onRestoreCanvasFocus: () -> Unit,
@@ -2179,6 +2344,7 @@ private fun RemoteSessionScreen(
   pausedSessionBackdrop: RemoteSessionCoordinator.TransitionSnapshot?,
   renderedTransitionSnapshotId: Long,
   onClearTransitionSnapshot: (Long) -> Unit,
+  onRequestKeyFrame: () -> Unit = {},
   onSendWinKey: () -> Unit,
   onSendCtrlAltDel: () -> Unit,
   onSendMacCmdTab: () -> Unit = {},
@@ -2392,19 +2558,31 @@ private fun RemoteSessionScreen(
   val hasPhysicalMouse = connectedPeripherals.mice.isNotEmpty()
   val context = LocalContext.current
   val isConnected = sessionState is RdpSessionState.Connected
-  var elapsedSeconds by remember { mutableLongStateOf(0L) }
+  var elapsedSeconds by remember(connectedSinceElapsedMs) {
+    mutableLongStateOf(
+      if (isConnected && connectedSinceElapsedMs > 0L) {
+        ((SystemClock.elapsedRealtime() - connectedSinceElapsedMs) / 1000L).coerceAtLeast(0L)
+      } else {
+        0L
+      },
+    )
+  }
   var networkLabel by remember { mutableStateOf(resolveActiveNetworkLabel(context)) }
 
-  LaunchedEffect(isConnected) {
+  LaunchedEffect(isConnected, connectedSinceElapsedMs) {
     if (!isConnected) {
       elapsedSeconds = 0L
       return@LaunchedEffect
     }
-    elapsedSeconds = 0L
+    val baseElapsedMs = if (connectedSinceElapsedMs > 0L) {
+      connectedSinceElapsedMs
+    } else {
+      SystemClock.elapsedRealtime()
+    }
     while (true) {
+      elapsedSeconds = ((SystemClock.elapsedRealtime() - baseElapsedMs) / 1000L).coerceAtLeast(0L)
       networkLabel = resolveActiveNetworkLabel(context)
       delay(1000L)
-      elapsedSeconds += 1L
     }
   }
 
@@ -2773,7 +2951,18 @@ private fun RemoteSessionScreen(
       }
       LaunchedEffect(fullscreenTransitionSnapshot?.id) {
         val snap = fullscreenTransitionSnapshot ?: return@LaunchedEffect
-        delay(800L)
+        // Hold the crisp static transition cover until the new SurfaceView renders its first live
+        // frame (matching FloatingSessionOverlay) and nudge the host for recovery IDRs if needed,
+        // instead of dropping to a pure black screen after 800ms on low-FPS desktops.
+        var retries = 0
+        while (retries < 10) {
+          delay(if (retries == 0) 550L else 850L)
+          if (RemoteSessionCoordinator.getSession(sessionId)?.fullscreenTransitionSnapshotFlow?.value?.id != snap.id) {
+            return@LaunchedEffect
+          }
+          onRequestKeyFrame()
+          retries += 1
+        }
         if (RemoteSessionCoordinator.getSession(sessionId)?.fullscreenTransitionSnapshotFlow?.value?.id == snap.id) {
           transitionCoverAlpha.animateTo(
             targetValue = 0f,
@@ -2848,6 +3037,7 @@ private fun RemoteSessionScreen(
                 if (extendState.enabled) extendState.scalePercent else profile.resolvedUnifiedScale(),
               )
             },
+            onRelease = onReleaseCursorView,
             modifier = Modifier.fillMaxSize(),
           )
           val activeTransitionSnap = fullscreenTransitionSnapshot?.takeIf { !it.bitmap.isRecycled }
@@ -7212,6 +7402,11 @@ internal fun resolveRemoteSessionBackDecision(
     RemoteSessionBackDecision.ENTER_FLOATING_AND_GO_HOME
   }
 }
+
+internal fun canSwitchSessionInPlaceOnNewIntent(
+  extendRequested: Boolean,
+  currentIsExtend: Boolean,
+): Boolean = !extendRequested && !currentIsExtend
 
 /** Determines whether a new Intent delivered to singleTask RemoteSessionActivity targets a different or ended session. */
 internal fun shouldRecreateSessionOnNewIntent(

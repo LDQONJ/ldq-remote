@@ -5,6 +5,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import com.ldq.rdp.data.ProfileRepository
@@ -758,6 +759,40 @@ object FloatingWindowGeometry {
   }
 
   /**
+   * Computes a preferred initial (x, y) anchor for a newly demoted floating window so swapping
+   * an existing undocked mini-window into fullscreen places the incoming mini-window smoothly in
+   * the same region instead of jumping to a staggered offset.
+   */
+  fun computePreferredAnchorPosition(
+    preferredBounds: WindowBounds?,
+    fallbackDefaultX: Int,
+    fallbackDefaultY: Int,
+    winWidth: Int,
+    winHeight: Int,
+    screenWidthPx: Int,
+    screenHeightPx: Int,
+    topInsetPx: Int,
+    bottomInsetPx: Int,
+    marginPx: Int,
+  ): Pair<Int, Int> {
+    val safeW = winWidth.coerceAtLeast(1)
+    val safeH = winHeight.coerceAtLeast(1)
+    val safeMargin = marginPx.coerceAtLeast(0)
+    val minX = safeMargin
+    val maxX = (screenWidthPx - safeW - safeMargin).coerceAtLeast(minX)
+    val minY = topInsetPx.coerceAtLeast(safeMargin)
+    val maxY = (screenHeightPx - safeH - bottomInsetPx.coerceAtLeast(safeMargin)).coerceAtLeast(minY)
+    if (preferredBounds == null || preferredBounds.width <= 0 || preferredBounds.height <= 0) {
+      return fallbackDefaultX.coerceIn(minX, maxX) to fallbackDefaultY.coerceIn(minY, maxY)
+    }
+    val centerX = preferredBounds.x + preferredBounds.width / 2
+    val centerY = preferredBounds.y + preferredBounds.height / 2
+    val rawX = centerX - safeW / 2
+    val rawY = centerY - safeH / 2
+    return rawX.coerceIn(minX, maxX) to rawY.coerceIn(minY, maxY)
+  }
+
+  /**
    * Computes a cascaded initial position for a floating window so multiple open small windows do not
    * stack squarely on top of each other, minimizing overlap with existing windows while staying clamped.
    */
@@ -871,6 +906,7 @@ object RemoteSessionCoordinator {
     val repository: ProfileRepository,
     val isExtendMode: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
+    val connectedSinceElapsedMsFlow: MutableStateFlow<Long> = MutableStateFlow(0L),
     val profileFlow: MutableStateFlow<ConnectionProfile> = MutableStateFlow(profile),
     val isFloatingFlow: MutableStateFlow<Boolean> = MutableStateFlow(false),
     val isMutedFlow: MutableStateFlow<Boolean> = MutableStateFlow(false),
@@ -921,6 +957,8 @@ object RemoteSessionCoordinator {
 
   interface FullscreenActivityHost {
     val sessionId: String
+    fun isResumedForInPlaceSwitch(): Boolean = false
+    fun switchToSessionInPlace(targetSessionId: String): Boolean = false
     fun finishHost()
     fun requestSnapshotForDemote(onCaptured: (Bitmap?) -> Unit)
     fun releasePointerCaptureForDemote() {}
@@ -942,6 +980,7 @@ object RemoteSessionCoordinator {
   private val lock = Any()
   private val sessions = linkedMapOf<String, SessionSlot>()
   private val transitionSnapshotSeq = AtomicLong(0L)
+  private val fullscreenSwitchSeq = AtomicLong(0L)
   private val toastSeq = AtomicLong(0L)
 
   @Volatile private var fullscreenHost: FullscreenActivityHost? = null
@@ -1363,11 +1402,15 @@ object RemoteSessionCoordinator {
       slotRef.stateForwardJob = scope.launch {
         engine.sessionState.collect { st ->
           if (st is RdpSessionState.Connected) {
+            if (sessionRef.connectedSinceElapsedMsFlow.value <= 0L) {
+              sessionRef.connectedSinceElapsedMsFlow.value = SystemClock.elapsedRealtime()
+            }
             if (!appliedTogglesForConnection) {
               appliedTogglesForConnection = true
               syncPersistedAndroidHostTogglesIfNeeded(sessionRef)
             }
           } else {
+            sessionRef.connectedSinceElapsedMsFlow.value = 0L
             appliedTogglesForConnection = false
           }
           if (sessionRef.isFloatingFlow.value) {
@@ -1669,10 +1712,16 @@ object RemoteSessionCoordinator {
     context: Context,
     keepFullscreenSessionId: String? = null,
     snapshotBySessionId: Map<String, Bitmap?> = emptyMap(),
+    preferredAnchorBounds: FloatingWindowGeometry.WindowBounds? = null,
   ) {
     val appCtx = context.applicationContext
     synchronized(lock) {
-      demoteOtherSessionsToFloatingLocked(appCtx, keepFullscreenSessionId, snapshotBySessionId)
+      demoteOtherSessionsToFloatingLocked(
+        appCtx = appCtx,
+        keepSessionId = keepFullscreenSessionId,
+        snapshotBySessionId = snapshotBySessionId,
+        preferredAnchorBounds = preferredAnchorBounds,
+      )
       if (keepFullscreenSessionId != null) {
         _fullscreenSessionId.value = keepFullscreenSessionId
       }
@@ -1685,8 +1734,10 @@ object RemoteSessionCoordinator {
     appCtx: Context,
     keepSessionId: String?,
     snapshotBySessionId: Map<String, Bitmap?> = emptyMap(),
+    preferredAnchorBounds: FloatingWindowGeometry.WindowBounds? = null,
   ) {
     val otherIds = sessions.keys.filter { it != keepSessionId }
+    var remainingAnchor = preferredAnchorBounds
     for (otherId in otherIds) {
       val slot = sessions[otherId] ?: continue
       if (slot.session.isExtendMode) {
@@ -1697,11 +1748,15 @@ object RemoteSessionCoordinator {
       if (needsFloating && Settings.canDrawOverlays(appCtx)) {
         val snap = snapshotBySessionId[otherId]?.takeIf { !it.isRecycled }
           ?: slot.session.pausedSessionBackdropFlow.value?.bitmap?.takeIf { !it.isRecycled }
+        val anchorForThis = remainingAnchor
+        remainingAnchor = null
         enterFloatingWindowLocked(
           appCtx = appCtx,
           slot = slot,
           initialSnapshot = snap,
           focusIfNewlyShown = false,
+          excludeOccupiedSessionId = keepSessionId,
+          preferredAnchorBounds = anchorForThis,
         )
       }
     }
@@ -1712,6 +1767,8 @@ object RemoteSessionCoordinator {
     slot: SessionSlot,
     initialSnapshot: Bitmap?,
     focusIfNewlyShown: Boolean = true,
+    excludeOccupiedSessionId: String? = null,
+    preferredAnchorBounds: FloatingWindowGeometry.WindowBounds? = null,
   ): Boolean {
     if (!Settings.canDrawOverlays(appCtx)) return false
     val session = slot.session
@@ -1766,7 +1823,12 @@ object RemoteSessionCoordinator {
     }.also { slot.overlay = it }
 
     val occupiedBounds = sessions.values
-      .filter { it !== slot && it.overlay?.isShowing == true }
+      .filter {
+        it !== slot &&
+          it.session.sessionId != excludeOccupiedSessionId &&
+          it.session.isFloatingFlow.value &&
+          it.overlay?.isShowing == true
+      }
       .mapNotNull { it.overlay?.currentWindowBounds() }
 
     if (focusIfNewlyShown) {
@@ -1785,6 +1847,7 @@ object RemoteSessionCoordinator {
       muteLocked = !session.profile.supportsPerWindowMute,
       initialSnapshot = initialSnapshot,
       occupiedBounds = occupiedBounds,
+      preferredBounds = preferredAnchorBounds,
     )
     createdOverlay.setVisualFocus(session.isFocusedFlow.value)
     createdOverlay.updateAndroidHostToggles(
@@ -1827,6 +1890,7 @@ object RemoteSessionCoordinator {
   ) {
     val appCtx = context.applicationContext
     val slotB = synchronized(lock) { sessions[sessionId] } ?: return
+    val switchSeq = fullscreenSwitchSeq.incrementAndGet()
     slotB.pendingPortForwardRule = portForwardRule
     slotB.pendingFullscreenModal = pendingModal
     slotB.session.pendingFullscreenModalFlow.value = pendingModal
@@ -1834,6 +1898,51 @@ object RemoteSessionCoordinator {
     val existingOverlay = slotB.overlay ?: slotB.pendingHandoffOverlay
     val capturedB = existingOverlay?.captureSnapshot()?.takeIf { !it.isRecycled }
       ?: slotB.session.pausedSessionBackdropFlow.value?.bitmap?.takeIf { !it.isRecycled }
+    val curScreenPortrait = appCtx.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+    val targetPortrait = if (slotB.session.profile.isAndroidHost) {
+      curScreenPortrait
+    } else {
+      slotB.session.profile.height > slotB.session.profile.width
+    }
+    val reusableAnchorBounds = if (curScreenPortrait == targetPortrait) {
+      existingOverlay?.currentUndockedWindowBounds()
+    } else {
+      null
+    }
+
+    val currentHost = synchronized(lock) { fullscreenHost }
+    val otherId = currentHost?.sessionId?.takeIf { it != sessionId }
+    val otherSlot = if (otherId != null) synchronized(lock) { sessions[otherId] } else null
+    val canInPlaceSwap =
+      currentHost != null &&
+      otherSlot != null &&
+      currentHost.isResumedForInPlaceSwitch() &&
+      !slotB.session.isExtendMode &&
+      !otherSlot.session.isExtendMode &&
+      !otherSlot.session.isFloatingFlow.value
+
+    if (canInPlaceSwap && otherId != null) {
+      // RemoteSessionActivity is already foreground & resumed: capture the outgoing session's
+      // snapshot first, then swap both sessions atomically in-place without a bridge overlay,
+      // startActivity(), or Activity.recreate().
+      currentHost.releasePointerCaptureForDemote()
+      val capturedTargetId = otherSlot.session.sessionId
+      currentHost.requestSnapshotForDemote { snapA ->
+        mainHandler.post {
+          completeInPlaceFullscreenSwap(
+            appCtx = appCtx,
+            switchSeq = switchSeq,
+            targetSessionId = sessionId,
+            expectedOldSessionId = capturedTargetId,
+            capturedTargetSnapshot = capturedB,
+            demoteSnapshot = snapA,
+            preferredAnchorBounds = reusableAnchorBounds,
+          )
+        }
+      }
+      return
+    }
+
     if (capturedB != null) {
       slotB.session.fullscreenTransitionSnapshotFlow.value = TransitionSnapshot(
         id = transitionSnapshotSeq.incrementAndGet(),
@@ -1841,24 +1950,8 @@ object RemoteSessionCoordinator {
       )
     }
 
-    if (capturedB != null && !slotB.session.isExtendMode && Settings.canDrawOverlays(appCtx)) {
-      val (rw, rh) = slotB.session.desktopSizeFlow.value
-      val targetPortrait = if (slotB.session.profile.isAndroidHost) {
-        appCtx.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
-      } else {
-        slotB.session.profile.height > slotB.session.profile.width
-      }
-      val bridge = fullscreenBridgeOverlay ?: FullscreenTransitionBridgeOverlay(appCtx)
-      if (bridge.show(capturedB, rw, rh, targetPortrait)) {
-        fullscreenBridgeOverlay = bridge
-      } else {
-        fullscreenBridgeOverlay = null
-      }
-    }
+    showFullscreenBridgeIfEligible(appCtx, slotB.session, capturedB, targetPortrait)
 
-    val currentHost = synchronized(lock) { fullscreenHost }
-    val otherId = currentHost?.sessionId?.takeIf { it != sessionId }
-    val otherSlot = if (otherId != null) synchronized(lock) { sessions[otherId] } else null
     if (
       currentHost != null &&
       otherSlot != null &&
@@ -1869,8 +1962,9 @@ object RemoteSessionCoordinator {
       val capturedTargetId = otherSlot.session.sessionId
       currentHost.requestSnapshotForDemote { snapA ->
         mainHandler.post {
+          if (fullscreenSwitchSeq.get() != switchSeq) return@post
           val snaps = if (snapA != null) mapOf(capturedTargetId to snapA) else emptyMap()
-          finishLaunchFullscreenFromFloating(appCtx, sessionId, snaps)
+          finishLaunchFullscreenFromFloating(appCtx, sessionId, snaps, reusableAnchorBounds)
         }
       }
       return
@@ -1878,29 +1972,137 @@ object RemoteSessionCoordinator {
     if (currentHost != null && otherId != null) {
       currentHost.releasePointerCaptureForDemote()
     }
-    finishLaunchFullscreenFromFloating(appCtx, sessionId, emptyMap())
+    finishLaunchFullscreenFromFloating(appCtx, sessionId, emptyMap(), reusableAnchorBounds)
+  }
+
+  private fun showFullscreenBridgeIfEligible(
+    appCtx: Context,
+    targetSession: ActiveSession,
+    capturedSnapshot: Bitmap?,
+    targetPortrait: Boolean,
+  ) {
+    if (capturedSnapshot != null && !capturedSnapshot.isRecycled && !targetSession.isExtendMode && Settings.canDrawOverlays(appCtx)) {
+      val (rw, rh) = targetSession.desktopSizeFlow.value
+      val bridge = fullscreenBridgeOverlay ?: FullscreenTransitionBridgeOverlay(appCtx)
+      if (bridge.show(capturedSnapshot, rw, rh, targetPortrait)) {
+        fullscreenBridgeOverlay = bridge
+      } else {
+        fullscreenBridgeOverlay = null
+      }
+    }
+  }
+
+  private fun completeInPlaceFullscreenSwap(
+    appCtx: Context,
+    switchSeq: Long,
+    targetSessionId: String,
+    expectedOldSessionId: String,
+    capturedTargetSnapshot: Bitmap?,
+    demoteSnapshot: Bitmap?,
+    preferredAnchorBounds: FloatingWindowGeometry.WindowBounds?,
+  ) {
+    if (fullscreenSwitchSeq.get() != switchSeq) return
+    val snaps = if (demoteSnapshot != null && !demoteSnapshot.isRecycled) {
+      mapOf(expectedOldSessionId to demoteSnapshot)
+    } else {
+      emptyMap()
+    }
+    val hostToSwitch: FullscreenActivityHost?
+    synchronized(lock) {
+      val slotB = sessions[targetSessionId] ?: return
+      val liveHost = fullscreenHost
+      val stillEligible =
+        liveHost != null &&
+        liveHost.isResumedForInPlaceSwitch() &&
+        liveHost.sessionId == expectedOldSessionId &&
+        !slotB.session.isExtendMode
+      if (!stillEligible) {
+        hostToSwitch = null
+      } else {
+        val validTargetSnap = capturedTargetSnapshot?.takeIf { !it.isRecycled }
+          ?: slotB.overlay?.captureSnapshot()?.takeIf { !it.isRecycled }
+          ?: slotB.session.pausedSessionBackdropFlow.value?.bitmap?.takeIf { !it.isRecycled }
+        if (validTargetSnap != null) {
+          slotB.session.fullscreenTransitionSnapshotFlow.value = TransitionSnapshot(
+            id = transitionSnapshotSeq.incrementAndGet(),
+            bitmap = validTargetSnap,
+          )
+        }
+        // Hide and release slotB's floating overlay BEFORE demoting session A so the old overlay
+        // never lingers alongside the new one and never pushes session A out of its slot.
+        prepareSlotForFullscreenRestoreLocked(slotB)
+        demoteOtherSessionsToFloatingLocked(
+          appCtx = appCtx,
+          keepSessionId = targetSessionId,
+          snapshotBySessionId = snaps,
+          preferredAnchorBounds = preferredAnchorBounds,
+        )
+        _fullscreenSessionId.value = targetSessionId
+        slotB.session.engine.setForeground(true)
+        preferredFocusedSessionId = targetSessionId
+        appHasAnyFocusedRemoteWindow = true
+        recomputeFocusAndAudioLocked(appCtx)
+        publishActiveSessionsLocked(appCtx)
+        hostToSwitch = liveHost
+      }
+    }
+
+    if (hostToSwitch != null) {
+      if (hostToSwitch.switchToSessionInPlace(targetSessionId)) {
+        return
+      }
+      appCtx.startActivity(
+        RemoteSessionActivity.createResumeIntent(appCtx, targetSessionId),
+        RemoteSessionActivity.createSmoothTransitionBundle(appCtx),
+      )
+      return
+    }
+
+    // Activity paused/backgrounded while capturing snapshot; fall back to cross-task launch.
+    val slotB = synchronized(lock) { sessions[targetSessionId] } ?: return
+    val validTargetSnap = capturedTargetSnapshot?.takeIf { !it.isRecycled }
+    if (validTargetSnap != null) {
+      slotB.session.fullscreenTransitionSnapshotFlow.value = TransitionSnapshot(
+        id = transitionSnapshotSeq.incrementAndGet(),
+        bitmap = validTargetSnap,
+      )
+    }
+    val curScreenPortrait = appCtx.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
+    val targetPortrait = if (slotB.session.profile.isAndroidHost) {
+      curScreenPortrait
+    } else {
+      slotB.session.profile.height > slotB.session.profile.width
+    }
+    showFullscreenBridgeIfEligible(appCtx, slotB.session, validTargetSnap, targetPortrait)
+    finishLaunchFullscreenFromFloating(appCtx, targetSessionId, snaps, preferredAnchorBounds)
   }
 
   private fun finishLaunchFullscreenFromFloating(
     appCtx: Context,
     sessionId: String,
     demoteSnapshots: Map<String, Bitmap?>,
+    preferredAnchorBounds: FloatingWindowGeometry.WindowBounds? = null,
   ) {
     val slotB = synchronized(lock) { sessions[sessionId] } ?: run {
       dismissFullscreenTransitionBridge()
       return
     }
     synchronized(lock) {
-      demoteOtherSessionsToFloatingLocked(appCtx, keepSessionId = sessionId, snapshotBySessionId = demoteSnapshots)
-      _fullscreenSessionId.value = sessionId
-      preferredFocusedSessionId = sessionId
-      appHasAnyFocusedRemoteWindow = true
       val existingOverlay = slotB.overlay
       if (existingOverlay != null && slotB.session.isFloatingFlow.value) {
         existingOverlay.prepareForFullscreenLaunch()
         mainHandler.removeCallbacks(slotB.launchWatchdogRunnable)
         mainHandler.postDelayed(slotB.launchWatchdogRunnable, FULLSCREEN_LAUNCH_WATCHDOG_MS)
       }
+      demoteOtherSessionsToFloatingLocked(
+        appCtx = appCtx,
+        keepSessionId = sessionId,
+        snapshotBySessionId = demoteSnapshots,
+        preferredAnchorBounds = preferredAnchorBounds,
+      )
+      _fullscreenSessionId.value = sessionId
+      preferredFocusedSessionId = sessionId
+      appHasAnyFocusedRemoteWindow = true
       recomputeFocusAndAudioLocked(appCtx)
       publishActiveSessionsLocked(appCtx)
     }
@@ -1917,39 +2119,49 @@ object RemoteSessionCoordinator {
     }
   }
 
+  private fun prepareSlotForFullscreenRestoreLocked(slot: SessionSlot): FloatingWindowGeometry.WindowBounds? {
+    mainHandler.removeCallbacks(slot.launchWatchdogRunnable)
+    val existingOverlay = slot.overlay ?: slot.pendingHandoffOverlay
+    val reusableAnchor = existingOverlay?.currentUndockedWindowBounds()
+    val existingSnapshot = slot.session.fullscreenTransitionSnapshotFlow.value?.takeIf { !it.bitmap.isRecycled }
+    if (existingSnapshot == null) {
+      val captured = existingOverlay?.captureSnapshot()?.takeIf { !it.isRecycled }
+        ?: slot.session.pausedSessionBackdropFlow.value?.bitmap?.takeIf { !it.isRecycled }
+      if (captured != null) {
+        slot.session.fullscreenTransitionSnapshotFlow.value = TransitionSnapshot(
+          id = transitionSnapshotSeq.incrementAndGet(),
+          bitmap = captured,
+        )
+      }
+    }
+    slot.session.pausedSessionBackdropFlow.value = null
+    slot.overlay = null
+    slot.session.isFloatingFlow.value = false
+    if (existingOverlay != null && existingOverlay !== slot.pendingHandoffOverlay) {
+      slot.pendingHandoffOverlay = existingOverlay
+      slot.handoffSurfaceAttached = false
+      mainHandler.removeCallbacks(slot.handoffTimeoutRunnable)
+      mainHandler.postDelayed(slot.handoffTimeoutRunnable, FLOATING_HANDOFF_TIMEOUT_MS)
+      existingOverlay.hideImmediatelyForFullscreenHandoff()
+    } else if (slot.pendingHandoffOverlay != null) {
+      mainHandler.removeCallbacks(slot.handoffTimeoutRunnable)
+      mainHandler.postDelayed(slot.handoffTimeoutRunnable, FLOATING_HANDOFF_TIMEOUT_MS)
+      slot.pendingHandoffOverlay?.hideImmediatelyForFullscreenHandoff()
+    }
+    return reusableAnchor
+  }
+
   fun beginRestoreFromFloatingToFullscreen(context: Context, sessionId: String) {
     val appCtx = context.applicationContext
     synchronized(lock) {
       val slot = sessions[sessionId] ?: return
-      demoteOtherSessionsToFloatingLocked(appCtx, keepSessionId = sessionId)
+      val reusableAnchor = prepareSlotForFullscreenRestoreLocked(slot)
+      demoteOtherSessionsToFloatingLocked(
+        appCtx = appCtx,
+        keepSessionId = sessionId,
+        preferredAnchorBounds = reusableAnchor,
+      )
       _fullscreenSessionId.value = sessionId
-      mainHandler.removeCallbacks(slot.launchWatchdogRunnable)
-      val existingOverlay = slot.overlay ?: slot.pendingHandoffOverlay
-      val existingSnapshot = slot.session.fullscreenTransitionSnapshotFlow.value?.takeIf { !it.bitmap.isRecycled }
-      if (existingSnapshot == null) {
-        val captured = existingOverlay?.captureSnapshot()?.takeIf { !it.isRecycled }
-          ?: slot.session.pausedSessionBackdropFlow.value?.bitmap?.takeIf { !it.isRecycled }
-        if (captured != null) {
-          slot.session.fullscreenTransitionSnapshotFlow.value = TransitionSnapshot(
-            id = transitionSnapshotSeq.incrementAndGet(),
-            bitmap = captured,
-          )
-        }
-      }
-      slot.session.pausedSessionBackdropFlow.value = null
-      slot.overlay = null
-      slot.session.isFloatingFlow.value = false
-      if (existingOverlay != null && existingOverlay !== slot.pendingHandoffOverlay) {
-        slot.pendingHandoffOverlay = existingOverlay
-        slot.handoffSurfaceAttached = false
-        mainHandler.removeCallbacks(slot.handoffTimeoutRunnable)
-        mainHandler.postDelayed(slot.handoffTimeoutRunnable, FLOATING_HANDOFF_TIMEOUT_MS)
-        existingOverlay.hideImmediatelyForFullscreenHandoff()
-      } else if (slot.pendingHandoffOverlay != null) {
-        mainHandler.removeCallbacks(slot.handoffTimeoutRunnable)
-        mainHandler.postDelayed(slot.handoffTimeoutRunnable, FLOATING_HANDOFF_TIMEOUT_MS)
-        slot.pendingHandoffOverlay?.hideImmediatelyForFullscreenHandoff()
-      }
       slot.session.engine.setForeground(true)
       preferredFocusedSessionId = sessionId
       appHasAnyFocusedRemoteWindow = true
@@ -2504,6 +2716,8 @@ interface FloatingOverlayHandle {
 
   fun currentWindowBounds(): FloatingWindowGeometry.WindowBounds? = null
 
+  fun currentUndockedWindowBounds(): FloatingWindowGeometry.WindowBounds? = currentWindowBounds()
+
   fun show(
     engine: RdpEngine,
     hostTitle: String,
@@ -2513,6 +2727,7 @@ interface FloatingOverlayHandle {
     muteLocked: Boolean = false,
     initialSnapshot: Bitmap? = null,
     occupiedBounds: List<FloatingWindowGeometry.WindowBounds> = emptyList(),
+    preferredBounds: FloatingWindowGeometry.WindowBounds? = null,
   )
 
   fun setVisualFocus(focused: Boolean) = Unit

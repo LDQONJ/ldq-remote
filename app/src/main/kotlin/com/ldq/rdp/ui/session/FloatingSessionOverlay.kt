@@ -151,6 +151,11 @@ class FloatingSessionOverlay(
     return FloatingWindowGeometry.WindowBounds(x = p.x, y = p.y, width = p.width, height = p.height)
   }
 
+  override fun currentUndockedWindowBounds(): FloatingWindowGeometry.WindowBounds? {
+    if (dockEdge != DockEdge.NONE || isTabCollapsed) return null
+    return currentWindowBounds()
+  }
+
   @SuppressLint("ClickableViewAccessibility")
   override fun show(
     engine: RdpEngine,
@@ -161,6 +166,7 @@ class FloatingSessionOverlay(
     muteLocked: Boolean,
     initialSnapshot: Bitmap?,
     occupiedBounds: List<FloatingWindowGeometry.WindowBounds>,
+    preferredBounds: FloatingWindowGeometry.WindowBounds?,
   ) {
     this.remoteWidth = remoteWidth.coerceAtLeast(1)
     this.remoteHeight = remoteHeight.coerceAtLeast(1)
@@ -196,10 +202,22 @@ class FloatingSessionOverlay(
       large = isLargeSize,
     )
     val margin = dp(12)
-    val defaultX = (screenW - winW - margin).coerceAtLeast(margin)
-    val defaultY = dp(48).coerceIn(
+    val fallbackDefaultX = (screenW - winW - margin).coerceAtLeast(margin)
+    val fallbackDefaultY = dp(48).coerceIn(
       topInset.coerceAtLeast(margin),
       (screenH - winH - bottomInset.coerceAtLeast(margin)).coerceAtLeast(topInset.coerceAtLeast(margin)),
+    )
+    val (defaultX, defaultY) = FloatingWindowGeometry.computePreferredAnchorPosition(
+      preferredBounds = preferredBounds,
+      fallbackDefaultX = fallbackDefaultX,
+      fallbackDefaultY = fallbackDefaultY,
+      winWidth = winW,
+      winHeight = winH,
+      screenWidthPx = screenW,
+      screenHeightPx = screenH,
+      topInsetPx = topInset,
+      bottomInsetPx = bottomInset,
+      marginPx = margin,
     )
     val (initialX, initialY) = FloatingWindowGeometry.computeStaggeredFloatingPosition(
       defaultX = defaultX,
@@ -229,6 +247,7 @@ class FloatingSessionOverlay(
       gravity = Gravity.TOP or Gravity.START
       x = initialX
       y = initialY
+      windowAnimations = 0
     }
 
     val container = buildOverlayViews(hostTitle)
@@ -1396,6 +1415,7 @@ class FullscreenTransitionBridgeOverlay(context: Context) {
       x = 0
       y = 0
       alpha = 1f
+      windowAnimations = 0
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         layoutInDisplayCutoutMode =
           WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -1469,7 +1489,10 @@ internal fun captureCroppedTextureSnapshot(
       val top = rect[1]
       val w = rect[2]
       val h = rect[3]
-      if (isOuterExcludedBandPureBlack(raw, left, top, w, h)) {
+      if (isOuterExcludedBandDecoderPadding(raw.width, raw.height, left, top, w, h) { x, y ->
+          raw.getPixel(x, y)
+        }
+      ) {
         val cropped = runCatching { Bitmap.createBitmap(raw, left, top, w, h) }.getOrNull()
         if (cropped != null) {
           if (cropped !== raw) raw.recycle()
@@ -1490,48 +1513,150 @@ internal fun captureCroppedTextureSnapshot(
   return cropped
 }
 
-private fun isOuterExcludedBandPureBlack(
-  bmp: Bitmap,
+/**
+ * Verifies that every outer strip excluded by [SurfaceTexture.getTransformMatrix] looks like
+ * uncropped codec alignment padding rather than real desktop content (guarding against
+ * double-cropping on pipelines where [TextureView.getBitmap] already applies `texTransform`).
+ *
+ * Accepts:
+ * 1) Pure or limited-range dark padding (e.g. NVENC / x264 zero-fill or BT.709 Y=16 black),
+ * 2) Uniform constant-color padding (e.g. uninitialized YUV green/gray fill),
+ * 3) Edge-replicated padding along the padding axis (e.g. macOS VideoToolbox HEVC CTU extension).
+ */
+internal fun isOuterExcludedBandDecoderPadding(
+  width: Int,
+  height: Int,
   left: Int,
   top: Int,
   cropW: Int,
   cropH: Int,
+  argbAt: (x: Int, y: Int) -> Int,
 ): Boolean {
-  fun isBlack(px: Int): Boolean =
-    Color.red(px) <= 8 && Color.green(px) <= 8 && Color.blue(px) <= 8
+  if (width <= 1 || height <= 1 || left < 0 || top < 0 || cropW <= 0 || cropH <= 0) return false
+  if (left + cropW > width || top + cropH > height) return false
+  val hasLeft = left > 0
+  val hasTop = top > 0
+  val hasRight = left + cropW < width
+  val hasBottom = top + cropH < height
+  if (!hasLeft && !hasTop && !hasRight && !hasBottom) return false
 
-  fun sampleColumnPureBlack(x: Int): Boolean {
-    val maxY = (bmp.height - 1).coerceAtLeast(0)
-    val step = (bmp.height / 16).coerceAtLeast(1)
-    var y = 0
-    while (y <= maxY) {
-      if (!isBlack(bmp.getPixel(x, y))) return false
-      y += step
+  fun red(px: Int): Int = (px ushr 16) and 0xFF
+  fun green(px: Int): Int = (px ushr 8) and 0xFF
+  fun blue(px: Int): Int = px and 0xFF
+  fun isDark(px: Int): Boolean = red(px) <= 20 && green(px) <= 20 && blue(px) <= 20
+  fun maxChannelDiff(a: Int, b: Int): Int =
+    maxOf(abs(red(a) - red(b)), abs(green(a) - green(b)), abs(blue(a) - blue(b)))
+  fun sumChannelDiff(a: Int, b: Int): Int =
+    abs(red(a) - red(b)) + abs(green(a) - green(b)) + abs(blue(a) - blue(b))
+
+  fun isPaddingBand(
+    bandSize: Int,
+    spanStart: Int,
+    spanEnd: Int,
+    sampleAt: (spanCoord: Int, depthFromActiveEdge: Int) -> Int,
+  ): Boolean {
+    if (bandSize <= 0) return true
+    val spanLen = (spanEnd - spanStart + 1).coerceAtLeast(1)
+    val sampleCount = minOf(32, spanLen)
+    val coords = IntArray(sampleCount) { i ->
+      if (sampleCount == 1) spanStart else spanStart + (i * (spanLen - 1)) / (sampleCount - 1)
     }
-    return isBlack(bmp.getPixel(x, maxY))
-  }
+    val dMid = bandSize / 2
+    val dOut = bandSize - 1
 
-  fun sampleRowPureBlack(y: Int): Boolean {
-    val maxX = (bmp.width - 1).coerceAtLeast(0)
-    val step = (bmp.width / 16).coerceAtLeast(1)
-    var x = 0
-    while (x <= maxX) {
-      if (!isBlack(bmp.getPixel(x, y))) return false
-      x += step
+    var allDark = true
+    for (s in coords) {
+      if (!isDark(sampleAt(s, dMid)) || !isDark(sampleAt(s, dOut))) {
+        allDark = false
+        break
+      }
     }
-    return isBlack(bmp.getPixel(maxX, y))
+    if (allDark) return true
+
+    val refPx = sampleAt(coords[0], dOut)
+    var allConstant = true
+    for (s in coords) {
+      if (maxChannelDiff(sampleAt(s, dMid), refPx) > 12 ||
+        maxChannelDiff(sampleAt(s, dOut), refPx) > 12
+      ) {
+        allConstant = false
+        break
+      }
+    }
+    if (allConstant) return true
+
+    // Edge-replicated codec padding repeats the last active line outward along the padding axis.
+    // Skip depth 0 when bandSize >= 3 to tolerate 1px bilinear blending with the active edge.
+    var sumErr = 0
+    var closeCount = 0
+    val denomPerSample: Int
+    when {
+      bandSize >= 3 -> {
+        val dIn = 1
+        val dCenter = (dIn + dOut) / 2
+        denomPerSample = 6
+        for (s in coords) {
+          val pIn = sampleAt(s, dIn)
+          val pCenter = sampleAt(s, dCenter)
+          val pOut = sampleAt(s, dOut)
+          val pairMax = maxOf(maxChannelDiff(pIn, pOut), maxChannelDiff(pCenter, pOut))
+          sumErr += sumChannelDiff(pIn, pOut) + sumChannelDiff(pCenter, pOut)
+          if (pairMax <= 18) closeCount++
+        }
+      }
+      bandSize == 2 -> {
+        denomPerSample = 6
+        for (s in coords) {
+          val pActive = sampleAt(s, -1)
+          val pSeam = sampleAt(s, 0)
+          val pOut = sampleAt(s, 1)
+          val pairMax = maxOf(maxChannelDiff(pSeam, pOut), maxChannelDiff(pActive, pOut))
+          sumErr += sumChannelDiff(pSeam, pOut) + sumChannelDiff(pActive, pOut)
+          if (pairMax <= 18) closeCount++
+        }
+      }
+      else -> {
+        denomPerSample = 3
+        for (s in coords) {
+          val pActive = sampleAt(s, -1)
+          val pOut = sampleAt(s, 0)
+          val pairMax = maxChannelDiff(pActive, pOut)
+          sumErr += sumChannelDiff(pActive, pOut)
+          if (pairMax <= 18) closeCount++
+        }
+      }
+    }
+    val meanChannelErr = sumErr.toFloat() / (sampleCount * denomPerSample).toFloat()
+    return meanChannelErr <= 6f && closeCount * 10 >= sampleCount * 9
   }
 
-  if (left + cropW < bmp.width) {
-    val midX = ((left + cropW + bmp.width) / 2).coerceIn(left + cropW, bmp.width - 1)
-    if (!sampleColumnPureBlack(midX) || !sampleColumnPureBlack(bmp.width - 1)) return false
+  val activeRight = left + cropW - 1
+  val activeBottom = top + cropH - 1
+
+  if (hasRight && !isPaddingBand(width - (left + cropW), top, activeBottom) { y, d ->
+      argbAt(left + cropW + d, y)
+    }
+  ) {
+    return false
   }
-  if (top + cropH < bmp.height) {
-    val midY = ((top + cropH + bmp.height) / 2).coerceIn(top + cropH, bmp.height - 1)
-    if (!sampleRowPureBlack(midY) || !sampleRowPureBlack(bmp.height - 1)) return false
+  if (hasBottom && !isPaddingBand(height - (top + cropH), left, activeRight) { x, d ->
+      argbAt(x, top + cropH + d)
+    }
+  ) {
+    return false
   }
-  if (left > 0 && !sampleColumnPureBlack(0)) return false
-  if (top > 0 && !sampleRowPureBlack(0)) return false
+  if (hasLeft && !isPaddingBand(left, top, activeBottom) { y, d ->
+      argbAt(left - 1 - d, y)
+    }
+  ) {
+    return false
+  }
+  if (hasTop && !isPaddingBand(top, left, activeRight) { x, d ->
+      argbAt(x, top - 1 - d)
+    }
+  ) {
+    return false
+  }
   return true
 }
 
