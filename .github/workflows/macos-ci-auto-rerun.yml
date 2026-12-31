@@ -1,0 +1,164 @@
+name: macOS CI Auto Rerun
+
+on:
+  workflow_run:
+    workflows: ["macOS CI"]
+    types: [completed]
+
+concurrency:
+  group: macos-ci-auto-rerun-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  rerun-if-unacquired:
+    name: Rerun if macOS runner timed out in queue
+    if: ${{ github.event.workflow_run.conclusion == 'cancelled' && github.event.workflow_run.run_attempt < 3 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check cancellation reason and rerun
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { owner, repo } = context.repo;
+            const maxAttempts = 3;
+            const minQueueWaitMs = 13 * 60 * 1000;
+
+            if (!run || run.conclusion !== 'cancelled') {
+              core.info('Run is not cancelled; skipping.');
+              return;
+            }
+            if ((run.run_attempt || 1) >= maxAttempts) {
+              core.info(`Run attempt ${run.run_attempt} reached limit ${maxAttempts}; skipping.`);
+              return;
+            }
+
+            // Skip if a newer run for the same branch/PR superseded this one
+            // (e.g. cancelled by concurrency cancel-in-progress: true).
+            const listParams = {
+              owner,
+              repo,
+              workflow_id: run.workflow_id,
+              per_page: 20,
+            };
+            if (run.event === 'pull_request') {
+              listParams.event = 'pull_request';
+              if (run.head_branch) listParams.branch = run.head_branch;
+            } else if (run.head_branch) {
+              listParams.branch = run.head_branch;
+            }
+            const runsRes = await github.rest.actions.listWorkflowRuns(listParams);
+            const runPrNums = new Set((run.pull_requests || []).map((p) => p.number));
+            const superseded = (runsRes.data.workflow_runs || []).some((other) => {
+              if (!other || other.id <= run.id) return false;
+              if (run.event === 'pull_request') {
+                if (other.event !== 'pull_request') return false;
+                if (runPrNums.size > 0) {
+                  return (other.pull_requests || []).some((p) => runPrNums.has(p.number));
+                }
+                return (
+                  other.head_branch === run.head_branch &&
+                  other.head_repository?.full_name === run.head_repository?.full_name
+                );
+              }
+              return other.event !== 'pull_request' && other.head_branch === run.head_branch;
+            });
+            if (superseded) {
+              core.info(`Run ${run.id} was superseded by a newer run; skipping rerun.`);
+              return;
+            }
+
+            // Inspect jobs from the latest attempt to verify cancellation came
+            // from failing to acquire a hosted macOS runner rather than manual cancel.
+            const jobsRes = await github.rest.actions.listJobsForWorkflowRunAttempt({
+              owner,
+              repo,
+              run_id: run.id,
+              attempt_number: run.run_attempt || 1,
+              per_page: 50,
+            });
+            const jobs = jobsRes.data.jobs || [];
+            if (jobs.length === 0) {
+              core.info(`Run ${run.id} has no jobs; skipping rerun.`);
+              return;
+            }
+
+            let shouldRerun = false;
+            const reasons = [];
+
+            for (const job of jobs) {
+              if (job.conclusion !== 'cancelled') continue;
+
+              let annotations = [];
+              let annotationsLoaded = false;
+              try {
+                const annRes = await github.rest.checks.listAnnotations({
+                  owner,
+                  repo,
+                  check_run_id: job.id,
+                  per_page: 50,
+                });
+                annotations = annRes.data || [];
+                annotationsLoaded = true;
+              } catch (err) {
+                core.warning(`Failed to read annotations for job ${job.id}: ${err.message}`);
+              }
+
+              const messages = annotations.map((a) => String(a.message || ''));
+              const unacquiredMsg = messages.some((m) =>
+                /not acquired by Runner/i.test(m)
+              );
+              const supersededOrManualMsg = messages.some((m) =>
+                /higher priority waiting request|canceling since a higher priority|cancelled by|canceled by/i.test(m)
+              );
+
+              if (unacquiredMsg) {
+                shouldRerun = true;
+                reasons.push(`job "${job.name}" (${job.id}): runner not acquired`);
+                continue;
+              }
+              if (supersededOrManualMsg) {
+                core.info(`Job "${job.name}" (${job.id}) was cancelled by concurrency/user; skipping.`);
+                continue;
+              }
+
+              const noRunner = !job.runner_name && (!job.steps || job.steps.length === 0);
+              const createdMs = job.created_at ? Date.parse(job.created_at) : NaN;
+              const completedMs = job.completed_at ? Date.parse(job.completed_at) : NaN;
+              const waitMs = Number.isFinite(createdMs) && Number.isFinite(completedMs)
+                ? completedMs - createdMs
+                : 0;
+              if (noRunner && waitMs >= minQueueWaitMs) {
+                shouldRerun = true;
+                reasons.push(
+                  `job "${job.name}" (${job.id}): no runner after ${Math.round(waitMs / 60000)}m` +
+                  (annotationsLoaded ? '' : ' (annotations unavailable)')
+                );
+              } else {
+                core.info(
+                  `Job "${job.name}" (${job.id}) does not look like a runner-acquisition timeout ` +
+                  `(runner=${JSON.stringify(job.runner_name)}, steps=${(job.steps || []).length}, waitMs=${waitMs}).`
+                );
+              }
+            }
+
+            if (!shouldRerun) {
+              core.info(`Run ${run.id} did not match runner-acquisition timeout criteria; skipping.`);
+              return;
+            }
+
+            core.info(`Detected runner-acquisition timeout (${reasons.join('; ')}). Waiting 30s before rerun...`);
+            await new Promise((resolve) => setTimeout(resolve, 30 * 1000));
+
+            await github.rest.actions.reRunWorkflowFailedJobs({
+              owner,
+              repo,
+              run_id: run.id,
+            });
+            core.info(`Triggered rerun-failed-jobs for run ${run.id} (attempt ${(run.run_attempt || 1) + 1}/${maxAttempts}).`);
