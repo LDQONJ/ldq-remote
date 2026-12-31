@@ -1074,6 +1074,7 @@ cp -a "${RPM_PAYLOAD}/." %{buildroot}/
 
 %files
 ${INSTALL_PREFIX}
+/usr/bin/ldq
 /usr/share/applications/ldq-remote.desktop
 /usr/share/applications/ldq-remote-viewer.desktop
 /usr/share/applications/ldq-term-viewer.desktop
