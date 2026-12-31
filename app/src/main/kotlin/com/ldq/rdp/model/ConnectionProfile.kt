@@ -934,7 +934,7 @@ data class ConnectionProfile(
     get() = (isWindowsHost || isLinuxHost) && sessionProtocol == SessionProtocol.DIRECT_STREAM
 
   val supportsStreamMicrophone: Boolean
-    get() = (isWindowsHost || isLinuxHost) && sessionProtocol == SessionProtocol.DIRECT_STREAM
+    get() = (isWindowsHost || isLinuxHost || isMacOsHost) && sessionProtocol == SessionProtocol.DIRECT_STREAM
 
   // Session edits may keep an existing grant, but cannot grant access to another computer.
   internal fun retainRdpMicrophoneFrom(previous: ConnectionProfile): ConnectionProfile {

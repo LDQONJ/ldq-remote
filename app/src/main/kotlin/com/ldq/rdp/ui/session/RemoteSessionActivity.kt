@@ -2199,7 +2199,7 @@ private fun RemoteSessionScreen(
   var lastObservedMicState by remember { mutableStateOf(micState) }
   LaunchedEffect(micState, toolbarExpanded) {
     if (lastObservedMicState.enabled && !micState.enabled && micState != MicState.OFF && !toolbarExpanded) {
-      Toast.makeText(panelContext, micState.hintForHost(profile.isLinuxHost), Toast.LENGTH_SHORT).show()
+      Toast.makeText(panelContext, micState.hintForHost(profile.isLinuxHost, profile.isMacOsHost), Toast.LENGTH_SHORT).show()
     }
     lastObservedMicState = micState
   }

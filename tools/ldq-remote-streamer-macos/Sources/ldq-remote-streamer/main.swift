@@ -84,6 +84,7 @@ private func printUsage() {
       --restore-displays      Restore display state and exit 0
       --restore-audio         Restore backed-up host audio mute/volume state and exit 0
       --self-test-vdd         Verify CGVirtualDisplay + ScreenCaptureKit capture & cleanup
+      --mic-self-test         Verify macOS virtual microphone sink + Opus decode & cleanup
       --check-permissions     Print Screen Recording & Accessibility TCC permission status
       --request-permissions   Trigger macOS Screen Recording & Accessibility prompt if missing
       --help, -h              Show this help
@@ -288,6 +289,7 @@ private func runCLI() -> Int32 {
     var restoreDisplays = false
     var restoreAudio = false
     var selfTestVDD = false
+    var selfTestMic = false
     var checkPermissions = false
     var requestPermissions = false
 
@@ -327,6 +329,8 @@ private func runCLI() -> Int32 {
             restoreAudio = true
         case "--self-test-vdd":
             selfTestVDD = true
+        case "--mic-self-test":
+            selfTestMic = true
         case "--check-permissions":
             checkPermissions = true
         case "--request-permissions":
@@ -346,6 +350,9 @@ private func runCLI() -> Int32 {
     }
     if selfTestVDD {
         return runVirtualDisplaySelfTest()
+    }
+    if selfTestMic {
+        return runMicrophoneSinkSelfTest()
     }
     if checkPermissions || requestPermissions {
         printPermissionDiagnostics(prompt: requestPermissions)

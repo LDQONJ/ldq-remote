@@ -2697,11 +2697,12 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertTrue(linuxCfg.supportsStreamMicrophone)
         var macMicCfg = ViewerConfig()
         macMicCfg.hostOs = "darwin"
-        XCTAssertFalse(macMicCfg.supportsStreamMicrophone)
+        XCTAssertTrue(macMicCfg.supportsStreamMicrophone)
         var androidMicCfg = ViewerConfig()
         androidMicCfg.hostOs = "android"
         XCTAssertFalse(androidMicCfg.supportsStreamMicrophone)
         XCTAssertTrue(MicrophoneState.streaming.hint(isLinuxHost: true).contains("LDQ Remote Microphone"))
+        XCTAssertTrue(MicrophoneState.streaming.hint(isLinuxHost: false, isMacHost: true).contains("LDQ Remote Microphone"))
         XCTAssertTrue(MicrophoneState.streaming.hint(isLinuxHost: false).contains("CABLE Output"))
         var linuxMicSession = MicrophoneSession()
         linuxMicSession.begin(codec: .pcm)
@@ -2711,6 +2712,15 @@ final class ViewerCoreTests: XCTestCase {
             XCTAssertTrue(msg.contains("PipeWire"))
         } else {
             XCTFail("Expected failed state on Linux NO_CABLE status")
+        }
+        var macMicSession = MicrophoneSession()
+        macMicSession.begin(codec: .pcm)
+        _ = macMicSession.authorize(macMicSession.request, now: 100)
+        macMicSession.acknowledge(Data([0, 0, 0, 1, 2]), now: 120, isLinuxHost: false, isMacHost: true)
+        if case .failed(let msg) = macMicSession.state {
+            XCTAssertTrue(msg.contains("虚拟麦克风驱动"))
+        } else {
+            XCTFail("Expected failed state on macOS NO_CABLE status")
         }
 
         linuxCfg.setDisplayOverride("Wayland-1", width: 2048, height: 1152, scalePercent: 125, followWindow: true)

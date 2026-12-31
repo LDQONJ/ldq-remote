@@ -623,7 +623,7 @@ public struct ViewerConfig: Codable, Equatable, Sendable {
     }
 
     public var supportsStreamMicrophone: Bool {
-        isHostWindows || isHostLinux
+        isHostWindows || isHostLinux || isHostDarwin
     }
 
     public var isStreamOnlyHost: Bool {

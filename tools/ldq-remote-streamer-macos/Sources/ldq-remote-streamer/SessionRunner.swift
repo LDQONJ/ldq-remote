@@ -598,8 +598,19 @@ final class StreamServerRuntime {
         let recvThread = Thread { [weak self] in
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0)
             guard let self else { return }
+            let micSink = HostMicrophoneSink(allowAudioSession: self.sessionMode != .loginWindow)
+            defer { micSink.close() }
+            let sendMicStatus: HostMicrophoneSink.StatusReply = { req, status in
+                var pkt = Data(capacity: 5)
+                writeUInt32BE(req, into: &pkt)
+                pkt.append(status)
+                if !sendPacket(MsgType.micStatus.rawValue, pkt) {
+                    state.requestStop()
+                }
+            }
             while !state.shouldStop(globalShutdown: self.shutdownFlag) {
                 if !SocketIO.waitReadable(fd: clientFD, timeoutMs: 100) {
+                    micSink.expire()
                     continue
                 }
                 guard let hdr = SocketIO.recvExact(fd: clientFD, count: 5) else {
@@ -745,6 +756,9 @@ final class StreamServerRuntime {
                 case MsgType.imeToggle.rawValue:
                     let reqMode = StreamProtocol.parseImeToggle(body) ?? .unknown
                     caretProbe.requestImeToggle(requestedMode: reqMode)
+
+                case MsgType.micControl.rawValue, MsgType.micFrame.rawValue:
+                    micSink.receive(type: msgType, body: body, reply: sendMicStatus)
 
                 default:
                     break

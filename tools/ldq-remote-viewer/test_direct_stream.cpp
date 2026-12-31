@@ -2244,8 +2244,20 @@ void testHudControlPanelSubLabels() {
   hud.updateMicrophone(MicState::NoCable);
   assert(hud.panelHitSubLabelForTest(L"麦克风重定向").find(L"PipeWire") != std::wstring::npos);
   hud.updateMicrophone(MicState::Off);
+  // macOS host also supports stream microphone redirection with built-in HAL driver hints.
+  auto macMicCfg = cfg;
+  macMicCfg.hostOs = "darwin";
+  hud.updateState(macMicCfg, tP2pOnly, 1920, 1080, true, false, false, false, {});
+  assert(hud.hasPanelHitLabel(L"麦克风重定向"));
+  assert(hud.hasPanelHitLabel(L"显示麦克风悬浮按钮"));
+  assert(hud.hasPanelHitLabel(L"Opus"));
+  hud.updateMicrophone(MicState::Streaming);
+  assert(hud.panelHitSubLabelForTest(L"麦克风重定向").find(L"LDQ Remote Microphone") != std::wstring::npos);
+  hud.updateMicrophone(MicState::NoCable);
+  assert(hud.panelHitSubLabelForTest(L"麦克风重定向").find(L"虚拟麦克风驱动") != std::wstring::npos);
+  hud.updateMicrophone(MicState::Off);
   auto other = cfg;
-  for (const char* os : {"darwin", "android"}) {
+  for (const char* os : {"android"}) {
     other.hostOs = os;
     hud.updateState(other, tP2pOnly, 1920, 1080, true, false, false, false, {});
     assert(!hud.hasPanelHitLabel(L"麦克风重定向"));

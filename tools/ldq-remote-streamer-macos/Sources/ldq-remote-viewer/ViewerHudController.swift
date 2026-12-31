@@ -5367,7 +5367,7 @@ final class ViewerHudController: NSObject {
             addCard(paddingH: 12, paddingV: 4) { stack in
                 let micRow = HudUiFactory.makeToggleRow(
                     title: "麦克风重定向",
-                    subtitle: isViewOnly ? "请先退出仅观看" : micState.hint(isLinuxHost: config.isHostLinux),
+                    subtitle: isViewOnly ? "请先退出仅观看" : micState.hint(isLinuxHost: config.isHostLinux, isMacHost: config.isHostDarwin),
                     isOn: micState.enabled,
                     isEnabled: !isViewOnly,
                     palette: palette

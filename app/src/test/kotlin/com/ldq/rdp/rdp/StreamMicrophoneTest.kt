@@ -234,13 +234,15 @@ class StreamMicrophoneTest {
 
     assertTrue(win.supportsStreamMicrophone)
     assertTrue(linux.supportsStreamMicrophone)
-    assertTrue(!mac.supportsStreamMicrophone)
+    assertTrue(mac.supportsStreamMicrophone)
     assertTrue(!android.supportsStreamMicrophone)
     assertTrue(!linuxRdp.supportsStreamMicrophone)
 
     assertTrue(MicState.STREAMING.hintForHost(isLinuxHost = false).contains("CABLE Output"))
     assertTrue(MicState.STREAMING.hintForHost(isLinuxHost = true).contains("LDQ Remote Microphone"))
+    assertTrue(MicState.STREAMING.hintForHost(isLinuxHost = false, isMacOsHost = true).contains("LDQ Remote Microphone"))
     assertTrue(MicState.NO_CABLE.hintForHost(isLinuxHost = false).contains("VB-CABLE"))
     assertTrue(MicState.NO_CABLE.hintForHost(isLinuxHost = true).contains("PipeWire"))
+    assertTrue(MicState.NO_CABLE.hintForHost(isLinuxHost = false, isMacOsHost = true).contains("虚拟麦克风驱动"))
   }
 }

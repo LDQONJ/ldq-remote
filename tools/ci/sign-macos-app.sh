@@ -234,6 +234,14 @@ fi
 sign_helper_if_present "com.ldq.remote.termviewer" "ldq-term-viewer"
 sign_helper_if_present "com.ldq.remote.termhost" "ldq-term-host"
 
+AUDIO_DRIVER_BUNDLE="${APP_DIR}/Contents/Resources/LDQRemoteAudio.driver"
+if [[ -d "${AUDIO_DRIVER_BUNDLE}" ]]; then
+  if [[ -f "${AUDIO_DRIVER_BUNDLE}/Contents/MacOS/LDQRemoteAudio" ]]; then
+    chmod +x "${AUDIO_DRIVER_BUNDLE}/Contents/MacOS/LDQRemoteAudio"
+  fi
+  sign_item "com.ldq.remote.audio" "${AUDIO_DRIVER_BUNDLE}"
+fi
+
 BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_DIR}/Contents/Info.plist" 2>/dev/null || echo 'com.ldq.remote.desktop')"
 if [[ -f "${MACOS_DIR}/ldq-remote" ]]; then
   chmod +x "${MACOS_DIR}/ldq-remote"
@@ -255,6 +263,7 @@ if [[ "$PIN_SELF_SIGNED_LEAF" -eq 1 && -n "$LEAF_SHA1" ]]; then
     "${MACOS_DIR}/ldq-term-viewer" \
     "${HELPERS_DIR}/ldq-term-host" \
     "${MACOS_DIR}/ldq-term-host" \
+    "${APP_DIR}/Contents/Resources/LDQRemoteAudio.driver" \
     "$APP_DIR"; do
     [[ -e "$check_target" ]] || continue
     [[ -L "$check_target" ]] && continue

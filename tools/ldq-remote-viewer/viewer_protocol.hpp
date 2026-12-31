@@ -227,7 +227,7 @@ struct ViewerConfig {
     return hostOs.empty() || hostOs == "windows" || hostOs == "win";
   }
   bool supportsStreamMicrophone() const {
-    return isWindowsHost() || isLinuxHost();
+    return isWindowsHost() || isLinuxHost() || isMacHost();
   }
   bool isStreamOnlyHost() const {
     return isMacHost() || isAndroidHost();

@@ -500,6 +500,158 @@ async function handleInstallVbCableClick(btn) {
   }
 }
 
+let macAudioDriverStatus = null;
+let macAudioDriverLoaded = false;
+let macAudioDriverLoading = false;
+
+function renderMacAudioDriverStatus(st) {
+  const detailEl = document.getElementById("macAudioSettingsDetail");
+  const stateTagEl = document.getElementById("macAudioStateTag");
+  const installBtn = document.getElementById("installMacAudioBtn");
+  const uninstallBtn = document.getElementById("uninstallMacAudioBtn");
+  const refreshBtn = document.getElementById("refreshMacAudioBtn");
+  if (!detailEl || !installBtn) return;
+  if (!st) {
+    if (stateTagEl) {
+      stateTagEl.textContent = "检测中";
+      stateTagEl.className = "tag";
+    }
+    detailEl.textContent = "检测中...";
+    installBtn.classList.add("hidden");
+    uninstallBtn?.classList.add("hidden");
+    if (refreshBtn) refreshBtn.disabled = false;
+    return;
+  }
+  const state = st.state || (st.installed ? (st.active ? "ready" : "not_loaded") : "not_installed");
+  if (stateTagEl) {
+    if (state === "ready") {
+      stateTagEl.textContent = "已就绪";
+      stateTagEl.className = "tag tag-success";
+    } else if (state === "update_available") {
+      stateTagEl.textContent = "可更新";
+      stateTagEl.className = "tag tag-warn";
+    } else if (state === "not_loaded") {
+      stateTagEl.textContent = "待加载";
+      stateTagEl.className = "tag tag-warn";
+    } else if (state === "blackhole_fallback") {
+      stateTagEl.textContent = "BlackHole 兼容";
+      stateTagEl.className = "tag tag-success";
+    } else {
+      stateTagEl.textContent = "未安装";
+      stateTagEl.className = "tag";
+    }
+  }
+  detailEl.textContent = st.detail || (st.installed ? "LDQ Remote Microphone 驱动已安装" : "未安装虚拟麦克风驱动");
+  if (state === "ready") {
+    installBtn.classList.add("hidden");
+  } else if (state === "update_available") {
+    installBtn.textContent = "更新驱动";
+    installBtn.classList.remove("hidden");
+  } else if (state === "not_loaded") {
+    installBtn.textContent = "重新加载驱动";
+    installBtn.classList.remove("hidden");
+  } else if (st.bundledAvailable) {
+    installBtn.textContent = "安装驱动";
+    installBtn.classList.remove("hidden");
+  } else {
+    installBtn.classList.add("hidden");
+  }
+  if (uninstallBtn) {
+    uninstallBtn.classList.toggle("hidden", !st.installed);
+  }
+  if (refreshBtn) refreshBtn.disabled = false;
+}
+
+async function refreshMacAudioDriverStatus(showToastOnDone = false) {
+  if (macAudioDriverLoading) return macAudioDriverStatus;
+  const api = appApi();
+  if (!api?.GetMacAudioDriverStatus) return null;
+  macAudioDriverLoading = true;
+  const refreshBtn = document.getElementById("refreshMacAudioBtn");
+  if (refreshBtn) refreshBtn.disabled = true;
+  try {
+    const st = await api.GetMacAudioDriverStatus();
+    macAudioDriverStatus = st;
+    macAudioDriverLoaded = true;
+    renderMacAudioDriverStatus(st);
+    if (showToastOnDone) {
+      if (st.state === "ready") showToast("LDQ Remote Microphone 驱动已就绪");
+      else if (st.state === "update_available") showToast("检测到新版虚拟麦克风驱动，可一键更新");
+      else if (st.state === "not_loaded") showToast("驱动已安装但尚未被 CoreAudio 加载，请点击重新加载", true);
+      else if (st.state === "blackhole_fallback") showToast("当前检测到 BlackHole 2ch，可一键安装内置独立麦克风驱动");
+      else showToast("尚未安装 macOS 虚拟麦克风驱动");
+    }
+    return st;
+  } catch (err) {
+    if (showToastOnDone) {
+      showToast(`检测虚拟麦克风驱动失败：${err?.message || err}`, true);
+    }
+    return null;
+  } finally {
+    macAudioDriverLoading = false;
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+}
+
+function ensureMacAudioDriverStatusLoaded() {
+  if (macAudioDriverLoaded || macAudioDriverLoading) return;
+  void refreshMacAudioDriverStatus(false);
+}
+
+async function handleInstallMacAudioDriverClick(btn) {
+  const api = appApi();
+  if (!api?.InstallMacAudioDriver) return;
+  const st = macAudioDriverStatus;
+  const actionLabel = st?.state === "update_available" ? "更新" : st?.state === "not_loaded" ? "重新加载" : "安装";
+  const ok = window.confirm(
+    `即将${actionLabel} LDQ Remote Microphone 虚拟麦克风驱动，并短暂重载系统音频服务。\n是否继续？`
+  );
+  if (!ok) return;
+  try {
+    btn.disabled = true;
+    const res = await api.InstallMacAudioDriver();
+    if (res?.status) {
+      macAudioDriverStatus = res.status;
+      macAudioDriverLoaded = true;
+      renderMacAudioDriverStatus(res.status);
+    } else {
+      await refreshMacAudioDriverStatus(false);
+    }
+    showToast(res?.message || `虚拟麦克风驱动${actionLabel}完成`);
+  } catch (err) {
+    showToast(`${actionLabel}虚拟麦克风驱动失败：${err?.message || err}`, true);
+    await refreshMacAudioDriverStatus(false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function handleUninstallMacAudioDriverClick(btn) {
+  const api = appApi();
+  if (!api?.UninstallMacAudioDriver) return;
+  const ok = window.confirm(
+    "即将卸载 LDQ Remote Audio 虚拟麦克风驱动，并短暂重载系统音频服务。\n卸载后其他设备将无法向本机转发麦克风，是否继续？"
+  );
+  if (!ok) return;
+  try {
+    btn.disabled = true;
+    const res = await api.UninstallMacAudioDriver();
+    if (res?.status) {
+      macAudioDriverStatus = res.status;
+      macAudioDriverLoaded = true;
+      renderMacAudioDriverStatus(res.status);
+    } else {
+      await refreshMacAudioDriverStatus(false);
+    }
+    showToast(res?.message || "虚拟麦克风驱动已卸载");
+  } catch (err) {
+    showToast(`卸载虚拟麦克风驱动失败：${err?.message || err}`, true);
+    await refreshMacAudioDriverStatus(false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 function renderStatusOverview(snap) {
   const verEl = document.getElementById("sidebarAppVersion");
   if (verEl && snap.appVersion) {
@@ -648,6 +800,11 @@ function renderStatusOverview(snap) {
   }
   document.getElementById("hostMacPermDivider")?.classList.toggle("hidden", !isDarwinHost);
   document.getElementById("hostMacPermRow")?.classList.toggle("hidden", !isDarwinHost);
+  document.getElementById("hostMacAudioDivider")?.classList.toggle("hidden", !isDarwinHost);
+  document.getElementById("hostMacAudioRow")?.classList.toggle("hidden", !isDarwinHost);
+  if (isDarwinHost) {
+    ensureMacAudioDriverStatusLoaded();
+  }
   const macDetailEl = document.getElementById("macPermSettingsDetail");
   const upgDaemonBtn = document.getElementById("upgradeMacDaemonBtn");
   const daemonInstalled = Boolean(macPerms?.systemDaemonInstalled);
@@ -2734,6 +2891,24 @@ function wireEvents() {
   if (installVbBtn) {
     installVbBtn.onclick = async () => {
       await handleInstallVbCableClick(installVbBtn);
+    };
+  }
+  const refreshMacAudioBtn = document.getElementById("refreshMacAudioBtn");
+  if (refreshMacAudioBtn) {
+    refreshMacAudioBtn.onclick = async () => {
+      await refreshMacAudioDriverStatus(true);
+    };
+  }
+  const installMacAudioBtn = document.getElementById("installMacAudioBtn");
+  if (installMacAudioBtn) {
+    installMacAudioBtn.onclick = async () => {
+      await handleInstallMacAudioDriverClick(installMacAudioBtn);
+    };
+  }
+  const uninstallMacAudioBtn = document.getElementById("uninstallMacAudioBtn");
+  if (uninstallMacAudioBtn) {
+    uninstallMacAudioBtn.onclick = async () => {
+      await handleUninstallMacAudioDriverClick(uninstallMacAudioBtn);
     };
   }
 
@@ -6608,7 +6783,7 @@ function syncRemoteEditorUI() {
       : "开启音频重定向后生效；切出窗口时自动静音";
   }
   document.getElementById("reMicrophoneRow").classList.toggle("hidden", isStream || isHeadless);
-  const showStreamMicOpts = !isHeadless && isStream && (!editorState.hostOS || editorState.hostOS === "windows" || editorState.hostOS === "linux");
+  const showStreamMicOpts = !isHeadless && isStream && (!editorState.hostOS || editorState.hostOS === "windows" || editorState.hostOS === "linux" || editorState.hostOS === "darwin");
   const showMicFloatingRow = document.getElementById("reShowMicFloatingRow");
   if (showMicFloatingRow) showMicFloatingRow.classList.toggle("hidden", !showStreamMicOpts);
   const micCodecField = document.getElementById("reMicCodecField");

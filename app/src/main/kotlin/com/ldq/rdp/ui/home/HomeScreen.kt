@@ -5298,7 +5298,7 @@ private class ProfileEditorFormState(
     get() = !isAndroidHost && !isMacOsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
 
   val supportsStreamMicrophone: Boolean
-    get() = !isAndroidHost && !isMacOsHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
+    get() = !isAndroidHost && sessionProtocol == SessionProtocol.DIRECT_STREAM
 
   val hasLegacyFallbackRelay: Boolean = relayPool.isEmpty() && initial.resolvedRelayServers().isNotEmpty()
 

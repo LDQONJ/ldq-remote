@@ -1949,7 +1949,9 @@ class RemoteViewerApp {
       case 2:
         return stopMicrophone(cfg_.isLinuxHost()
                                   ? "远端音频服务不可用（需 PipeWire 或 PulseAudio）"
-                                  : "远端需安装并启用 VB-CABLE");
+                                  : cfg_.isMacHost()
+                                        ? "远端需安装虚拟麦克风驱动（可在远端设置中一键安装）"
+                                        : "远端需安装并启用 VB-CABLE");
       case 3: return stopMicrophone("远端虚拟麦克风正被其他会话占用");
       case 5: return stopMicrophone("请将远端默认播放设备改为实际扬声器");
       default: return stopMicrophone("请检查远端虚拟音频设备");
@@ -1987,7 +1989,7 @@ class RemoteViewerApp {
       micOpusEncoder_.reset();
       return stopMicrophone("请检查本机默认麦克风和录音权限");
     }
-    micHint_ = cfg_.isLinuxHost()
+    micHint_ = (cfg_.isLinuxHost() || cfg_.isMacHost())
                    ? "传输中，远端应用请选择 LDQ Remote Microphone"
                    : "传输中，远端应用请选择 CABLE Output";
     refreshHudSnapshot();

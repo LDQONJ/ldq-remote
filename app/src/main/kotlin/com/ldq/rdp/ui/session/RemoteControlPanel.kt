@@ -2700,7 +2700,7 @@ internal fun RemoteSessionControlPanelCard(
                       ) {
                         MinimalSwitchRow(
                           title = "麦克风重定向",
-                          subtitle = if (viewOnly) "请先退出仅观看" else micState.hintForHost(profile.isLinuxHost),
+                          subtitle = if (viewOnly) "请先退出仅观看" else micState.hintForHost(profile.isLinuxHost, profile.isMacOsHost),
                           checked = micState.enabled,
                           enabled = isConnected && !viewOnly,
                           onCheckedChange = onToggleMicrophone,

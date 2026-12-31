@@ -219,6 +219,13 @@ if [[ -d "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Sources/ldq-term-viewer/R
   mkdir -p "${RES_DIR}/fonts"
   cp "${REPO_ROOT}/tools/ldq-remote-streamer-macos/Sources/ldq-term-viewer/Resources/fonts/"* "${RES_DIR}/fonts/"
 fi
+if [[ -f "${REPO_ROOT}/tools/ldq-remote-streamer-macos/AudioDriver/build_driver.sh" ]]; then
+  echo "[pkg] Building LDQRemoteAudio.driver (CoreAudio HAL virtual microphone, universal)..."
+  bash "${REPO_ROOT}/tools/ldq-remote-streamer-macos/AudioDriver/build_driver.sh" \
+    --out-dir "${RES_DIR}" \
+    --arch universal \
+    --version "${CLEAN_SEMVER}"
+fi
 
 cat > "${RES_DIR}/zh_CN.lproj/InfoPlist.strings" << 'EOF'
 CFBundleName = "LDQ远程";
@@ -444,6 +451,27 @@ if [ -d "$TARGET_APP/Contents/Helpers/LDQ远程后台服务.app" ]; then
 fi
 if [ -d "$TARGET_APP/Contents/Helpers/LDQ远程终端.app" ]; then
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP/Contents/Helpers/LDQ远程终端.app" >/dev/null 2>&1 || true
+fi
+
+# Install or update bundled CoreAudio HAL virtual microphone driver (no reboot required;
+# only restarts coreaudiod on first install or when driver binary hash changes).
+AUDIO_DRV_SRC="$TARGET_APP/Contents/Resources/LDQRemoteAudio.driver"
+AUDIO_DRV_DST="/Library/Audio/Plug-Ins/HAL/LDQRemoteAudio.driver"
+if [ -d "$AUDIO_DRV_SRC" ] && [ -f "$AUDIO_DRV_SRC/Contents/MacOS/LDQRemoteAudio" ]; then
+  SRC_SHA="$(/usr/bin/shasum -a 256 "$AUDIO_DRV_SRC/Contents/MacOS/LDQRemoteAudio" 2>/dev/null | /usr/bin/awk '{print $1}')"
+  DST_SHA=""
+  if [ -f "$AUDIO_DRV_DST/Contents/MacOS/LDQRemoteAudio" ]; then
+    DST_SHA="$(/usr/bin/shasum -a 256 "$AUDIO_DRV_DST/Contents/MacOS/LDQRemoteAudio" 2>/dev/null | /usr/bin/awk '{print $1}')"
+  fi
+  if [ -n "$SRC_SHA" ] && [ "$SRC_SHA" != "$DST_SHA" ]; then
+    /bin/mkdir -p "/Library/Audio/Plug-Ins/HAL" >/dev/null 2>&1 || true
+    /bin/rm -rf "$AUDIO_DRV_DST" >/dev/null 2>&1 || true
+    if /usr/bin/ditto "$AUDIO_DRV_SRC" "$AUDIO_DRV_DST" >/dev/null 2>&1; then
+      /usr/sbin/chown -R root:wheel "$AUDIO_DRV_DST" >/dev/null 2>&1 || true
+      /usr/bin/xattr -cr "$AUDIO_DRV_DST" >/dev/null 2>&1 || true
+      /usr/bin/killall -9 coreaudiod >/dev/null 2>&1 || true
+    fi
+  fi
 fi
 
 if [ "${LDQ_PKG_FROM_SELF_UPDATER:-0}" = "1" ] || [ -f "/var/run/ldq-remote-self-updater.active" ]; then
