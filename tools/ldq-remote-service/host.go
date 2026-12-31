@@ -169,6 +169,7 @@ type HostService struct {
 	extend             *ExtendDisplayManager
 	activeConnsMu              sync.Mutex
 	activeConns                map[*quic.Conn]string
+	activeConnMuxes            map[*quic.Conn]*mediaMuxPacketConn
 	activeServiceConns         map[*quic.Conn]int
 	extendConns                map[*quic.Conn]bool
 	fwdConns                   map[*quic.Conn]*hostForwardConn
@@ -476,6 +477,7 @@ func StartHost(cfg HostConfig) (*HostService, error) {
 		lanPairPortBound:   0,
 		overlaySlots:       make(map[string]*hostOverlaySlot),
 		activeConns:        make(map[*quic.Conn]string),
+		activeConnMuxes:    make(map[*quic.Conn]*mediaMuxPacketConn),
 		activeServiceConns: make(map[*quic.Conn]int),
 		extendConns:        make(map[*quic.Conn]bool),
 		fwdConns:           make(map[*quic.Conn]*hostForwardConn),
@@ -596,6 +598,33 @@ func (h *HostService) hasActiveConns() bool {
 	n := len(h.activeConns)
 	h.activeConnsMu.Unlock()
 	return n > 0
+}
+
+// hasActiveConnsForFamily reports whether any active QUIC session is currently riding on
+// the primary transport slot for fam ("v4" or "v6"). Unclassified synthetic/test connections
+// (where activeConnMuxes[conn] is nil) conservatively block all families.
+func (h *HostService) hasActiveConnsForFamily(fam string) bool {
+	if h == nil {
+		return false
+	}
+	h.dsMu.RLock()
+	var targetMux *mediaMuxPacketConn
+	if fam == "v4" && h.slot4 != nil {
+		targetMux = h.slot4.mux
+	} else if fam == "v6" && h.slot6 != nil {
+		targetMux = h.slot6.mux
+	}
+	h.dsMu.RUnlock()
+
+	h.activeConnsMu.Lock()
+	defer h.activeConnsMu.Unlock()
+	for conn := range h.activeConns {
+		m := h.activeConnMuxes[conn]
+		if m == nil || (targetMux != nil && m == targetMux) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *HostService) acquireServiceConnActive(conn *quic.Conn) func() {
@@ -3205,7 +3234,7 @@ func (h *HostService) rebindTransportFamily(fam string, consecutiveTimeoutBump b
 	if h.isClosed() || parentCtx == nil || parentCtx.Err() != nil || tlsCfg == nil || qCfg == nil || (onControlMux == nil && onControl == nil) || onConn == nil {
 		return 0, 0, "", "", false
 	}
-	if h.isUpdating() || h.hasActiveConns() || h.pairing.HasActiveSession() {
+	if h.isUpdating() || h.hasActiveConnsForFamily(fam) || h.pairing.HasActiveSession() {
 		return 0, 0, "", "", false
 	}
 
@@ -3415,7 +3444,7 @@ func formatBoundAddrDesc(bound string, port int, fallbackHost string) string {
 }
 
 func (h *HostService) evaluateTransportHealth(ctx context.Context) {
-	if h == nil || ctx == nil || ctx.Err() != nil || h.isClosed() || h.isUpdating() || h.hasActiveConns() || h.pairing.HasActiveSession() {
+	if h == nil || ctx == nil || ctx.Err() != nil || h.isClosed() || h.isUpdating() || h.pairing.HasActiveSession() {
 		return
 	}
 	h.dsMu.RLock()
@@ -3449,7 +3478,7 @@ func (h *HostService) evaluateTransportHealth(ctx context.Context) {
 	reboundFam := make(map[string]bool)
 
 	checkIPChange := func(fam, curBound, wantIP string, tracked bool) {
-		if !tracked {
+		if !tracked || h.hasActiveConnsForFamily(fam) {
 			return
 		}
 		h.healthMu.Lock()
@@ -3533,7 +3562,7 @@ func (h *HostService) evaluateTransportHealth(ctx context.Context) {
 		h.healthMu.Unlock()
 	}
 	checkHeartbeatTimeout := func(fam string, hasSlot bool, targetCount int) {
-		if !hasSlot || targetCount == 0 || reboundFam[fam] {
+		if !hasSlot || targetCount == 0 || reboundFam[fam] || h.hasActiveConnsForFamily(fam) {
 			return
 		}
 		h.healthMu.Lock()
@@ -5939,6 +5968,10 @@ func (h *HostService) handleAggressivePunchPlan(plan *AggressivePunchPlan, clien
 				}
 			}
 		}
+		if len(targets) > 0 {
+			log.Printf("[host] 🔥 响应控制端强力 P2P 打洞协同: act=burst nat=%s basePort=%d targets=%d first=%s round=%d pairing=%v pid=%s",
+				plan.ClientNat, plan.BasePort, len(targets), targets[0].String(), plan.Round, isPairing, pid)
+		}
 		h.launchHostPunchBurstAggressive(targets, normFP, pid, purpose, punchSecret)
 		return
 	}
@@ -6187,8 +6220,9 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 		poolSize = 192
 	}
 
-	// Synchronously measure the secondary WAN's live ephemeral BasePort immediately before opening pool sockets,
-	// and push updated host_nat so client retargets its active scan onto the exact current BasePort.
+	// Synchronously measure live ephemeral BasePort (primary WAN + secondary WANs) immediately before
+	// opening pool sockets, and push updated host_nat so client retargets its active scan onto the
+	// exact current CGNAT port range instead of a stale hours-old main socket port.
 	if !h.allowsLoopbackAggressiveTarget(clientTargets[0]) {
 		h.hostNatMu.Lock()
 		secCopy := make(map[string]*net.UDPAddr, len(h.hostSecondarySTUNTargets))
@@ -6198,12 +6232,23 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 			}
 		}
 		primaryPubIP := h.hostNatResult.PublicIP
+		primaryBasePort := h.hostNatResult.BasePort
 		h.hostNatMu.Unlock()
 
-		if len(secCopy) > 0 {
+		srv4, _ := h.getServerTargets()
+		var primarySrvTarget *net.UDPAddr
+		primarySrvSec := ""
+		if len(srv4) > 0 && srv4[0] != nil {
+			primarySrvTarget = srv4[0]
+			primarySrvSec, _ = h.secretForServerAddr(primarySrvTarget)
+		}
+		canProbePrimary := primarySrvTarget != nil && h.identity != nil && h.cfg.Room != ""
+
+		if len(secCopy) > 0 || canProbePrimary {
 			preCtx, preCancel := context.WithTimeout(slotCtx, 450*time.Millisecond)
 			var preMu sync.Mutex
 			freshByIP := make(map[string]*net.UDPAddr)
+			var freshPrimary *net.UDPAddr
 			var preWg sync.WaitGroup
 			for _, ft := range secCopy {
 				preWg.Add(1)
@@ -6221,8 +6266,31 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 					}
 				}(ft)
 			}
+			if canProbePrimary {
+				preWg.Add(1)
+				go func(target *net.UDPAddr, sec string) {
+					defer preWg.Done()
+					if ob := probeExtraSocketLDQServer(preCtx, h.cfg.BindIP, h.cfg.Room, h.identity.Fingerprint, sec, target); ob != nil && ob.IP != nil && ob.Port > 0 {
+						if v4 := ob.IP.To4(); v4 != nil {
+							preMu.Lock()
+							freshPrimary = &net.UDPAddr{IP: net.IPv4(v4[0], v4[1], v4[2], v4[3]).To4(), Port: ob.Port}
+							preMu.Unlock()
+						}
+					}
+				}(primarySrvTarget, primarySrvSec)
+			}
 			preWg.Wait()
 			preCancel()
+
+			pairKey := ""
+			if isPairing {
+				if active, lk, _, _, _, _ := h.pairing.ActiveCredentials(); active {
+					pairKey = lk
+				}
+			}
+			primaryPortShifted := freshPrimary != nil &&
+				(primaryPubIP == "" || freshPrimary.IP.String() == primaryPubIP) &&
+				freshPrimary.Port != primaryBasePort
 
 			if len(freshByIP) > 0 {
 				var freshList []*net.UDPAddr
@@ -6285,18 +6353,36 @@ func (h *HostService) handleHostPoolPunchPlan(plan *AggressivePunchPlan, normFP,
 				natSnap := h.hostNatResult
 				h.hostNatMu.Unlock()
 
-				log.Printf("[host] 📍 开池前实测副线实时端口: fresh=%v round=%d pid=%s", freshList, plan.Round, pid)
-				pairKey := ""
-				if isPairing {
-					if active, lk, _, _, _, _ := h.pairing.ActiveCredentials(); active {
-						pairKey = lk
-					}
+				if primaryPortShifted {
+					natSnap.PublicIP = freshPrimary.IP.String()
+					natSnap.BasePort = freshPrimary.Port
+					natSnap.ObservedAddrs = mergeObservedAddrStrings([]string{freshPrimary.String()}, collectDistinctPublicEndpointsFromStrings(natSnap.ObservedAddrs, 10))
 				}
+				log.Printf("[host] 📍 开池前实测副线实时端口: fresh=%v primary=%v round=%d pid=%s", freshList, freshPrimary, plan.Round, pid)
 				if h.hasServerTargets() && punchSecret != "" {
 					go h.pushHostNATPacket(normFP, pid, punchSecret, pairKey, natSnap)
 				}
-			} else {
+			} else if primaryPortShifted {
+				h.hostNatMu.Lock()
+				natSnap := h.hostNatResult
+				h.hostNatMu.Unlock()
+				if natSnap.Kind == "" || natSnap.Kind == NATUnknown {
+					natSnap.Kind = NATCone
+				}
+				natSnap.PublicIP = freshPrimary.IP.String()
+				natSnap.BasePort = freshPrimary.Port
+				natSnap.ObservedAddrs = mergeObservedAddrStrings([]string{freshPrimary.String()}, collectDistinctPublicEndpointsFromStrings(natSnap.ObservedAddrs, 10))
+				log.Printf("[host] 📍 开池前实测主线实时端口: fresh=%s (mainBase=%d) round=%d pid=%s", freshPrimary, primaryBasePort, plan.Round, pid)
+				if h.hasServerTargets() && punchSecret != "" {
+					go h.pushHostNATPacket(normFP, pid, punchSecret, pairKey, natSnap)
+				}
+				if len(secCopy) > 0 {
+					h.maybeRefreshStaleEasyHostNATWithSecret(normFP, pid, punchSecret)
+				}
+			} else if len(secCopy) > 0 {
 				log.Printf("[host] ⚠️ 开池前实测副线实时端口超时 (targets=%d round=%d pid=%s)，触发异步 NAT 重探", len(secCopy), plan.Round, pid)
+				h.maybeRefreshStaleEasyHostNATWithSecret(normFP, pid, punchSecret)
+			} else {
 				h.maybeRefreshStaleEasyHostNATWithSecret(normFP, pid, punchSecret)
 			}
 		} else {
@@ -6536,6 +6622,10 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 
 	h.activeConnsMu.Lock()
 	h.activeConns[conn] = normFP
+	if h.activeConnMuxes == nil {
+		h.activeConnMuxes = make(map[*quic.Conn]*mediaMuxPacketConn)
+	}
+	h.activeConnMuxes[conn] = mux
 	h.activeConnsMu.Unlock()
 
 	log.Printf("[host] mTLS 握手通过: remote=%s clientFP=%s", conn.RemoteAddr(), ShortFingerprint(normFP))
@@ -6552,6 +6642,7 @@ func (h *HostService) serveQUICConn(conn *quic.Conn, mux *mediaMuxPacketConn) {
 	defer func() {
 		h.activeConnsMu.Lock()
 		delete(h.activeConns, conn)
+		delete(h.activeConnMuxes, conn)
 		delete(h.activeServiceConns, conn)
 		delete(h.extendConns, conn)
 		delete(h.fwdConns, conn)

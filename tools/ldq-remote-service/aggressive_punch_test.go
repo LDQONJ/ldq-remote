@@ -3597,3 +3597,326 @@ func TestIdleStandbySoftensMultiEgressAggressivePunch(t *testing.T) {
 		}
 	})
 }
+
+func TestHostFirstStaggeredPunchAvoidsInboundFirstNATCollision(t *testing.T) {
+	room := "host-first-cgnat-room"
+	token := "host-first-cgnat-token"
+	srvSecret := "host-first-srv-secret"
+	clientFP := strings.Repeat("1a", 32)
+	hostFP := strings.Repeat("2b", 32)
+
+	// Local mock NAT probe responder so firstConn learns its exact local address.
+	probeSrv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP probeSrv: %v", err)
+	}
+	defer probeSrv.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, remote, rErr := probeSrv.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			pkt, dErr := decodeControlPacket(buf[:n])
+			if dErr != nil || pkt.Type != MsgNatProbe {
+				continue
+			}
+			resp := ControlPacket{
+				Type:     MsgNatProbeResp,
+				Room:     pkt.Room,
+				Seq:      pkt.Seq,
+				Observed: remote.String(),
+			}
+			SignControlPacket(&resp, "ldq-server", srvSecret)
+			if raw, eErr := encodeControlPacket(resp); eErr == nil {
+				_, _ = probeSrv.WriteToUDP(raw, remote)
+			}
+		}
+	}()
+
+	runScenario := func(t *testing.T, hostFirstDelay, dur time.Duration) (*aggressivePoolResult, error) {
+		t.Helper()
+		// Host NAT socket modeling inbound-first 5-tuple collision / silent port remapping:
+		// if a client packet arrives BEFORE the host sends outbound to that client addr,
+		// the 5-tuple is poisoned and all subsequent packets for that client are dropped.
+		hostNAT, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatalf("ListenUDP hostNAT: %v", err)
+		}
+		defer hostNAT.Close()
+
+		var natMu sync.Mutex
+		outboundOpened := make(map[string]bool)
+		poisoned := make(map[string]bool)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				_ = hostNAT.SetReadDeadline(time.Now().Add(1500 * time.Millisecond))
+				n, remote, rErr := hostNAT.ReadFromUDP(buf)
+				if rErr != nil {
+					return
+				}
+				key := remote.String()
+				natMu.Lock()
+				opened := outboundOpened[key]
+				if !opened {
+					poisoned[key] = true
+				}
+				isPoisoned := poisoned[key]
+				natMu.Unlock()
+				if isPoisoned || !opened {
+					continue
+				}
+				pkt, isEnc, ok := decodeVerifiedPunchControlWithEnc(buf[:n], room, NormalizeFingerprint(clientFP), "ldq-punch", token)
+				if !ok || pkt.Type != MsgPunchPing {
+					continue
+				}
+				pong := ControlPacket{
+					Type:       MsgPunchPong,
+					Room:       room,
+					Role:       "host",
+					Mode:       ModeP2P,
+					ProbeRoute: RouteP2PV4,
+					CertFP:     hostFP,
+					Seq:        pkt.Seq,
+					SentNs:     pkt.SentNs,
+					PunchID:    pkt.PunchID,
+				}
+				if raw, eErr := encodePunchPacketCompat(pong, "ldq-punch", token, isEnc); eErr == nil {
+					_, _ = hostNAT.WriteToUDP(raw, remote)
+				}
+			}
+		}()
+
+		callCtx := ctx
+		if hostFirstDelay > 0 {
+			callCtx = withPunchHostFirstDelay(ctx, hostFirstDelay)
+		}
+		hostAddr := hostNAT.LocalAddr().(*net.UDPAddr)
+		return runAggressivePunchPoolMultiMappedWithPurpose(
+			callCtx,
+			"127.0.0.1",
+			1,
+			dur,
+			room,
+			clientFP,
+			hostFP,
+			"ldq-punch",
+			token,
+			"pid-hf-test",
+			[]*net.UDPAddr{hostAddr},
+			probeSrv.LocalAddr().(*net.UDPAddr),
+			srvSecret,
+			nil,
+			func(pubIP string, basePort int, _ []string) {
+				if pubIP == "" || basePort <= 0 {
+					return
+				}
+				key := net.JoinHostPort(pubIP, fmt.Sprintf("%d", basePort))
+				// Simulate relay signaling latency (~30ms) before host sends its first outbound packet
+				// (which opens the host CGNAT 5-tuple if not already poisoned, while being dropped by
+				// client's Port-Restricted Cone until the client sends its own packet).
+				go func() {
+					time.Sleep(30 * time.Millisecond)
+					natMu.Lock()
+					if !poisoned[key] {
+						outboundOpened[key] = true
+					}
+					natMu.Unlock()
+				}()
+			},
+		)
+	}
+
+	t.Run("client_first_fails_under_inbound_collision", func(t *testing.T) {
+		res, err := runScenario(t, 0, 450*time.Millisecond)
+		if res != nil && res.conn != nil {
+			_ = res.conn.Close()
+		}
+		if err == nil {
+			t.Fatalf("expected client-first punch (hostFirstDelay=0) to fail under inbound-first NAT collision, but it succeeded")
+		}
+	})
+
+	t.Run("host_first_succeeds_under_inbound_collision", func(t *testing.T) {
+		res, err := runScenario(t, 180*time.Millisecond, 1100*time.Millisecond)
+		if err != nil {
+			t.Fatalf("expected host-first punch to succeed under inbound-first NAT collision, got err=%v", err)
+		}
+		if res == nil || res.conn == nil {
+			t.Fatalf("expected non-nil winning pool result")
+		}
+		_ = res.conn.Close()
+	})
+}
+
+func TestHostFirstReverseScanDelaysClientSendAndPicksUpRefreshedTarget(t *testing.T) {
+	room := "host-first-rev-room"
+	token := "host-first-rev-token"
+	clientFP := strings.Repeat("3c", 32)
+	hostFP := strings.Repeat("4d", 32)
+
+	oldTarget, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP oldTarget: %v", err)
+	}
+	defer oldTarget.Close()
+
+	freshTarget, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP freshTarget: %v", err)
+	}
+	defer freshTarget.Close()
+
+	var oldPkts atomic.Int32
+	var freshFirstAt atomic.Int64
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			_ = oldTarget.SetReadDeadline(time.Now().Add(2 * time.Second))
+			if _, _, rErr := oldTarget.ReadFromUDP(buf); rErr != nil {
+				return
+			}
+			oldPkts.Add(1)
+		}
+	}()
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			_ = freshTarget.SetReadDeadline(time.Now().Add(2 * time.Second))
+			n, remote, rErr := freshTarget.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			freshFirstAt.CompareAndSwap(0, time.Now().UnixNano())
+			pkt, isEnc, ok := decodeVerifiedPunchControlWithEnc(buf[:n], room, NormalizeFingerprint(clientFP), "ldq-punch", token)
+			if !ok || pkt.Type != MsgPunchPing {
+				continue
+			}
+			pong := ControlPacket{
+				Type:       MsgPunchPong,
+				Room:       room,
+				Role:       "host",
+				Mode:       ModeP2P,
+				ProbeRoute: RouteP2PV4,
+				CertFP:     hostFP,
+				Seq:        pkt.Seq,
+				SentNs:     pkt.SentNs,
+				PunchID:    pkt.PunchID,
+			}
+			if raw, eErr := encodePunchPacketCompat(pong, "ldq-punch", token, isEnc); eErr == nil {
+				_, _ = freshTarget.WriteToUDP(raw, remote)
+			}
+		}
+	}()
+
+	var useFresh atomic.Bool
+	var mappedAt atomic.Int64
+	oldAddr := oldTarget.LocalAddr().(*net.UDPAddr)
+	freshAddr := freshTarget.LocalAddr().(*net.UDPAddr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ctx = withPunchHostFirstDelay(ctx, 180*time.Millisecond)
+
+	res, err := runReverseAggressiveScanTargetsDynamicWithPurpose(
+		ctx,
+		"127.0.0.1",
+		1200*time.Millisecond,
+		room,
+		clientFP,
+		hostFP,
+		"ldq-punch",
+		token,
+		"pid-hf-rev",
+		[]*net.UDPAddr{oldAddr},
+		true,
+		nil,
+		"",
+		nil,
+		func(_ string, _ int, _ []string) {
+			mappedAt.Store(time.Now().UnixNano())
+			go func() {
+				time.Sleep(35 * time.Millisecond)
+				useFresh.Store(true)
+			}()
+		},
+		func() ([]*net.UDPAddr, string) {
+			if useFresh.Load() {
+				return []*net.UDPAddr{freshAddr}, freshAddr.String()
+			}
+			return []*net.UDPAddr{oldAddr}, oldAddr.String()
+		},
+	)
+	if err != nil {
+		t.Fatalf("expected host-first reverse scan to win on refreshed target, got err=%v", err)
+	}
+	if res == nil || res.conn == nil {
+		t.Fatalf("expected non-nil reverse scan result")
+	}
+	_ = res.conn.Close()
+
+	if oldPkts.Load() != 0 {
+		t.Fatalf("expected 0 packets sent to stale oldTarget during hostFirstDelay, got %d", oldPkts.Load())
+	}
+	elapsed := time.Duration(freshFirstAt.Load() - mappedAt.Load())
+	if elapsed < 120*time.Millisecond {
+		t.Fatalf("expected client reverse scan to wait for hostFirstDelay (~180ms), but first packet arrived after only %v", elapsed)
+	}
+}
+
+func TestSendKeepaliveJoinIncludesStunMultiEgressAddrs(t *testing.T) {
+	mockSrv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatalf("ListenUDP mockSrv: %v", err)
+	}
+	defer mockSrv.Close()
+
+	slot4, err := newFamilyTransportSlot("v4", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("newFamilyTransportSlot: %v", err)
+	}
+	srvAddr := mockSrv.LocalAddr().(*net.UDPAddr)
+	ds := buildDualStackSnapshot(slot4, nil)
+	defer ds.close()
+	sess := &ClientSession{
+		cfg: ClientConfig{
+			Room:            "keepalive-multi-egress-room",
+			Mode:            ModeP2P,
+			PeerFingerprint: strings.Repeat("aa", 32),
+		},
+		identity: &DeviceIdentity{
+			Fingerprint: strings.Repeat("bb", 32),
+		},
+		ds:             ds,
+		srvAddrs4:      []*net.UDPAddr{srvAddr},
+		srvSecrets:     map[string]string{srvAddr.String(): "srv-secret"},
+		stunLocalAddrs: []string{"58.251.30.114:46421", "58.251.30.116:46422"},
+	}
+
+	sess.sendKeepaliveJoin()
+
+	_ = mockSrv.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 4096)
+	n, _, err := mockSrv.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("ReadFromUDP keepalive join: %v", err)
+	}
+	pkt, err := decodeControlPacket(buf[:n])
+	if err != nil {
+		t.Fatalf("decodeControlPacket: %v", err)
+	}
+	if pkt.Type != MsgJoin {
+		t.Fatalf("expected MsgJoin, got %q", pkt.Type)
+	}
+	if len(pkt.LocalAddrs) < 2 || pkt.LocalAddrs[0] != "58.251.30.114:46421" || pkt.LocalAddrs[1] != "58.251.30.116:46422" {
+		t.Fatalf("expected STUN multi-egress addrs at front of keepalive MsgJoin.LocalAddrs, got %v", pkt.LocalAddrs)
+	}
+}

@@ -1846,3 +1846,184 @@ func TestP2PLockedSuppressesInitialRelayFallbackUntilManualRelay(t *testing.T) {
 			allowFallbackAfterDisable, disableAutoAfterDisable)
 	}
 }
+
+func TestHostActiveV4ConnDoesNotBlockDeadV6PrefixRebind(t *testing.T) {
+	if probeLn, err := listenUDP6Strict(&net.UDPAddr{IP: net.IPv6loopback, Port: 0}); err != nil {
+		t.Skipf("IPv6 loopback unavailable in environment: %v", err)
+	} else {
+		_ = probeLn.Close()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	echoAddr, stopEcho := startEchoTCPServer(t)
+	defer stopEcho()
+
+	srv, err := StartServer(ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		Token:      "fam-guard-hmac",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	host, err := StartHost(HostConfig{
+		RelayServers: []RelayServerEntry{
+			{Name: "测试节点", Addr: srv.Addr().String(), Token: "fam-guard-hmac"},
+		},
+		Room:                "fam-guard-room",
+		Token:               "fam-guard-tok",
+		HostName:            "FAM-GUARD-HOST",
+		TargetAddr:          echoAddr,
+		DisableAutoStreamer: true,
+		BindIP:              "127.0.0.1",
+		UseUPnP:             false,
+		StateDir:            t.TempDir(),
+		LanPairPort:         -1,
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+
+	c6, err := listenUDP6Strict(&net.UDPAddr{IP: net.IPv6loopback, Port: 0})
+	if err != nil {
+		t.Fatalf("listenUDP6Strict: %v", err)
+	}
+	mux6 := newMediaMuxPacketConn(c6)
+	tr6 := &quic.Transport{Conn: mux6}
+	s6 := &familyTransportSlot{fam: "v6", conn: c6, mux: mux6, tr: tr6, bound: "2001:db8:1::1"}
+	host.dsMu.Lock()
+	host.slot6 = s6
+	host.ds = buildDualStackSnapshot(host.slot4, host.slot6)
+	v4Mux := host.slot4.mux
+	host.dsMu.Unlock()
+
+	var wantV6 atomic.Value
+	wantV6.Store("2001:db8:1::1")
+	host.desiredBindIPsFn = func(bindIP string, wantV4, wantV6Flag bool) (string, string, bool, bool) {
+		v6, _ := wantV6.Load().(string)
+		return "", v6, false, wantV6Flag
+	}
+	host.rebindNewSlotFn = func(fam, bindIP string) (*familyTransportSlot, error) {
+		if fam == "v6" {
+			c, err := listenUDP6Strict(&net.UDPAddr{IP: net.IPv6loopback, Port: 0})
+			if err != nil {
+				return nil, err
+			}
+			m := newMediaMuxPacketConn(c)
+			v6, _ := wantV6.Load().(string)
+			return &familyTransportSlot{fam: "v6", conn: c, mux: m, tr: &quic.Transport{Conn: m}, bound: v6}, nil
+		}
+		return newFamilyTransportSlot(fam, bindIP)
+	}
+
+	host.registerInterval = 35 * time.Millisecond
+	host.ackTimeout = 100 * time.Millisecond
+	initialPort4 := host.LocalPort()
+	initialPort6 := host.LocalPort6()
+
+	// Register an active IPv4 session bound specifically to slot4.mux.
+	v4Conn := new(quic.Conn)
+	host.activeConnsMu.Lock()
+	host.activeConns[v4Conn] = "v4-active-client"
+	host.activeConnMuxes[v4Conn] = v4Mux
+	host.activeConnsMu.Unlock()
+	defer func() {
+		host.activeConnsMu.Lock()
+		delete(host.activeConns, v4Conn)
+		delete(host.activeConnMuxes, v4Conn)
+		host.activeConnsMu.Unlock()
+	}()
+
+	go func() { _ = host.Run(ctx) }()
+
+	// Rotate IPv6 prefix while IPv4 session remains active: v6 MUST self-heal, v4 MUST stay untouched.
+	wantV6.Store("2001:db8:2::2")
+	deadline := time.Now().Add(2 * time.Second)
+	healedPort6 := 0
+	for time.Now().Before(deadline) {
+		host.dsMu.RLock()
+		curSlot6 := host.slot6
+		curBound6 := ""
+		if curSlot6 != nil {
+			curBound6 = curSlot6.bound
+		}
+		host.dsMu.RUnlock()
+		if curBound6 == "2001:db8:2::2" && host.LocalPort6() != initialPort6 {
+			healedPort6 = host.LocalPort6()
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if healedPort6 == 0 {
+		t.Fatalf("expected dead IPv6 slot to rebind even with active IPv4 session (oldPort6=%d curPort6=%d)",
+			initialPort6, host.LocalPort6())
+	}
+	if host.LocalPort() != initialPort4 {
+		t.Fatalf("expected active IPv4 port %d to remain untouched while v6 rebound, got %d",
+			initialPort4, host.LocalPort())
+	}
+
+	// Now attach an active session on the new slot6.mux: further v6 rotation MUST be suppressed until cleared.
+	host.dsMu.RLock()
+	curV6Mux := host.slot6.mux
+	host.dsMu.RUnlock()
+	v6Conn := new(quic.Conn)
+	host.activeConnsMu.Lock()
+	host.activeConns[v6Conn] = "v6-active-client"
+	host.activeConnMuxes[v6Conn] = curV6Mux
+	host.activeConnsMu.Unlock()
+	defer func() {
+		host.activeConnsMu.Lock()
+		delete(host.activeConns, v6Conn)
+		delete(host.activeConnMuxes, v6Conn)
+		host.activeConnsMu.Unlock()
+	}()
+	// Clear the 3s per-family rebind cooldown so the second prefix rotation is eligible immediately.
+	host.healthMu.Lock()
+	if fh6 := host.famHealth["v6"]; fh6 != nil {
+		fh6.lastRebindAt = time.Time{}
+	}
+	host.healthMu.Unlock()
+
+	wantV6.Store("2001:db8:3::3")
+	time.Sleep(250 * time.Millisecond)
+	if host.LocalPort6() != healedPort6 {
+		t.Fatalf("expected active IPv6 session on slot6.mux to suppress v6 rebind (%d -> %d)",
+			healedPort6, host.LocalPort6())
+	}
+
+	// Removing v6Conn allows v6 to rebind to 2001:db8:3::3 while v4Conn still stays untouched.
+	host.activeConnsMu.Lock()
+	delete(host.activeConns, v6Conn)
+	delete(host.activeConnMuxes, v6Conn)
+	host.activeConnsMu.Unlock()
+
+	deadline2 := time.Now().Add(2 * time.Second)
+	healed2 := false
+	for time.Now().Before(deadline2) {
+		host.dsMu.RLock()
+		curSlot6 := host.slot6
+		curBound6 := ""
+		if curSlot6 != nil {
+			curBound6 = curSlot6.bound
+		}
+		host.dsMu.RUnlock()
+		if curBound6 == "2001:db8:3::3" && host.LocalPort6() != healedPort6 {
+			healed2 = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !healed2 {
+		t.Fatalf("expected v6 to rebind to 2001:db8:3::3 after v6Conn closed (healedPort6=%d curPort6=%d)",
+			healedPort6, host.LocalPort6())
+	}
+	if host.LocalPort() != initialPort4 {
+		t.Fatalf("expected active IPv4 port %d to remain untouched, got %d", initialPort4, host.LocalPort())
+	}
+}

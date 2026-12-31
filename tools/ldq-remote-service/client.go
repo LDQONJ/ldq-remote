@@ -1972,7 +1972,7 @@ havePeer:
 		sendCoordList(t4)
 		sendCoordList(t6)
 		if (len(t4) > 0 || len(t6) > 0) &&
-			(plan.Action == "host_pool" || plan.Action == "reverse_easy" || plan.Action == "easy_sym" || plan.Action == "hard_sym") {
+			(plan.Action == "burst" || plan.Action == "host_pool" || plan.Action == "reverse_easy" || plan.Action == "easy_sym" || plan.Action == "hard_sym") {
 			// Single redundant UDP signaling send guards against one-packet drop on cellular/overseas links;
 			// Host deduplicates by (fp, pid, action, round).
 			time.AfterFunc(45*time.Millisecond, func() {
@@ -3203,6 +3203,26 @@ func (s *ClientSession) sendKeepaliveJoin() {
 		return
 	}
 	localAddrs := collectCombinedLocalAddrsWithOverlay(s.ds, s.lanDS, s.overlayPool)
+	s.mu.Lock()
+	stunSnap := append([]string(nil), s.stunLocalAddrs...)
+	s.mu.Unlock()
+	if len(stunSnap) > 0 {
+		seenJ := make(map[string]bool, len(stunSnap)+len(localAddrs))
+		merged := make([]string, 0, len(stunSnap)+len(localAddrs))
+		for _, a := range stunSnap {
+			if a != "" && !seenJ[a] {
+				seenJ[a] = true
+				merged = append(merged, a)
+			}
+		}
+		for _, a := range localAddrs {
+			if a != "" && !seenJ[a] {
+				seenJ[a] = true
+				merged = append(merged, a)
+			}
+		}
+		localAddrs = merged
+	}
 	sendTo := func(list []*net.UDPAddr) {
 		for _, sa := range list {
 			if sa == nil {
@@ -5135,12 +5155,14 @@ func (s *ClientSession) aggressiveUpgradeLoop(ctx context.Context) {
 		}
 
 		if consecutiveFails >= maxConsecutiveUpgradeFailures {
-			select {
-			case <-ctx.Done():
+			// Instead of giving up permanently, switch to a low-frequency recovery cadence so
+			// network/NAT changes still heal automatically without spamming packets.
+			recoveryWait := 5 * time.Minute
+			if s.idleStandby.Load() {
+				recoveryWait = 15 * time.Minute
+			}
+			if !waitNext(recoveryWait) {
 				return
-			case <-s.aggressiveNotifyCh:
-				backoffIdx = 0
-				consecutiveFails = 0
 			}
 			continue
 		}
@@ -5343,26 +5365,27 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 	}
 
 	type stepSpec struct {
-		act     string
-		reverse bool
-		poolSz  int
-		span    int
-		stepDir int
-		round   int
-		dur     time.Duration
+		act            string
+		reverse        bool
+		poolSz         int
+		span           int
+		stepDir        int
+		round          int
+		dur            time.Duration
+		hostFirstDelay time.Duration
 	}
 	var steps []stepSpec
 	hostHasMultiEgress := len(collectHostSeedsForReverse(curHostNAT, directTargets)) > 1
 	switch {
 	case (curHostNAT.Kind == NATEasySymInc || curHostNAT.Kind == NATEasySymDec) && natRes.Kind != NATHardSym:
 		steps = []stepSpec{
-			{act: "reverse_easy", reverse: true, span: 120, stepDir: curHostNAT.StepDir, round: 1, dur: 2400 * time.Millisecond},
-			{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
-			{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 3, dur: 4200 * time.Millisecond},
+			{act: "reverse_easy", reverse: true, span: 120, stepDir: curHostNAT.StepDir, round: 1, dur: 2400 * time.Millisecond, hostFirstDelay: 220 * time.Millisecond},
+			{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond, hostFirstDelay: 240 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 3, dur: 4200 * time.Millisecond, hostFirstDelay: 220 * time.Millisecond},
 		}
 	case curHostNAT.Kind == NATHardSym:
 		steps = []stepSpec{
-			{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
+			{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4200 * time.Millisecond, hostFirstDelay: 220 * time.Millisecond},
 			{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
 		}
 	case natRes.Kind == NATEasySymInc:
@@ -5370,12 +5393,12 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 			steps = []stepSpec{
 				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
 				{act: "easy_sym", poolSz: 16, span: 160, stepDir: 1, round: 1, dur: 2500 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4000 * time.Millisecond, hostFirstDelay: 220 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{
 				{act: "easy_sym", poolSz: 16, span: 160, stepDir: 1, round: 1, dur: 2500 * time.Millisecond},
-				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
+				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond, hostFirstDelay: 240 * time.Millisecond},
 				{act: "hard_sym", poolSz: 64, span: 960, stepDir: 0, round: 3, dur: 4500 * time.Millisecond},
 			}
 		}
@@ -5384,12 +5407,12 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 			steps = []stepSpec{
 				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
 				{act: "easy_sym", poolSz: 16, span: 160, stepDir: -1, round: 1, dur: 2500 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4000 * time.Millisecond, hostFirstDelay: 220 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{
 				{act: "easy_sym", poolSz: 16, span: 160, stepDir: -1, round: 1, dur: 2500 * time.Millisecond},
-				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond},
+				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 2, dur: 2200 * time.Millisecond, hostFirstDelay: 240 * time.Millisecond},
 				{act: "hard_sym", poolSz: 64, span: 960, stepDir: 0, round: 3, dur: 4500 * time.Millisecond},
 			}
 		}
@@ -5397,14 +5420,14 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 		if hostHasMultiEgress {
 			steps = []stepSpec{
 				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4000 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4000 * time.Millisecond},
-				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 3, dur: 2200 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4000 * time.Millisecond, hostFirstDelay: 220 * time.Millisecond},
+				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 3, dur: 2200 * time.Millisecond, hostFirstDelay: 240 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{
-				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 1, dur: 2000 * time.Millisecond},
-				{act: "reverse_easy", reverse: true, span: 96, stepDir: 0, round: 2, dur: 2000 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 3, dur: 3800 * time.Millisecond},
+				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 1, dur: 2000 * time.Millisecond, hostFirstDelay: 240 * time.Millisecond},
+				{act: "reverse_easy", reverse: true, span: 96, stepDir: 0, round: 2, dur: 2000 * time.Millisecond, hostFirstDelay: 220 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 3, dur: 3800 * time.Millisecond, hostFirstDelay: 220 * time.Millisecond},
 				{act: "easy_sym", poolSz: 24, span: 160, stepDir: 1, round: 4, dur: 2400 * time.Millisecond},
 			}
 		}
@@ -5413,11 +5436,11 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 			steps = []stepSpec{
 				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
 				{act: "hard_sym", poolSz: 64, span: 960, stepDir: 0, round: 1, dur: 4200 * time.Millisecond},
-				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4200 * time.Millisecond},
+				{act: "host_pool", reverse: true, span: 1280, stepDir: 0, round: 2, dur: 4200 * time.Millisecond, hostFirstDelay: 220 * time.Millisecond},
 			}
 		} else {
 			steps = []stepSpec{
-				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 1, dur: 2200 * time.Millisecond},
+				{act: "burst", poolSz: 12, span: 64, stepDir: 0, round: 1, dur: 2200 * time.Millisecond, hostFirstDelay: 240 * time.Millisecond},
 				{act: "hard_sym", poolSz: 64, span: 960, stepDir: 0, round: 2, dur: 4800 * time.Millisecond},
 			}
 		}
@@ -5500,6 +5523,10 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 
 			var res *aggressivePoolResult
 			var err error
+			stepCtx := passCtx
+			if stp.hostFirstDelay > 0 {
+				stepCtx = withPunchHostFirstDelay(passCtx, stp.hostFirstDelay)
+			}
 			if stp.reverse {
 				scanAct := "easy_sym"
 				coordSpan := stp.span
@@ -5537,7 +5564,7 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 					refreshFn = buildUpgradeScan
 				}
 				res, err = runReverseAggressiveScanTargetsDynamicWithPurpose(
-					passCtx,
+					stepCtx,
 					cfg.BindIP,
 					stp.dur,
 					cfg.Room,
@@ -5556,7 +5583,7 @@ func (s *ClientSession) runOneAggressiveUpgradeRound(ctx context.Context, hostFP
 				)
 			} else {
 				res, err = runAggressivePunchPoolMultiMappedWithPurpose(
-					passCtx,
+					stepCtx,
 					cfg.BindIP,
 					stp.poolSz,
 					stp.dur,

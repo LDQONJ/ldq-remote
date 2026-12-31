@@ -417,15 +417,31 @@ func stopPrePunchedEntryLocked(ent *prePunchedEntry, closeConn bool) {
 type punchWireCtxKey struct{}
 
 type punchWireOpts struct {
-	encrypt bool
-	gentle  bool
+	encrypt        bool
+	gentle         bool
+	hostFirstDelay time.Duration
 }
 
 func withPunchWireOpts(ctx context.Context, encrypt, gentle bool) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, punchWireCtxKey{}, punchWireOpts{encrypt: encrypt, gentle: gentle})
+	prev := punchWireOptsFromCtx(ctx)
+	prev.encrypt = encrypt
+	prev.gentle = gentle
+	return context.WithValue(ctx, punchWireCtxKey{}, prev)
+}
+
+func withPunchHostFirstDelay(ctx context.Context, delay time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	prev := punchWireOptsFromCtx(ctx)
+	prev.hostFirstDelay = delay
+	return context.WithValue(ctx, punchWireCtxKey{}, prev)
 }
 
 func punchWireOptsFromCtx(ctx context.Context) punchWireOpts {
@@ -937,9 +953,37 @@ func runAggressivePunchPoolMultiMappedWithPurpose(
 	}
 
 	// Prime NAT mappings and start receivers on all pool sockets before asking the host to spray.
-	sendRound(1)
-	if poolCtx.Err() == nil && onFirstSocketMapped != nil {
+	// When hostFirstDelay is configured, notify the host first and delay the client's first outbound
+	// round briefly so the host's CGNAT/router establishes its outbound 5-tuple before inbound client
+	// packets arrive (avoiding inbound-first port collision / silent port remapping).
+	if wireOpts.hostFirstDelay > 0 && onFirstSocketMapped != nil {
 		onFirstSocketMapped(mappedIP, mappedPort, extraAddrs)
+		waitDur := wireOpts.hostFirstDelay
+		if maxWait := duration / 3; maxWait > 0 && waitDur > maxWait {
+			waitDur = maxWait
+		}
+		if waitDur > 0 {
+			timer := time.NewTimer(waitDur)
+			select {
+			case <-poolCtx.Done():
+				timer.Stop()
+			case ev := <-winCh:
+				timer.Stop()
+				select {
+				case winCh <- ev:
+				default:
+				}
+			case <-timer.C:
+			}
+		}
+		if poolCtx.Err() == nil && len(winCh) == 0 {
+			sendRound(1)
+		}
+	} else {
+		sendRound(1)
+		if poolCtx.Err() == nil && onFirstSocketMapped != nil {
+			onFirstSocketMapped(mappedIP, mappedPort, extraAddrs)
+		}
 	}
 
 	var senderWg sync.WaitGroup
@@ -1467,6 +1511,24 @@ func runReverseAggressiveScanTargetsDynamicWithPurpose(
 	senderWg.Add(1)
 	go func() {
 		defer senderWg.Done()
+		if wireOpts.hostFirstDelay > 0 {
+			// Host-first staggered reverse scan: give the host a brief head-start to probe live
+			// ephemeral ports, push fresh host_nat, and fire its first outbound round before client
+			// scan packets hit the host's CGNAT/router.
+			waitDur := wireOpts.hostFirstDelay
+			if maxWait := duration / 3; maxWait > 0 && waitDur > maxWait {
+				waitDur = maxWait
+			}
+			if waitDur > 0 {
+				t := time.NewTimer(waitDur)
+				select {
+				case <-scanCtx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
+		}
 		seq := 100
 		curTargets := targetAddrs
 		curSig := ""
@@ -2033,7 +2095,7 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 	}
 
 	var poolWon *aggressivePoolResult
-	tryPoolStep := func(act string, poolSz, span, stepDir, rd int, dur time.Duration) *aggressivePoolResult {
+	tryPoolStep := func(act string, poolSz, span, stepDir, rd int, dur time.Duration, hostFirstDelay ...time.Duration) *aggressivePoolResult {
 		if aborted() {
 			return nil
 		}
@@ -2045,8 +2107,12 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 		var seedBytes [4]byte
 		_, _ = cryptorand.Read(seedBytes[:])
 		seed := binary.BigEndian.Uint32(seedBytes[:])
+		stepCtx := ctx
+		if len(hostFirstDelay) > 0 && hostFirstDelay[0] > 0 {
+			stepCtx = withPunchHostFirstDelay(ctx, hostFirstDelay[0])
+		}
 		res, err := runAggressivePunchPoolMultiMappedWithPurpose(
-			ctx,
+			stepCtx,
 			cfg.BindIP,
 			poolSz,
 			dur,
@@ -2086,7 +2152,7 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 		return res
 	}
 
-	tryReverseStep := func(act string, span, stepDir, rd int, dur time.Duration) *aggressivePoolResult {
+	tryReverseStep := func(act string, span, stepDir, rd int, dur time.Duration, hostFirstDelay ...time.Duration) *aggressivePoolResult {
 		if aborted() {
 			return nil
 		}
@@ -2133,8 +2199,12 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 				return addrs, sig
 			}
 		}
+		stepCtx := ctx
+		if len(hostFirstDelay) > 0 && hostFirstDelay[0] > 0 {
+			stepCtx = withPunchHostFirstDelay(ctx, hostFirstDelay[0])
+		}
 		res, err := runReverseAggressiveScanTargetsDynamicWithPurpose(
-			ctx,
+			stepCtx,
 			cfg.BindIP,
 			dur,
 			cfg.Room,
@@ -2242,8 +2312,13 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 					refreshHostNat()
 					hostIsEasySym = curHostNAT.Kind == NATEasySymInc || curHostNAT.Kind == NATEasySymDec
 					hostIsHardSym = curHostNAT.Kind == NATHardSym
+					hostHasMultiEgress = len(collectHostSeedsForReverse(curHostNAT, getDirectTargets())) > 1
 				}
-				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur)
+				var delay time.Duration
+				if (!hostHasMultiEgress && rd%2 == 1) || (hostHasMultiEgress && rd%2 == 0) {
+					delay = 220 * time.Millisecond
+				}
+				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur, delay)
 			}
 		}
 
@@ -2253,6 +2328,12 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 		case hostIsHardSym && clientIsHardSym:
 			runHostPoolRounds(4)
 		case clientIsHardSym || clientIsEasySym:
+			if !hostHasMultiEgress && poolWon == nil && !aborted() {
+				// Multi-WAN Cone clients (e.g. campus/library PBR) can be classified as hard_sym when
+				// one relay egress remaps ports while another egress (STUN) stays port-preserving Cone.
+				// Try a lightweight host-first burst first so single-egress Cone hosts behind CGNAT win immediately.
+				poolWon = tryPoolStep("burst", 12, 64, 0, 1, 1600*time.Millisecond, 240*time.Millisecond)
+			}
 			maxSymRounds := 2
 			if cfg.Gentle {
 				maxSymRounds = 1
@@ -2264,7 +2345,11 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 					hostHasMultiEgress = len(collectHostSeedsForReverse(curHostNAT, getDirectTargets())) > 1
 				}
 				if hostHasMultiEgress {
-					poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur)
+					var delay time.Duration
+					if rd%2 == 0 {
+						delay = 220 * time.Millisecond
+					}
+					poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur, delay)
 					if !cfg.Gentle && poolWon == nil && !aborted() {
 						pauseBetweenRounds()
 						poolWon = tryPoolStep("hard_sym", hardSymPoolSz, hardSymScanSpan, 0, rd, hostPoolRoundDur)
@@ -2274,7 +2359,7 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 					if !cfg.Gentle && poolWon == nil && !aborted() {
 						pauseBetweenRounds()
 						refreshHostNat()
-						poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur)
+						poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, rd, hostPoolRoundDur, 220*time.Millisecond)
 					}
 				}
 			}
@@ -2285,7 +2370,7 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 			if maxStandbyRounds >= 2 && poolWon == nil && !aborted() {
 				pauseBetweenRounds()
 				refreshHostNat()
-				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 2, hostPoolRoundDur)
+				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 2, hostPoolRoundDur, 220*time.Millisecond)
 			}
 			if !cfg.Gentle && poolWon == nil && !aborted() {
 				pauseBetweenRounds()
@@ -2297,9 +2382,14 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 3, hostPoolRoundDur)
 			}
 		default:
-			poolWon = tryPoolStep("easy_sym", aggressiveEasySymPoolSize, aggressiveEasySymMaxSpan, 0, 1, 800*time.Millisecond)
+			// Single-egress Cone/Unknown host: start with a lightweight host-first burst so hosts
+			// behind inbound-first-remapping CGNATs open their outbound 5-tuple before client packets arrive.
+			poolWon = tryPoolStep("burst", 12, 64, 0, 1, 1200*time.Millisecond, 240*time.Millisecond)
 			if poolWon == nil && !aborted() {
-				poolWon = tryReverseStep("reverse_easy", 96, 0, 1, 800*time.Millisecond)
+				poolWon = tryPoolStep("easy_sym", aggressiveEasySymPoolSize, aggressiveEasySymMaxSpan, 0, 1, 800*time.Millisecond)
+			}
+			if poolWon == nil && !aborted() {
+				poolWon = tryReverseStep("reverse_easy", 96, 0, 1, 800*time.Millisecond, 200*time.Millisecond)
 			}
 			refreshHostNat()
 			hostIsHardSym = curHostNAT.Kind == NATHardSym
@@ -2307,7 +2397,7 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 			if poolWon == nil && (hostIsHardSym || hostHasMultiEgress) && !aborted() {
 				runHostPoolRounds(3)
 			} else if poolWon == nil && !aborted() {
-				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 1, hostPoolRoundDur)
+				poolWon = tryReverseStep("host_pool", hostPoolScanSpan, 0, 1, hostPoolRoundDur, 220*time.Millisecond)
 				if !cfg.Gentle && poolWon == nil && !aborted() {
 					pauseBetweenRounds()
 					poolWon = tryPoolStep("hard_sym", hardSymPoolSz, hardSymScanSpan, 0, 1, hostPoolRoundDur)
