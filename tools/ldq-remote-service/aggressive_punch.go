@@ -2328,7 +2328,8 @@ func orchestrateAggressivePunchV4(ctx context.Context, cfg aggressiveOrchestrato
 		case hostIsHardSym && clientIsHardSym:
 			runHostPoolRounds(4)
 		case clientIsHardSym || clientIsEasySym:
-			if !hostHasMultiEgress && poolWon == nil && !aborted() {
+			clientHasMultiEgress := countDistinctPublicIPv4s(clientNAT.PublicIP, collectCoordLocalAddrs(nil)) > 1
+			if clientHasMultiEgress && !hostHasMultiEgress && poolWon == nil && !aborted() {
 				// Multi-WAN Cone clients (e.g. campus/library PBR) can be classified as hard_sym when
 				// one relay egress remaps ports while another egress (STUN) stays port-preserving Cone.
 				// Try a lightweight host-first burst first so single-egress Cone hosts behind CGNAT win immediately.
