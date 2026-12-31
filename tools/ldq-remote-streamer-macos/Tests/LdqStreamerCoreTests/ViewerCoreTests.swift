@@ -300,7 +300,15 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(deniedPres.badgeText, "未允许控制")
         XCTAssertEqual(deniedPres.titleText, "对方未允许控制")
         XCTAssertEqual(deniedPres.capsuleText, "对方未允许控制")
-        XCTAssertEqual(deniedPres.primaryButtonTitle, "重试连接")
+        XCTAssertEqual(deniedPres.secondaryButtonTitle, "退出会话")
+        XCTAssertEqual(deniedPres.primaryButtonTitle, "")
+        let unpairedPres = hudBuildWaitModalPresentation(
+            state: .sessionEnded(reason: "peer_unpaired", by: "Mac-B", message: ""),
+            profileName: "Mac-B",
+            waitSeconds: 0
+        )
+        XCTAssertEqual(unpairedPres.secondaryButtonTitle, "退出会话")
+        XCTAssertEqual(unpairedPres.primaryButtonTitle, "")
         let awaitConsent = ViewerWireCodec.parseHostAwaitingConsent(Data(#"{"host":"PhoneA","timeoutSec":45}"#.utf8))
         XCTAssertEqual(awaitConsent.hostName, "PhoneA")
         XCTAssertEqual(awaitConsent.timeoutSec, 45)
@@ -854,13 +862,9 @@ final class ViewerCoreTests: XCTestCase {
             "12.3% loss",
             "2560x1440",
             "Wi-Fi",
-            "热键拦截已暂停 · 点击画面 / 再聚焦 / Ctrl+Option 恢复",
-            "正在适配分辨率，画面将短暂刷新...",
         ])
         XCTAssertTrue(lines[5].isAlert)
         XCTAssertTrue(lines[7].isAlert)
-        XCTAssertTrue(lines[10].isAlert)
-        XCTAssertTrue(lines[11].isWarning)
 
         // Relay mode detection & quick transport switch
         tm.activeRoute = "relay-v4"
@@ -1502,7 +1506,7 @@ final class ViewerCoreTests: XCTestCase {
         XCTAssertEqual(taken.titleText, "当前远控已被接管")
         XCTAssertEqual(taken.subtitleText, "当前远控已被 iMac-Office 接管")
         XCTAssertEqual(taken.statusPillText, "自动重连已暂停，可手动重新接管")
-        XCTAssertEqual(taken.secondaryButtonTitle, "退出")
+        XCTAssertEqual(taken.secondaryButtonTitle, "退出会话")
         XCTAssertTrue(taken.secondaryButtonIsDanger)
         XCTAssertEqual(taken.primaryButtonTitle, "重新接管")
         XCTAssertEqual(taken.capsuleText, "连接已被接管")

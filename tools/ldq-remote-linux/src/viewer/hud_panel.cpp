@@ -3,6 +3,8 @@
 #include "svg_icons_cairo.hpp"
 #include "window_prefs.hpp"
 
+#include <gdk/gdkkeysyms.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -145,8 +147,8 @@ struct PillSwitchState {
 gboolean onPillSwitchDraw(GtkWidget* w, cairo_t* cr, gpointer data) {
   auto* st = static_cast<PillSwitchState*>(data);
   if (!st) return FALSE;
-  const double W = 42.0;
-  const double H = 24.0;
+  const double W = 40.0;
+  const double H = 22.0;
   const double ox = (static_cast<double>(gtk_widget_get_allocated_width(w)) - W) * 0.5;
   const double oy = (static_cast<double>(gtk_widget_get_allocated_height(w)) - H) * 0.5;
 
@@ -172,7 +174,7 @@ gboolean onPillSwitchDraw(GtkWidget* w, cairo_t* cr, gpointer data) {
   cairo_set_line_width(cr, 1.0);
   cairo_stroke(cr);
 
-  const double r = 8.0;
+  const double r = 7.0;
   const double cx = st->isOn ? (ox + W - 4.0 - r) : (ox + 4.0 + r);
   const double cy = oy + H * 0.5;
   cairo_new_path(cr);
@@ -341,8 +343,9 @@ void clearContainer(GtkWidget* box) {
 }
 
 std::string buildPanelCss(bool isLight, const std::string& uiFont) {
-  const char* panelBg = isLight ? "rgba(255, 255, 255, 0.98)" : "rgba(17, 17, 22, 0.96)";
-  const char* panelBd = isLight ? "rgba(203, 208, 216, 0.94)" : "rgba(58, 58, 68, 0.78)";
+  const char* panelBg = isLight ? "rgba(255, 255, 255, 0.97)" : "rgba(17, 17, 22, 0.96)";
+  const char* modalBg = isLight ? "rgba(255, 255, 255, 0.96)" : "rgba(19, 19, 22, 0.96)";
+  const char* panelBd = isLight ? "rgba(203, 208, 216, 0.88)" : "rgba(58, 58, 68, 0.72)";
   const char* appBg = isLight ? "#F4F5F7" : "#0A0A0C";
   const char* cardBg = isLight ? "#F8F9FB" : "#17171B";
   const char* elevBg = isLight ? "#F1F3F6" : "#1B1B20";
@@ -369,7 +372,6 @@ std::string buildPanelCss(bool isLight, const std::string& uiFont) {
   const char* segHover = isLight ? "rgba(15, 23, 42, 0.07)" : "rgba(39, 39, 46, 0.55)";
   const char* chipHover = isLight ? "#E5E7EB" : "#26262E";
   const char* routeHover = isLight ? "#EBEEF3" : "#24242C";
-  const char* scrimBg = isLight ? "rgba(15, 23, 42, 0.48)" : "rgba(9, 9, 11, 0.68)";
   const char* shadow = isLight ? "0 12px 32px rgba(15, 23, 42, 0.18)" : "0 14px 36px rgba(0, 0, 0, 0.58)";
 
   std::string fontRule;
@@ -383,9 +385,14 @@ std::string buildPanelCss(bool isLight, const std::string& uiFont) {
   css.reserve(6144);
   css += ".ldq-panel-scrim { background: transparent; }\n";
   css += "window.ldq-panel-popup, window.ldq-panel-popup:backdrop { background-color: transparent; background-image: none; border: none; box-shadow: none; }\n";
-  css += ".ldq-wait-scrim { background-color: " + std::string(scrimBg) + "; }\n";
-  css += ".ldq-panel-shell { " + fontRule + " background-color: " + panelBg + "; border: 1px solid " + panelBd + "; border-radius: 16px; box-shadow: " + shadow + "; color: " + txtPri + "; }\n";
-  css += ".ldq-wait-card { " + fontRule + " background-color: " + panelBg + "; border: 1px solid " + panelBd + "; border-radius: 16px; box-shadow: " + shadow + "; color: " + txtPri + "; padding: 20px 22px; }\n";
+  css += ".ldq-wait-scrim { background: transparent; }\n";
+  css += ".ldq-panel-shell { " + fontRule + " background-color: " + panelBg + "; border: 1px solid " + panelBd + "; border-radius: 18px; box-shadow: " + shadow + "; color: " + txtPri + "; }\n";
+  css += ".ldq-wait-card { " + fontRule + " background-color: " + modalBg + "; border: 1px solid " + panelBd + "; border-radius: 16px; box-shadow: " + shadow + "; color: " + txtPri + "; padding: 20px; }\n";
+  css += ".ldq-pf-modal-card { " + fontRule + " background-color: " + modalBg + "; border: 1px solid " + panelBd + "; border-radius: 16px; box-shadow: " + shadow + "; color: " + txtPri + "; padding: 16px 18px; }\n";
+  css += "entry.ldq-modal-input { background-color: " + std::string(appBg) + "; background-image: none; border: 1px solid " + hairBd + "; border-radius: 8px; padding: 6px 10px; min-height: 22px; color: " + txtPri + "; font-size: 12.5px; box-shadow: none; }\n";
+  css += "entry.ldq-modal-input:focus { border-color: " + std::string(accPri) + "; }\n";
+  css += ".ldq-modal-preview { background-color: " + std::string(elevBg) + "; border: 1px solid " + hairBd + "; border-radius: 8px; padding: 8px 10px; font-size: 11.5px; color: " + txtSec + "; }\n";
+  css += ".ldq-modal-err-box { background-color: " + std::string(errBg) + "; border: 1px solid " + errBd + "; border-radius: 8px; padding: 7px 10px; color: " + errCol + "; font-size: 11.5px; font-weight: 500; }\n";
 
   // Transparent scrolled windows & viewports (prevent Yaru/Adwaita border/bg artifacts)
   css += "scrolledwindow.ldq-body-scroll, scrolledwindow.ldq-body-scroll viewport, scrolledwindow.ldq-hero-scroll, scrolledwindow.ldq-hero-scroll viewport { background-color: transparent; background-image: none; border: none; box-shadow: none; }\n";
@@ -395,7 +402,8 @@ std::string buildPanelCss(bool isLight, const std::string& uiFont) {
   css += ".ldq-header-sub { padding: 8px 10px 8px 8px; }\n";
   css += ".ldq-header-divider { background-color: " + std::string(hairBd) + "; min-height: 1px; }\n";
   css += ".ldq-title { font-size: 14px; font-weight: 600; color: " + std::string(txtPri) + "; }\n";
-  css += ".ldq-codec-badge { background-color: " + std::string(elevBg) + "; border: 1px solid " + hairBd + "; border-radius: 5px; padding: 1px 6px; font-size: 10.5px; font-weight: 500; color: " + txtSec + "; }\n";
+  css += ".ldq-codec-badge { background-color: " + std::string(elevBg) + "; border: 1px solid " + hairBd + "; border-radius: 6px; padding: 1px 6px; font-size: 10.5px; font-weight: 500; color: " + txtSec + "; }\n";
+  css += ".ldq-mic-badge { background-color: " + std::string(elevBg) + "; border: 1px solid " + hairBd + "; border-radius: 6px; padding: 1px 6px; font-size: 10.5px; font-weight: 500; color: " + warnCol + "; }\n";
   css += ".ldq-home-sub { font-size: 11.5px; color: " + std::string(txtSec) + "; }\n";
   css += ".ldq-home-sub-warn { font-size: 11.5px; color: " + std::string(warnCol) + "; }\n";
   css += ".ldq-home-sub-danger { font-size: 11.5px; color: " + std::string(errCol) + "; }\n";
@@ -504,11 +512,12 @@ std::string buildPanelCss(bool isLight, const std::string& uiFont) {
   css += "button.ldq-route-row:hover { background-color: " + std::string(routeHover) + "; border-color: " + strongBd + "; }\n";
   css += "button.ldq-route-active { background-color: " + std::string(okBg) + "; border: 1px solid " + okBd + "; border-radius: 8px; padding: 4px 9px; min-height: 22px; color: " + txtPri + "; }\n";
 
-  // Wait modal badges
-  css += ".ldq-badge-neutral { background-color: " + std::string(elevBg) + "; border: 1px solid " + strongBd + "; border-radius: 99px; padding: 2px 10px; font-size: 11px; font-weight: 600; color: " + txtPri + "; }\n";
-  css += ".ldq-badge-warn { background-color: " + std::string(warnBg) + "; border: 1px solid " + warnBd + "; border-radius: 99px; padding: 2px 10px; font-size: 11px; font-weight: 600; color: " + warnCol + "; }\n";
-  css += ".ldq-badge-danger { background-color: " + std::string(errBg) + "; border: 1px solid " + errBd + "; border-radius: 99px; padding: 2px 10px; font-size: 11px; font-weight: 600; color: " + errCol + "; }\n";
-  css += ".ldq-elapsed-pill { background-color: " + std::string(cardBg) + "; border: 1px solid " + hairBd + "; border-radius: 99px; padding: 3px 10px; font-size: 11.5px; color: " + txtSec + "; }\n";
+  // Wait modal badges & status pill (aligned with Android SessionStatusModalCard)
+  css += ".ldq-badge-neutral { background-color: " + std::string(elevBg) + "; border: 1px solid " + strongBd + "; border-radius: 99px; padding: 3px 10px; font-size: 11px; font-weight: 600; color: " + txtPri + "; }\n";
+  css += ".ldq-badge-warn { background-color: " + std::string(warnBg) + "; border: 1px solid " + warnBd + "; border-radius: 99px; padding: 3px 10px; font-size: 11px; font-weight: 600; color: " + warnCol + "; }\n";
+  css += ".ldq-badge-danger { background-color: " + std::string(errBg) + "; border: 1px solid " + errBd + "; border-radius: 99px; padding: 3px 10px; font-size: 11px; font-weight: 600; color: " + errCol + "; }\n";
+  css += ".ldq-wait-status-pill { background-color: " + std::string(elevBg) + "; border: 1px solid " + hairBd + "; border-radius: 8px; padding: 0 10px; min-height: 32px; color: " + txtPri + "; font-size: 12px; font-weight: 500; }\n";
+  css += "button.ldq-wait-btn { min-height: 36px; min-width: 96px; padding: 0 14px; border-radius: 9px; }\n";
 
   css += ".ldq-divider { background-color: " + std::string(hairBd) + "; min-height: 1px; margin: 0; }\n";
   css += "scrollbar trough { background-color: transparent; border: none; }\n";
@@ -585,10 +594,10 @@ void HudPanel::attachToOverlay(GtkOverlay* overlay, GtkWindow* parentWin, GtkWid
   gtk_widget_set_hexpand_set(panelShell_, TRUE);
   gtk_widget_set_hexpand(panelShell_, FALSE);
   gtk_widget_set_halign(panelShell_, GTK_ALIGN_END);
-  gtk_widget_set_valign(panelShell_, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign(panelShell_, GTK_ALIGN_START);
   gtk_widget_set_margin_top(panelShell_, 12);
   gtk_widget_set_margin_bottom(panelShell_, 12);
-  gtk_widget_set_margin_end(panelShell_, 12);
+  gtk_widget_set_margin_end(panelShell_, 10);
   gtk_widget_set_size_request(panelShell_, panelWidthPx_, -1);
   gtk_box_pack_end(GTK_BOX(alignWrap_), panelShell_, FALSE, FALSE, 0);
 
@@ -633,7 +642,7 @@ void HudPanel::attachToOverlay(GtkOverlay* overlay, GtkWindow* parentWin, GtkWid
   gtk_widget_show_all(panelScrim_);
   gtk_widget_hide(panelScrim_);
 
-  // 2. Wait / Reconnecting / Session-ended modal
+  // 2. Wait / Reconnecting / Session-ended modal (aligned with Android SessionStatusModalCard)
   waitScrim_ = gtk_event_box_new();
   gtk_event_box_set_visible_window(GTK_EVENT_BOX(waitScrim_), TRUE);
   gtk_style_context_add_class(gtk_widget_get_style_context(waitScrim_), "ldq-wait-scrim");
@@ -647,15 +656,14 @@ void HudPanel::attachToOverlay(GtkOverlay* overlay, GtkWindow* parentWin, GtkWid
   gtk_widget_set_size_request(waitCard_, 380, -1);
   gtk_container_add(GTK_CONTAINER(waitScrim_), waitCard_);
 
-  GtkWidget* topRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  waitBadgeBox_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_widget_set_halign(waitBadgeBox_, GTK_ALIGN_START);
+  gtk_style_context_add_class(gtk_widget_get_style_context(waitBadgeBox_), "ldq-badge-neutral");
+  waitBadgeDot_ = makeDotWidget(7, "#FAFAFA");
+  gtk_box_pack_start(GTK_BOX(waitBadgeBox_), waitBadgeDot_, FALSE, FALSE, 0);
   waitBadgeLbl_ = gtk_label_new("连接中");
-  gtk_style_context_add_class(gtk_widget_get_style_context(waitBadgeLbl_), "ldq-badge-neutral");
-  gtk_box_pack_start(GTK_BOX(topRow), waitBadgeLbl_, FALSE, FALSE, 0);
-  waitElapsedLbl_ = gtk_label_new("");
-  gtk_style_context_add_class(gtk_widget_get_style_context(waitElapsedLbl_), "ldq-elapsed-pill");
-  gtk_style_context_add_class(gtk_widget_get_style_context(waitElapsedLbl_), "ldq-mono");
-  gtk_box_pack_end(GTK_BOX(topRow), waitElapsedLbl_, FALSE, FALSE, 0);
-  gtk_box_pack_start(GTK_BOX(waitCard_), topRow, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(waitBadgeBox_), waitBadgeLbl_, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(waitCard_), waitBadgeBox_, FALSE, FALSE, 0);
 
   waitTitleLbl_ = gtk_label_new("正在连接远端桌面");
   gtk_style_context_add_class(gtk_widget_get_style_context(waitTitleLbl_), "ldq-title");
@@ -668,18 +676,33 @@ void HudPanel::attachToOverlay(GtkOverlay* overlay, GtkWindow* parentWin, GtkWid
   gtk_label_set_xalign(GTK_LABEL(waitSubLbl_), 0.0f);
   gtk_box_pack_start(GTK_BOX(waitCard_), waitSubLbl_, FALSE, FALSE, 0);
 
+  waitStatusPill_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_style_context_add_class(gtk_widget_get_style_context(waitStatusPill_), "ldq-wait-status-pill");
+  waitSpinner_ = gtk_spinner_new();
+  gtk_widget_set_size_request(waitSpinner_, 14, 14);
+  gtk_widget_set_valign(waitSpinner_, GTK_ALIGN_CENTER);
+  gtk_box_pack_start(GTK_BOX(waitStatusPill_), waitSpinner_, FALSE, FALSE, 0);
+  waitStatusDot_ = makeDotWidget(7, "#EF4444");
+  gtk_box_pack_start(GTK_BOX(waitStatusPill_), waitStatusDot_, FALSE, FALSE, 0);
+  waitElapsedLbl_ = gtk_label_new("已等待 00:00");
+  gtk_style_context_add_class(gtk_widget_get_style_context(waitElapsedLbl_), "ldq-mono");
+  gtk_label_set_xalign(GTK_LABEL(waitElapsedLbl_), 0.0f);
+  gtk_box_pack_start(GTK_BOX(waitStatusPill_), waitElapsedLbl_, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(waitCard_), waitStatusPill_, FALSE, FALSE, 0);
+
   GtkWidget* btnRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-  gtk_widget_set_margin_top(btnRow, 6);
+  gtk_widget_set_margin_top(btnRow, 4);
+  gtk_widget_set_halign(btnRow, GTK_ALIGN_END);
   waitCancelBtn_ = makeActionButton("取消", "ldq-action-btn", true, [this]() {
     if (cb_.onWaitModalCancel) cb_.onWaitModalCancel();
   });
+  gtk_style_context_add_class(gtk_widget_get_style_context(waitCancelBtn_), "ldq-wait-btn");
   waitRetryBtn_ = makeActionButton("立即重试", "ldq-primary-btn", true, [this]() {
     if (cb_.onWaitModalRetry) cb_.onWaitModalRetry();
   });
-  gtk_widget_set_hexpand(waitCancelBtn_, TRUE);
-  gtk_widget_set_hexpand(waitRetryBtn_, TRUE);
-  gtk_box_pack_start(GTK_BOX(btnRow), waitCancelBtn_, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(btnRow), waitRetryBtn_, TRUE, TRUE, 0);
+  gtk_style_context_add_class(gtk_widget_get_style_context(waitRetryBtn_), "ldq-wait-btn");
+  gtk_box_pack_start(GTK_BOX(btnRow), waitCancelBtn_, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(btnRow), waitRetryBtn_, FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(waitCard_), btnRow, FALSE, FALSE, 0);
 
   gtk_overlay_add_overlay(overlay, waitScrim_);
@@ -790,16 +813,33 @@ void HudPanel::syncDockContainer(bool dockOutside) {
     if (panelScrim_) gtk_widget_hide(panelScrim_);
   } else {
     gtk_widget_set_halign(panelShell_, GTK_ALIGN_END);
-    gtk_widget_set_valign(panelShell_, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(panelShell_, GTK_ALIGN_START);
     gtk_widget_set_margin_start(panelShell_, 0);
-    gtk_widget_set_margin_end(panelShell_, 12);
-    gtk_widget_set_margin_top(panelShell_, 12);
-    gtk_widget_set_margin_bottom(panelShell_, 12);
+    gtk_widget_set_margin_end(panelShell_, 10);
+    gtk_widget_set_margin_top(panelShell_, 10);
+    gtk_widget_set_margin_bottom(panelShell_, 10);
     gtk_box_pack_end(GTK_BOX(alignWrap_), panelShell_, FALSE, FALSE, 0);
     gtk_widget_show(panelShell_);
     if (panelPopup_) gtk_widget_hide(panelPopup_);
   }
   g_object_unref(panelShell_);
+}
+
+void HudPanel::updateInternalPanelAnchor(int winH) {
+  if (!panelShell_ || dockedOutside_ || winH <= 0) return;
+  const int margin = 10;
+  GtkRequisition nat{};
+  gtk_widget_get_preferred_size(panelShell_, nullptr, &nat);
+  const int maxH = std::max(220, winH - margin * 2);
+  const int panelH = std::min(maxH, std::max(220, nat.height));
+  const double frac = std::clamp(anchorFraction_, 0.0, 1.0);
+  const double capH = 42.0;
+  const double capSpan = std::max(1.0, static_cast<double>(winH) - capH - 16.0);
+  const double capCenterY = 8.0 + capSpan * frac + capH * 0.5;
+  const int maxTop = std::max(margin, winH - panelH - margin);
+  const int desiredTop = std::clamp(static_cast<int>(std::lround(capCenterY - panelH * 0.5)), margin, maxTop);
+  gtk_widget_set_margin_top(panelShell_, desiredTop);
+  gtk_widget_set_margin_bottom(panelShell_, margin);
 }
 
 void HudPanel::updatePanelGeometry(int winW, int winH) {
@@ -808,9 +848,12 @@ void HudPanel::updatePanelGeometry(int winW, int winH) {
   panelWidthPx_ = hud_fmt::computeControlPanelWidth(dockedOutside_, winW, workW);
   const int maxH = dockedOutside_
       ? std::max(260, workH - 20 - 24)
-      : std::max(240, winH - 24);
+      : std::max(240, winH - 20);
   gtk_widget_set_size_request(panelShell_, panelWidthPx_, -1);
   gtk_scrolled_window_set_max_content_height(GTK_SCROLLED_WINDOW(scrollWin_), std::max(160, maxH - 72));
+  if (!dockedOutside_) {
+    updateInternalPanelAnchor(winH);
+  }
 }
 
 void HudPanel::showOrRepositionExternalPopup(bool forceReanchor) {
@@ -823,7 +866,7 @@ void HudPanel::showOrRepositionExternalPopup(bool forceReanchor) {
   const int aw = std::max(1, gtk_widget_get_allocated_width(anchorWidget_));
   const int ah = std::max(1, gtk_widget_get_allocated_height(anchorWidget_));
   const double frac = std::clamp(anchorFraction_, 0.0, 1.0);
-  const double capH = 40.0;
+  const double capH = 42.0;
   const double minY = 8.0;
   const double maxY = std::max(minY, static_cast<double>(ah) - capH - 8.0);
   const int anchorLocalY = static_cast<int>(std::lround(minY + (maxY - minY) * frac + capH * 0.5));
@@ -906,6 +949,7 @@ void HudPanel::open(HudPage page, const HudSnapshot& snap, int winW, int winH, d
     showOrRepositionExternalPopup(true);
   } else {
     if (panelPopup_) gtk_widget_hide(panelPopup_);
+    updateInternalPanelAnchor(winH);
     gtk_widget_show(panelScrim_);
   }
 }
@@ -940,6 +984,7 @@ void HudPanel::updateSnapshot(const HudSnapshot& snap, int winW, int winH, doubl
     showOrRepositionExternalPopup(dockChanged);
   } else {
     if (panelPopup_) gtk_widget_hide(panelPopup_);
+    updateInternalPanelAnchor(winH);
     gtk_widget_show(panelScrim_);
   }
 }
@@ -962,6 +1007,9 @@ void HudPanel::updateLiveHomeHeader() {
     std::string codec = snap_.streamCodecTag.empty() ? (snap_.cfg.preferHevc ? "HEVC" : "H.264") : snap_.streamCodecTag;
     if (codec == "H264") codec = "H.264";
     gtk_label_set_text(GTK_LABEL(homeCodecBadgeLbl_), codec.c_str());
+  }
+  if (homeMicBadgeLbl_) {
+    gtk_widget_set_visible(homeMicBadgeLbl_, snap_.microphoneStreaming);
   }
   if (!homeSubtitleLbl_) return;
 
@@ -1114,21 +1162,52 @@ void HudPanel::showWaitModal(
   waitMode_ = mode;
   if (!waitScrim_) return;
   gtk_label_set_text(GTK_LABEL(waitBadgeLbl_), badge.c_str());
-  GtkStyleContext* sc = gtk_widget_get_style_context(waitBadgeLbl_);
+  GtkStyleContext* sc = gtk_widget_get_style_context(waitBadgeBox_);
   gtk_style_context_remove_class(sc, "ldq-badge-neutral");
   gtk_style_context_remove_class(sc, "ldq-badge-warn");
   gtk_style_context_remove_class(sc, "ldq-badge-danger");
   gtk_style_context_add_class(sc, isDanger ? "ldq-badge-danger" : (isWarning ? "ldq-badge-warn" : "ldq-badge-neutral"));
 
+  const char* accentHex = isDanger
+      ? (snap_.isLightTheme ? "#DC2626" : "#EF4444")
+      : (isWarning ? (snap_.isLightTheme ? "#D97706" : "#F59E0B")
+                   : (snap_.isLightTheme ? "#18181B" : "#FAFAFA"));
+  if (waitBadgeDot_) setDotColor(waitBadgeDot_, accentHex);
+  if (waitStatusDot_) setDotColor(waitStatusDot_, accentHex);
+
   gtk_label_set_text(GTK_LABEL(waitTitleLbl_), title.c_str());
   gtk_label_set_text(GTK_LABEL(waitSubLbl_), subtitle.c_str());
+
+  const bool isEnded = (mode == WaitModalMode::SessionEnded);
+  const bool isConnectingOnly = (mode == WaitModalMode::Connecting || mode == WaitModalMode::AwaitingConsent);
   if (elapsedText.empty()) {
-    gtk_widget_hide(waitElapsedLbl_);
+    gtk_spinner_stop(GTK_SPINNER(waitSpinner_));
+    gtk_widget_hide(waitStatusPill_);
   } else {
     gtk_label_set_text(GTK_LABEL(waitElapsedLbl_), elapsedText.c_str());
-    gtk_widget_show(waitElapsedLbl_);
+    gtk_widget_show(waitStatusPill_);
+    if (isEnded) {
+      gtk_spinner_stop(GTK_SPINNER(waitSpinner_));
+      gtk_widget_hide(waitSpinner_);
+      gtk_widget_show(waitStatusDot_);
+    } else {
+      gtk_widget_hide(waitStatusDot_);
+      gtk_widget_show(waitSpinner_);
+      gtk_spinner_start(GTK_SPINNER(waitSpinner_));
+    }
   }
-  gtk_button_set_label(GTK_BUTTON(waitCancelBtn_), mode == WaitModalMode::SessionEnded ? "退出" : "取消");
+
+  GtkStyleContext* cancelSc = gtk_widget_get_style_context(waitCancelBtn_);
+  gtk_style_context_remove_class(cancelSc, "ldq-action-btn");
+  gtk_style_context_remove_class(cancelSc, "ldq-danger-btn");
+  if (isConnectingOnly) {
+    gtk_style_context_add_class(cancelSc, "ldq-action-btn");
+    gtk_button_set_label(GTK_BUTTON(waitCancelBtn_), "取消");
+  } else {
+    gtk_style_context_add_class(cancelSc, "ldq-danger-btn");
+    gtk_button_set_label(GTK_BUTTON(waitCancelBtn_), isEnded ? "退出会话" : "退出");
+  }
+
   if (primaryBtnLabel.empty()) {
     gtk_widget_hide(waitRetryBtn_);
   } else {
@@ -1141,15 +1220,17 @@ void HudPanel::showWaitModal(
 void HudPanel::updateWaitModalElapsed(const std::string& elapsedText) {
   if (waitMode_ == WaitModalMode::Hidden || !waitElapsedLbl_) return;
   if (elapsedText.empty()) {
-    gtk_widget_hide(waitElapsedLbl_);
+    gtk_spinner_stop(GTK_SPINNER(waitSpinner_));
+    gtk_widget_hide(waitStatusPill_);
   } else {
     gtk_label_set_text(GTK_LABEL(waitElapsedLbl_), elapsedText.c_str());
-    gtk_widget_show(waitElapsedLbl_);
+    gtk_widget_show(waitStatusPill_);
   }
 }
 
 void HudPanel::hideWaitModal() {
   waitMode_ = WaitModalMode::Hidden;
+  if (waitSpinner_) gtk_spinner_stop(GTK_SPINNER(waitSpinner_));
   if (waitScrim_) gtk_widget_hide(waitScrim_);
 }
 
@@ -1237,7 +1318,7 @@ GtkWidget* HudPanel::makeSectionTitle(const std::string& title) {
 
 GtkWidget* HudPanel::makePillSwitch(bool isOn, bool enabled) {
   GtkWidget* da = gtk_drawing_area_new();
-  gtk_widget_set_size_request(da, 42, 24);
+  gtk_widget_set_size_request(da, 40, 22);
   gtk_widget_set_valign(da, GTK_ALIGN_CENTER);
   auto* st = new PillSwitchState{isOn, enabled, snap_.isLightTheme};
   g_signal_connect_data(da, "draw", G_CALLBACK(onPillSwitchDraw), st,
@@ -1741,6 +1822,7 @@ void HudPanel::rebuildHeader() {
   homeDotWidget_ = nullptr;
   homeTitleLbl_ = nullptr;
   homeCodecBadgeLbl_ = nullptr;
+  homeMicBadgeLbl_ = nullptr;
   homeSubtitleLbl_ = nullptr;
   clearContainer(headerContainer_);
 
@@ -1773,6 +1855,11 @@ void HudPanel::rebuildHeader() {
     gtk_style_context_add_class(gtk_widget_get_style_context(homeCodecBadgeLbl_), "ldq-codec-badge");
     gtk_widget_set_valign(homeCodecBadgeLbl_, GTK_ALIGN_CENTER);
     gtk_box_pack_start(GTK_BOX(titleRow), homeCodecBadgeLbl_, FALSE, FALSE, 0);
+
+    homeMicBadgeLbl_ = gtk_label_new("麦克风开启");
+    gtk_style_context_add_class(gtk_widget_get_style_context(homeMicBadgeLbl_), "ldq-mic-badge");
+    gtk_widget_set_valign(homeMicBadgeLbl_, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(titleRow), homeMicBadgeLbl_, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(leftCol), titleRow, FALSE, FALSE, 0);
 
     homeSubtitleLbl_ = gtk_label_new("");
@@ -2997,96 +3084,355 @@ void HudPanel::rebuildNetworkPage(GtkBox* content) {
 }
 
 void HudPanel::openPortForwardDialog(const PortForwardRule* editRule, int editIndex) {
-  GtkWidget* dlg = gtk_dialog_new_with_buttons(
-      editRule ? "编辑端口映射规则" : "新增端口映射规则",
-      parentWin_,
-      static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
-      "取消", GTK_RESPONSE_CANCEL,
-      "保存", GTK_RESPONSE_ACCEPT,
-      nullptr);
-  gtk_window_set_default_size(GTK_WINDOW(dlg), 360, -1);
+  GtkWidget* win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+  gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+  if (parentWin_) gtk_window_set_transient_for(GTK_WINDOW(win), parentWin_);
+  gtk_window_set_position(GTK_WINDOW(win), GTK_WIN_POS_CENTER_ON_PARENT);
+  gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
+  gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+  gtk_window_set_type_hint(GTK_WINDOW(win), GDK_WINDOW_TYPE_HINT_DIALOG);
+  gtk_style_context_add_class(gtk_widget_get_style_context(win), "ldq-panel-popup");
+  if (GdkScreen* screen = gtk_widget_get_screen(win)) {
+    if (GdkVisual* rgba = gdk_screen_get_rgba_visual(screen)) {
+      gtk_widget_set_visual(win, rgba);
+    }
+  }
+  gtk_widget_set_app_paintable(win, TRUE);
 
-  GtkWidget* area = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
-  GtkWidget* grid = gtk_grid_new();
-  gtk_grid_set_row_spacing(GTK_GRID(grid), 8);
-  gtk_grid_set_column_spacing(GTK_GRID(grid), 10);
-  gtk_widget_set_margin_start(grid, 14);
-  gtk_widget_set_margin_end(grid, 14);
-  gtk_widget_set_margin_top(grid, 12);
-  gtk_widget_set_margin_bottom(grid, 12);
-  gtk_box_pack_start(GTK_BOX(area), grid, TRUE, TRUE, 0);
+  GtkWidget* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_style_context_add_class(gtk_widget_get_style_context(card), "ldq-pf-modal-card");
+  gtk_widget_set_size_request(card, 400, -1);
+  gtk_widget_set_margin_start(card, 14);
+  gtk_widget_set_margin_end(card, 14);
+  gtk_widget_set_margin_top(card, 14);
+  gtk_widget_set_margin_bottom(card, 14);
+  gtk_container_add(GTK_CONTAINER(win), card);
 
-  GtkWidget* dirCombo = gtk_combo_box_text_new();
-  gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(dirCombo), "forward", "正向（本地 → 被控端）");
-  gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(dirCombo), "reverse", "反向（被控端 → 本地）");
-  gtk_combo_box_set_active_id(GTK_COMBO_BOX(dirCombo), (editRule && editRule->direction == "reverse") ? "reverse" : "forward");
+  // Header
+  GtkWidget* hdrRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  GtkWidget* hdrTitle = gtk_label_new(editRule ? "编辑 TCP 端口映射规则" : "新增 TCP 端口映射规则");
+  gtk_style_context_add_class(gtk_widget_get_style_context(hdrTitle), "ldq-title");
+  gtk_label_set_xalign(GTK_LABEL(hdrTitle), 0.0f);
+  gtk_box_pack_start(GTK_BOX(hdrRow), hdrTitle, TRUE, TRUE, 0);
+  GtkWidget* hdrCancel = gtk_button_new_with_label("取消");
+  gtk_style_context_add_class(gtk_widget_get_style_context(hdrCancel), "ldq-text-btn");
+  gtk_box_pack_end(GTK_BOX(hdrRow), hdrCancel, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(card), hdrRow, FALSE, FALSE, 0);
 
-  GtkWidget* nameEnt = gtk_entry_new();
-  gtk_entry_set_placeholder_text(GTK_ENTRY(nameEnt), "例如：Web / SSH（可选）");
-  if (editRule) gtk_entry_set_text(GTK_ENTRY(nameEnt), editRule->name.c_str());
+  GtkWidget* hdrSub = gtk_label_new("仅绑定 127.0.0.1 回环地址 · 保存后实时热生效");
+  gtk_style_context_add_class(gtk_widget_get_style_context(hdrSub), "ldq-label-mut");
+  gtk_label_set_xalign(GTK_LABEL(hdrSub), 0.0f);
+  gtk_box_pack_start(GTK_BOX(card), hdrSub, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(card), makeDivider(), FALSE, FALSE, 0);
 
-  GtkWidget* lpEnt = gtk_entry_new();
-  gtk_entry_set_placeholder_text(GTK_ENTRY(lpEnt), "1..65535");
-  if (editRule && editRule->localPort > 0) gtk_entry_set_text(GTK_ENTRY(lpEnt), std::to_string(editRule->localPort).c_str());
+  // Direction segmented bar
+  struct PfDialogState {
+    std::string direction = "forward";
+    bool accepted = false;
+    GMainLoop* loop = nullptr;
+    GtkWidget* fwdBtn = nullptr;
+    GtkWidget* revBtn = nullptr;
+    GtkWidget* nameEnt = nullptr;
+    GtkWidget* lpEnt = nullptr;
+    GtkWidget* rpEnt = nullptr;
+    GtkWidget* hostEnt = nullptr;
+    GtkWidget* previewLbl = nullptr;
+    GtkWidget* errBox = nullptr;
+    GtkWidget* errLbl = nullptr;
+  } st;
+  st.direction = (editRule && editRule->direction == "reverse") ? "reverse" : "forward";
+  st.loop = g_main_loop_new(nullptr, FALSE);
 
-  GtkWidget* rpEnt = gtk_entry_new();
-  gtk_entry_set_placeholder_text(GTK_ENTRY(rpEnt), "1..65535");
-  if (editRule && editRule->remotePort > 0) gtk_entry_set_text(GTK_ENTRY(rpEnt), std::to_string(editRule->remotePort).c_str());
+  GtkWidget* dirLbl = gtk_label_new("映射方向");
+  gtk_style_context_add_class(gtk_widget_get_style_context(dirLbl), "ldq-label-sec");
+  gtk_label_set_xalign(GTK_LABEL(dirLbl), 0.0f);
+  gtk_box_pack_start(GTK_BOX(card), dirLbl, FALSE, FALSE, 0);
 
-  GtkWidget* hostEnt = gtk_entry_new();
-  const std::string initHost = editRule ? ((editRule->direction == "reverse") ? editRule->localHost : editRule->remoteHost) : "127.0.0.1";
-  gtk_entry_set_text(GTK_ENTRY(hostEnt), initHost.empty() ? "127.0.0.1" : initHost.c_str());
+  GtkWidget* segTrack = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 3);
+  gtk_box_set_homogeneous(GTK_BOX(segTrack), TRUE);
+  gtk_style_context_add_class(gtk_widget_get_style_context(segTrack), "ldq-seg-track");
+  st.fwdBtn = gtk_button_new_with_label("正向（本地 → 远端）");
+  st.revBtn = gtk_button_new_with_label("反向（远端 → 本地）");
+  gtk_box_pack_start(GTK_BOX(segTrack), st.fwdBtn, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(segTrack), st.revBtn, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(card), segTrack, FALSE, FALSE, 0);
 
-  GtkWidget* errLbl = gtk_label_new("");
-  gtk_label_set_line_wrap(GTK_LABEL(errLbl), TRUE);
-  gtk_style_context_add_class(gtk_widget_get_style_context(errLbl), "ldq-val-err");
-
-  auto addRow = [&](int r, const char* lbl, GtkWidget* w) {
-    GtkWidget* l = gtk_label_new(lbl);
+  // Inputs
+  auto makeFieldLabel = [](const char* txt) -> GtkWidget* {
+    GtkWidget* l = gtk_label_new(txt);
+    gtk_style_context_add_class(gtk_widget_get_style_context(l), "ldq-label-sec");
     gtk_label_set_xalign(GTK_LABEL(l), 0.0f);
-    gtk_grid_attach(GTK_GRID(grid), l, 0, r, 1, 1);
-    gtk_widget_set_hexpand(w, TRUE);
-    gtk_grid_attach(GTK_GRID(grid), w, 1, r, 1, 1);
+    return l;
   };
-  addRow(0, "映射方向", dirCombo);
-  addRow(1, "规则名称", nameEnt);
-  addRow(2, "本地端口", lpEnt);
-  addRow(3, "被控端端口", rpEnt);
-  addRow(4, "目标主机", hostEnt);
-  gtk_grid_attach(GTK_GRID(grid), errLbl, 0, 5, 2, 1);
+  st.nameEnt = gtk_entry_new();
+  gtk_style_context_add_class(gtk_widget_get_style_context(st.nameEnt), "ldq-modal-input");
+  gtk_entry_set_placeholder_text(GTK_ENTRY(st.nameEnt), "例如：Web / SSH（可选）");
+  if (editRule) gtk_entry_set_text(GTK_ENTRY(st.nameEnt), editRule->name.c_str());
 
-  gtk_widget_show_all(dlg);
-  while (true) {
-    gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
-    if (resp != GTK_RESPONSE_ACCEPT) break;
-    PortForwardRule rule = editRule ? *editRule : PortForwardRule{};
-    const char* dirId = gtk_combo_box_get_active_id(GTK_COMBO_BOX(dirCombo));
-    rule.direction = (dirId && std::strcmp(dirId, "reverse") == 0) ? "reverse" : "forward";
-    rule.name = gtk_entry_get_text(GTK_ENTRY(nameEnt));
-    rule.localPort = std::atoi(gtk_entry_get_text(GTK_ENTRY(lpEnt)));
-    rule.remotePort = std::atoi(gtk_entry_get_text(GTK_ENTRY(rpEnt)));
-    std::string tgtHost = gtk_entry_get_text(GTK_ENTRY(hostEnt));
+  st.lpEnt = gtk_entry_new();
+  gtk_style_context_add_class(gtk_widget_get_style_context(st.lpEnt), "ldq-modal-input");
+  gtk_entry_set_placeholder_text(GTK_ENTRY(st.lpEnt), "1..65535");
+  if (editRule && editRule->localPort > 0) gtk_entry_set_text(GTK_ENTRY(st.lpEnt), std::to_string(editRule->localPort).c_str());
+
+  st.rpEnt = gtk_entry_new();
+  gtk_style_context_add_class(gtk_widget_get_style_context(st.rpEnt), "ldq-modal-input");
+  gtk_entry_set_placeholder_text(GTK_ENTRY(st.rpEnt), "1..65535");
+  if (editRule && editRule->remotePort > 0) gtk_entry_set_text(GTK_ENTRY(st.rpEnt), std::to_string(editRule->remotePort).c_str());
+
+  st.hostEnt = gtk_entry_new();
+  gtk_style_context_add_class(gtk_widget_get_style_context(st.hostEnt), "ldq-modal-input");
+  const std::string initHost = editRule ? ((editRule->direction == "reverse") ? editRule->localHost : editRule->remoteHost) : "127.0.0.1";
+  gtk_entry_set_text(GTK_ENTRY(st.hostEnt), initHost.empty() ? "127.0.0.1" : initHost.c_str());
+
+  gtk_box_pack_start(GTK_BOX(card), makeFieldLabel("规则名称"), FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(card), st.nameEnt, FALSE, FALSE, 0);
+
+  GtkWidget* portGrid = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  GtkWidget* lpCol = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+  gtk_box_pack_start(GTK_BOX(lpCol), makeFieldLabel("控制端端口"), FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(lpCol), st.lpEnt, FALSE, FALSE, 0);
+  GtkWidget* rpCol = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
+  gtk_box_pack_start(GTK_BOX(rpCol), makeFieldLabel("被控端端口"), FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(rpCol), st.rpEnt, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(portGrid), lpCol, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(portGrid), rpCol, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(card), portGrid, FALSE, FALSE, 0);
+
+  gtk_box_pack_start(GTK_BOX(card), makeFieldLabel("目标主机"), FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(card), st.hostEnt, FALSE, FALSE, 0);
+
+  // Live forwarding path preview card (aligned with Windows/macOS/Android)
+  st.previewLbl = gtk_label_new("");
+  gtk_style_context_add_class(gtk_widget_get_style_context(st.previewLbl), "ldq-modal-preview");
+  gtk_style_context_add_class(gtk_widget_get_style_context(st.previewLbl), "ldq-mono");
+  gtk_label_set_xalign(GTK_LABEL(st.previewLbl), 0.0f);
+  gtk_label_set_line_wrap(GTK_LABEL(st.previewLbl), TRUE);
+  gtk_box_pack_start(GTK_BOX(card), st.previewLbl, FALSE, FALSE, 0);
+
+  // Inline validation error card
+  st.errBox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_style_context_add_class(gtk_widget_get_style_context(st.errBox), "ldq-modal-err-box");
+  st.errLbl = gtk_label_new("");
+  gtk_label_set_line_wrap(GTK_LABEL(st.errLbl), TRUE);
+  gtk_label_set_xalign(GTK_LABEL(st.errLbl), 0.0f);
+  gtk_box_pack_start(GTK_BOX(st.errBox), st.errLbl, TRUE, TRUE, 0);
+  gtk_box_pack_start(GTK_BOX(card), st.errBox, FALSE, FALSE, 0);
+
+  // Bottom right-aligned buttons
+  GtkWidget* btnRow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_halign(btnRow, GTK_ALIGN_END);
+  gtk_widget_set_margin_top(btnRow, 4);
+  GtkWidget* cancelBtn = gtk_button_new_with_label("取消");
+  gtk_style_context_add_class(gtk_widget_get_style_context(cancelBtn), "ldq-action-btn");
+  gtk_widget_set_size_request(cancelBtn, 78, 34);
+  GtkWidget* saveBtn = gtk_button_new_with_label("保存规则");
+  gtk_style_context_add_class(gtk_widget_get_style_context(saveBtn), "ldq-primary-btn");
+  gtk_widget_set_size_request(saveBtn, 96, 34);
+  gtk_box_pack_start(GTK_BOX(btnRow), cancelBtn, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(btnRow), saveBtn, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(card), btnRow, FALSE, FALSE, 0);
+
+  auto syncUi = [](PfDialogState* s) {
+    const bool isRev = (s->direction == "reverse");
+    GtkStyleContext* fc = gtk_widget_get_style_context(s->fwdBtn);
+    GtkStyleContext* rc = gtk_widget_get_style_context(s->revBtn);
+    gtk_style_context_remove_class(fc, "ldq-seg-active");
+    gtk_style_context_remove_class(fc, "ldq-seg-item");
+    gtk_style_context_remove_class(rc, "ldq-seg-active");
+    gtk_style_context_remove_class(rc, "ldq-seg-item");
+    gtk_style_context_add_class(fc, isRev ? "ldq-seg-item" : "ldq-seg-active");
+    gtk_style_context_add_class(rc, isRev ? "ldq-seg-active" : "ldq-seg-item");
+
+    const char* lpTxt = gtk_entry_get_text(GTK_ENTRY(s->lpEnt));
+    const char* rpTxt = gtk_entry_get_text(GTK_ENTRY(s->rpEnt));
+    const char* hTxt = gtk_entry_get_text(GTK_ENTRY(s->hostEnt));
+    std::string lp = (lpTxt && *lpTxt) ? lpTxt : "本地端口";
+    std::string rp = (rpTxt && *rpTxt) ? rpTxt : "远端端口";
+    std::string host = (hTxt && *hTxt) ? hTxt : "127.0.0.1";
+    std::string preview = isRev
+        ? ("远端 127.0.0.1:" + rp + "  →  本地 " + host + ":" + lp)
+        : ("本地 127.0.0.1:" + lp + "  →  远端 " + host + ":" + rp);
+    gtk_label_set_text(GTK_LABEL(s->previewLbl), preview.c_str());
+  };
+
+  auto onDirFwd = +[](GtkButton*, gpointer d) {
+    auto* s = static_cast<PfDialogState*>(d);
+    s->direction = "forward";
+    gtk_widget_hide(s->errBox);
+    GtkStyleContext* fc = gtk_widget_get_style_context(s->fwdBtn);
+    GtkStyleContext* rc = gtk_widget_get_style_context(s->revBtn);
+    gtk_style_context_remove_class(fc, "ldq-seg-item");
+    gtk_style_context_add_class(fc, "ldq-seg-active");
+    gtk_style_context_remove_class(rc, "ldq-seg-active");
+    gtk_style_context_add_class(rc, "ldq-seg-item");
+    const char* lpTxt = gtk_entry_get_text(GTK_ENTRY(s->lpEnt));
+    const char* rpTxt = gtk_entry_get_text(GTK_ENTRY(s->rpEnt));
+    const char* hTxt = gtk_entry_get_text(GTK_ENTRY(s->hostEnt));
+    std::string preview = "本地 127.0.0.1:" + std::string((lpTxt && *lpTxt) ? lpTxt : "本地端口") +
+                          "  →  远端 " + std::string((hTxt && *hTxt) ? hTxt : "127.0.0.1") + ":" +
+                          std::string((rpTxt && *rpTxt) ? rpTxt : "远端端口");
+    gtk_label_set_text(GTK_LABEL(s->previewLbl), preview.c_str());
+  };
+  auto onDirRev = +[](GtkButton*, gpointer d) {
+    auto* s = static_cast<PfDialogState*>(d);
+    s->direction = "reverse";
+    gtk_widget_hide(s->errBox);
+    GtkStyleContext* fc = gtk_widget_get_style_context(s->fwdBtn);
+    GtkStyleContext* rc = gtk_widget_get_style_context(s->revBtn);
+    gtk_style_context_remove_class(fc, "ldq-seg-active");
+    gtk_style_context_add_class(fc, "ldq-seg-item");
+    gtk_style_context_remove_class(rc, "ldq-seg-item");
+    gtk_style_context_add_class(rc, "ldq-seg-active");
+    const char* lpTxt = gtk_entry_get_text(GTK_ENTRY(s->lpEnt));
+    const char* rpTxt = gtk_entry_get_text(GTK_ENTRY(s->rpEnt));
+    const char* hTxt = gtk_entry_get_text(GTK_ENTRY(s->hostEnt));
+    std::string preview = "远端 127.0.0.1:" + std::string((rpTxt && *rpTxt) ? rpTxt : "远端端口") +
+                          "  →  本地 " + std::string((hTxt && *hTxt) ? hTxt : "127.0.0.1") + ":" +
+                          std::string((lpTxt && *lpTxt) ? lpTxt : "本地端口");
+    gtk_label_set_text(GTK_LABEL(s->previewLbl), preview.c_str());
+  };
+  auto onTextChanged = +[](GtkEditable*, gpointer d) {
+    auto* s = static_cast<PfDialogState*>(d);
+    const char* lpTxt = gtk_entry_get_text(GTK_ENTRY(s->lpEnt));
+    const char* rpTxt = gtk_entry_get_text(GTK_ENTRY(s->rpEnt));
+    const char* hTxt = gtk_entry_get_text(GTK_ENTRY(s->hostEnt));
+    std::string lp = (lpTxt && *lpTxt) ? lpTxt : "本地端口";
+    std::string rp = (rpTxt && *rpTxt) ? rpTxt : "远端端口";
+    std::string host = (hTxt && *hTxt) ? hTxt : "127.0.0.1";
+    std::string preview = (s->direction == "reverse")
+        ? ("远端 127.0.0.1:" + rp + "  →  本地 " + host + ":" + lp)
+        : ("本地 127.0.0.1:" + lp + "  →  远端 " + host + ":" + rp);
+    gtk_label_set_text(GTK_LABEL(s->previewLbl), preview.c_str());
+  };
+
+  struct SaveCtx {
+    HudPanel* self;
+    PfDialogState* st;
+    const PortForwardRule* editRule;
+    int editIndex;
+  } saveCtx{this, &st, editRule, editIndex};
+
+  auto doSubmit = +[](SaveCtx* c) {
+    PortForwardRule rule = c->editRule ? *c->editRule : PortForwardRule{};
+    rule.direction = c->st->direction;
+    rule.name = gtk_entry_get_text(GTK_ENTRY(c->st->nameEnt));
+    rule.localPort = std::atoi(gtk_entry_get_text(GTK_ENTRY(c->st->lpEnt)));
+    rule.remotePort = std::atoi(gtk_entry_get_text(GTK_ENTRY(c->st->rpEnt)));
+    std::string tgtHost = gtk_entry_get_text(GTK_ENTRY(c->st->hostEnt));
     if (tgtHost.empty()) tgtHost = "127.0.0.1";
     if (rule.direction == "reverse") rule.localHost = tgtHost;
     else rule.remoteHost = tgtHost;
-    if (!editRule) rule.enabled = true;
+    if (!c->editRule) rule.enabled = true;
 
-    auto next = snap_.telemetry.hasPortForwards ? snap_.telemetry.portForwards : snap_.cfg.portForwards;
-    if (editIndex >= 0 && static_cast<size_t>(editIndex) < next.size()) {
-      next[static_cast<size_t>(editIndex)] = rule;
+    auto next = c->self->snap_.telemetry.hasPortForwards ? c->self->snap_.telemetry.portForwards : c->self->snap_.cfg.portForwards;
+    if (c->editIndex >= 0 && static_cast<size_t>(c->editIndex) < next.size()) {
+      next[static_cast<size_t>(c->editIndex)] = rule;
     } else {
       next.push_back(rule);
     }
     next = normalizePortForwardRules(std::move(next));
     std::string err;
     if (!validatePortForwardRules(next, err)) {
-      gtk_label_set_text(GTK_LABEL(errLbl), err.c_str());
-      continue;
+      gtk_label_set_text(GTK_LABEL(c->st->errLbl), err.c_str());
+      gtk_widget_show_all(c->st->errBox);
+      return;
     }
-    if (cb_.onSetPortForwards) cb_.onSetPortForwards(next);
-    break;
-  }
-  gtk_widget_destroy(dlg);
+    c->st->accepted = true;
+    if (c->self->cb_.onSetPortForwards) c->self->cb_.onSetPortForwards(next);
+    g_main_loop_quit(c->st->loop);
+  };
+
+  g_signal_connect(st.fwdBtn, "clicked", G_CALLBACK(onDirFwd), &st);
+  g_signal_connect(st.revBtn, "clicked", G_CALLBACK(onDirRev), &st);
+  g_signal_connect(st.lpEnt, "changed", G_CALLBACK(onTextChanged), &st);
+  g_signal_connect(st.rpEnt, "changed", G_CALLBACK(onTextChanged), &st);
+  g_signal_connect(st.hostEnt, "changed", G_CALLBACK(onTextChanged), &st);
+  g_signal_connect(hdrCancel, "clicked", G_CALLBACK(+[](GtkButton*, gpointer d) {
+    g_main_loop_quit(static_cast<PfDialogState*>(d)->loop);
+  }), &st);
+  g_signal_connect(cancelBtn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer d) {
+    g_main_loop_quit(static_cast<PfDialogState*>(d)->loop);
+  }), &st);
+  g_signal_connect(saveBtn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer d) {
+    auto* c = static_cast<SaveCtx*>(d);
+    PortForwardRule rule = c->editRule ? *c->editRule : PortForwardRule{};
+    rule.direction = c->st->direction;
+    rule.name = gtk_entry_get_text(GTK_ENTRY(c->st->nameEnt));
+    rule.localPort = std::atoi(gtk_entry_get_text(GTK_ENTRY(c->st->lpEnt)));
+    rule.remotePort = std::atoi(gtk_entry_get_text(GTK_ENTRY(c->st->rpEnt)));
+    std::string tgtHost = gtk_entry_get_text(GTK_ENTRY(c->st->hostEnt));
+    if (tgtHost.empty()) tgtHost = "127.0.0.1";
+    if (rule.direction == "reverse") rule.localHost = tgtHost;
+    else rule.remoteHost = tgtHost;
+    if (!c->editRule) rule.enabled = true;
+
+    auto next = c->self->snap_.telemetry.hasPortForwards ? c->self->snap_.telemetry.portForwards : c->self->snap_.cfg.portForwards;
+    if (c->editIndex >= 0 && static_cast<size_t>(c->editIndex) < next.size()) {
+      next[static_cast<size_t>(c->editIndex)] = rule;
+    } else {
+      next.push_back(rule);
+    }
+    next = normalizePortForwardRules(std::move(next));
+    std::string err;
+    if (!validatePortForwardRules(next, err)) {
+      gtk_label_set_text(GTK_LABEL(c->st->errLbl), err.c_str());
+      gtk_widget_show_all(c->st->errBox);
+      return;
+    }
+    c->st->accepted = true;
+    if (c->self->cb_.onSetPortForwards) c->self->cb_.onSetPortForwards(next);
+    g_main_loop_quit(c->st->loop);
+  }), &saveCtx);
+  g_signal_connect(win, "delete-event", G_CALLBACK(+[](GtkWidget*, GdkEvent*, gpointer d) -> gboolean {
+    g_main_loop_quit(static_cast<PfDialogState*>(d)->loop);
+    return TRUE;
+  }), &st);
+  g_signal_connect(win, "key-press-event", G_CALLBACK(+[](GtkWidget*, GdkEventKey* ev, gpointer d) -> gboolean {
+    auto* c = static_cast<SaveCtx*>(d);
+    if (ev->keyval == GDK_KEY_Escape) {
+      g_main_loop_quit(c->st->loop);
+      return TRUE;
+    }
+    if (ev->keyval == GDK_KEY_Return || ev->keyval == GDK_KEY_KP_Enter) {
+      PortForwardRule rule = c->editRule ? *c->editRule : PortForwardRule{};
+      rule.direction = c->st->direction;
+      rule.name = gtk_entry_get_text(GTK_ENTRY(c->st->nameEnt));
+      rule.localPort = std::atoi(gtk_entry_get_text(GTK_ENTRY(c->st->lpEnt)));
+      rule.remotePort = std::atoi(gtk_entry_get_text(GTK_ENTRY(c->st->rpEnt)));
+      std::string tgtHost = gtk_entry_get_text(GTK_ENTRY(c->st->hostEnt));
+      if (tgtHost.empty()) tgtHost = "127.0.0.1";
+      if (rule.direction == "reverse") rule.localHost = tgtHost;
+      else rule.remoteHost = tgtHost;
+      if (!c->editRule) rule.enabled = true;
+
+      auto next = c->self->snap_.telemetry.hasPortForwards ? c->self->snap_.telemetry.portForwards : c->self->snap_.cfg.portForwards;
+      if (c->editIndex >= 0 && static_cast<size_t>(c->editIndex) < next.size()) {
+        next[static_cast<size_t>(c->editIndex)] = rule;
+      } else {
+        next.push_back(rule);
+      }
+      next = normalizePortForwardRules(std::move(next));
+      std::string err;
+      if (!validatePortForwardRules(next, err)) {
+        gtk_label_set_text(GTK_LABEL(c->st->errLbl), err.c_str());
+        gtk_widget_show_all(c->st->errBox);
+        return TRUE;
+      }
+      c->st->accepted = true;
+      if (c->self->cb_.onSetPortForwards) c->self->cb_.onSetPortForwards(next);
+      g_main_loop_quit(c->st->loop);
+      return TRUE;
+    }
+    return FALSE;
+  }), &saveCtx);
+  (void)doSubmit;
+
+  syncUi(&st);
+  gtk_widget_show_all(win);
+  gtk_widget_hide(st.errBox);
+  g_main_loop_run(st.loop);
+  g_main_loop_unref(st.loop);
+  gtk_widget_destroy(win);
 }
 
 void HudPanel::rebuildAudioPage(GtkBox* content) {

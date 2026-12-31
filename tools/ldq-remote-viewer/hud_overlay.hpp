@@ -26,6 +26,8 @@ struct HudCallbacks {
   std::function<void()> onToggleOrientation;
   std::function<void()> onSendCtrlAltDel;
   std::function<void()> onSendWinKey;
+  std::function<void()> onSendMacCmdTab;
+  std::function<void()> onSendMacSpotlight;
   std::function<void(uint8_t)> onSendSpecialAction;
   std::function<void(bool enabled)> onToggleAndroidBottomNav;
   std::function<stream::AspectFitRect()> onGetVideoFitRect;
@@ -86,6 +88,12 @@ class HudOverlay {
       bool isViewOnly = false);
   void updateStreamStats(double fps, double rxMbps, const std::string& codecTag, int64_t retransTotal = -1);
   void updateMicrophone(stream::MicState state);
+  void showToast(const std::string& utf8Msg, hud_fmt::HudNoticeTone tone, UINT durationMs = 2600);
+  void showToast(const std::string& utf8Msg, UINT durationMs = 2600);
+  void clearToast();
+  bool isToastVisibleForTest() const { return toastActive_ && !toastText_.empty(); }
+  std::wstring toastTextForTest() const { return toastText_; }
+  HWND toastWindow() const { return toastHwnd_; }
   void updateDisplayList(const stream::HostDisplayList& list);
   const stream::HostDisplayList& currentDisplayList() const { return displayList_; }
   void updateEncoderList(const stream::HostEncoderList& list);
@@ -214,9 +222,14 @@ class HudOverlay {
     return isTempSuspended_ ? L"控制 · 已暂停" : L"控制";
   }
   bool isCompactControlIconMode() const {
-    return !isSessionEnded_ && !isHostUpdating_ && !isReconnecting_ && isConnected_ &&
-           !isAdaptingResolution_ && !isTempSuspended_ &&
-           (micState_ != stream::MicState::Streaming || isMicFloatingSupersededOnCapsule());
+    return true;
+  }
+  bool isControlOrbAlertState() const {
+    return isSessionEnded_;
+  }
+  bool isControlOrbWarningState() const {
+    return !isSessionEnded_ &&
+           (isHostUpdating_ || isReconnecting_ || !isConnected_ || isAdaptingResolution_ || isTempSuspended_);
   }
   bool isPanelOpen() const { return panelOpen_; }
   bool isFloatingMode() const { return isFloating_; }
@@ -229,8 +242,12 @@ class HudOverlay {
   bool isReconnectingVisible() const { return !isSessionEnded_ && !isHostUpdating_ && isReconnecting_; }
   bool isConnectingVisible() const { return !isSessionEnded_ && !isHostUpdating_ && !isReconnecting_ && !isConnected_ && isConnecting_; }
   bool isWaitModalVisible() const { return isSessionEnded_ || isHostUpdating_ || isReconnecting_ || (!isConnected_ && isConnecting_); }
+  bool isWaitPrimaryButtonVisible() const {
+    if (!isSessionEnded_) return true;
+    return sessionEndedReason_ != "control_denied" && sessionEndedReason_ != "peer_unpaired";
+  }
   bool clickWaitRetryForTest() {
-    if (!callbacks_.onRetryReconnect) return false;
+    if (!isWaitPrimaryButtonVisible() || !callbacks_.onRetryReconnect) return false;
     callbacks_.onRetryReconnect();
     return true;
   }
@@ -312,6 +329,8 @@ class HudOverlay {
       TOGGLE_ORIENTATION,
       SEND_CAD,
       SEND_WIN,
+      SEND_MAC_CMD_TAB,
+      SEND_MAC_SPOTLIGHT,
       SEND_SPECIAL_ACTION,
       TOGGLE_ANDROID_KEEP_UNLOCKED,
       TOGGLE_ANDROID_DIM_SCREEN,
@@ -442,14 +461,28 @@ class HudOverlay {
   static LRESULT CALLBACK micFloatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK panelWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK waitWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+  static LRESULT CALLBACK toastWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
   static LRESULT CALLBACK floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
   void renderNetHud(int winX, int winY);
   void renderImePill(int winX, int winY);
-  void renderRightOrbButton(HWND targetHwnd, int winX, int winY, int sz, int iconId, bool hovered);
+  void renderRightOrbButton(
+      HWND targetHwnd,
+      int winX,
+      int winY,
+      int visualSz,
+      int shadowPad,
+      int iconId,
+      bool hovered,
+      int stateTone = 0);
   void renderCapsule(int winX, int winY);
   void renderImeSwitchButton(int winX, int winY);
   void renderMicFloatingButton(int winX, int winY);
+  void renderToast(int winX, int winY);
+  void repositionToast();
+  void tickToastAnimation();
+  void syncWaitSpinnerTimer();
+  void tickWaitSpinner();
   void syncMicLevelTimer();
   void tickMicLevelAnimation();
   void syncBottomNavSurface(bool repaint = true);
@@ -541,6 +574,7 @@ class HudOverlay {
   HWND micFloatingHwnd_ = nullptr;
   HWND panelHwnd_ = nullptr;
   HWND waitHwnd_ = nullptr;
+  HWND toastHwnd_ = nullptr;
   HWND floatingOverlayHwnd_ = nullptr;
   HINSTANCE hInst_ = nullptr;
   HudCallbacks callbacks_{};
@@ -613,8 +647,17 @@ class HudOverlay {
   bool micLevelTimerActive_ = false;
   float micSmoothedLevel_ = 0.0f;
   float micLastDrawnLevel_ = 0.0f;
-  std::wstring micToastText_;
-  ULONGLONG micToastExpireTick_ = 0;
+  std::wstring toastText_;
+  hud_fmt::HudNoticeTone toastTone_ = hud_fmt::HudNoticeTone::Info;
+  ULONGLONG toastStartTick_ = 0;
+  ULONGLONG toastHoldMs_ = 2600;
+  float toastAlpha_ = 0.0f;
+  bool toastActive_ = false;
+  bool toastTimerActive_ = false;
+  int toastW_ = 160;
+  int toastH_ = 40;
+  bool waitSpinnerTimerActive_ = false;
+  float waitSpinnerPhase_ = 0.0f;
   int hoverBottomNavIdx_ = -1;
   int pressedBottomNavIdx_ = -1;
   bool bottomNavDragging_ = false;
@@ -649,9 +692,10 @@ class HudOverlay {
   int imePillW_ = 0;
   int imePillH_ = 0;
 
-  int capsuleW_ = 68;
-  int capsuleH_ = 28;
-  int imeSwitchSize_ = 40;
+  int capsuleW_ = 42;
+  int capsuleH_ = 42;
+  int orbShadowPad_ = 3;
+  int imeSwitchSize_ = 42;
 
   int panelW_ = 380;
   int panelH_ = 520;

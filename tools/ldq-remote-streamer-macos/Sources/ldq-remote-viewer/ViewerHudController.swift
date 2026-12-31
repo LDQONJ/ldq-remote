@@ -675,7 +675,12 @@ final class ViewerHudController: NSObject {
     private var waitStartedTimestamp: TimeInterval? = Date().timeIntervalSince1970
     private var waitFloorSeconds: Int = 0
     private var lastToastTone: HudNoticeTone = .info
-    private var capsuleYFraction: CGFloat = 0.50
+    private var capsuleYFraction: CGFloat = {
+        if let saved = UserDefaults.standard.object(forKey: kHudCapsuleYFractionDefaultsKey) as? Double, saved.isFinite {
+            return CGFloat(min(1.0, max(0.0, saved)))
+        }
+        return 0.50
+    }()
     private var themeChoice: String = "follow" // follow | dark | light
     private var androidKeepUnlocked: Bool = false
     private var androidDimScreen: Bool = false
@@ -734,6 +739,7 @@ final class ViewerHudController: NSObject {
     private var toastView: NSView!
     private var toastDotView: NSView!
     private var toastLabel: NSTextField!
+    private var toastBottomConstraint: NSLayoutConstraint?
     private var toastHideWork: DispatchWorkItem?
 
     private var modalBackdropView: NSView!
@@ -746,7 +752,10 @@ final class ViewerHudController: NSObject {
     private var modalDetailLabel: NSTextField!
     private var modalTimerPillView: NSView!
     private var modalTimerDotView: NSView!
+    private var modalTimerSpinnerView: HudSpinnerView!
     private var modalTimerLabel: NSTextField!
+    private var modalTimerLabelToDotConstraint: NSLayoutConstraint?
+    private var modalTimerLabelToSpinnerConstraint: NSLayoutConstraint?
     private var modalPrimaryBtn: CallbackButton!
     private var modalSecondaryBtn: CallbackButton!
 
@@ -1077,10 +1086,14 @@ final class ViewerHudController: NSObject {
             micLastDrawnLevel = 0.0
         }
         if case .failed(let reason) = state, prev.enabled, !isPanelOpen {
-            showToast(reason, duration: 4.0)
+            showToast(reason, duration: 3.8)
         }
         syncCapsuleAppearance()
-        if isPanelOpen && activeTab == .audio { rebuildCurrentTabBody() }
+        if isPanelOpen && activeTab == .home {
+            rebuildDrawerChrome()
+        } else if isPanelOpen && activeTab == .audio {
+            rebuildCurrentTabBody()
+        }
     }
 
     func setViewOnlyState(_ viewOnly: Bool) {
@@ -1156,6 +1169,7 @@ final class ViewerHudController: NSObject {
         if adapting {
             let msg = (notice?.isEmpty == false) ? notice! : "正在适配分辨率，画面将短暂刷新..."
             setTransientStatusNotice(msg, duration: 3.5)
+            showToast(msg, duration: 3.5)
             let work = DispatchWorkItem { [weak self] in
                 self?.setAdaptingResolution(false)
             }
@@ -1265,12 +1279,22 @@ final class ViewerHudController: NSObject {
         )
         applyToastPalette()
         toastLabel.stringValue = message
+        syncToastBottomOffset()
+        let wasHidden = toastView.isHidden || toastView.alphaValue < 0.05
         toastView.isHidden = false
-        toastView.alphaValue = 1.0
+        if wasHidden {
+            toastView.alphaValue = 0.0
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.14
+                self.toastView.animator().alphaValue = 1.0
+            }
+        } else {
+            toastView.alphaValue = 1.0
+        }
 
         let work = DispatchWorkItem { [weak self] in
             NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.25
+                ctx.duration = 0.18
                 self?.toastView.animator().alphaValue = 0.0
             }, completionHandler: {
                 if self?.toastView.alphaValue ?? 0 < 0.05 {
@@ -1280,6 +1304,11 @@ final class ViewerHudController: NSObject {
         }
         toastHideWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    private func syncToastBottomOffset() {
+        let navReserve: CGFloat = shouldShowBottomNavBar ? CGFloat(hudAndroidBottomNavBarHeight) : 0
+        toastBottomConstraint?.constant = -(28 + navReserve)
     }
 
     func togglePanel() {
@@ -1545,6 +1574,7 @@ final class ViewerHudController: NSObject {
         bottomNavBarView.isLightTheme = palette.isLight
         let show = shouldShowBottomNavBar
         bottomNavBarView.isHidden = !show
+        syncToastBottomOffset()
         guard show else { return }
 
         let cw = max(1.0, Double(overlayView.bounds.width))
@@ -1617,8 +1647,13 @@ final class ViewerHudController: NSObject {
     private func buildControlCapsule() {
         let cap = DraggableCapsuleView()
         cap.wantsLayer = true
+        cap.layer?.cornerRadius = 21
         cap.layer?.borderWidth = 1
-        cap.layer?.masksToBounds = true
+        cap.layer?.masksToBounds = false
+        cap.layer?.shadowColor = NSColor.black.cgColor
+        cap.layer?.shadowOpacity = 0.24
+        cap.layer?.shadowRadius = 4
+        cap.layer?.shadowOffset = .zero
         cap.translatesAutoresizingMaskIntoConstraints = false
 
         let orb = HudSvgIconView(icon: .controlPanel, tint: HudPalette.overlayTextPrimary)
@@ -1626,9 +1661,11 @@ final class ViewerHudController: NSObject {
         let dot = NSView()
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4
+        dot.isHidden = true
         dot.translatesAutoresizingMaskIntoConstraints = false
 
         let lbl = HudUiFactory.makeLabel("控制", size: 13, weight: .medium, color: HudPalette.overlayTextPrimary)
+        lbl.isHidden = true
 
         cap.addSubview(orb)
         cap.addSubview(dot)
@@ -1636,8 +1673,8 @@ final class ViewerHudController: NSObject {
         overlayView.addSubview(cap)
 
         let topCons = cap.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 180)
-        let wCons = cap.widthAnchor.constraint(equalToConstant: 40)
-        let hCons = cap.heightAnchor.constraint(equalToConstant: 40)
+        let wCons = cap.widthAnchor.constraint(equalToConstant: 42)
+        let hCons = cap.heightAnchor.constraint(equalToConstant: 42)
         capsuleTopConstraint = topCons
         capsuleWidthConstraint = wCons
         capsuleHeightConstraint = hCons
@@ -1647,23 +1684,14 @@ final class ViewerHudController: NSObject {
             cap.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor, constant: -8),
             wCons,
             hCons,
-        ])
-
-        // Mutually exclusive constraints prevent hidden pill labels from stretching the 40x40 circular orb.
-        orbModeConstraints = [
             orb.centerXAnchor.constraint(equalTo: cap.centerXAnchor),
             orb.centerYAnchor.constraint(equalTo: cap.centerYAnchor),
-            orb.widthAnchor.constraint(equalToConstant: 20),
-            orb.heightAnchor.constraint(equalToConstant: 20),
-        ]
-        pillModeConstraints = [
-            dot.widthAnchor.constraint(equalToConstant: 8),
-            dot.heightAnchor.constraint(equalToConstant: 8),
-            dot.leadingAnchor.constraint(equalTo: cap.leadingAnchor, constant: 11),
-            dot.centerYAnchor.constraint(equalTo: cap.centerYAnchor),
-            lbl.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 7),
-            lbl.centerYAnchor.constraint(equalTo: cap.centerYAnchor),
-        ]
+            orb.widthAnchor.constraint(equalToConstant: 21),
+            orb.heightAnchor.constraint(equalToConstant: 21),
+        ])
+
+        orbModeConstraints = []
+        pillModeConstraints = []
 
         cap.onClick = { [weak self] in
             self?.setPanelOpen(true)
@@ -1673,6 +1701,9 @@ final class ViewerHudController: NSObject {
         }
         cap.onDraggedDeltaY = { [weak self] dy in
             self?.dragRightRailBy(deltaY: dy)
+        }
+        cap.onDragEnded = { [weak self] in
+            self?.persistCapsuleYFraction()
         }
 
         controlCapsule = cap
@@ -1684,9 +1715,13 @@ final class ViewerHudController: NSObject {
     private func buildImeSwitchCapsule() {
         let cap = DraggableCapsuleView()
         cap.wantsLayer = true
-        cap.layer?.cornerRadius = 20
+        cap.layer?.cornerRadius = 21
         cap.layer?.borderWidth = 1
-        cap.layer?.masksToBounds = true
+        cap.layer?.masksToBounds = false
+        cap.layer?.shadowColor = NSColor.black.cgColor
+        cap.layer?.shadowOpacity = 0.24
+        cap.layer?.shadowRadius = 4
+        cap.layer?.shadowOffset = .zero
         cap.isHidden = true
         cap.toolTip = "切换系统输入法"
         cap.translatesAutoresizingMaskIntoConstraints = false
@@ -1695,18 +1730,18 @@ final class ViewerHudController: NSObject {
         cap.addSubview(icon)
         overlayView.addSubview(cap)
 
-        let topCons = cap.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 228)
+        let topCons = cap.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 230)
         imeSwitchTopConstraint = topCons
 
         NSLayoutConstraint.activate([
             topCons,
             cap.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor, constant: -8),
-            cap.widthAnchor.constraint(equalToConstant: 40),
-            cap.heightAnchor.constraint(equalToConstant: 40),
+            cap.widthAnchor.constraint(equalToConstant: 42),
+            cap.heightAnchor.constraint(equalToConstant: 42),
             icon.centerXAnchor.constraint(equalTo: cap.centerXAnchor),
             icon.centerYAnchor.constraint(equalTo: cap.centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 20),
-            icon.heightAnchor.constraint(equalToConstant: 20),
+            icon.widthAnchor.constraint(equalToConstant: 21),
+            icon.heightAnchor.constraint(equalToConstant: 21),
         ])
 
         cap.onClick = { [weak self] in
@@ -1718,6 +1753,9 @@ final class ViewerHudController: NSObject {
         cap.onDraggedDeltaY = { [weak self] dy in
             self?.dragRightRailBy(deltaY: dy)
         }
+        cap.onDragEnded = { [weak self] in
+            self?.persistCapsuleYFraction()
+        }
 
         imeSwitchCapsule = cap
         imeSwitchIcon = icon
@@ -1726,6 +1764,11 @@ final class ViewerHudController: NSObject {
     private func buildMicFloatingCapsule() {
         let cap = DraggableCapsuleView()
         cap.wantsLayer = true
+        cap.layer?.masksToBounds = false
+        cap.layer?.shadowColor = NSColor.black.cgColor
+        cap.layer?.shadowOpacity = 0.24
+        cap.layer?.shadowRadius = 4
+        cap.layer?.shadowOffset = .zero
         cap.isHidden = true
         cap.toolTip = "快速开关麦克风"
         cap.translatesAutoresizingMaskIntoConstraints = false
@@ -1735,14 +1778,14 @@ final class ViewerHudController: NSObject {
         cap.addSubview(canvas)
         overlayView.addSubview(cap)
 
-        let topCons = cap.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 228)
+        let topCons = cap.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 230)
         micFloatingTopConstraint = topCons
 
         NSLayoutConstraint.activate([
             topCons,
             cap.trailingAnchor.constraint(equalTo: overlayView.trailingAnchor, constant: -8),
-            cap.widthAnchor.constraint(equalToConstant: 40),
-            cap.heightAnchor.constraint(equalToConstant: 40),
+            cap.widthAnchor.constraint(equalToConstant: 42),
+            cap.heightAnchor.constraint(equalToConstant: 42),
             canvas.topAnchor.constraint(equalTo: cap.topAnchor),
             canvas.bottomAnchor.constraint(equalTo: cap.bottomAnchor),
             canvas.leadingAnchor.constraint(equalTo: cap.leadingAnchor),
@@ -1759,6 +1802,9 @@ final class ViewerHudController: NSObject {
         cap.onDraggedDeltaY = { [weak self] dy in
             self?.dragRightRailBy(deltaY: dy)
         }
+        cap.onDragEnded = { [weak self] in
+            self?.persistCapsuleYFraction()
+        }
 
         micFloatingCapsule = cap
         micFloatingCanvas = canvas
@@ -1767,7 +1813,7 @@ final class ViewerHudController: NSObject {
     private func dragRightRailBy(deltaY dy: CGFloat) {
         guard overlayView.bounds.height > 80 else { return }
         let marginV: CGFloat = 8
-        let capH = capsuleHeightConstraint?.constant ?? 40
+        let capH = capsuleHeightConstraint?.constant ?? 42
         let span = max(1, overlayView.bounds.height - capH - marginV * 2)
         let currentTop = capsuleTopConstraint?.constant ?? marginV
         let nextTop = min(max(marginV, currentTop - dy), marginV + span)
@@ -1775,10 +1821,14 @@ final class ViewerHudController: NSObject {
         updateCapsuleGeometry()
     }
 
+    private func persistCapsuleYFraction() {
+        UserDefaults.standard.set(Double(min(max(capsuleYFraction, 0), 1)), forKey: kHudCapsuleYFractionDefaultsKey)
+    }
+
     private func buildToast() {
         let box = NSView()
         box.wantsLayer = true
-        box.layer?.cornerRadius = 16
+        box.layer?.cornerRadius = 19
         box.layer?.borderWidth = 1
         box.layer?.shadowColor = NSColor.black.cgColor
         box.layer?.shadowOpacity = 0.28
@@ -1789,7 +1839,7 @@ final class ViewerHudController: NSObject {
 
         let dot = NSView()
         dot.wantsLayer = true
-        dot.layer?.cornerRadius = 3
+        dot.layer?.cornerRadius = 3.5
         dot.translatesAutoresizingMaskIntoConstraints = false
 
         let lbl = HudUiFactory.makeLabel("", size: 12, weight: .medium, color: palette.textPrimary)
@@ -1800,20 +1850,25 @@ final class ViewerHudController: NSObject {
         box.addSubview(lbl)
         overlayView.addSubview(box)
 
+        let bottomCons = box.bottomAnchor.constraint(equalTo: overlayView.bottomAnchor, constant: -28)
+        toastBottomConstraint = bottomCons
+
         NSLayoutConstraint.activate([
-            box.topAnchor.constraint(equalTo: overlayView.topAnchor, constant: 14),
+            bottomCons,
             box.centerXAnchor.constraint(equalTo: overlayView.centerXAnchor),
+            box.leadingAnchor.constraint(greaterThanOrEqualTo: overlayView.leadingAnchor, constant: 16),
+            box.trailingAnchor.constraint(lessThanOrEqualTo: overlayView.trailingAnchor, constant: -16),
             box.widthAnchor.constraint(lessThanOrEqualToConstant: 460),
 
-            dot.widthAnchor.constraint(equalToConstant: 6),
-            dot.heightAnchor.constraint(equalToConstant: 6),
-            dot.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 12),
+            dot.widthAnchor.constraint(equalToConstant: 7),
+            dot.heightAnchor.constraint(equalToConstant: 7),
+            dot.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 16),
             dot.centerYAnchor.constraint(equalTo: box.centerYAnchor),
 
-            lbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
-            lbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -7),
-            lbl.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 7),
-            lbl.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -14),
+            lbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 9),
+            lbl.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -9),
+            lbl.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 8),
+            lbl.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -16),
         ])
 
         toastView = box
@@ -1829,7 +1884,7 @@ final class ViewerHudController: NSObject {
         let card = PanelRootView()
         card.wantsLayer = true
         card.layer?.cornerRadius = 16
-        card.layer?.borderWidth = 1.2
+        card.layer?.borderWidth = 1.0
         card.layer?.shadowColor = NSColor.black.cgColor
         card.layer?.shadowOpacity = 0.36
         card.layer?.shadowRadius = 18
@@ -1881,17 +1936,30 @@ final class ViewerHudController: NSObject {
         timerDot.layer?.cornerRadius = 3.5
         timerDot.translatesAutoresizingMaskIntoConstraints = false
 
+        let timerSpinner = HudSpinnerView()
+        timerSpinner.translatesAutoresizingMaskIntoConstraints = false
+
         let timerLbl = HudUiFactory.makeLabel("已等待 00:00", size: 12, weight: .medium, color: palette.textPrimary, monospaced: true)
         timerLbl.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         timerPill.addSubview(timerDot)
+        timerPill.addSubview(timerSpinner)
         timerPill.addSubview(timerLbl)
+        let lblToDot = timerLbl.leadingAnchor.constraint(equalTo: timerDot.trailingAnchor, constant: 7)
+        let lblToSpin = timerLbl.leadingAnchor.constraint(equalTo: timerSpinner.trailingAnchor, constant: 8)
+        lblToDot.isActive = false
+        lblToSpin.isActive = true
+        modalTimerLabelToDotConstraint = lblToDot
+        modalTimerLabelToSpinnerConstraint = lblToSpin
         NSLayoutConstraint.activate([
-            timerPill.heightAnchor.constraint(equalToConstant: 28),
+            timerPill.heightAnchor.constraint(equalToConstant: 32),
             timerDot.widthAnchor.constraint(equalToConstant: 7),
             timerDot.heightAnchor.constraint(equalToConstant: 7),
             timerDot.leadingAnchor.constraint(equalTo: timerPill.leadingAnchor, constant: 10),
             timerDot.centerYAnchor.constraint(equalTo: timerPill.centerYAnchor),
-            timerLbl.leadingAnchor.constraint(equalTo: timerDot.trailingAnchor, constant: 7),
+            timerSpinner.widthAnchor.constraint(equalToConstant: 14),
+            timerSpinner.heightAnchor.constraint(equalToConstant: 14),
+            timerSpinner.leadingAnchor.constraint(equalTo: timerPill.leadingAnchor, constant: 10),
+            timerSpinner.centerYAnchor.constraint(equalTo: timerPill.centerYAnchor),
             timerLbl.trailingAnchor.constraint(lessThanOrEqualTo: timerPill.trailingAnchor, constant: -10),
             timerLbl.centerYAnchor.constraint(equalTo: timerPill.centerYAnchor),
         ])
@@ -1902,7 +1970,7 @@ final class ViewerHudController: NSObject {
             variant: .neutralOutline,
             fontSize: 12,
             cornerRadius: 9,
-            minHeight: 34
+            minHeight: 36
         ) { [weak self] in
             self?.delegate?.hudDidRequestDisconnect()
         }
@@ -1912,7 +1980,7 @@ final class ViewerHudController: NSObject {
             variant: .primaryFill,
             fontSize: 12,
             cornerRadius: 9,
-            minHeight: 34
+            minHeight: 36
         ) { [weak self] in
             self?.delegate?.hudDidRequestRetryReconnect()
         }
@@ -1986,6 +2054,7 @@ final class ViewerHudController: NSObject {
         modalDetailLabel = detail
         modalTimerPillView = timerPill
         modalTimerDotView = timerDot
+        modalTimerSpinnerView = timerSpinner
         modalTimerLabel = timerLbl
         modalPrimaryBtn = primary
         modalSecondaryBtn = secondary
@@ -2126,20 +2195,20 @@ final class ViewerHudController: NSObject {
     }
 
     private func applyToastPalette() {
-        toastView.layer?.backgroundColor = palette.panelSurface.cgColor
+        toastView.layer?.backgroundColor = palette.toastSurface.cgColor
         toastLabel.textColor = palette.textPrimary
         let dotColor: NSColor
         let borderColor: NSColor
         switch lastToastTone {
         case .warning:
             dotColor = palette.statusWarning
-            borderColor = palette.warnCardBorder
+            borderColor = palette.statusWarning.withAlphaComponent(0.48)
         case .danger:
             dotColor = palette.statusDanger
-            borderColor = palette.dangerCardBorder
+            borderColor = palette.statusDanger.withAlphaComponent(0.48)
         case .info:
-            dotColor = palette.accentPrimary
-            borderColor = palette.panelBorder
+            dotColor = palette.toastInfoDot
+            borderColor = palette.borderStrong.withAlphaComponent(0.70)
         }
         toastDotView.layer?.backgroundColor = dotColor.cgColor
         toastView.layer?.borderColor = borderColor.cgColor
@@ -2149,8 +2218,8 @@ final class ViewerHudController: NSObject {
         syncCapsuleAppearance()
         applyToastPalette()
 
-        modalBackdropView.layer?.backgroundColor = palette.scrim.cgColor
-        modalCardView.layer?.backgroundColor = palette.panelSurface.cgColor
+        modalBackdropView.layer?.backgroundColor = NSColor.clear.cgColor
+        modalCardView.layer?.backgroundColor = palette.modalSurface.cgColor
         modalCardView.layer?.borderColor = palette.panelBorder.cgColor
         modalTitleLabel.textColor = palette.textPrimary
         modalDetailLabel.textColor = palette.textSecondary
@@ -2178,64 +2247,41 @@ final class ViewerHudController: NSObject {
     }
 
     private var isCompactControlOrb: Bool {
-        if case .hidden = modalState {
-            return !interceptTempBypassed && !isAdaptingResolution
-                && (micState != .streaming || isMicFloatingSupersededOnCapsule)
-        }
-        return false
-    }
-
-    private func capsuleDisplayText() -> String {
-        if micState == .streaming && !isMicFloatingSupersededOnCapsule { return "控制 · 麦克风开启" }
-        return hudBuildWaitModalPresentation(
-            state: modalState,
-            profileName: config.profileName,
-            waitSeconds: currentWaitSeconds(),
-            retryFeedback: modalRetryFeedback,
-            isAdaptingResolution: isAdaptingResolution,
-            isTempSuspended: interceptTempBypassed
-        ).capsuleText
+        true
     }
 
     private func syncCapsuleAppearance() {
         guard controlCapsule != nil else { return }
-        let compact = isCompactControlOrb
         let hovered = controlCapsule.isHovered
 
-        if compact {
-            NSLayoutConstraint.deactivate(pillModeConstraints)
-            NSLayoutConstraint.activate(orbModeConstraints)
-            capsuleOrbIcon.isHidden = false
-            capsuleDotView.isHidden = true
-            capsuleLabel.isHidden = true
-            capsuleWidthConstraint?.constant = 40
-            capsuleHeightConstraint?.constant = 40
-            controlCapsule.layer?.cornerRadius = 20
-            controlCapsule.layer?.backgroundColor = (hovered ? HudPalette.compactOrbFillHover : HudPalette.compactOrbFill).cgColor
-            controlCapsule.layer?.borderColor = (hovered ? HudPalette.compactOrbBorderHover : HudPalette.compactOrbBorder).cgColor
-            capsuleOrbIcon.tintColor = telemetry.connected ? HudPalette.overlayTextPrimary : HudPalette.overlayWarning
+        capsuleOrbIcon.isHidden = false
+        capsuleDotView.isHidden = true
+        capsuleLabel.isHidden = true
+        capsuleWidthConstraint?.constant = 42
+        capsuleHeightConstraint?.constant = 42
+        controlCapsule.layer?.cornerRadius = 21
+        controlCapsule.layer?.backgroundColor = (hovered ? HudPalette.compactOrbFillHover : HudPalette.compactOrbFill).cgColor
+
+        let isEnded: Bool
+        if case .sessionEnded = modalState {
+            isEnded = true
         } else {
-            NSLayoutConstraint.deactivate(orbModeConstraints)
-            NSLayoutConstraint.activate(pillModeConstraints)
-            capsuleOrbIcon.isHidden = true
-            capsuleDotView.isHidden = false
-            capsuleLabel.isHidden = false
-            let warn = !telemetry.connected || interceptTempBypassed || isAdaptingResolution
-            capsuleDotView.layer?.backgroundColor = (warn ? HudPalette.overlayWarning : HudPalette.overlaySuccess).cgColor
-            let text = capsuleDisplayText()
-            capsuleLabel.stringValue = text
-            let txtW = (text as NSString).size(withAttributes: [
-                .font: HudUiFactory.uiFont(size: 13, weight: .medium),
-            ]).width
-            capsuleWidthConstraint?.constant = ceil(11 + 8 + 7 + txtW + 12)
-            capsuleHeightConstraint?.constant = 31
-            controlCapsule.layer?.cornerRadius = 15.5
-            controlCapsule.layer?.backgroundColor = (hovered ? HudPalette.capsuleFillHover : HudPalette.capsuleFill).cgColor
-            controlCapsule.layer?.borderColor = (hovered ? HudPalette.capsuleBorderHover : HudPalette.capsuleBorder).cgColor
+            isEnded = false
+        }
+        let isWarn: Bool = !isEnded && (!telemetry.connected || modalState != .hidden || interceptTempBypassed || isAdaptingResolution)
+        if isEnded {
+            controlCapsule.layer?.borderColor = HudPalette.overlayDanger.withAlphaComponent(hovered ? 0.92 : 0.75).cgColor
+            capsuleOrbIcon.tintColor = HudPalette.overlayDanger
+        } else if isWarn {
+            controlCapsule.layer?.borderColor = HudPalette.overlayWarning.withAlphaComponent(hovered ? 0.90 : 0.72).cgColor
+            capsuleOrbIcon.tintColor = HudPalette.overlayWarning
+        } else {
+            controlCapsule.layer?.borderColor = (hovered ? HudPalette.compactOrbBorderHover : HudPalette.compactOrbBorder).cgColor
+            capsuleOrbIcon.tintColor = HudPalette.overlayTextPrimary
         }
 
-        if lastRenderedCompactOrb != compact {
-            lastRenderedCompactOrb = compact
+        if lastRenderedCompactOrb != true {
+            lastRenderedCompactOrb = true
             updateCapsuleGeometry()
         }
         syncImeSwitchAppearance()
@@ -2339,7 +2385,7 @@ final class ViewerHudController: NSObject {
         let h = overlayView.bounds.height
         guard h > 80 else { return }
         let marginV: CGFloat = 8
-        let capH = capsuleHeightConstraint?.constant ?? 40
+        let capH = capsuleHeightConstraint?.constant ?? 42
         let span = max(1, h - capH - marginV * 2)
         let capTop = marginV + span * min(max(capsuleYFraction, 0), 1)
         capsuleTopConstraint?.constant = capTop
@@ -2347,7 +2393,8 @@ final class ViewerHudController: NSObject {
             hudComputeRightImeSwitchButtonTopOffset(
                 containerHeight: Double(h),
                 capsuleTop: Double(capTop),
-                capsuleHeight: Double(capH)
+                capsuleHeight: Double(capH),
+                buttonSize: 42.0
             )
         )
         imeSwitchTopConstraint?.constant = secondaryTop
@@ -2493,7 +2540,7 @@ final class ViewerHudController: NSObject {
         if outside, let parentWin = overlayView.window {
             let winFrame = parentWin.frame
             let overlayScreen = parentWin.convertToScreen(overlayView.convert(overlayView.bounds, to: nil))
-            let capH = Double(capsuleHeightConstraint?.constant ?? 40)
+            let capH = Double(capsuleHeightConstraint?.constant ?? 42)
             let rect = hudComputeRightDockedPanelFrame(
                 anchorMaxX: Double(winFrame.maxX),
                 clientMinY: Double(overlayScreen.minY),
@@ -2522,7 +2569,7 @@ final class ViewerHudController: NSObject {
             }
             externalDrawerHostView?.layoutSubtreeIfNeeded()
         } else {
-            let capH = Double(capsuleHeightConstraint?.constant ?? 40)
+            let capH = Double(capsuleHeightConstraint?.constant ?? 42)
             let topOffset = hudComputeAnchoredPanelTopOffset(
                 containerHeight: Double(ch),
                 panelHeight: Double(desiredH),
@@ -2561,10 +2608,14 @@ final class ViewerHudController: NSObject {
             let codecText = hudResolveCodecLabel(cfg: config, telemetry: telemetry)
             let codecBadge = makeCodecBadge(codecText)
 
-            let titleRow = NSStackView(views: [dot, titleLbl, codecBadge])
+            var headerViews: [NSView] = [dot, titleLbl, codecBadge]
+            if micState == .streaming {
+                headerViews.append(makeCodecBadge("麦克风开启", textColor: palette.statusWarning))
+            }
+            let titleRow = NSStackView(views: headerViews)
             titleRow.orientation = .horizontal
             titleRow.alignment = .centerY
-            titleRow.spacing = 7
+            titleRow.spacing = 6
             titleRow.translatesAutoresizingMaskIntoConstraints = false
 
             let subLbl = HudUiFactory.makeLabel("", size: 11.5, weight: .regular, color: palette.textSecondary)
@@ -2644,16 +2695,16 @@ final class ViewerHudController: NSObject {
         }
     }
 
-    private func makeCodecBadge(_ text: String) -> NSView {
+    private func makeCodecBadge(_ text: String, textColor: NSColor? = nil) -> NSView {
         let box = NSView()
         box.wantsLayer = true
         box.layer?.backgroundColor = palette.surfaceElevated.cgColor
         box.layer?.borderColor = palette.hairlineBorder.cgColor
-        box.layer?.borderWidth = 1
-        box.layer?.cornerRadius = 5
+        box.layer?.borderWidth = 0.5
+        box.layer?.cornerRadius = 6
         box.translatesAutoresizingMaskIntoConstraints = false
 
-        let lbl = HudUiFactory.makeLabel(text, size: 10.5, weight: .medium, color: palette.textSecondary)
+        let lbl = HudUiFactory.makeLabel(text, size: 10.5, weight: .medium, color: textColor ?? palette.textSecondary)
         box.addSubview(lbl)
         NSLayoutConstraint.activate([
             lbl.topAnchor.constraint(equalTo: box.topAnchor, constant: 2),
@@ -2723,15 +2774,7 @@ final class ViewerHudController: NSObject {
 
     private func refreshTelemetryUI() {
         let elapsedSec = Int(max(0, Date().timeIntervalSince1970 - startedTimestampSec))
-        let isModalBlocking: Bool
-        switch modalState {
-        case .sessionEnded, .hostUpdating:
-            isModalBlocking = true
-        case .hidden, .connecting, .reconnecting:
-            isModalBlocking = false
-        }
-
-        let showNet = showStatsHud && (telemetry.connected || !isModalBlocking)
+        let showNet = showStatsHud && telemetry.connected && modalState == .hidden
         netHudView.isHidden = !showNet
         if showNet {
             let lines = hudBuildNetworkLines(
@@ -2792,10 +2835,12 @@ final class ViewerHudController: NSObject {
         guard modalBackdropView != nil else { return }
         if case .hidden = modalState {
             modalBackdropView.isHidden = true
+            modalTimerSpinnerView?.setAnimating(false)
             return
         }
         if isPanelOpen || alertModalBackdropView != nil {
             modalBackdropView.isHidden = true
+            modalTimerSpinnerView?.setAnimating(false)
             return
         }
 
@@ -2838,9 +2883,21 @@ final class ViewerHudController: NSObject {
         modalDetailLabel.stringValue = pres.subtitleText
         modalDetailLabel.textColor = palette.textSecondary
 
+        let isEnded: Bool
+        if case .sessionEnded = modalState {
+            isEnded = true
+        } else {
+            isEnded = false
+        }
         modalTimerPillView.layer?.backgroundColor = palette.surfaceElevated.cgColor
         modalTimerPillView.layer?.borderColor = palette.hairlineBorder.cgColor
         modalTimerDotView.layer?.backgroundColor = accentColor.cgColor
+        modalTimerDotView.isHidden = !isEnded
+        modalTimerSpinnerView.isHidden = isEnded
+        modalTimerSpinnerView.tintColor = accentColor
+        modalTimerSpinnerView.setAnimating(!isEnded)
+        modalTimerLabelToDotConstraint?.isActive = isEnded
+        modalTimerLabelToSpinnerConstraint?.isActive = !isEnded
         modalTimerLabel.stringValue = pres.statusPillText
         modalTimerLabel.textColor = palette.textPrimary
 
@@ -2850,12 +2907,15 @@ final class ViewerHudController: NSObject {
             variant: pres.secondaryButtonIsDanger ? .danger : .neutralOutline,
             palette: palette
         )
-        modalPrimaryBtn.isHidden = false
-        modalPrimaryBtn.updateAppearance(
-            title: pres.primaryButtonTitle,
-            variant: .primaryFill,
-            palette: palette
-        )
+        let showPrimary = !pres.primaryButtonTitle.isEmpty
+        modalPrimaryBtn.isHidden = !showPrimary
+        if showPrimary {
+            modalPrimaryBtn.updateAppearance(
+                title: pres.primaryButtonTitle,
+                variant: .primaryFill,
+                palette: palette
+            )
+        }
     }
 
     private func startElapsedTimer() {
@@ -5801,6 +5861,7 @@ private final class RouteMonitorRowView: NSView {
 private final class DraggableCapsuleView: NSView {
     var onClick: (() -> Void)?
     var onDraggedDeltaY: ((CGFloat) -> Void)?
+    var onDragEnded: (() -> Void)?
     var onHoverChanged: ((Bool) -> Void)?
 
     private(set) var isHovered: Bool = false
@@ -5854,8 +5915,76 @@ private final class DraggableCapsuleView: NSView {
         _ = event
         if movedDistance <= 4 {
             onClick?()
+        } else {
+            onDragEnded?()
         }
         prevPointScreen = nil
+    }
+}
+
+/// Lightweight CoreAnimation 14pt circular loading spinner matching Android SessionStatusModalCard.
+private final class HudSpinnerView: NSView {
+    private let trackLayer = CAShapeLayer()
+    private let arcLayer = CAShapeLayer()
+    private var isAnimating: Bool = false
+
+    var tintColor: NSColor = HudPalette.overlayTextPrimary {
+        didSet { updateColors() }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        setupLayers()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        setupLayers()
+    }
+
+    private func setupLayers() {
+        trackLayer.fillColor = nil
+        trackLayer.lineWidth = 2.0
+        arcLayer.fillColor = nil
+        arcLayer.lineWidth = 2.0
+        arcLayer.lineCap = .round
+        arcLayer.strokeStart = 0.0
+        arcLayer.strokeEnd = 0.70
+        layer?.addSublayer(trackLayer)
+        layer?.addSublayer(arcLayer)
+        updateColors()
+    }
+
+    private func updateColors() {
+        trackLayer.strokeColor = tintColor.withAlphaComponent(0.22).cgColor
+        arcLayer.strokeColor = tintColor.cgColor
+    }
+
+    override func layout() {
+        super.layout()
+        let rect = bounds.insetBy(dx: 1.2, dy: 1.2)
+        let path = CGPath(ellipseIn: rect, transform: nil)
+        trackLayer.frame = bounds
+        trackLayer.path = path
+        arcLayer.frame = bounds
+        arcLayer.path = path
+    }
+
+    func setAnimating(_ animating: Bool) {
+        guard isAnimating != animating else { return }
+        isAnimating = animating
+        if animating {
+            let anim = CABasicAnimation(keyPath: "transform.rotation.z")
+            anim.fromValue = 0
+            anim.toValue = -CGFloat.pi * 2.0
+            anim.duration = 1.05
+            anim.repeatCount = .infinity
+            arcLayer.add(anim, forKey: "ldq_spin")
+        } else {
+            arcLayer.removeAnimation(forKey: "ldq_spin")
+        }
     }
 }
 
@@ -5948,7 +6077,7 @@ private final class MicFloatingOrbCanvasView: NSView {
         } else {
             iconColor = HudPalette.overlayTextPrimary
         }
-        let iconSize: CGFloat = 20.0
+        let iconSize: CGFloat = 21.0
         let iconRect = CGRect(x: cx - iconSize * 0.5, y: cy - iconSize * 0.5, width: iconSize, height: iconSize)
         HudVectorIcons.draw(iconId, in: ctx, rect: iconRect, color: iconColor.cgColor, isFlipped: true)
     }

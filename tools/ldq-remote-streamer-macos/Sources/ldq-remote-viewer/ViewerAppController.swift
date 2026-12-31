@@ -1947,7 +1947,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             } else if path.usesInterfaceType(.wiredEthernet) {
                 label = "Ethernet"
             } else if path.usesInterfaceType(.cellular) {
-                label = "Cellular"
+                label = "Mobile Data"
             } else {
                 label = "Network"
             }

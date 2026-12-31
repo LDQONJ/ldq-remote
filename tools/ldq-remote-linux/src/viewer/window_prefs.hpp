@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -268,6 +269,43 @@ inline void saveHudHeroTileOrderRaw(const std::string& raw) {
   FILE* fp = std::fopen(tmp.c_str(), "wb");
   if (!fp) return;
   const bool ok = (std::fwrite(raw.data(), 1, raw.size(), fp) == raw.size());
+  std::fclose(fp);
+  if (ok) {
+    ::rename(tmp.c_str(), path.c_str());
+  }
+}
+
+inline std::string getHudCapsuleFractionPath() {
+  const std::string prefsPath = getViewerWindowPrefsPath();
+  size_t slash = prefsPath.find_last_of('/');
+  if (slash == std::string::npos) return "hud_capsule_fraction.txt";
+  return prefsPath.substr(0, slash + 1) + "hud_capsule_fraction.txt";
+}
+
+inline double loadHudCapsuleFraction(double fallback = 0.5) {
+  const std::string path = getHudCapsuleFractionPath();
+  FILE* fp = std::fopen(path.c_str(), "rb");
+  if (!fp) return std::clamp(fallback, 0.0, 1.0);
+  char buf[64]{};
+  const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+  std::fclose(fp);
+  if (n == 0) return std::clamp(fallback, 0.0, 1.0);
+  char* endPtr = nullptr;
+  const double val = std::strtod(buf, &endPtr);
+  if (endPtr == buf || !std::isfinite(val)) return std::clamp(fallback, 0.0, 1.0);
+  return std::clamp(val, 0.0, 1.0);
+}
+
+inline void saveHudCapsuleFraction(double fraction) {
+  const double clamped = std::clamp(fraction, 0.0, 1.0);
+  char buf[32]{};
+  const int len = std::snprintf(buf, sizeof(buf), "%.4f", clamped);
+  if (len <= 0) return;
+  const std::string path = getHudCapsuleFractionPath();
+  const std::string tmp = path + ".tmp";
+  FILE* fp = std::fopen(tmp.c_str(), "wb");
+  if (!fp) return;
+  const bool ok = (std::fwrite(buf, 1, static_cast<size_t>(len), fp) == static_cast<size_t>(len));
   std::fclose(fp);
   if (ok) {
     ::rename(tmp.c_str(), path.c_str());

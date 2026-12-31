@@ -843,8 +843,46 @@ class RemoteViewerApp {
     }
 
     // Attach HUD Control Panel & Wait Modal onto overlay
+    capsuleFraction_ = loadHudCapsuleFraction(0.5);
     hudPanel_.attachToOverlay(GTK_OVERLAY(overlay_), GTK_WINDOW(mainWin_), canvasArea_, buildHudCallbacks());
     hudPanel_.applyTheme(cfg_.lightTheme, cfg_.uiFont);
+
+    // Top-most click-through Toast overlay (floats above panel & wait modal, matching Android/Windows/macOS).
+    // IMPORTANT: Must use a windowless widget (GtkBox, has_window=FALSE) rather than GtkDrawingArea!
+    // GtkOverlay's pass_through only sets gdk_window_set_pass_through on the overlay wrapper window,
+    // NOT on a GtkDrawingArea's own child GdkWindow — which would otherwise swallow all clicks on canvasArea_.
+    toastArea_ = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_app_paintable(toastArea_, TRUE);
+    gtk_widget_set_can_focus(toastArea_, FALSE);
+    gtk_widget_set_sensitive(toastArea_, FALSE);
+    gtk_widget_set_no_show_all(toastArea_, TRUE);
+    gtk_widget_set_halign(toastArea_, GTK_ALIGN_FILL);
+    gtk_widget_set_valign(toastArea_, GTK_ALIGN_FILL);
+    auto applyToastPassThrough = +[](GtkWidget* w, gpointer data) {
+      auto* self = static_cast<RemoteViewerApp*>(data);
+      if (!self || !w) return;
+      GdkWindow* win = gtk_widget_get_window(w);
+      GdkWindow* ovWin = self->overlay_ ? gtk_widget_get_window(self->overlay_) : nullptr;
+      GdkWindow* cvWin = self->canvasArea_ ? gtk_widget_get_window(self->canvasArea_) : nullptr;
+      if (win && win != ovWin && win != cvWin) {
+        gdk_window_set_pass_through(win, TRUE);
+        cairo_region_t* empty = cairo_region_create();
+        gdk_window_input_shape_combine_region(win, empty, 0, 0);
+        cairo_region_destroy(empty);
+      }
+    };
+    g_signal_connect(toastArea_, "realize", G_CALLBACK(applyToastPassThrough), this);
+    g_signal_connect(toastArea_, "map", G_CALLBACK(applyToastPassThrough), this);
+    g_signal_connect(toastArea_, "draw", G_CALLBACK(+[](GtkWidget* w, cairo_t* cr, gpointer data) -> gboolean {
+      auto* self = static_cast<RemoteViewerApp*>(data);
+      if (self && !self->toastText_.empty() && self->toastAlpha_ > 0.004) {
+        self->drawToast(cr, gtk_widget_get_allocated_width(w), gtk_widget_get_allocated_height(w));
+      }
+      return TRUE;
+    }), this);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay_), toastArea_);
+    gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(overlay_), toastArea_, TRUE);
+    gtk_widget_hide(toastArea_);
 
     // Local GTK IMContext (active when controlling Android hosts)
     imCtx_ = gtk_im_multicontext_new();
@@ -1061,6 +1099,7 @@ class RemoteViewerApp {
     }
 
     stopMicrophone();
+    if (toastArea_) gtk_widget_hide(toastArea_);
     isFloating_ = true;
     int workW = 1920, workH = 1080;
     queryMonitorWorkArea(workW, workH);
@@ -1106,6 +1145,11 @@ class RemoteViewerApp {
     if (!isFloating_) return;
     isFloating_ = false;
     pipHover_ = false;
+    pipHoverBtn_ = -1;
+    if (pipAutoHideTimerId_ != 0) {
+      g_source_remove(pipAutoHideTimerId_);
+      pipAutoHideTimerId_ = 0;
+    }
     if (pipWin_) {
       gtk_widget_destroy(pipWin_);
       pipWin_ = nullptr;
@@ -1248,7 +1292,7 @@ class RemoteViewerApp {
             "等待被控端确认授权",
             "等待 " + hostName + " 确认屏幕共享…",
             "立即重试",
-            "已等待 " + hud_fmt::formatElapsedHms((nowMs() - waitStartMs_) / 1000),
+            "已等待 " + hud_fmt::formatElapsedMmSs((nowMs() - waitStartMs_) / 1000),
             false, true);
         queueCanvasRedraw();
       });
@@ -1354,7 +1398,7 @@ class RemoteViewerApp {
         if (waitStartMs_ == 0) waitStartMs_ = now;
         hudPanel_.showWaitModal(WaitModalMode::Reconnecting, "自动重连中", "被控端已重新上线，正在恢复画面",
                                 "正在连接 " + cfg_.host + ":" + std::to_string(cfg_.port) + "…",
-                                "立即重试", "已等待 " + hud_fmt::formatElapsedHms((now - waitStartMs_) / 1000), false, true);
+                                "立即重试", "已等待 " + hud_fmt::formatElapsedMmSs((now - waitStartMs_) / 1000), false, true);
       } else {
         reconnecting_ = false;
         showToast("线路已切换，正在恢复画面");
@@ -1470,7 +1514,7 @@ class RemoteViewerApp {
     hudPanel_.showWaitModal(
         WaitModalMode::HostUpdating, "更新维护中",
         "被控端更新中", subtitle,
-        "立即重试", "已等待 " + hud_fmt::formatElapsedHms((now - waitStartMs_) / 1000), false, true);
+        "立即重试", "已等待 " + hud_fmt::formatElapsedMmSs((now - waitStartMs_) / 1000), false, true);
     queueCanvasRedraw();
   }
 
@@ -1485,7 +1529,7 @@ class RemoteViewerApp {
     hudPanel_.showWaitModal(
         WaitModalMode::Reconnecting, "自动重连中",
         "连接中断，正在重连", subtitle,
-        "立即重试", "已等待 " + hud_fmt::formatElapsedHms((now - waitStartMs_) / 1000), false, true);
+        "立即重试", "已等待 " + hud_fmt::formatElapsedMmSs((now - waitStartMs_) / 1000), false, true);
     queueCanvasRedraw();
   }
 
@@ -1498,15 +1542,24 @@ class RemoteViewerApp {
     std::string badge = "已被断开";
     std::string title = "远控连接已断开";
     std::string btn = "重新接管";
-    bool isDanger = true;
+    std::string statusPill = "自动重连已暂停，可手动重新接管";
     if (norm == "taken_over") { badge = "已被接管"; title = "当前远控已被接管"; }
-    else if (norm == "consent_rejected") { badge = "未获授权"; title = "未开启屏幕共享"; btn = "重试连接"; }
-    else if (norm == "consent_timeout") { badge = "请求超时"; title = "等待确认超时"; btn = "重试连接"; isDanger = false; }
-    else if (norm == "host_locked") { badge = "设备锁屏"; title = "被控端已锁屏"; btn = "重试连接"; isDanger = false; }
-    else if (norm == "control_denied") { badge = "未允许控制"; title = "对方未允许控制"; btn = "重试连接"; }
-    else if (norm == "peer_unpaired") { badge = "配对已解除"; title = "对方已解除配对"; btn = ""; }
+    else if (norm == "consent_rejected") { badge = "未获授权"; title = "未开启屏幕共享"; }
+    else if (norm == "consent_timeout") { badge = "请求超时"; title = "等待确认超时"; }
+    else if (norm == "host_locked") { badge = "设备锁屏"; title = "被控端已锁屏"; }
+    else if (norm == "control_denied") {
+      badge = "未允许控制";
+      title = "对方未允许控制";
+      btn = "";
+      statusPill = "请在对方设备开启「允许控制本机」后重试";
+    } else if (norm == "peer_unpaired") {
+      badge = "配对已解除";
+      title = "对方已解除配对";
+      btn = "";
+      statusPill = "如需继续控制请重新添加并配对设备";
+    }
     (void)by;
-    hudPanel_.showWaitModal(WaitModalMode::SessionEnded, badge, title, msg, btn, "", isDanger, !isDanger);
+    hudPanel_.showWaitModal(WaitModalMode::SessionEnded, badge, title, msg, btn, statusPill, true, false);
     queueCanvasRedraw();
   }
 
@@ -1877,6 +1930,9 @@ class RemoteViewerApp {
   void beginAdaptingResolution(int64_t timeoutMs = 4000) {
     isAdaptingResolution_ = true;
     adaptingClearAtMs_ = nowMs() + timeoutMs;
+    if (!isFloating_) {
+      showToast("正在适配分辨率，画面将短暂刷新...", 3500);
+    }
   }
 
   void clearAdaptingResolution() {
@@ -2122,8 +2178,8 @@ class RemoteViewerApp {
     s.streamCodecTag = streamCodecTag_;
     s.networkLabel = networkLabel_;
     s.streamRetransTotal = streamRetransTotal_;
+    s.microphoneStreaming = (micCapture_ != nullptr);
     s.statusNotice = statusNotice_;
-    if (s.statusNotice.empty() && micCapture_) s.statusNotice = "麦克风开启";
     s.isLightTheme = cfg_.lightTheme;
     s.uiFont = cfg_.uiFont;
     return s;
@@ -2135,10 +2191,67 @@ class RemoteViewerApp {
     }
   }
 
-  void showToast(const std::string& msg) {
+  void queueToastRedraw() {
+    if (!toastArea_) return;
+    const bool visible = !toastText_.empty() && toastAlpha_ > 0.004 && !isFloating_;
+    if (visible) {
+      if (!gtk_widget_get_visible(toastArea_)) gtk_widget_show(toastArea_);
+      gtk_widget_queue_draw(toastArea_);
+    } else {
+      if (gtk_widget_get_visible(toastArea_)) gtk_widget_hide(toastArea_);
+    }
+  }
+
+  void showToast(const std::string& msg, int64_t durationMs = 0) {
+    if (msg.empty()) return;
     toastText_ = msg;
-    toastExpireMs_ = nowMs() + 4500;
-    queueCanvasRedraw();
+    toastTone_ = hud_fmt::classifyStatusNoticeTone(msg, false, false);
+    if (durationMs <= 0) {
+      durationMs = (toastTone_ == hud_fmt::HudNoticeTone::Info) ? 2600 : 3800;
+    }
+    toastStartMs_ = nowMs();
+    toastHoldMs_ = std::clamp<int64_t>(durationMs, 1500, 6000);
+    toastExpireMs_ = toastStartMs_ + 140 + toastHoldMs_ + 180;
+    if (toastAlpha_ < 0.08) toastAlpha_ = 0.08;
+    if (toastAnimTimerId_ == 0) {
+      toastAnimTimerId_ = g_timeout_add(16, +[](gpointer data) -> gboolean {
+        return static_cast<RemoteViewerApp*>(data)->tickToastAnimation();
+      }, this);
+    }
+    queueToastRedraw();
+  }
+
+  gboolean tickToastAnimation() {
+    if (toastText_.empty()) {
+      toastAlpha_ = 0.0;
+      toastAnimTimerId_ = 0;
+      queueToastRedraw();
+      return G_SOURCE_REMOVE;
+    }
+    const int64_t elapsed = std::max<int64_t>(0, nowMs() - toastStartMs_);
+    constexpr int64_t kFadeInMs = 140;
+    constexpr int64_t kFadeOutMs = 180;
+    const int64_t fadeOutStart = kFadeInMs + toastHoldMs_;
+    const int64_t totalMs = fadeOutStart + kFadeOutMs;
+    if (elapsed >= totalMs) {
+      toastText_.clear();
+      toastAlpha_ = 0.0;
+      toastAnimTimerId_ = 0;
+      queueToastRedraw();
+      return G_SOURCE_REMOVE;
+    }
+    double nextA = 1.0;
+    if (elapsed < kFadeInMs) {
+      nextA = std::max(0.08, static_cast<double>(elapsed) / static_cast<double>(kFadeInMs));
+    } else if (elapsed > fadeOutStart) {
+      nextA = 1.0 - static_cast<double>(elapsed - fadeOutStart) / static_cast<double>(kFadeOutMs);
+    }
+    nextA = std::clamp(nextA, 0.0, 1.0);
+    if (std::fabs(nextA - toastAlpha_) >= 0.01) {
+      toastAlpha_ = nextA;
+      queueToastRedraw();
+    }
+    return G_SOURCE_CONTINUE;
   }
 
   HudCallbacks buildHudCallbacks() {
@@ -2518,7 +2631,7 @@ class RemoteViewerApp {
           WaitModalMode::Reconnecting, "自动重连中",
           "正在重新建立连接",
           "正在尝试恢复与 " + (!cfg_.profileName.empty() ? cfg_.profileName : cfg_.host) + " 的串流通道…",
-          "立即重试", "已等待 " + hud_fmt::formatElapsedHms((now - waitStartMs_) / 1000), false, true);
+          "立即重试", "已等待 " + hud_fmt::formatElapsedMmSs((now - waitStartMs_) / 1000), false, true);
       if (cfg_.transportMode == "DIRECT_TCP") {
         startStreamConnection();
       } else {
@@ -2529,26 +2642,16 @@ class RemoteViewerApp {
     return cb;
   }
 
-  // ---------- Canvas Overlay Geometry (Floating Orb / Capsule / Android IME Orb / Bottom Nav) ----------
+  // ---------- Canvas Overlay Geometry (Floating Orb / Android IME Orb / Mic Orb / Bottom Nav) ----------
 
   bool isExpandedCapsuleMode() const {
-    return !streamClient_.isConnected() || !hasVideoInfo_ || isAdaptingResolution_ || interceptPaused_ || hostUpdating_ || sessionEnded_;
-  }
-
-  std::string capsuleLabelText() const {
-    if (sessionEnded_) return "连接已结束";
-    if (hostUpdating_) return "被控端更新中...";
-    if (!streamClient_.isConnected() || !hasVideoInfo_) return reconnecting_ ? "正在自动重连..." : "正在连接...";
-    if (isAdaptingResolution_) return "正在适配分辨率...";
-    if (interceptPaused_) return "控制 · 已暂停";
-    return "";
+    return false;
   }
 
   RectD computeCapsuleRect(int w, int h) const {
     const double marginR = 8.0, marginV = 8.0;
-    const bool expanded = isExpandedCapsuleMode();
-    const double capW = expanded ? 132.0 : 40.0;
-    const double capH = expanded ? 31.0 : 40.0;
+    const double capW = 42.0;
+    const double capH = 42.0;
     const double x = std::max(marginR, static_cast<double>(w) - capW - marginR);
     const double minY = marginV;
     const double maxY = std::max(minY, static_cast<double>(h) - capH - marginV - androidBottomNavHeightPx());
@@ -2569,7 +2672,7 @@ class RemoteViewerApp {
   }
 
   RectD computeAndroidImeOrbRect(int w, int h, const RectD& cap) const {
-    const double sz = 40.0, gap = 8.0, marginR = 8.0, marginV = 8.0;
+    const double sz = 42.0, gap = 8.0, marginR = 8.0, marginV = 8.0;
     const double x = std::max(marginR, static_cast<double>(w) - sz - marginR);
     const double minY = marginV;
     const double maxY = std::max(minY, static_cast<double>(h) - sz - marginV - androidBottomNavHeightPx());
@@ -2700,11 +2803,6 @@ class RemoteViewerApp {
       drawAndroidBottomNav(cr, cw, ch);
     }
 
-    // 8. Transient Toast notification
-    if (!toastText_.empty() && nowMs() < toastExpireMs_) {
-      drawToast(cr, cw, ch);
-    }
-
     if (clipRounded) {
       cairo_restore(cr);
     }
@@ -2738,12 +2836,6 @@ class RemoteViewerApp {
         std::max<int64_t>(0, (nowMs() - sessionStartMs_) / 1000),
         streamFpsNow_, streamRxMbps_, streamCodecTag_, networkLabel_);
 
-    if (interceptPaused_) {
-      lines.push_back({"热键拦截已暂停 · 点击画面 / 再聚焦 / Ctrl+Alt 恢复", true, false});
-    }
-    if (isAdaptingResolution_) {
-      lines.push_back({"正在适配分辨率，画面将短暂刷新...", false, true});
-    }
     if (lines.empty()) return;
 
     const int scale = canvasArea_ ? std::max(1, gtk_widget_get_scale_factor(canvasArea_)) : 1;
@@ -2804,98 +2896,99 @@ class RemoteViewerApp {
     }
   }
 
+  void drawOrbSoftShadow(cairo_t* cr, double cx, double cy, double rVisual) {
+    const double rOuter = rVisual + 4.0;
+    const double rimStop = std::clamp((rVisual - 0.5) / rOuter, 0.1, 0.95);
+    cairo_pattern_t* pat = cairo_pattern_create_radial(cx, cy, 0.0, cx, cy, rOuter);
+    cairo_pattern_add_color_stop_rgba(pat, 0.0, 0.0, 0.0, 0.0, 0.0);
+    cairo_pattern_add_color_stop_rgba(pat, rimStop, 0.0, 0.0, 0.0, 0.21);
+    cairo_pattern_add_color_stop_rgba(pat, 1.0, 0.0, 0.0, 0.0, 0.0);
+    cairo_save(cr);
+    cairo_new_path(cr);
+    cairo_arc(cr, cx, cy, rOuter, 0.0, 2.0 * 3.14159265358979323846);
+    cairo_set_source(cr, pat);
+    cairo_fill(cr);
+    cairo_restore(cr);
+    cairo_pattern_destroy(pat);
+  }
+
   void drawRightFloatingOrbs(cairo_t* cr, int cw, int ch) {
     const RectD cap = computeCapsuleRect(cw, ch);
-    const bool expanded = isExpandedCapsuleMode();
-    if (!expanded) {
+    {
       const double cx = cap.x + cap.w * 0.5;
       const double cy = cap.y + cap.h * 0.5;
       const double r = cap.w * 0.5;
+      drawOrbSoftShadow(cr, cx, cy, r);
+
       cairo_new_path(cr);
       cairo_arc(cr, cx, cy, r - 0.5, 0.0, 2.0 * 3.14159265358979323846);
       if (hoverCapsule_) {
-        cairo_set_source_rgba(cr, 76.0 / 255.0, 76.0 / 255.0, 86.0 / 255.0, 0.86);
+        cairo_set_source_rgba(cr, 76.0 / 255.0, 76.0 / 255.0, 86.0 / 255.0, 0.82);
       } else {
-        cairo_set_source_rgba(cr, 58.0 / 255.0, 58.0 / 255.0, 66.0 / 255.0, 0.62);
+        cairo_set_source_rgba(cr, 60.0 / 255.0, 60.0 / 255.0, 68.0 / 255.0, 0.58);
       }
       cairo_fill_preserve(cr);
-      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hoverCapsule_ ? 0.45 : 0.28);
+
+      const bool isWarn = !sessionEnded_ && (!streamClient_.isConnected() || !hasVideoInfo_ || isAdaptingResolution_ || interceptPaused_ || hostUpdating_);
+      if (sessionEnded_) {
+        cairo_set_source_rgba(cr, 239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, hoverCapsule_ ? 0.92 : 0.75);
+      } else if (isWarn) {
+        cairo_set_source_rgba(cr, 245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0, hoverCapsule_ ? 0.90 : 0.72);
+      } else {
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hoverCapsule_ ? 0.44 : 0.26);
+      }
       cairo_set_line_width(cr, 1.0);
       cairo_stroke(cr);
 
-      svg_cairo::drawSvgIcon(cr, kSvgIconControlPanel, cap.x + 10.0, cap.y + 10.0, 20.0, 0.96, 0.96, 0.97, 0.96);
-    } else {
-      drawRoundedRectPath(cr, cap.x + 0.5, cap.y + 0.5, cap.w - 1.0, cap.h - 1.0, (cap.h - 1.0) * 0.5);
-      if (hoverCapsule_) {
-        cairo_set_source_rgba(cr, 27.0 / 255.0, 27.0 / 255.0, 32.0 / 255.0, 0.94);
-      } else {
-        cairo_set_source_rgba(cr, 19.0 / 255.0, 19.0 / 255.0, 22.0 / 255.0, 0.82);
-      }
-      cairo_fill_preserve(cr);
-      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hoverCapsule_ ? 0.55 : 0.30);
-      cairo_set_line_width(cr, 1.0);
-      cairo_stroke(cr);
-
-      // Status dot
-      cairo_new_path(cr);
-      cairo_arc(cr, cap.x + 14.0, cap.y + cap.h * 0.5, 4.0, 0.0, 2.0 * 3.14159265358979323846);
-      if (sessionEnded_) cairo_set_source_rgb(cr, 239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0);
-      else cairo_set_source_rgb(cr, 245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0);
-      cairo_fill(cr);
-
-      PangoLayout* layout = pango_cairo_create_layout(cr);
-      PangoFontDescription* desc = pango_font_description_from_string("Noto Sans CJK SC 9");
-      pango_layout_set_font_description(layout, desc);
-      std::string txt = capsuleLabelText();
-      pango_layout_set_text(layout, txt.c_str(), static_cast<int>(txt.size()));
-      int tw = 0, th = 0;
-      pango_layout_get_pixel_size(layout, &tw, &th);
-      cairo_set_source_rgba(cr, 244.0 / 255.0, 244.0 / 255.0, 245.0 / 255.0, 0.96);
-      cairo_move_to(cr, cap.x + 24.0, cap.y + (cap.h - th) * 0.5);
-      pango_cairo_show_layout(cr, layout);
-      pango_font_description_free(desc);
-      g_object_unref(layout);
+      double ir = 244.0 / 255.0, ig = 244.0 / 255.0, ib = 245.0 / 255.0, ia = 1.0;
+      if (sessionEnded_) { ir = 239.0 / 255.0; ig = 68.0 / 255.0; ib = 68.0 / 255.0; }
+      else if (isWarn) { ir = 245.0 / 255.0; ig = 158.0 / 255.0; ib = 11.0 / 255.0; }
+      svg_cairo::drawSvgIcon(cr, kSvgIconControlPanel, cx - 10.5, cy - 10.5, 21.0, ir, ig, ib, ia);
     }
 
     if (shouldShowAndroidImeOrb()) {
       const RectD imeRc = computeAndroidImeOrbRect(cw, ch, cap);
       const double cx = imeRc.x + imeRc.w * 0.5;
       const double cy = imeRc.y + imeRc.h * 0.5;
+      const double r = imeRc.w * 0.5;
+      drawOrbSoftShadow(cr, cx, cy, r);
       cairo_new_path(cr);
-      cairo_arc(cr, cx, cy, imeRc.w * 0.5 - 0.5, 0.0, 2.0 * 3.14159265358979323846);
-      cairo_set_source_rgba(cr, hoverImeOrb_ ? 76.0 / 255.0 : 58.0 / 255.0,
-                            hoverImeOrb_ ? 76.0 / 255.0 : 58.0 / 255.0,
-                            hoverImeOrb_ ? 86.0 / 255.0 : 66.0 / 255.0,
-                            hoverImeOrb_ ? 0.86 : 0.62);
+      cairo_arc(cr, cx, cy, r - 0.5, 0.0, 2.0 * 3.14159265358979323846);
+      cairo_set_source_rgba(cr, hoverImeOrb_ ? 76.0 / 255.0 : 60.0 / 255.0,
+                            hoverImeOrb_ ? 76.0 / 255.0 : 60.0 / 255.0,
+                            hoverImeOrb_ ? 86.0 / 255.0 : 68.0 / 255.0,
+                            hoverImeOrb_ ? 0.82 : 0.58);
       cairo_fill_preserve(cr);
-      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hoverImeOrb_ ? 0.45 : 0.28);
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hoverImeOrb_ ? 0.44 : 0.26);
       cairo_set_line_width(cr, 1.0);
       cairo_stroke(cr);
-      svg_cairo::drawSvgIcon(cr, kSvgIconKeyboard, imeRc.x + 10.0, imeRc.y + 10.0, 20.0, 0.96, 0.96, 0.97, 0.96);
+      svg_cairo::drawSvgIcon(cr, kSvgIconKeyboard, cx - 10.5, cy - 10.5, 21.0, 244.0 / 255.0, 244.0 / 255.0, 245.0 / 255.0, 1.0);
     }
 
     if (shouldShowMicFloatingOrb()) {
       const RectD micRc = computeAndroidImeOrbRect(cw, ch, cap);
       const double cx = micRc.x + micRc.w * 0.5;
       const double cy = micRc.y + micRc.h * 0.5;
+      const double r = micRc.w * 0.5;
       const double ringStroke = 2.4;
-      const double rFill = micRc.w * 0.5 - 0.5;
-      const double rRing = micRc.w * 0.5 - ringStroke * 0.5;
+      const double rFill = r - 0.5;
+      const double rRing = r - ringStroke * 0.5;
       const bool streaming = (micCapture_ != nullptr);
       const bool waiting = (!streaming && micTimerId_ != 0);
 
+      drawOrbSoftShadow(cr, cx, cy, r);
       cairo_new_path(cr);
       cairo_arc(cr, cx, cy, rFill, 0.0, 2.0 * 3.14159265358979323846);
       cairo_set_source_rgba(cr,
-                            hoverMicOrb_ ? 76.0 / 255.0 : 58.0 / 255.0,
-                            hoverMicOrb_ ? 76.0 / 255.0 : 58.0 / 255.0,
-                            hoverMicOrb_ ? 86.0 / 255.0 : 66.0 / 255.0,
-                            hoverMicOrb_ ? 0.86 : 0.62);
+                            hoverMicOrb_ ? 76.0 / 255.0 : 60.0 / 255.0,
+                            hoverMicOrb_ ? 76.0 / 255.0 : 60.0 / 255.0,
+                            hoverMicOrb_ ? 86.0 / 255.0 : 68.0 / 255.0,
+                            hoverMicOrb_ ? 0.82 : 0.58);
       cairo_fill(cr);
 
       cairo_new_path(cr);
       cairo_arc(cr, cx, cy, rRing, 0.0, 2.0 * 3.14159265358979323846);
-      const double bdAlpha = streaming ? (hoverMicOrb_ ? 0.34 : 0.20) : (hoverMicOrb_ ? 0.45 : 0.28);
+      const double bdAlpha = streaming ? (hoverMicOrb_ ? 0.34 : 0.20) : (hoverMicOrb_ ? 0.44 : 0.26);
       cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, bdAlpha);
       cairo_set_line_width(cr, 1.0);
       cairo_stroke(cr);
@@ -2916,14 +3009,14 @@ class RemoteViewerApp {
       }
 
       if (streaming) {
-        svg_cairo::drawSvgIcon(cr, kSvgIconMicOn, micRc.x + 10.0, micRc.y + 10.0, 20.0,
+        svg_cairo::drawSvgIcon(cr, kSvgIconMicOn, cx - 10.5, cy - 10.5, 21.0,
                                52.0 / 255.0, 199.0 / 255.0, 89.0 / 255.0, 1.0);
       } else if (waiting) {
-        svg_cairo::drawSvgIcon(cr, kSvgIconMicOn, micRc.x + 10.0, micRc.y + 10.0, 20.0,
+        svg_cairo::drawSvgIcon(cr, kSvgIconMicOn, cx - 10.5, cy - 10.5, 21.0,
                                245.0 / 255.0, 158.0 / 255.0, 11.0 / 255.0, 1.0);
       } else {
-        svg_cairo::drawSvgIcon(cr, kSvgIconMicOff, micRc.x + 10.0, micRc.y + 10.0, 20.0,
-                               0.96, 0.96, 0.97, 0.96);
+        svg_cairo::drawSvgIcon(cr, kSvgIconMicOff, cx - 10.5, cy - 10.5, 21.0,
+                               244.0 / 255.0, 244.0 / 255.0, 245.0 / 255.0, 1.0);
       }
     }
   }
@@ -2996,28 +3089,84 @@ class RemoteViewerApp {
   }
 
   void drawToast(cairo_t* cr, int cw, int ch) {
+    const double a = std::clamp(toastAlpha_, 0.0, 1.0);
+    if (a <= 0.004 || cw < 60 || ch < 60) return;
+
+    const double padX = 16.0, padY = 9.0, dotSz = 7.0, dotGap = 8.0;
+    const double maxPillW = std::min(460.0, std::max(140.0, static_cast<double>(cw) - 32.0));
+    const double maxTextW = std::max(60.0, maxPillW - padX * 2.0 - dotSz - dotGap);
+
     PangoLayout* layout = pango_cairo_create_layout(cr);
-    PangoFontDescription* desc = pango_font_description_from_string("Noto Sans CJK SC 10");
+    std::string fontSpec = !cfg_.uiFont.empty() ? (cfg_.uiFont + ", Noto Sans CJK SC Medium 9.5") : "Noto Sans CJK SC Medium 9.5";
+    PangoFontDescription* desc = pango_font_description_from_string(fontSpec.c_str());
     pango_layout_set_font_description(layout, desc);
+    pango_layout_set_width(layout, static_cast<int>(maxTextW * PANGO_SCALE));
+    pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    pango_layout_set_height(layout, -2);
     pango_layout_set_text(layout, toastText_.c_str(), static_cast<int>(toastText_.size()));
+
     int tw = 0, th = 0;
     pango_layout_get_pixel_size(layout, &tw, &th);
 
-    const double padX = 16.0, padY = 8.0;
-    const double bw = std::min(static_cast<double>(cw) - 32.0, static_cast<double>(tw) + padX * 2.0);
-    const double bh = static_cast<double>(th) + padY * 2.0;
+    const double bw = std::min(maxPillW, static_cast<double>(tw) + padX * 2.0 + dotSz + dotGap);
+    const double bh = std::max(34.0, static_cast<double>(th) + padY * 2.0);
     const double bx = (cw - bw) * 0.5;
-    const double by = std::max(16.0, ch - androidBottomNavHeightPx() - bh - 24.0);
+    const double by = std::max(16.0, ch - androidBottomNavHeightPx() - bh - 28.0);
+    const double radius = std::min(bh * 0.5, 22.0);
 
-    drawRoundedRectPath(cr, bx, by, bw, bh, 10.0);
-    cairo_set_source_rgba(cr, 17.0 / 255.0, 17.0 / 255.0, 22.0 / 255.0, 0.92);
+    // Soft layered drop shadow matching Android shadowElevation = 8dp
+    const double shadowSpreads[3] = {5.0, 3.0, 1.5};
+    const double shadowAlphas[3] = {0.06, 0.09, 0.12};
+    for (int i = 0; i < 3; ++i) {
+      const double sp = shadowSpreads[i];
+      drawRoundedRectPath(cr, bx - sp * 0.45, by + 2.0 - sp * 0.25, bw + sp * 0.9, bh + sp * 0.8, radius + sp * 0.35);
+      cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, shadowAlphas[i] * a);
+      cairo_fill(cr);
+    }
+
+    const bool isLight = cfg_.lightTheme;
+    drawRoundedRectPath(cr, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0, radius);
+    if (isLight) {
+      cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.92 * a);
+    } else {
+      cairo_set_source_rgba(cr, 19.0 / 255.0, 19.0 / 255.0, 22.0 / 255.0, 0.92 * a);
+    }
     cairo_fill_preserve(cr);
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.22);
+
+    double dotR = isLight ? 39.0 / 255.0 : 228.0 / 255.0;
+    double dotG = isLight ? 39.0 / 255.0 : 228.0 / 255.0;
+    double dotB = isLight ? 42.0 / 255.0 : 231.0 / 255.0;
+    double bdR = isLight ? 203.0 / 255.0 : 58.0 / 255.0;
+    double bdG = isLight ? 208.0 / 255.0 : 58.0 / 255.0;
+    double bdB = isLight ? 216.0 / 255.0 : 68.0 / 255.0;
+    double bdA = 0.70 * a;
+    if (toastTone_ == hud_fmt::HudNoticeTone::Warning) {
+      dotR = isLight ? 217.0 / 255.0 : 245.0 / 255.0;
+      dotG = isLight ? 119.0 / 255.0 : 158.0 / 255.0;
+      dotB = isLight ? 6.0 / 255.0 : 11.0 / 255.0;
+      bdR = dotR; bdG = dotG; bdB = dotB; bdA = 0.48 * a;
+    } else if (toastTone_ == hud_fmt::HudNoticeTone::Danger) {
+      dotR = isLight ? 220.0 / 255.0 : 239.0 / 255.0;
+      dotG = isLight ? 38.0 / 255.0 : 68.0 / 255.0;
+      dotB = isLight ? 38.0 / 255.0 : 68.0 / 255.0;
+      bdR = dotR; bdG = dotG; bdB = dotB; bdA = 0.48 * a;
+    }
+    cairo_set_source_rgba(cr, bdR, bdG, bdB, bdA);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
 
-    cairo_set_source_rgba(cr, 244.0 / 255.0, 244.0 / 255.0, 245.0 / 255.0, 0.96);
-    cairo_move_to(cr, bx + padX, by + padY);
+    cairo_new_path(cr);
+    cairo_arc(cr, bx + padX + dotSz * 0.5, by + bh * 0.5, dotSz * 0.5, 0.0, 2.0 * 3.14159265358979323846);
+    cairo_set_source_rgba(cr, dotR, dotG, dotB, a);
+    cairo_fill(cr);
+
+    if (isLight) {
+      cairo_set_source_rgba(cr, 17.0 / 255.0, 24.0 / 255.0, 39.0 / 255.0, a);
+    } else {
+      cairo_set_source_rgba(cr, 244.0 / 255.0, 244.0 / 255.0, 245.0 / 255.0, a);
+    }
+    cairo_move_to(cr, bx + padX + dotSz + dotGap, by + (bh - th) * 0.5);
     pango_cairo_show_layout(cr, layout);
 
     pango_font_description_free(desc);
@@ -3025,6 +3174,29 @@ class RemoteViewerApp {
   }
 
   // ---------- Floating PiP Rendering & Pointer Handlers ----------
+
+  static void computePipButtonMetrics(int pw, int ph, double& btnSize, double& pad, double& gap) {
+    btnSize = std::clamp(std::min(static_cast<double>(pw) * 0.14, static_cast<double>(ph) * 0.26), 28.0, 38.0);
+    pad = (pw < 220) ? 8.0 : 10.0;
+    gap = 8.0;
+  }
+
+  void schedulePipControlsAutoHide() {
+    if (pipAutoHideTimerId_ != 0) {
+      g_source_remove(pipAutoHideTimerId_);
+      pipAutoHideTimerId_ = 0;
+    }
+    pipAutoHideTimerId_ = g_timeout_add(3000, +[](gpointer data) -> gboolean {
+      auto* self = static_cast<RemoteViewerApp*>(data);
+      self->pipAutoHideTimerId_ = 0;
+      if (self->pipHover_) {
+        self->pipHover_ = false;
+        self->pipHoverBtn_ = -1;
+        if (self->pipCanvas_) gtk_widget_queue_draw(self->pipCanvas_);
+      }
+      return G_SOURCE_REMOVE;
+    }, this);
+  }
 
   static gboolean onPipDraw(GtkWidget* w, cairo_t* cr, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
@@ -3035,7 +3207,7 @@ class RemoteViewerApp {
     cairo_paint(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
-    drawRoundedRectPath(cr, 0.5, 0.5, pw - 1.0, ph - 1.0, 12.0);
+    drawRoundedRectPath(cr, 0.5, 0.5, pw - 1.0, ph - 1.0, 10.0);
     cairo_save(cr);
     cairo_clip(cr);
     cairo_set_source_rgb(cr, 0.04, 0.04, 0.05);
@@ -3058,18 +3230,38 @@ class RemoteViewerApp {
     }
 
     if (self->pipHover_) {
-      // Top gradient + 3 circular buttons (Close left, Mute & Restore right) + host name bottom-left
-      auto drawCircleBtn = [&](double cx, double cy, bool danger, const SvgStrokeIconSpec& icon) {
+      cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.36);
+      cairo_paint(cr);
+
+      double btnSz = 32.0, pad = 10.0, gap = 8.0;
+      computePipButtonMetrics(pw, ph, btnSz, pad, gap);
+      const double r = btnSz * 0.5;
+      const double iconSz = btnSz * 0.54;
+      const double closeCx = pad + r;
+      const double closeCy = pad + r;
+      const double restoreCx = pw - pad - r;
+      const double muteCx = restoreCx - btnSz - gap;
+
+      auto drawCircleBtn = [&](double cx, double cy, int idx, bool isClose, const SvgStrokeIconSpec& icon) {
+        const bool hot = (self->pipHoverBtn_ == idx);
         cairo_new_path(cr);
-        cairo_arc(cr, cx, cy, 14.0, 0.0, 2.0 * 3.14159265358979323846);
-        if (danger) cairo_set_source_rgba(cr, 220.0 / 255.0, 38.0 / 255.0, 38.0 / 255.0, 0.88);
-        else cairo_set_source_rgba(cr, 18.0 / 255.0, 18.0 / 255.0, 24.0 / 255.0, 0.82);
-        cairo_fill(cr);
-        svg_cairo::drawSvgIcon(cr, icon, cx - 7.5, cy - 7.5, 15.0, 1.0, 1.0, 1.0, 0.96);
+        cairo_arc(cr, cx, cy, r - 0.5, 0.0, 2.0 * 3.14159265358979323846);
+        if (hot && isClose) {
+          cairo_set_source_rgba(cr, 239.0 / 255.0, 68.0 / 255.0, 68.0 / 255.0, 0.78);
+        } else if (hot) {
+          cairo_set_source_rgba(cr, 36.0 / 255.0, 36.0 / 255.0, 42.0 / 255.0, 0.84);
+        } else {
+          cairo_set_source_rgba(cr, 10.0 / 255.0, 10.0 / 255.0, 12.0 / 255.0, 0.50);
+        }
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, hot ? 0.52 : 0.24);
+        cairo_set_line_width(cr, 1.0);
+        cairo_stroke(cr);
+        svg_cairo::drawSvgIcon(cr, icon, cx - iconSz * 0.5, cy - iconSz * 0.5, iconSz, 1.0, 1.0, 1.0, 0.96);
       };
-      drawCircleBtn(22.0, 22.0, true, kSvgIconPower);
-      drawCircleBtn(pw - 56.0, 22.0, false, self->cfg_.redirectAudio ? kSvgIconAudioOn : kSvgIconAudioOff);
-      drawCircleBtn(pw - 22.0, 22.0, false, kSvgIconFullscreen);
+      drawCircleBtn(closeCx, closeCy, 0, true, kSvgIconPower);
+      drawCircleBtn(muteCx, closeCy, 1, false, self->cfg_.redirectAudio ? kSvgIconAudioOn : kSvgIconAudioOff);
+      drawCircleBtn(restoreCx, closeCy, 2, false, kSvgIconFullscreen);
 
       PangoLayout* layout = pango_cairo_create_layout(cr);
       PangoFontDescription* desc = pango_font_description_from_string("Noto Sans CJK SC 9.5");
@@ -3081,25 +3273,49 @@ class RemoteViewerApp {
     }
     cairo_restore(cr);
 
-    drawRoundedRectPath(cr, 0.5, 0.5, pw - 1.0, ph - 1.0, 12.0);
-    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.25);
+    drawRoundedRectPath(cr, 0.5, 0.5, pw - 1.0, ph - 1.0, 10.0);
+    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, self->pipHover_ ? 0.30 : 0.18);
     cairo_set_line_width(cr, 1.0);
     cairo_stroke(cr);
     return FALSE;
   }
 
-  static gboolean onPipMotion(GtkWidget* w, GdkEventMotion*, gpointer data) {
+  static gboolean onPipMotion(GtkWidget* w, GdkEventMotion* ev, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
-    if (!self->pipHover_) {
-      self->pipHover_ = true;
-      gtk_widget_queue_draw(w);
-    }
+    const int pw = gtk_widget_get_allocated_width(w);
+    const int ph = gtk_widget_get_allocated_height(w);
+    double btnSz = 32.0, pad = 10.0, gap = 8.0;
+    computePipButtonMetrics(pw, ph, btnSz, pad, gap);
+    const double r = btnSz * 0.5 + 2.0;
+    const double closeCx = pad + btnSz * 0.5;
+    const double cy = pad + btnSz * 0.5;
+    const double restoreCx = pw - pad - btnSz * 0.5;
+    const double muteCx = restoreCx - btnSz - gap;
+    auto hit = [&](double cx) {
+      double dx = ev->x - cx, dy = ev->y - cy;
+      return dx * dx + dy * dy <= r * r;
+    };
+    int nextBtn = -1;
+    if (hit(closeCx)) nextBtn = 0;
+    else if (hit(muteCx)) nextBtn = 1;
+    else if (hit(restoreCx)) nextBtn = 2;
+
+    const bool changed = !self->pipHover_ || (nextBtn != self->pipHoverBtn_);
+    self->pipHover_ = true;
+    self->pipHoverBtn_ = nextBtn;
+    self->schedulePipControlsAutoHide();
+    if (changed) gtk_widget_queue_draw(w);
     return FALSE;
   }
 
   static gboolean onPipLeave(GtkWidget* w, GdkEventCrossing*, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
     self->pipHover_ = false;
+    self->pipHoverBtn_ = -1;
+    if (self->pipAutoHideTimerId_ != 0) {
+      g_source_remove(self->pipAutoHideTimerId_);
+      self->pipAutoHideTimerId_ = 0;
+    }
     gtk_widget_queue_draw(w);
     return FALSE;
   }
@@ -3109,22 +3325,30 @@ class RemoteViewerApp {
     if (ev->button != 1) return FALSE;
     const int pw = gtk_widget_get_allocated_width(w);
     const int ph = gtk_widget_get_allocated_height(w);
-    auto dist2 = [&](double cx, double cy) {
-      double dx = ev->x - cx, dy = ev->y - cy;
+    double btnSz = 32.0, pad = 10.0, gap = 8.0;
+    computePipButtonMetrics(pw, ph, btnSz, pad, gap);
+    const double hitR = btnSz * 0.5 + 2.0;
+    const double closeCx = pad + btnSz * 0.5;
+    const double cy = pad + btnSz * 0.5;
+    const double restoreCx = pw - pad - btnSz * 0.5;
+    const double muteCx = restoreCx - btnSz - gap;
+    auto dist2 = [&](double cx, double y) {
+      double dx = ev->x - cx, dy = ev->y - y;
       return dx * dx + dy * dy;
     };
-    if (dist2(22.0, 22.0) <= 16.0 * 16.0) {
+    if (dist2(closeCx, cy) <= hitR * hitR) {
       self->shutdownInternal(true);
       return TRUE;
     }
-    if (dist2(pw - 56.0, 22.0) <= 16.0 * 16.0) {
+    if (dist2(muteCx, cy) <= hitR * hitR) {
       self->cfg_.redirectAudio = !self->cfg_.redirectAudio;
       self->syncLocalAudioMuteState();
       self->pushVideoConfigToRemote(true);
+      self->schedulePipControlsAutoHide();
       gtk_widget_queue_draw(w);
       return TRUE;
     }
-    if (dist2(pw - 22.0, 22.0) <= 16.0 * 16.0) {
+    if (dist2(restoreCx, cy) <= hitR * hitR) {
       self->exitFloatingMode();
       return TRUE;
     }
@@ -3307,10 +3531,10 @@ class RemoteViewerApp {
     if (hudPanel_.isOpen() || hudPanel_.isWaitModalVisible()) return FALSE;
 
     // 1. Dragging floating orb vertically
-    if (draggingCapsule_ || draggingMicOrb_) {
+    if (draggingCapsule_ || draggingImeOrb_ || draggingMicOrb_) {
       double dy = ev->y - capsuleDragStartY_;
       if (std::fabs(dy) >= 5.0) capsuleDidDrag_ = true;
-      const double capH = isExpandedCapsuleMode() ? 31.0 : 40.0;
+      const double capH = 42.0;
       const double minY = 8.0;
       const double maxY = std::max(minY + 1.0, static_cast<double>(canvasH_) - capH - 8.0 - androidBottomNavHeightPx());
       capsuleFraction_ = std::clamp((capsuleDragOriginY_ + dy - minY) / (maxY - minY), 0.0, 1.0);
@@ -3429,7 +3653,9 @@ class RemoteViewerApp {
     }
     if (!isDown && ev->button == 1 && draggingCapsule_) {
       draggingCapsule_ = false;
-      if (!capsuleDidDrag_) {
+      if (capsuleDidDrag_) {
+        saveHudCapsuleFraction(capsuleFraction_);
+      } else {
         releaseAllHeldKeys();
         hudPanel_.open(HudPage::Home, buildHudSnapshot(), canvasW_, canvasH_, capsuleFraction_);
         reapplyCurrentCursor();
@@ -3439,14 +3665,23 @@ class RemoteViewerApp {
       return TRUE;
     }
 
-    if (shouldShowAndroidImeOrb()) {
-      const RectD imeRc = computeAndroidImeOrbRect(canvasW_, canvasH_, cap);
-      if (ev->button == 1 && imeRc.contains(ev->x, ev->y)) {
-        if (isDown && !viewOnly_) {
-          streamClient_.sendSpecialAction(stream::SPECIAL_ANDROID_SWITCH_IME);
-        }
-        return TRUE;
+    if (isDown && ev->button == 1 && shouldShowAndroidImeOrb() &&
+        computeAndroidImeOrbRect(canvasW_, canvasH_, cap).contains(ev->x, ev->y)) {
+      draggingImeOrb_ = true;
+      capsuleDidDrag_ = false;
+      capsuleDragStartY_ = ev->y;
+      capsuleDragOriginY_ = cap.y;
+      return TRUE;
+    }
+    if (!isDown && ev->button == 1 && draggingImeOrb_) {
+      draggingImeOrb_ = false;
+      if (capsuleDidDrag_) {
+        saveHudCapsuleFraction(capsuleFraction_);
+      } else if (shouldShowAndroidImeOrb() && !viewOnly_ &&
+                 computeAndroidImeOrbRect(canvasW_, canvasH_, cap).contains(ev->x, ev->y)) {
+        streamClient_.sendSpecialAction(stream::SPECIAL_ANDROID_SWITCH_IME);
       }
+      return TRUE;
     }
 
     if (isDown && ev->button == 1 && shouldShowMicFloatingOrb() &&
@@ -3459,8 +3694,10 @@ class RemoteViewerApp {
     }
     if (!isDown && ev->button == 1 && draggingMicOrb_) {
       draggingMicOrb_ = false;
-      if (!capsuleDidDrag_ && shouldShowMicFloatingOrb() &&
-          computeAndroidImeOrbRect(canvasW_, canvasH_, cap).contains(ev->x, ev->y)) {
+      if (capsuleDidDrag_) {
+        saveHudCapsuleFraction(capsuleFraction_);
+      } else if (shouldShowMicFloatingOrb() &&
+                 computeAndroidImeOrbRect(canvasW_, canvasH_, cap).contains(ev->x, ev->y)) {
         if (micTimerId_ != 0) {
           stopMicrophone();
         } else {
@@ -3565,9 +3802,10 @@ class RemoteViewerApp {
 
   static gboolean onCanvasLeave(GtkWidget*, GdkEventCrossing*, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
-    if (self->hoverCapsule_ || self->hoverImeOrb_) {
+    if (self->hoverCapsule_ || self->hoverImeOrb_ || self->hoverMicOrb_) {
       self->hoverCapsule_ = false;
       self->hoverImeOrb_ = false;
+      self->hoverMicOrb_ = false;
       self->hoveringHudChrome_ = false;
       self->queueCanvasRedraw();
     }
@@ -3697,7 +3935,7 @@ class RemoteViewerApp {
     const int64_t now = nowMs();
     if (hudPanel_.isWaitModalVisible() && !sessionEnded_) {
       if (waitStartMs_ == 0) waitStartMs_ = now;
-      hudPanel_.updateWaitModalElapsed("已等待 " + hud_fmt::formatElapsedHms((now - waitStartMs_) / 1000));
+      hudPanel_.updateWaitModalElapsed("已等待 " + hud_fmt::formatElapsedMmSs((now - waitStartMs_) / 1000));
       if (reconnecting_ && !autoRetryPaused_ && !hasVideoInfo_ && now - lastAutoRetryMs_ >= autoRetryIntervalMs_) {
         lastAutoRetryMs_ = now;
         autoRetryIntervalMs_ = 10000;
@@ -3715,7 +3953,12 @@ class RemoteViewerApp {
     }
     if (!toastText_.empty() && now >= toastExpireMs_) {
       toastText_.clear();
-      queueCanvasRedraw();
+      toastAlpha_ = 0.0;
+      if (toastAnimTimerId_ != 0) {
+        g_source_remove(toastAnimTimerId_);
+        toastAnimTimerId_ = 0;
+      }
+      queueToastRedraw();
     }
     if (++tickCount_ % 2 == 0) {
       if (tickCount_ % 20 == 0) networkLabel_ = detectLocalNetworkLabel();
@@ -3735,6 +3978,8 @@ class RemoteViewerApp {
 
     if (tickTimerId_ != 0) { g_source_remove(tickTimerId_); tickTimerId_ = 0; }
     if (resizeTimerId_ != 0) { g_source_remove(resizeTimerId_); resizeTimerId_ = 0; }
+    if (toastAnimTimerId_ != 0) { g_source_remove(toastAnimTimerId_); toastAnimTimerId_ = 0; }
+    if (pipAutoHideTimerId_ != 0) { g_source_remove(pipAutoHideTimerId_); pipAutoHideTimerId_ = 0; }
     if (sizingEdge_ != 0) finishActiveAspectResize();
     gdk_event_handler_set(+[](GdkEvent* ev, gpointer) { gtk_main_do_event(ev); }, nullptr, nullptr);
     if (clipboard_ && clipSignalId_ != 0) {
@@ -3857,6 +4102,8 @@ class RemoteViewerApp {
   bool isFloating_ = false;
   bool pipLarge_ = false;
   bool pipHover_ = false;
+  int pipHoverBtn_ = -1;
+  guint pipAutoHideTimerId_ = 0;
   bool showStatsHud_ = true;
   bool hasVideoInfo_ = false;
   bool isAdaptingResolution_ = false;
@@ -3898,6 +4145,7 @@ class RemoteViewerApp {
   bool hoverMicOrb_ = false;
   bool hoveringHudChrome_ = false;
   bool draggingCapsule_ = false;
+  bool draggingImeOrb_ = false;
   bool draggingMicOrb_ = false;
   bool capsuleDidDrag_ = false;
   std::atomic<float> micRawLevel_{0.0f};
@@ -3943,8 +4191,14 @@ class RemoteViewerApp {
   int imePreeditCursor_ = 0;
 
   // Toast
+  GtkWidget* toastArea_ = nullptr;
   std::string toastText_;
+  hud_fmt::HudNoticeTone toastTone_ = hud_fmt::HudNoticeTone::Info;
+  int64_t toastStartMs_ = 0;
+  int64_t toastHoldMs_ = 2600;
   int64_t toastExpireMs_ = 0;
+  double toastAlpha_ = 0.0;
+  guint toastAnimTimerId_ = 0;
 
 #ifdef LDQ_HAVE_WAYLAND_SHORTCUTS_INHIBIT
   WaylandShortcutsInhibitor wlInhibitor_;

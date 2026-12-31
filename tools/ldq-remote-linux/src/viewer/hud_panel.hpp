@@ -44,6 +44,7 @@ struct HudSnapshot {
   bool fullscreen = false;
   bool viewOnly = false;
   bool microphoneEnabled = false;
+  bool microphoneStreaming = false;
   std::string microphoneHint;
   bool isFloating = false;
   bool showStatsHud = true;
@@ -206,6 +207,7 @@ class HudPanel {
   void ensureExternalPopup();
   void syncDockContainer(bool dockOutside);
   void updatePanelGeometry(int winW, int winH);
+  void updateInternalPanelAnchor(int winH);
   void showOrRepositionExternalPopup(bool forceReanchor);
 
   GtkWindow* parentWin_ = nullptr;
@@ -223,6 +225,7 @@ class HudPanel {
   GtkWidget* homeDotWidget_ = nullptr;
   GtkWidget* homeTitleLbl_ = nullptr;
   GtkWidget* homeCodecBadgeLbl_ = nullptr;
+  GtkWidget* homeMicBadgeLbl_ = nullptr;
   GtkWidget* homeSubtitleLbl_ = nullptr;
   GtkWidget* bannerBox_ = nullptr;
   GtkWidget* bannerDot_ = nullptr;
@@ -251,9 +254,14 @@ class HudPanel {
   // Wait modal widgets
   GtkWidget* waitScrim_ = nullptr;
   GtkWidget* waitCard_ = nullptr;
+  GtkWidget* waitBadgeBox_ = nullptr;
+  GtkWidget* waitBadgeDot_ = nullptr;
   GtkWidget* waitBadgeLbl_ = nullptr;
   GtkWidget* waitTitleLbl_ = nullptr;
   GtkWidget* waitSubLbl_ = nullptr;
+  GtkWidget* waitStatusPill_ = nullptr;
+  GtkWidget* waitSpinner_ = nullptr;
+  GtkWidget* waitStatusDot_ = nullptr;
   GtkWidget* waitElapsedLbl_ = nullptr;
   GtkWidget* waitCancelBtn_ = nullptr;
   GtkWidget* waitRetryBtn_ = nullptr;

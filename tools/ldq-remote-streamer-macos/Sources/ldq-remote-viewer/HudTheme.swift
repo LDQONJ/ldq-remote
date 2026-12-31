@@ -57,17 +57,32 @@ struct HudPalette {
     static let capsuleBorder = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.30)
     static let capsuleBorderHover = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.55)
 
-    static let compactOrbFill = NSColor(srgbRed: 58 / 255, green: 58 / 255, blue: 66 / 255, alpha: 0.62)
-    static let compactOrbFillHover = NSColor(srgbRed: 76 / 255, green: 76 / 255, blue: 86 / 255, alpha: 0.86)
-    static let compactOrbBorder = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.28)
-    static let compactOrbBorderHover = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.45)
+    static let compactOrbFill = NSColor(srgbRed: 60 / 255, green: 60 / 255, blue: 68 / 255, alpha: 0.58)
+    static let compactOrbFillHover = NSColor(srgbRed: 76 / 255, green: 76 / 255, blue: 86 / 255, alpha: 0.82)
+    static let compactOrbBorder = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.26)
+    static let compactOrbBorderHover = NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.44)
 
-    static let hudTextFill = NSColor(srgbRed: 250 / 255, green: 250 / 255, blue: 250 / 255, alpha: 0.96)
+    static let hudTextFill = NSColor(srgbRed: 250 / 255, green: 250 / 255, blue: 250 / 255, alpha: 0.94)
     static let hudOutlineCard = NSColor(srgbRed: 9 / 255, green: 9 / 255, blue: 11 / 255, alpha: 0.58)
     static let hudOutlineDiag = NSColor(srgbRed: 9 / 255, green: 9 / 255, blue: 11 / 255, alpha: 0.22)
 
     // Semantic aliases
     var panelBg: NSColor { panelSurface }
+    var modalSurface: NSColor {
+        isLight
+            ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.96)
+            : NSColor(srgbRed: 19 / 255, green: 19 / 255, blue: 22 / 255, alpha: 0.96)
+    }
+    var toastSurface: NSColor {
+        isLight
+            ? NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.92)
+            : NSColor(srgbRed: 19 / 255, green: 19 / 255, blue: 22 / 255, alpha: 0.92)
+    }
+    var toastInfoDot: NSColor {
+        isLight
+            ? NSColor(srgbRed: 39 / 255, green: 39 / 255, blue: 42 / 255, alpha: 1.0)
+            : NSColor(srgbRed: 228 / 255, green: 228 / 255, blue: 231 / 255, alpha: 1.0)
+    }
     var cardBg: NSColor { surfaceSubtle }
     var border: NSColor { panelBorder }
     var borderSoft: NSColor { hairlineBorder }

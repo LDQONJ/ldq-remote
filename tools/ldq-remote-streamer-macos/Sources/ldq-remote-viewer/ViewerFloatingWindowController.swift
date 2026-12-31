@@ -206,7 +206,7 @@ private final class FloatingOverlayView: NSView {
     }
 
     func buttonMetrics() -> (size: CGFloat, pad: CGFloat, gap: CGFloat) {
-        let btnSize = min(26.0, max(20.0, min(bounds.width * 0.12, bounds.height * 0.24)))
+        let btnSize = min(38.0, max(28.0, min(bounds.width * 0.14, bounds.height * 0.26)))
         let pad: CGFloat = bounds.width < 220 ? 8.0 : 10.0
         let gap: CGFloat = 8.0
         return (btnSize, pad, gap)

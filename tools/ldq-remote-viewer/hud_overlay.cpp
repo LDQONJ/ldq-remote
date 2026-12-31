@@ -648,6 +648,8 @@ constexpr UINT_PTR kTimerPanelAnim = 43;
 constexpr UINT_PTR kTimerHeroLongPress = 44;
 constexpr UINT_PTR kTimerHeroAutoScroll = 45;
 constexpr UINT_PTR kTimerMicLevel = 46;
+constexpr UINT_PTR kTimerWaitSpinner = 47;
+constexpr UINT_PTR kTimerToastAnim = 48;
 
 bool parseSvgNumber(const char*& p, float& out) {
   while (*p && (std::isspace(static_cast<unsigned char>(*p)) || *p == ',')) {
@@ -1036,6 +1038,7 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
   ownerHwnd_ = ownerHwnd;
   hInst_ = hInst;
   callbacks_ = std::move(callbacks);
+  capsuleFraction_ = loadHudCapsuleFraction(0.5f);
   fallbackStartTick_ = GetTickCount64();
   refreshNetworkLabelIfNeeded();
 
@@ -1094,6 +1097,14 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
   wcWait.hCursor = LoadCursorW(nullptr, IDC_ARROW);
   wcWait.lpszClassName = L"LDQViewerWaitModal";
   RegisterClassExW(&wcWait);
+
+  WNDCLASSEXW wcToast{};
+  wcToast.cbSize = sizeof(wcToast);
+  wcToast.lpfnWndProc = toastWndProc;
+  wcToast.hInstance = hInst_;
+  wcToast.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wcToast.lpszClassName = L"LDQViewerToast";
+  RegisterClassExW(&wcToast);
 
   WNDCLASSEXW wcFloat{};
   wcFloat.cbSize = sizeof(wcFloat);
@@ -1181,12 +1192,24 @@ bool HudOverlay::create(HWND ownerHwnd, HINSTANCE hInst, HudCallbacks callbacks)
       L"LDQViewerWaitModal",
       L"",
       WS_POPUP,
-      0, 0, 400, 206,
+      0, 0, 400, 214,
       ownerHwnd_,
       nullptr,
       hInst_,
       this);
   if (!waitHwnd_) return false;
+
+  toastHwnd_ = CreateWindowExW(
+      WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+      L"LDQViewerToast",
+      L"",
+      WS_POPUP,
+      0, 0, 220, 44,
+      ownerHwnd_,
+      nullptr,
+      hInst_,
+      this);
+  if (!toastHwnd_) return false;
 
   floatingOverlayHwnd_ = CreateWindowExW(
       WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -1213,7 +1236,18 @@ void HudOverlay::destroy() {
     DestroyWindow(floatingOverlayHwnd_);
     floatingOverlayHwnd_ = nullptr;
   }
+  if (toastHwnd_) {
+    KillTimer(toastHwnd_, kTimerToastAnim);
+    toastTimerActive_ = false;
+    toastActive_ = false;
+    toastAlpha_ = 0.0f;
+    toastText_.clear();
+    DestroyWindow(toastHwnd_);
+    toastHwnd_ = nullptr;
+  }
   if (waitHwnd_) {
+    KillTimer(waitHwnd_, kTimerWaitSpinner);
+    waitSpinnerTimerActive_ = false;
     DestroyWindow(waitHwnd_);
     waitHwnd_ = nullptr;
   }
@@ -1268,10 +1302,13 @@ void HudOverlay::syncVisibility() {
     if (floatingOverlayHwnd_) ShowWindow(floatingOverlayHwnd_, SW_HIDE);
     if (panelHwnd_ && !panelOpen_) ShowWindow(panelHwnd_, SW_HIDE);
     if (waitHwnd_) ShowWindow(waitHwnd_, SW_HIDE);
+    if (toastHwnd_) ShowWindow(toastHwnd_, SW_HIDE);
+    syncWaitSpinnerTimer();
     syncZOrder(true);
     return;
   }
-  const bool showNet = !isFloating_ && showStatsHud_ && (isConnected_ || isConnecting_);
+  const bool waitActive = isWaitModalVisible() && !panelOpen_;
+  const bool showNet = !isFloating_ && showStatsHud_ && isConnected_ && !waitActive;
   if (netHudHwnd_) {
     ShowWindow(netHudHwnd_, showNet ? SW_SHOWNOACTIVATE : SW_HIDE);
   }
@@ -1286,7 +1323,6 @@ void HudOverlay::syncVisibility() {
   }
   syncMicLevelTimer();
   syncBottomNavSurface(true);
-  const bool waitActive = isWaitModalVisible() && !panelOpen_;
   if (imePillHwnd_) {
     const bool showIme = !imeCompText_.empty() && !panelOpen_ && !isFloating_ && !waitActive;
     ShowWindow(imePillHwnd_, showIme ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -1300,6 +1336,11 @@ void HudOverlay::syncVisibility() {
   if (waitHwnd_) {
     ShowWindow(waitHwnd_, waitActive ? SW_SHOWNOACTIVATE : SW_HIDE);
   }
+  syncWaitSpinnerTimer();
+  if (toastHwnd_) {
+    const bool showToastNow = toastActive_ && !toastText_.empty() && toastAlpha_ > 0.004f && !isFloating_;
+    ShowWindow(toastHwnd_, showToastNow ? SW_SHOWNOACTIVATE : SW_HIDE);
+  }
   syncZOrder(true);
 }
 
@@ -1307,7 +1348,7 @@ void HudOverlay::syncZOrder(bool force) {
   if (!ownerHwnd_) return;
 
   auto isOverlayHwnd = [&](HWND h) -> bool {
-    return h && (h == netHudHwnd_ || h == imePillHwnd_ || h == capsuleHwnd_ || h == imeSwitchHwnd_ || h == micFloatingHwnd_ || h == panelHwnd_ || h == waitHwnd_ || h == floatingOverlayHwnd_);
+    return h && (h == netHudHwnd_ || h == imePillHwnd_ || h == capsuleHwnd_ || h == imeSwitchHwnd_ || h == micFloatingHwnd_ || h == panelHwnd_ || h == waitHwnd_ || h == toastHwnd_ || h == floatingOverlayHwnd_);
   };
   auto isTopmost = [](HWND h) -> bool {
     return h && (GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
@@ -1348,7 +1389,7 @@ void HudOverlay::syncZOrder(bool force) {
   const bool waitActive = isWaitModalVisible() && !panelOpen_;
   if (!force && topmostApplied_ == wantTopmost) {
     bool healthy = true;
-    HWND overlays[8] = {
+    HWND overlays[9] = {
         (netHudHwnd_ && IsWindowVisible(netHudHwnd_)) ? netHudHwnd_ : nullptr,
         (imePillHwnd_ && IsWindowVisible(imePillHwnd_)) ? imePillHwnd_ : nullptr,
         (capsuleHwnd_ && IsWindowVisible(capsuleHwnd_)) ? capsuleHwnd_ : nullptr,
@@ -1357,6 +1398,7 @@ void HudOverlay::syncZOrder(bool force) {
         (floatingOverlayHwnd_ && IsWindowVisible(floatingOverlayHwnd_)) ? floatingOverlayHwnd_ : nullptr,
         (panelHwnd_ && (panelOpen_ || (panelAnimActive_ && panelAnimClosing_)) && IsWindowVisible(panelHwnd_)) ? panelHwnd_ : nullptr,
         (waitHwnd_ && waitActive && IsWindowVisible(waitHwnd_)) ? waitHwnd_ : nullptr,
+        (toastHwnd_ && toastActive_ && IsWindowVisible(toastHwnd_)) ? toastHwnd_ : nullptr,
     };
     for (HWND h : overlays) {
       if (!h) continue;
@@ -1404,6 +1446,9 @@ void HudOverlay::syncZOrder(bool force) {
   if (panelOpen_ || (panelAnimActive_ && panelAnimClosing_)) {
     applyZ(panelHwnd_);
   }
+  if (toastActive_) {
+    applyZ(toastHwnd_);
+  }
 }
 
 void HudOverlay::setOwnerVisible(bool visible) {
@@ -1421,6 +1466,9 @@ void HudOverlay::setLightTheme(bool light) {
   }
   if (waitHwnd_ && isWaitModalVisible() && !panelOpen_) {
     repositionWaitModal();
+  }
+  if (toastHwnd_ && toastActive_) {
+    repositionToast();
   }
   syncBottomNavSurface(true);
 }
@@ -1782,6 +1830,43 @@ void HudOverlay::updateStreamStats(double fps, double rxMbps, const std::string&
   reposition();
 }
 
+void HudOverlay::showToast(const std::string& utf8Msg, hud_fmt::HudNoticeTone tone, UINT durationMs) {
+  if (utf8Msg.empty()) return;
+  toastText_ = utf8ToWide(utf8Msg);
+  if (toastText_.empty()) return;
+  toastTone_ = tone;
+  toastHoldMs_ = std::clamp<ULONGLONG>(durationMs, 1500ULL, 6000ULL);
+  toastStartTick_ = GetTickCount64();
+  toastActive_ = true;
+  toastAlpha_ = 0.08f;
+  if (toastHwnd_) {
+    if (!toastTimerActive_) {
+      SetTimer(toastHwnd_, kTimerToastAnim, 16, nullptr);
+      toastTimerActive_ = true;
+    }
+    repositionToast();
+    syncVisibility();
+  }
+}
+
+void HudOverlay::showToast(const std::string& utf8Msg, UINT durationMs) {
+  const auto tone = hud_fmt::classifyStatusNoticeTone(utf8Msg, false, false);
+  showToast(utf8Msg, tone, durationMs);
+}
+
+void HudOverlay::clearToast() {
+  toastActive_ = false;
+  toastAlpha_ = 0.0f;
+  toastText_.clear();
+  if (toastHwnd_) {
+    if (toastTimerActive_) {
+      KillTimer(toastHwnd_, kTimerToastAnim);
+      toastTimerActive_ = false;
+    }
+    ShowWindow(toastHwnd_, SW_HIDE);
+  }
+}
+
 void HudOverlay::updateMicrophone(stream::MicState state) {
   if (micState_ == state) return;
   const stream::MicState prev = micState_;
@@ -1791,29 +1876,35 @@ void HudOverlay::updateMicrophone(stream::MicState state) {
     micLastDrawnLevel_ = 0.0f;
   }
   using stream::MicState;
-  if (stream::micEnabled(state) || state == MicState::Off) {
-    micToastText_.clear();
-    micToastExpireTick_ = 0;
-  } else if (stream::micEnabled(prev) && !panelOpen_) {
-    const wchar_t* errHint = nullptr;
+  if (stream::micEnabled(prev) && !stream::micEnabled(state) && state != MicState::Off && !panelOpen_) {
+    const char* errHint = nullptr;
+    auto tone = hud_fmt::HudNoticeTone::Warning;
     switch (state) {
       case MicState::NoCable:
         errHint = cfg_.isLinuxHost()
-                      ? L"麦克风不可用 · 远端音频服务不可用（需 PipeWire 或 PulseAudio）"
+                      ? "远端音频服务不可用（需 PipeWire 或 PulseAudio）"
                       : cfg_.isMacHost()
-                            ? L"麦克风不可用 · 远端需安装虚拟麦克风驱动（可在远端设置中一键安装）"
-                            : L"麦克风不可用 · 远端需安装并启用 VB-CABLE";
+                            ? "远端需安装虚拟麦克风驱动（可在远端设置中一键安装）"
+                            : "远端需安装并启用 VB-CABLE";
         break;
-      case MicState::Busy: errHint = L"麦克风不可用 · 远端虚拟麦克风正被占用"; break;
-      case MicState::DefaultSpeaker: errHint = L"麦克风不可用 · 请将远端默认播放设备改为实际扬声器"; break;
-      case MicState::RemoteError: errHint = L"麦克风不可用 · 请检查远端虚拟音频设备"; break;
-      case MicState::LocalError: errHint = L"麦克风不可用 · 请检查本机默认麦克风和录音权限"; break;
-      case MicState::Timeout: errHint = L"麦克风不可用 · 远端未响应，请检查网络和两端版本"; break;
+      case MicState::Busy: errHint = "远端虚拟麦克风正被其他会话占用"; break;
+      case MicState::DefaultSpeaker: errHint = "请将远端默认播放设备改为实际扬声器"; break;
+      case MicState::RemoteError:
+        errHint = "请检查远端虚拟音频设备";
+        tone = hud_fmt::HudNoticeTone::Danger;
+        break;
+      case MicState::LocalError:
+        errHint = "请检查本机默认麦克风和录音权限";
+        tone = hud_fmt::HudNoticeTone::Danger;
+        break;
+      case MicState::Timeout:
+        errHint = "远端未响应，请检查网络和两端版本";
+        tone = hud_fmt::HudNoticeTone::Danger;
+        break;
       default: break;
     }
     if (errHint) {
-      micToastText_ = errHint;
-      micToastExpireTick_ = GetTickCount64() + 4500ULL;
+      showToast(errHint, tone, 3800);
     }
   }
   rebuildLayouts(currentDpi());
@@ -1871,21 +1962,6 @@ void HudOverlay::rebuildNetHudLayout(int dpi) {
   lastRenderedElapsedSec_ = sec;
   netHudLines_ = hud_fmt::buildNetworkHudLines(
       cfg_, telemetry_, actualW_, actualH_, sec, streamFpsNow_, streamRxMbps_, streamCodecTag_, networkLabel_);
-  if (isTempSuspended_) {
-    netHudLines_.push_back({L"热键拦截已暂停 · 点击画面 / 再聚焦 / Ctrl+Alt 恢复", true});
-  }
-  if (isAdaptingResolution_) {
-    std::wstring msg = !statusNotice_.empty() ? utf8ToWide(statusNotice_) : L"正在适配分辨率，画面将短暂刷新...";
-    netHudLines_.push_back({msg, false, true});
-  }
-  if (!micToastText_.empty()) {
-    if (GetTickCount64() >= micToastExpireTick_) {
-      micToastText_.clear();
-      micToastExpireTick_ = 0;
-    } else {
-      netHudLines_.push_back({micToastText_, false, true});
-    }
-  }
 
   auto fmt = createNetHudTextFormat(dpi);
   int maxW = scalePx(80, dpi);
@@ -1900,22 +1976,11 @@ void HudOverlay::rebuildNetHudLayout(int dpi) {
 }
 
 void HudOverlay::rebuildCapsuleLayout(int dpi) {
-  imeSwitchSize_ = scalePx(40, dpi);
-  if (isCompactControlIconMode()) {
-    int sz = scalePx(40, dpi);
-    capsuleW_ = sz;
-    capsuleH_ = sz;
-    return;
-  }
-  auto fmt = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
-  std::wstring capLabel = capsuleDisplayText();
-  int txtW = measureTextPxDWrite(capLabel, fmt.Get());
-  int padL = scalePx(11, dpi);
-  int padR = scalePx(12, dpi);
-  int dotSz = scalePx(8, dpi);
-  int gap = scalePx(7, dpi);
-  capsuleW_ = padL + dotSz + gap + txtW + padR;
-  capsuleH_ = scalePx(31, dpi);
+  const int sz = scalePx(42, dpi);
+  capsuleW_ = sz;
+  capsuleH_ = sz;
+  imeSwitchSize_ = sz;
+  orbShadowPad_ = max(2, scalePx(3, dpi));
 }
 
 void HudOverlay::rebuildPanelLayout(int dpi) {
@@ -2599,18 +2664,35 @@ void HudOverlay::rebuildPanelLayout(int dpi) {
           int w0 = (innerW - btnGap) / 2;
           int w1 = (innerW - btnGap) - w0;
           const int widths[2] = {w0, w1};
-          const struct { const wchar_t* label; HitItem::Action action; } chips[2] = {
+          const struct { const wchar_t* label; HitItem::Action action; } topChips[2] = {
               {L"Cmd 键", HitItem::Action::SEND_WIN},
-              {L"同步剪贴板", HitItem::Action::SYNC_CLIPBOARD},
+              {L"Cmd+Tab", HitItem::Action::SEND_MAC_CMD_TAB},
           };
           int bx = pad + cardPadX;
           for (int i = 0; i < 2; ++i) {
             HitItem btn{};
             btn.rc = {bx, innerY, bx + widths[i], innerY + btnH};
-            btn.action = chips[i].action;
+            btn.action = topChips[i].action;
             btn.style = HitItem::Style::ACTION_CHIP;
-            btn.label = chips[i].label;
-            btn.enabled = (chips[i].action == HitItem::Action::SYNC_CLIPBOARD) || !isViewOnly_;
+            btn.label = topChips[i].label;
+            btn.enabled = !isViewOnly_;
+            panelHits_.push_back(btn);
+            bx += widths[i] + btnGap;
+          }
+          innerY += btnH + scalePx(6, dpi);
+
+          const struct { const wchar_t* label; HitItem::Action action; } botChips[2] = {
+              {L"聚焦搜索", HitItem::Action::SEND_MAC_SPOTLIGHT},
+              {L"同步剪贴板", HitItem::Action::SYNC_CLIPBOARD},
+          };
+          bx = pad + cardPadX;
+          for (int i = 0; i < 2; ++i) {
+            HitItem btn{};
+            btn.rc = {bx, innerY, bx + widths[i], innerY + btnH};
+            btn.action = botChips[i].action;
+            btn.style = HitItem::Style::ACTION_CHIP;
+            btn.label = botChips[i].label;
+            btn.enabled = (botChips[i].action == HitItem::Action::SYNC_CLIPBOARD) || !isViewOnly_;
             panelHits_.push_back(btn);
             bx += widths[i] + btnGap;
           }
@@ -4211,7 +4293,7 @@ void HudOverlay::repositionCapsule() {
   if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
   const int dpi = currentDpi();
   HudRect capRc = hud_fmt::computeRightCapsuleRect(cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, dpi);
-  renderCapsule(capRc.x, capRc.y);
+  renderCapsule(capRc.x - orbShadowPad_, capRc.y - orbShadowPad_);
   repositionImeSwitchButton();
   repositionMicFloatingButton();
 }
@@ -4223,7 +4305,7 @@ void HudOverlay::repositionImeSwitchButton() {
   const int dpi = currentDpi();
   HudRect capRc = hud_fmt::computeRightCapsuleRect(cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, dpi);
   HudRect btnRc = hud_fmt::computeRightImeSwitchButtonRect(cx, cy, cw, ch, capRc, imeSwitchSize_, dpi);
-  renderImeSwitchButton(btnRc.x, btnRc.y);
+  renderImeSwitchButton(btnRc.x - orbShadowPad_, btnRc.y - orbShadowPad_);
 }
 
 void HudOverlay::repositionMicFloatingButton() {
@@ -4233,7 +4315,7 @@ void HudOverlay::repositionMicFloatingButton() {
   const int dpi = currentDpi();
   HudRect capRc = hud_fmt::computeRightCapsuleRect(cx, cy, cw, ch, capsuleW_, capsuleH_, capsuleFraction_, dpi);
   HudRect btnRc = hud_fmt::computeRightImeSwitchButtonRect(cx, cy, cw, ch, capRc, imeSwitchSize_, dpi);
-  renderMicFloatingButton(btnRc.x, btnRc.y);
+  renderMicFloatingButton(btnRc.x - orbShadowPad_, btnRc.y - orbShadowPad_);
 }
 
 bool HudOverlay::queryBottomNavClientRect(RECT& outRc) const {
@@ -4419,14 +4501,19 @@ void HudOverlay::rebuildWaitLayout(int dpi) {
   }
   const int maxAllowedW = max(scalePx(280, dpi), clientW - scalePx(32, dpi));
   waitW_ = min(scalePx(380, dpi), maxAllowedW);
-  waitH_ = scalePx(204, dpi);
+  waitH_ = scalePx(214, dpi);
   const int pad = scalePx(20, dpi);
   const int btnW = scalePx(96, dpi);
-  const int btnH = scalePx(34, dpi);
+  const int btnH = scalePx(36, dpi);
   const int gap = scalePx(8, dpi);
   const int btnY = waitH_ - pad - btnH;
-  waitRetryRc_ = {waitW_ - pad - btnW, btnY, waitW_ - pad, btnY + btnH};
-  waitExitRc_ = {waitRetryRc_.left - gap - btnW, btnY, waitRetryRc_.left - gap, btnY + btnH};
+  if (isWaitPrimaryButtonVisible()) {
+    waitRetryRc_ = {waitW_ - pad - btnW, btnY, waitW_ - pad, btnY + btnH};
+    waitExitRc_ = {waitRetryRc_.left - gap - btnW, btnY, waitRetryRc_.left - gap, btnY + btnH};
+  } else {
+    waitRetryRc_ = {};
+    waitExitRc_ = {waitW_ - pad - btnW, btnY, waitW_ - pad, btnY + btnH};
+  }
 }
 
 void HudOverlay::repositionWaitModal() {
@@ -4440,7 +4527,7 @@ void HudOverlay::repositionWaitModal() {
 
 int HudOverlay::hitTestWaitModal(POINT pt) const {
   if (PtInRect(&waitExitRc_, pt)) return 0;
-  if (PtInRect(&waitRetryRc_, pt)) return 1;
+  if (waitRetryRc_.right > waitRetryRc_.left && PtInRect(&waitRetryRc_, pt)) return 1;
   return -1;
 }
 
@@ -4451,6 +4538,7 @@ void HudOverlay::reposition() {
   repositionCapsule();
   repositionPanel();
   repositionWaitModal();
+  repositionToast();
   repositionFloatingOverlay();
 }
 
@@ -4514,7 +4602,7 @@ void HudOverlay::updateFloatingOverlayHitRects(int w, int h, int dpi) {
   floatingH_ = h;
   const int margin = scalePx(12, dpi);
   const int gap = scalePx(10, dpi);
-  const int desiredBtn = std::clamp(min(scalePx(44, dpi), h / 4), scalePx(28, dpi), scalePx(50, dpi));
+  const int desiredBtn = std::clamp(min(scalePx(38, dpi), h / 4), scalePx(28, dpi), scalePx(38, dpi));
   const int maxRowW = max(24, w - margin * 2 - gap * 2);
   const int btnSz = min(desiredBtn, max(scalePx(22, dpi), maxRowW / 3));
   floatingCloseRc_ = {margin, margin, margin + btnSz, margin + btnSz};
@@ -5049,29 +5137,72 @@ void HudOverlay::renderImePill(int winX, int winY) {
   surface.commit(imePillHwnd_, winX, winY);
 }
 
-void HudOverlay::renderRightOrbButton(HWND targetHwnd, int winX, int winY, int sz, int iconId, bool hovered) {
-  if (!targetHwnd || sz <= 0) return;
-  int dpi = currentDpi();
+void HudOverlay::renderRightOrbButton(
+    HWND targetHwnd,
+    int winX,
+    int winY,
+    int visualSz,
+    int shadowPad,
+    int iconId,
+    bool hovered,
+    int stateTone) {
+  if (!targetHwnd || visualSz <= 0) return;
+  const int dpi = currentDpi();
+  const int winSz = visualSz + shadowPad * 2;
   LayeredRenderSurface surface;
-  if (!surface.begin(sz, sz)) return;
+  if (!surface.begin(winSz, winSz)) return;
   ID2D1RenderTarget* rt = surface.rt.Get();
-  D2D1_RECT_F box{0.0f, 0.0f, static_cast<float>(sz), static_cast<float>(sz)};
-  float radius = static_cast<float>(sz) * 0.5f;
-  const D2D1_COLOR_F bg = hovered ? rgba(76, 76, 86, 0.86f) : rgba(58, 58, 66, 0.62f);
-  const D2D1_COLOR_F bd = hovered ? rgba(255, 255, 255, 0.45f) : rgba(255, 255, 255, 0.28f);
-  fillAndStrokeRoundedRect(rt, box, radius, bg, bd, 1.0f);
-  drawHeroIcon(
-      rt,
-      iconId,
-      box.right * 0.5f,
-      box.bottom * 0.5f,
-      static_cast<float>(scalePx(20, dpi)),
-      kOverlayTextPrimary);
+
+  const float cx = static_cast<float>(winSz) * 0.5f;
+  const float cy = static_cast<float>(winSz) * 0.5f;
+  const float rVisual = static_cast<float>(visualSz) * 0.5f;
+  const float rOuter = rVisual + static_cast<float>(shadowPad);
+
+  // Soft circular drop shadow matching Android's radial halo (Color(0x36000000) -> Transparent).
+  if (shadowPad > 0) {
+    const float rimStop = std::clamp((rVisual - 0.5f) / max(1.0f, rOuter), 0.1f, 0.95f);
+    D2D1_GRADIENT_STOP stops[3] = {
+        {0.0f, rgba(0, 0, 0, 0.0f)},
+        {rimStop, rgba(0, 0, 0, 0.21f)},
+        {1.0f, rgba(0, 0, 0, 0.0f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> stopCol;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, &stopCol)) && stopCol) {
+      ComPtr<ID2D1RadialGradientBrush> shadowBrush;
+      D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES props = D2D1::RadialGradientBrushProperties(
+          D2D1::Point2F(cx, cy), D2D1::Point2F(0.0f, 0.0f), rOuter, rOuter);
+      if (SUCCEEDED(rt->CreateRadialGradientBrush(props, stopCol.Get(), &shadowBrush)) && shadowBrush) {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rOuter, rOuter), shadowBrush.Get());
+      }
+    }
+  }
+
+  const D2D1_COLOR_F bg = hovered ? rgba(76, 76, 86, 0.82f) : rgba(60, 60, 68, 0.58f);
+  D2D1_COLOR_F bd = hovered ? rgba(255, 255, 255, 0.44f) : rgba(255, 255, 255, 0.26f);
+  D2D1_COLOR_F iconColor = kOverlayTextPrimary;
+  if (stateTone == 2) {
+    bd = hovered ? rgba(239, 68, 68, 0.92f) : rgba(239, 68, 68, 0.75f);
+    iconColor = kOverlayDanger;
+  } else if (stateTone == 1) {
+    bd = hovered ? rgba(245, 158, 11, 0.90f) : rgba(245, 158, 11, 0.72f);
+    iconColor = kOverlayWarning;
+  }
+
+  const float rFill = max(1.0f, rVisual - 0.5f);
+  ComPtr<ID2D1SolidColorBrush> bgBrush;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(bg, &bgBrush)) && bgBrush) {
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rFill, rFill), bgBrush.Get());
+  }
+  ComPtr<ID2D1SolidColorBrush> bdBrush;
+  if (SUCCEEDED(rt->CreateSolidColorBrush(bd, &bdBrush)) && bdBrush) {
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rFill, rFill), bdBrush.Get(), 1.0f);
+  }
+  drawHeroIcon(rt, iconId, cx, cy, static_cast<float>(scalePx(21, dpi)), iconColor);
   surface.commit(targetHwnd, winX, winY);
 }
 
 void HudOverlay::renderImeSwitchButton(int winX, int winY) {
-  renderRightOrbButton(imeSwitchHwnd_, winX, winY, imeSwitchSize_, kIconKey, hoverImeSwitch_);
+  renderRightOrbButton(imeSwitchHwnd_, winX, winY, imeSwitchSize_, orbShadowPad_, kIconKey, hoverImeSwitch_, 0);
 }
 
 void HudOverlay::syncMicLevelTimer() {
@@ -5118,24 +5249,44 @@ void HudOverlay::tickMicLevelAnimation() {
 void HudOverlay::renderMicFloatingButton(int winX, int winY) {
   if (!micFloatingHwnd_ || imeSwitchSize_ <= 0) return;
   const int sz = imeSwitchSize_;
+  const int winSz = sz + orbShadowPad_ * 2;
   const int dpi = currentDpi();
   LayeredRenderSurface surface;
-  if (!surface.begin(sz, sz)) return;
+  if (!surface.begin(winSz, winSz)) return;
   ID2D1RenderTarget* rt = surface.rt.Get();
 
-  const float szf = static_cast<float>(sz);
-  const float cx = szf * 0.5f;
-  const float cy = szf * 0.5f;
+  const float cx = static_cast<float>(winSz) * 0.5f;
+  const float cy = static_cast<float>(winSz) * 0.5f;
+  const float rVisual = static_cast<float>(sz) * 0.5f;
+  const float rOuter = rVisual + static_cast<float>(orbShadowPad_);
   const float ringStroke = max(2.2f, static_cast<float>(scalePx(24, dpi)) * 0.10f);
-  const float rFill = max(1.0f, cx - 0.5f);
-  const float rRing = max(1.0f, cx - ringStroke * 0.5f);
+  const float rFill = max(1.0f, rVisual - 0.5f);
+  const float rRing = max(1.0f, rVisual - ringStroke * 0.5f);
+
+  if (orbShadowPad_ > 0) {
+    const float rimStop = std::clamp((rVisual - 0.5f) / max(1.0f, rOuter), 0.1f, 0.95f);
+    D2D1_GRADIENT_STOP stops[3] = {
+        {0.0f, rgba(0, 0, 0, 0.0f)},
+        {rimStop, rgba(0, 0, 0, 0.21f)},
+        {1.0f, rgba(0, 0, 0, 0.0f)},
+    };
+    ComPtr<ID2D1GradientStopCollection> stopCol;
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, &stopCol)) && stopCol) {
+      ComPtr<ID2D1RadialGradientBrush> shadowBrush;
+      D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES props = D2D1::RadialGradientBrushProperties(
+          D2D1::Point2F(cx, cy), D2D1::Point2F(0.0f, 0.0f), rOuter, rOuter);
+      if (SUCCEEDED(rt->CreateRadialGradientBrush(props, stopCol.Get(), &shadowBrush)) && shadowBrush) {
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rOuter, rOuter), shadowBrush.Get());
+      }
+    }
+  }
 
   const bool streaming = (micState_ == stream::MicState::Streaming);
   const bool waiting = (micState_ == stream::MicState::Waiting || micState_ == stream::MicState::Ready);
-  const D2D1_COLOR_F bg = hoverMicFloating_ ? rgba(76, 76, 86, 0.86f) : rgba(58, 58, 66, 0.62f);
+  const D2D1_COLOR_F bg = hoverMicFloating_ ? rgba(76, 76, 86, 0.82f) : rgba(60, 60, 68, 0.58f);
   const D2D1_COLOR_F bd = streaming
       ? (hoverMicFloating_ ? rgba(255, 255, 255, 0.34f) : rgba(255, 255, 255, 0.20f))
-      : (hoverMicFloating_ ? rgba(255, 255, 255, 0.45f) : rgba(255, 255, 255, 0.28f));
+      : (hoverMicFloating_ ? rgba(255, 255, 255, 0.44f) : rgba(255, 255, 255, 0.26f));
 
   ComPtr<ID2D1SolidColorBrush> bgBrush;
   if (SUCCEEDED(rt->CreateSolidColorBrush(bg, &bgBrush)) && bgBrush) {
@@ -5192,47 +5343,216 @@ void HudOverlay::renderMicFloatingButton(int winX, int winY) {
   const D2D1_COLOR_F iconColor = streaming
       ? kOverlaySuccess
       : (waiting ? kOverlayWarning : kOverlayTextPrimary);
-  drawHeroIcon(rt, iconId, cx, cy, static_cast<float>(scalePx(20, dpi)), iconColor);
+  drawHeroIcon(rt, iconId, cx, cy, static_cast<float>(scalePx(21, dpi)), iconColor);
 
   surface.commit(micFloatingHwnd_, winX, winY);
 }
 
 void HudOverlay::renderCapsule(int winX, int winY) {
   if (!capsuleHwnd_ || capsuleW_ <= 0 || capsuleH_ <= 0) return;
-  if (isCompactControlIconMode()) {
-    renderRightOrbButton(capsuleHwnd_, winX, winY, capsuleW_, kIconControlPanel, hoverCapsule_);
+  const int stateTone = isControlOrbAlertState() ? 2 : (isControlOrbWarningState() ? 1 : 0);
+  renderRightOrbButton(capsuleHwnd_, winX, winY, capsuleW_, orbShadowPad_, kIconControlPanel, hoverCapsule_, stateTone);
+}
+
+void HudOverlay::repositionToast() {
+  if (!toastHwnd_ || !toastActive_ || toastText_.empty() || isFloating_) return;
+  int cx = 0, cy = 0, cw = 0, ch = 0;
+  if (!queryOwnerClientScreenRect(cx, cy, cw, ch)) return;
+  const int dpi = currentDpi();
+  const int shadowPad = scalePx(8, dpi);
+  const int padX = scalePx(16, dpi);
+  const int padY = scalePx(9, dpi);
+  const int dotSz = scalePx(7, dpi);
+  const int dotGap = scalePx(8, dpi);
+  const int maxPillW = min(scalePx(460, dpi), max(scalePx(140, dpi), cw - scalePx(32, dpi)));
+  const int maxTextW = max(scalePx(60, dpi), maxPillW - padX * 2 - dotSz - dotGap);
+
+  auto fmt = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true,
+                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+  float measuredW = static_cast<float>(scalePx(80, dpi));
+  float measuredH = static_cast<float>(scalePx(17, dpi));
+  if (fmt && getD2D().dwriteFactory) {
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    const float maxTextH = static_cast<float>(scalePx(38, dpi));
+    ComPtr<IDWriteTextLayout> layout;
+    if (SUCCEEDED(getD2D().dwriteFactory->CreateTextLayout(
+            toastText_.c_str(), static_cast<UINT32>(toastText_.size()), fmt.Get(),
+            static_cast<float>(maxTextW), maxTextH, &layout)) && layout) {
+      DWRITE_TEXT_METRICS tm{};
+      if (SUCCEEDED(layout->GetMetrics(&tm))) {
+        measuredW = min(static_cast<float>(maxTextW), ceilf(tm.widthIncludingTrailingWhitespace));
+        measuredH = min(maxTextH, max(static_cast<float>(scalePx(17, dpi)), ceilf(tm.height)));
+      }
+    }
+  }
+
+  const int pillW = min(maxPillW, padX * 2 + dotSz + dotGap + static_cast<int>(ceilf(measuredW)) + scalePx(2, dpi));
+  const int pillH = max(scalePx(34, dpi), padY * 2 + static_cast<int>(ceilf(measuredH)));
+  toastW_ = pillW + shadowPad * 2;
+  toastH_ = pillH + shadowPad * 2;
+
+  const int navReserve = shouldShowBottomNavBar() ? hud_fmt::computeAndroidBottomNavBarHeightPx(dpi) : 0;
+  const int bottomMargin = scalePx(28, dpi) + navReserve;
+  const int pillX = cx + max(0, (cw - pillW) / 2);
+  const int pillY = max(cy + scalePx(12, dpi), cy + ch - bottomMargin - pillH);
+  renderToast(pillX - shadowPad, pillY - shadowPad);
+}
+
+void HudOverlay::renderToast(int winX, int winY) {
+  if (!toastHwnd_ || !toastActive_ || toastText_.empty() || toastW_ <= 0 || toastH_ <= 0) return;
+  const float a = std::clamp(toastAlpha_, 0.0f, 1.0f);
+  if (a <= 0.004f) return;
+  const int dpi = currentDpi();
+  LayeredRenderSurface surface;
+  if (!surface.begin(toastW_, toastH_)) return;
+  ID2D1RenderTarget* rt = surface.rt.Get();
+  const HudThemeColors& th = activeHudTheme(lightTheme_);
+
+  const float shadowPad = static_cast<float>(scalePx(8, dpi));
+  const float pillW = static_cast<float>(toastW_) - shadowPad * 2.0f;
+  const float pillH = static_cast<float>(toastH_) - shadowPad * 2.0f;
+  const float radius = min(pillH * 0.5f, static_cast<float>(scalePx(22, dpi)));
+  D2D1_RECT_F pillRc{shadowPad, shadowPad, shadowPad + pillW, shadowPad + pillH};
+
+  // Soft 3-layer drop shadow matching Android shadowElevation = 8dp.
+  const float shadowOffsets[3] = {5.0f, 3.0f, 1.5f};
+  const float shadowAlphas[3] = {0.06f, 0.09f, 0.12f};
+  for (int i = 0; i < 3; ++i) {
+    const float spread = static_cast<float>(scalePx(static_cast<int>(shadowOffsets[i]), dpi));
+    const float dy = static_cast<float>(scalePx(2, dpi));
+    D2D1_RECT_F sRc{pillRc.left - spread * 0.45f, pillRc.top + dy - spread * 0.25f,
+                    pillRc.right + spread * 0.45f, pillRc.bottom + dy + spread * 0.55f};
+    ComPtr<ID2D1SolidColorBrush> sBr;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(rgba(0, 0, 0, shadowAlphas[i] * a), &sBr)) && sBr) {
+      rt->FillRoundedRectangle(D2D1::RoundedRect(sRc, radius + spread * 0.35f, radius + spread * 0.35f), sBr.Get());
+    }
+  }
+
+  D2D1_COLOR_F bg = lightTheme_ ? rgba(255, 255, 255, 0.92f * a) : rgba(19, 19, 22, 0.92f * a);
+  D2D1_COLOR_F bd = lightTheme_ ? rgba(203, 208, 216, 0.70f * a) : rgba(58, 58, 68, 0.70f * a);
+  D2D1_COLOR_F dotCol = lightTheme_ ? rgba(39, 39, 42, a) : rgba(228, 228, 231, a);
+  if (toastTone_ == hud_fmt::HudNoticeTone::Warning) {
+    dotCol = D2D1::ColorF(th.statusWarning.r, th.statusWarning.g, th.statusWarning.b, a);
+    bd = D2D1::ColorF(th.statusWarning.r, th.statusWarning.g, th.statusWarning.b, 0.48f * a);
+  } else if (toastTone_ == hud_fmt::HudNoticeTone::Danger) {
+    dotCol = D2D1::ColorF(th.statusDanger.r, th.statusDanger.g, th.statusDanger.b, a);
+    bd = D2D1::ColorF(th.statusDanger.r, th.statusDanger.g, th.statusDanger.b, 0.48f * a);
+  }
+  fillAndStrokeRoundedRect(rt, pillRc, radius, bg, bd, 1.0f);
+
+  const float padX = static_cast<float>(scalePx(16, dpi));
+  const float padY = static_cast<float>(scalePx(9, dpi));
+  const float dotSz = static_cast<float>(scalePx(7, dpi));
+  const float dotGap = static_cast<float>(scalePx(8, dpi));
+  fillCircle(rt, pillRc.left + padX, pillRc.top + (pillH - dotSz) * 0.5f, dotSz, dotCol);
+
+  auto fmt = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true,
+                              DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+  if (fmt && getD2D().dwriteFactory) {
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    const float txtL = pillRc.left + padX + dotSz + dotGap;
+    const float txtW = max(10.0f, pillRc.right - padX - txtL);
+    const float txtH = max(10.0f, pillH - padY * 2.0f + static_cast<float>(scalePx(4, dpi)));
+    ComPtr<IDWriteTextLayout> layout;
+    if (SUCCEEDED(getD2D().dwriteFactory->CreateTextLayout(
+            toastText_.c_str(), static_cast<UINT32>(toastText_.size()), fmt.Get(), txtW, txtH, &layout)) && layout) {
+      ComPtr<IDWriteInlineObject> ellipsisSign;
+      if (SUCCEEDED(getD2D().dwriteFactory->CreateEllipsisTrimmingSign(fmt.Get(), &ellipsisSign)) && ellipsisSign) {
+        DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        layout->SetTrimming(&trim, ellipsisSign.Get());
+      }
+      D2D1_COLOR_F txtCol = D2D1::ColorF(th.textPrimary.r, th.textPrimary.g, th.textPrimary.b, a);
+      ComPtr<ID2D1SolidColorBrush> tBr;
+      if (SUCCEEDED(rt->CreateSolidColorBrush(txtCol, &tBr)) && tBr) {
+        rt->DrawTextLayout(
+            D2D1::Point2F(txtL, pillRc.top + (pillH - txtH) * 0.5f),
+            layout.Get(), tBr.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+      }
+    }
+  }
+  surface.commit(toastHwnd_, winX, winY);
+}
+
+void HudOverlay::tickToastAnimation() {
+  if (!toastActive_ || toastText_.empty()) {
+    clearToast();
     return;
   }
-  int dpi = currentDpi();
-  LayeredRenderSurface surface;
-  if (!surface.begin(capsuleW_, capsuleH_)) return;
-  ID2D1RenderTarget* rt = surface.rt.Get();
+  const ULONGLONG now = GetTickCount64();
+  const ULONGLONG elapsed = (now >= toastStartTick_) ? (now - toastStartTick_) : 0ULL;
+  constexpr ULONGLONG kFadeInMs = 140ULL;
+  constexpr ULONGLONG kFadeOutMs = 180ULL;
+  const ULONGLONG fadeOutStart = kFadeInMs + toastHoldMs_;
+  const ULONGLONG totalMs = fadeOutStart + kFadeOutMs;
 
-  D2D1_RECT_F box{0.0f, 0.0f, static_cast<float>(capsuleW_), static_cast<float>(capsuleH_)};
-  float radius = (box.bottom - box.top) * 0.5f;
-  {
-    fillAndStrokeRoundedRect(
-        rt,
-        box,
-        radius,
-        hoverCapsule_ ? kCapsuleFillHover : kCapsuleFill,
-        hoverCapsule_ ? kCapsuleBorderHover : kCapsuleBorder,
-        1.0f);
-
-    float dotSz = static_cast<float>(scalePx(8, dpi));
-    float dotX = static_cast<float>(scalePx(11, dpi));
-    float dotY = ((box.bottom - box.top) - dotSz) * 0.5f;
-    const D2D1_COLOR_F dotColor = (!isConnected_ || isTempSuspended_ || isAdaptingResolution_) ? kOverlayWarning : kOverlaySuccess;
-    fillCircle(rt, dotX, dotY, dotSz, dotColor);
-
-    auto fmt = createTextFormat(static_cast<float>(scalePx(13, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
-    float txtX = dotX + dotSz + static_cast<float>(scalePx(7, dpi));
-    std::wstring capLabel = capsuleDisplayText();
-    drawTextD2D(rt, capLabel, D2D1::RectF(txtX, 0.0f, box.right - static_cast<float>(scalePx(6, dpi)), box.bottom),
-                fmt.Get(), kOverlayTextPrimary);
+  if (elapsed >= totalMs) {
+    clearToast();
+    return;
   }
+  float nextAlpha = 1.0f;
+  if (elapsed < kFadeInMs) {
+    nextAlpha = max(0.08f, static_cast<float>(elapsed) / static_cast<float>(kFadeInMs));
+  } else if (elapsed > fadeOutStart) {
+    nextAlpha = 1.0f - static_cast<float>(elapsed - fadeOutStart) / static_cast<float>(kFadeOutMs);
+  }
+  nextAlpha = std::clamp(nextAlpha, 0.0f, 1.0f);
+  if (std::fabs(nextAlpha - toastAlpha_) >= 0.01f) {
+    toastAlpha_ = nextAlpha;
+    repositionToast();
+    if (toastHwnd_ && !IsWindowVisible(toastHwnd_) && !isFloating_) {
+      syncVisibility();
+    }
+  }
+}
 
-  surface.commit(capsuleHwnd_, winX, winY);
+void HudOverlay::syncWaitSpinnerTimer() {
+  if (!waitHwnd_) return;
+  const bool ownerShown = ownerHwnd_ && ownerVisible_ && IsWindowVisible(ownerHwnd_) && !IsIconic(ownerHwnd_);
+  const bool need = ownerShown && isWaitModalVisible() && !panelOpen_ && !isSessionEnded_;
+  if (need) {
+    if (!waitSpinnerTimerActive_) {
+      SetTimer(waitHwnd_, kTimerWaitSpinner, 33, nullptr);
+      waitSpinnerTimerActive_ = true;
+    }
+  } else if (waitSpinnerTimerActive_) {
+    KillTimer(waitHwnd_, kTimerWaitSpinner);
+    waitSpinnerTimerActive_ = false;
+  }
+}
+
+void HudOverlay::tickWaitSpinner() {
+  if (!isWaitModalVisible() || panelOpen_ || isSessionEnded_) {
+    syncWaitSpinnerTimer();
+    return;
+  }
+  waitSpinnerPhase_ += 0.17f;
+  if (waitSpinnerPhase_ > 6.2831853f) waitSpinnerPhase_ -= 6.2831853f;
+  repositionWaitModal();
+}
+
+LRESULT CALLBACK HudOverlay::toastWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  HudOverlay* self = reinterpret_cast<HudOverlay*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_NCCREATE: {
+      auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+      self = static_cast<HudOverlay*>(cs->lpCreateParams);
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+      return TRUE;
+    }
+    case WM_TIMER:
+      if (self && wp == kTimerToastAnim) {
+        self->tickToastAnimation();
+        return 0;
+      }
+      break;
+    case WM_MOUSEACTIVATE:
+      return MA_NOACTIVATE;
+    case WM_NCHITTEST:
+      return HTTRANSPARENT;
+    default:
+      return DefWindowProcW(hwnd, msg, wp, lp);
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLocalY) {
@@ -5365,14 +5685,19 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
     std::wstring wHost = hostTitle.empty() ? L"控制面板" : utf8ToWide(hostTitle);
     const bool isStream = (cfg_.sessionProtocol == "DIRECT_STREAM");
     std::string protoBadge = isStream
-        ? (streamCodecTag_.empty() ? (cfg_.preferHevc ? "HEVC" : "H264") : streamCodecTag_)
+        ? (streamCodecTag_.empty()
+               ? (cfg_.preferHevc ? "HEVC" : "H.264")
+               : (streamCodecTag_ == "H264" ? "H.264" : streamCodecTag_))
         : "RDP";
-    if (micState_ == stream::MicState::Streaming) protoBadge += " · 麦克风开启";
     std::wstring wProto = utf8ToWide(protoBadge);
+    const bool showMicTag = (micState_ == stream::MicState::Streaming);
+    const std::wstring wMicTag = L"麦克风开启";
     int badgeW = measureTextPxDWrite(wProto, fTag.Get()) + scalePx(14, dpi);
+    int micTagW = showMicTag ? (measureTextPxDWrite(wMicTag, fTag.Get()) + scalePx(14, dpi)) : 0;
+    int extraTagsW = badgeW + (showMicTag ? (scalePx(5, dpi) + micTagW) : 0);
 
     float tx = static_cast<float>(pad) + dotSz + static_cast<float>(scalePx(8, dpi));
-    float maxTitleRight = static_cast<float>(panelW_ - pad - scalePx(56, dpi) - badgeW - scalePx(8, dpi));
+    float maxTitleRight = static_cast<float>(panelW_ - pad - scalePx(56, dpi) - extraTagsW - scalePx(8, dpi));
     int titleMeasW = measureTextPxDWrite(wHost, fTitle.Get());
     float titleRight = min(maxTitleRight, tx + static_cast<float>(titleMeasW + scalePx(4, dpi)));
     drawTextD2D(rt, wHost,
@@ -5382,8 +5707,14 @@ void HudOverlay::renderPanel(int winX, int winY, int anchorLocalX, int anchorLoc
     float badgeX = max(tx + 20.0f, titleRight) + static_cast<float>(scalePx(6, dpi));
     float badgeY = static_cast<float>(hy + scalePx(1, dpi));
     D2D1_RECT_F badgeRc{badgeX, badgeY, badgeX + static_cast<float>(badgeW), badgeY + static_cast<float>(scalePx(18, dpi))};
-    fillAndStrokeRoundedRect(rt, badgeRc, static_cast<float>(scalePx(5, dpi)), th.surfaceElevated, th.hairlineBorder, 1.0f);
+    fillAndStrokeRoundedRect(rt, badgeRc, static_cast<float>(scalePx(6, dpi)), th.surfaceElevated, th.hairlineBorder, 1.0f);
     drawTextD2D(rt, wProto, badgeRc, fTagCentered.Get(), th.textSecondary);
+    if (showMicTag) {
+      float micX = badgeRc.right + static_cast<float>(scalePx(5, dpi));
+      D2D1_RECT_F micRc{micX, badgeY, micX + static_cast<float>(micTagW), badgeY + static_cast<float>(scalePx(18, dpi))};
+      fillAndStrokeRoundedRect(rt, micRc, static_cast<float>(scalePx(6, dpi)), th.surfaceElevated, th.hairlineBorder, 1.0f);
+      drawTextD2D(rt, wMicTag, micRc, fTagCentered.Get(), th.statusWarning);
+    }
 
     std::wstring subLine;
     D2D1_COLOR_F subColor = th.textSecondary;
@@ -6047,6 +6378,14 @@ void HudOverlay::handlePanelClick(POINT pt) {
       closePanelAnimated();
       if (callbacks_.onSendWinKey) callbacks_.onSendWinKey();
       return;
+    case HitItem::Action::SEND_MAC_CMD_TAB:
+      closePanelAnimated();
+      if (callbacks_.onSendMacCmdTab) callbacks_.onSendMacCmdTab();
+      return;
+    case HitItem::Action::SEND_MAC_SPOTLIGHT:
+      closePanelAnimated();
+      if (callbacks_.onSendMacSpotlight) callbacks_.onSendMacSpotlight();
+      return;
     case HitItem::Action::SEND_SPECIAL_ACTION:
       if (callbacks_.onSendSpecialAction) callbacks_.onSendSpecialAction(static_cast<uint8_t>(item.arg1));
       return;
@@ -6457,10 +6796,7 @@ void HudOverlay::handlePanelClick(POINT pt) {
       if (changed) {
         std::string errMsg;
         if (!validatePortForwardRules(nextRules, errMsg)) {
-          modalDialogOpen_ = true;
-          HWND msgParent = panelHwnd_ ? panelHwnd_ : ownerHwnd_;
-          MessageBoxW(msgParent, utf8ToWide(errMsg).c_str(), L"无法启用端口映射", MB_OK | MB_ICONWARNING | MB_TOPMOST);
-          modalDialogOpen_ = false;
+          showToast(errMsg, hud_fmt::HudNoticeTone::Danger, 3800);
           return;
         }
         cfg_.portForwards = normalizePortForwardRules(std::move(nextRules));
@@ -6577,7 +6913,9 @@ LRESULT CALLBACK HudOverlay::capsuleWndProc(HWND hwnd, UINT msg, WPARAM wp, LPAR
         self->draggingCapsule_ = false;
         self->capsuleMoved_ = false;
         ReleaseCapture();
-        if (!didDrag) {
+        if (didDrag) {
+          saveHudCapsuleFraction(self->capsuleFraction_);
+        } else {
           POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
           RECT rc{};
           GetClientRect(hwnd, &rc);
@@ -6647,7 +6985,9 @@ LRESULT CALLBACK HudOverlay::imeSwitchWndProc(HWND hwnd, UINT msg, WPARAM wp, LP
         self->draggingImeSwitch_ = false;
         self->imeSwitchMoved_ = false;
         ReleaseCapture();
-        if (!didDrag) {
+        if (didDrag) {
+          saveHudCapsuleFraction(self->capsuleFraction_);
+        } else {
           POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
           RECT rc{};
           GetClientRect(hwnd, &rc);
@@ -6723,7 +7063,9 @@ LRESULT CALLBACK HudOverlay::micFloatingWndProc(HWND hwnd, UINT msg, WPARAM wp, 
         self->draggingMicFloating_ = false;
         self->micFloatingMoved_ = false;
         ReleaseCapture();
-        if (!didDrag) {
+        if (didDrag) {
+          saveHudCapsuleFraction(self->capsuleFraction_);
+        } else {
           POINT pt{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
           RECT rc{};
           GetClientRect(hwnd, &rc);
@@ -8644,13 +8986,14 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
 
   const float w = static_cast<float>(waitW_);
   const float h = static_cast<float>(waitH_);
+  const D2D1_COLOR_F cardBg = lightTheme_ ? rgba(255, 255, 255, 0.96f) : rgba(19, 19, 22, 0.96f);
   fillAndStrokeRoundedRect(
       rt,
       D2D1::RectF(0.0f, 0.0f, w, h),
       static_cast<float>(scalePx(16, dpi)),
-      th.panelSurface,
+      cardBg,
       th.panelBorder,
-      1.2f);
+      1.0f);
 
   auto fBadge = createTextFormat(static_cast<float>(scalePx(12, dpi)), DWRITE_FONT_WEIGHT_MEDIUM, true);
   auto fTitle = createTextFormat(static_cast<float>(scalePx(16, dpi)), DWRITE_FONT_WEIGHT_BOLD, true);
@@ -8755,7 +9098,7 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       th.textSecondary);
 
   const float yPill = ySub + static_cast<float>(scalePx(34, dpi));
-  const float pillH = static_cast<float>(scalePx(28, dpi));
+  const float pillH = static_cast<float>(scalePx(32, dpi));
   D2D1_RECT_F pillRc{pad, yPill, w - pad, yPill + pillH};
   fillAndStrokeRoundedRect(
       rt,
@@ -8764,9 +9107,10 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       th.surfaceElevated,
       th.hairlineBorder,
       1.0f);
-  fillCircle(rt, pillRc.left + static_cast<float>(scalePx(10, dpi)), yPill + (pillH - dotSz) * 0.5f, dotSz, accentColor);
   wchar_t waitBuf[64]{};
+  float textStartX = pillRc.left + static_cast<float>(scalePx(24, dpi));
   if (isSessionEnded_) {
+    fillCircle(rt, pillRc.left + static_cast<float>(scalePx(10, dpi)), yPill + (pillH - dotSz) * 0.5f, dotSz, accentColor);
     if (sessionEndedReason_ == "control_denied") {
       std::swprintf(waitBuf, 64, L"请在对方设备开启「允许控制本机」后重试");
     } else if (sessionEndedReason_ == "peer_unpaired") {
@@ -8775,18 +9119,61 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
       std::swprintf(waitBuf, 64, L"自动重连已暂停，可手动重新接管");
     }
   } else {
+    // 14dp rotating progress spinner matching Android SessionStatusModalCard.
+    const float spinR = static_cast<float>(scalePx(7, dpi));
+    const float spinStroke = max(1.8f, static_cast<float>(scalePx(2, dpi)));
+    const float spinCx = pillRc.left + static_cast<float>(scalePx(17, dpi));
+    const float spinCy = yPill + pillH * 0.5f;
+    textStartX = spinCx + spinR + static_cast<float>(scalePx(8, dpi));
+    D2D1_COLOR_F trackCol = D2D1::ColorF(accentColor.r, accentColor.g, accentColor.b, 0.22f);
+    ComPtr<ID2D1SolidColorBrush> trackBr;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(trackCol, &trackBr)) && trackBr) {
+      rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(spinCx, spinCy), spinR, spinR), trackBr.Get(), spinStroke);
+    }
+    D2DContext& ctx = getD2D();
+    if (!ctx.roundStrokeStyle && ctx.d2dFactory) {
+      D2D1_STROKE_STYLE_PROPERTIES props{};
+      props.startCap = D2D1_CAP_STYLE_ROUND;
+      props.endCap = D2D1_CAP_STYLE_ROUND;
+      props.lineJoin = D2D1_LINE_JOIN_ROUND;
+      ctx.d2dFactory->CreateStrokeStyle(props, nullptr, 0, &ctx.roundStrokeStyle);
+    }
+    ComPtr<ID2D1SolidColorBrush> spinBr;
+    if (SUCCEEDED(rt->CreateSolidColorBrush(accentColor, &spinBr)) && spinBr && ctx.d2dFactory) {
+      constexpr float kArcSweep = 4.36f; // ~250 deg
+      const float a0 = waitSpinnerPhase_;
+      const float a1 = a0 + kArcSweep;
+      ComPtr<ID2D1PathGeometry> arcGeom;
+      if (SUCCEEDED(ctx.d2dFactory->CreatePathGeometry(&arcGeom)) && arcGeom) {
+        ComPtr<ID2D1GeometrySink> sink;
+        if (SUCCEEDED(arcGeom->Open(&sink)) && sink) {
+          sink->BeginFigure(D2D1::Point2F(spinCx + spinR * std::cos(a0), spinCy + spinR * std::sin(a0)), D2D1_FIGURE_BEGIN_HOLLOW);
+          D2D1_ARC_SEGMENT seg{};
+          seg.point = D2D1::Point2F(spinCx + spinR * std::cos(a1), spinCy + spinR * std::sin(a1));
+          seg.size = D2D1::SizeF(spinR, spinR);
+          seg.rotationAngle = 0.0f;
+          seg.sweepDirection = D2D1_SWEEP_DIRECTION_CLOCKWISE;
+          seg.arcSize = D2D1_ARC_SIZE_LARGE;
+          sink->AddArc(seg);
+          sink->EndFigure(D2D1_FIGURE_END_OPEN);
+          if (SUCCEEDED(sink->Close())) {
+            rt->DrawGeometry(arcGeom.Get(), spinBr.Get(), spinStroke, ctx.roundStrokeStyle.Get());
+          }
+        }
+      }
+    }
     int sec = max(0, hostUpdatingWaitSec_);
     std::swprintf(waitBuf, 64, L"已等待 %02d:%02d", sec / 60, sec % 60);
   }
   drawTextD2D(
       rt,
       waitBuf,
-      D2D1::RectF(pillRc.left + static_cast<float>(scalePx(24, dpi)), pillRc.top,
+      D2D1::RectF(textStartX, pillRc.top,
                   pillRc.right - static_cast<float>(scalePx(10, dpi)), pillRc.bottom),
       fTimer.Get(),
       th.textPrimary);
 
-  // Bottom action buttons: "取消"/"退出" and "立即重试"
+  // Bottom action buttons aligned with Android SessionStatusModalCard.
   D2D1_RECT_F exitRc{
       static_cast<float>(waitExitRc_.left), static_cast<float>(waitExitRc_.top),
       static_cast<float>(waitExitRc_.right), static_cast<float>(waitExitRc_.bottom)};
@@ -8807,24 +9194,23 @@ void HudOverlay::renderWaitModal(int winX, int winY) {
         (waitHoverBtn_ == 0) ? th.dangerBtnHoverBg : th.dangerBtnBg,
         th.dangerCardBorder,
         1.0f);
-    drawTextD2D(rt, L"退出", exitRc, fBtn.Get(), th.statusDanger);
+    drawTextD2D(rt, isSessionEnded_ ? L"退出会话" : L"退出", exitRc, fBtn.Get(), th.statusDanger);
   }
 
-  D2D1_RECT_F retryRc{
-      static_cast<float>(waitRetryRc_.left), static_cast<float>(waitRetryRc_.top),
-      static_cast<float>(waitRetryRc_.right), static_cast<float>(waitRetryRc_.bottom)};
-  fillAndStrokeRoundedRect(
-      rt,
-      retryRc,
-      static_cast<float>(scalePx(9, dpi)),
-      (waitHoverBtn_ == 1) ? th.accentPrimaryHover : th.accentPrimary,
-      th.borderStrong,
-      1.0f);
-  const wchar_t* retryLabel = L"立即重试";
-  if (isSessionEnded_) {
-    retryLabel = (sessionEndedReason_ == "control_denied") ? L"重试连接" : L"重新接管";
+  if (isWaitPrimaryButtonVisible() && waitRetryRc_.right > waitRetryRc_.left) {
+    D2D1_RECT_F retryRc{
+        static_cast<float>(waitRetryRc_.left), static_cast<float>(waitRetryRc_.top),
+        static_cast<float>(waitRetryRc_.right), static_cast<float>(waitRetryRc_.bottom)};
+    fillAndStrokeRoundedRect(
+        rt,
+        retryRc,
+        static_cast<float>(scalePx(9, dpi)),
+        (waitHoverBtn_ == 1) ? th.accentPrimaryHover : th.accentPrimary,
+        th.borderStrong,
+        1.0f);
+    const wchar_t* retryLabel = isSessionEnded_ ? L"重新接管" : L"立即重试";
+    drawTextD2D(rt, retryLabel, retryRc, fBtn.Get(), th.accentOnPrimary);
   }
-  drawTextD2D(rt, retryLabel, retryRc, fBtn.Get(), th.accentOnPrimary);
 
   surface.commit(waitHwnd_, winX, winY);
 }
@@ -8838,6 +9224,12 @@ LRESULT CALLBACK HudOverlay::waitWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
       SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
       return TRUE;
     }
+    case WM_TIMER:
+      if (self && wp == kTimerWaitSpinner) {
+        self->tickWaitSpinner();
+        return 0;
+      }
+      break;
     case WM_MOUSEACTIVATE:
       return MA_NOACTIVATE;
     case WM_MOUSEMOVE:
@@ -8872,6 +9264,7 @@ LRESULT CALLBACK HudOverlay::waitWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     default:
       return DefWindowProcW(hwnd, msg, wp, lp);
   }
+  return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
 LRESULT CALLBACK HudOverlay::floatingWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {

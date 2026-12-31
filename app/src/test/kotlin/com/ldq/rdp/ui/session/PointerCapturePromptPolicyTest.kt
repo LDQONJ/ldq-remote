@@ -280,6 +280,156 @@ class PointerCapturePromptPolicyTest {
   }
 
   @Test
+  fun threeFloatingButtonsChainPushCleanlyInAllSixEdgePermutations() {
+    val w = 1200f
+    val h = 800f
+    val size = 42f
+    val margin = 8f
+    val minGap = 8f
+    val minSep = size + minGap
+    val bounds = computeFloatingButtonBoundsPx(w, h, size, margin)
+
+    fun distance(a: Pair<Float, Float>, b: Pair<Float, Float>): Float =
+      hypot((b.first - a.first).toDouble(), (b.second - a.second).toDouble()).toFloat()
+
+    val permutations = listOf(
+      listOf(FloatingSessionButton.MICROPHONE, FloatingSessionButton.CONTROL, FloatingSessionButton.KEYBOARD),
+      listOf(FloatingSessionButton.MICROPHONE, FloatingSessionButton.KEYBOARD, FloatingSessionButton.CONTROL),
+      listOf(FloatingSessionButton.CONTROL, FloatingSessionButton.KEYBOARD, FloatingSessionButton.MICROPHONE),
+      listOf(FloatingSessionButton.CONTROL, FloatingSessionButton.MICROPHONE, FloatingSessionButton.KEYBOARD),
+      listOf(FloatingSessionButton.KEYBOARD, FloatingSessionButton.CONTROL, FloatingSessionButton.MICROPHONE),
+      listOf(FloatingSessionButton.KEYBOARD, FloatingSessionButton.MICROPHONE, FloatingSessionButton.CONTROL),
+    )
+
+    // 1. Right-edge downward & upward continuous chain pushes across all 6 permutations.
+    for (perm in permutations) {
+      for (directionDown in listOf(true, false)) {
+        val fracs = mutableMapOf<FloatingSessionButton, Pair<Float, Float>>()
+        val startY = if (directionDown) 160f else 560f
+        val stepSign = if (directionDown) 1f else -1f
+        fracs[perm[0]] = bounds.pxToFraction(bounds.maxX, startY)
+        fracs[perm[1]] = bounds.pxToFraction(bounds.maxX, startY + stepSign * minSep)
+        fracs[perm[2]] = bounds.pxToFraction(bounds.maxX, startY + stepSign * minSep * 2f)
+
+        val anchor = perm[0]
+        for (step in 1..40) {
+          val targetY = startY + stepSign * step * 4f
+          val targetFrac = bounds.pxToFraction(bounds.maxX, targetY)
+          fracs[anchor] = targetFrac
+          val layout = resolveFloatingSessionLayoutPx(
+            containerWidthPx = w,
+            containerHeightPx = h,
+            buttonSizePx = size,
+            edgeMarginPx = margin,
+            minGapPx = minGap,
+            controlXFraction = fracs.getValue(FloatingSessionButton.CONTROL).first,
+            controlYFraction = fracs.getValue(FloatingSessionButton.CONTROL).second,
+            keyboardXFraction = fracs.getValue(FloatingSessionButton.KEYBOARD).first,
+            keyboardYFraction = fracs.getValue(FloatingSessionButton.KEYBOARD).second,
+            keyboardVisible = true,
+            anchorButton = anchor,
+            micXFraction = fracs.getValue(FloatingSessionButton.MICROPHONE).first,
+            micYFraction = fracs.getValue(FloatingSessionButton.MICROPHONE).second,
+            micVisible = true,
+          )
+          val pts = mapOf(
+            FloatingSessionButton.CONTROL to layout.controlPx,
+            FloatingSessionButton.KEYBOARD to layout.keyboardPx,
+            FloatingSessionButton.MICROPHONE to layout.micPx,
+          )
+          val p0 = pts.getValue(perm[0])
+          val p1 = pts.getValue(perm[1])
+          val p2 = pts.getValue(perm[2])
+
+          // Never overlap, stay flush on right edge, and strictly preserve push order (no popping behind).
+          assertTrue("perm=$perm down=$directionDown step=$step p0-p1", distance(p0, p1) >= minSep - 0.05f)
+          assertTrue("perm=$perm down=$directionDown step=$step p1-p2", distance(p1, p2) >= minSep - 0.05f)
+          assertTrue("perm=$perm down=$directionDown step=$step p0-p2", distance(p0, p2) >= minSep - 0.05f)
+          assertEquals(bounds.maxX, p0.first, 0.5f)
+          assertEquals(bounds.maxX, p1.first, 0.5f)
+          assertEquals(bounds.maxX, p2.first, 0.5f)
+          if (directionDown) {
+            assertTrue("perm=$perm step=$step order y0<y1<y2", p0.second < p1.second && p1.second < p2.second)
+          } else {
+            assertTrue("perm=$perm step=$step order y0>y1>y2", p0.second > p1.second && p1.second > p2.second)
+          }
+
+          pts.forEach { (btn, px) ->
+            fracs[btn] = layout.bounds.pxToFraction(px.first, px.second)
+          }
+        }
+      }
+    }
+
+    // 2. Pushing all 3 buttons into the bottom-right corner wraps smoothly without overlap for all 6 permutations.
+    for (perm in permutations) {
+      val fracs = mutableMapOf<FloatingSessionButton, Pair<Float, Float>>()
+      val startY = bounds.maxY - minSep * 2f
+      fracs[perm[0]] = bounds.pxToFraction(bounds.maxX, startY)
+      fracs[perm[1]] = bounds.pxToFraction(bounds.maxX, bounds.maxY - minSep)
+      fracs[perm[2]] = bounds.pxToFraction(bounds.maxX, bounds.maxY)
+
+      val anchor = perm[0]
+      for (step in 1..25) {
+        val targetY = (startY + step * 4f).coerceAtMost(bounds.maxY)
+        fracs[anchor] = bounds.pxToFraction(bounds.maxX, targetY)
+        val layout = resolveFloatingSessionLayoutPx(
+          containerWidthPx = w,
+          containerHeightPx = h,
+          buttonSizePx = size,
+          edgeMarginPx = margin,
+          minGapPx = minGap,
+          controlXFraction = fracs.getValue(FloatingSessionButton.CONTROL).first,
+          controlYFraction = fracs.getValue(FloatingSessionButton.CONTROL).second,
+          keyboardXFraction = fracs.getValue(FloatingSessionButton.KEYBOARD).first,
+          keyboardYFraction = fracs.getValue(FloatingSessionButton.KEYBOARD).second,
+          keyboardVisible = true,
+          anchorButton = anchor,
+          micXFraction = fracs.getValue(FloatingSessionButton.MICROPHONE).first,
+          micYFraction = fracs.getValue(FloatingSessionButton.MICROPHONE).second,
+          micVisible = true,
+        )
+        val pts = mapOf(
+          FloatingSessionButton.CONTROL to layout.controlPx,
+          FloatingSessionButton.KEYBOARD to layout.keyboardPx,
+          FloatingSessionButton.MICROPHONE to layout.micPx,
+        )
+        val p0 = pts.getValue(perm[0])
+        val p1 = pts.getValue(perm[1])
+        val p2 = pts.getValue(perm[2])
+        assertTrue("corner perm=$perm step=$step p0-p1", distance(p0, p1) >= minSep - 0.05f)
+        assertTrue("corner perm=$perm step=$step p1-p2", distance(p1, p2) >= minSep - 0.05f)
+        assertTrue("corner perm=$perm step=$step p0-p2", distance(p0, p2) >= minSep - 0.05f)
+        pts.forEach { (btn, px) ->
+          assertTrue(px.first in bounds.minX..bounds.maxX && px.second in bounds.minY..bounds.maxY)
+          fracs[btn] = layout.bounds.pxToFraction(px.first, px.second)
+        }
+      }
+    }
+
+    // 3. All 3 buttons starting on identical coordinates (including compressed IME height) separate cleanly.
+    val identicalThree = resolveFloatingSessionLayoutPx(
+      containerWidthPx = w,
+      containerHeightPx = 150f,
+      buttonSizePx = size,
+      edgeMarginPx = margin,
+      minGapPx = minGap,
+      controlXFraction = 1.0f,
+      controlYFraction = 0.50f,
+      keyboardXFraction = 1.0f,
+      keyboardYFraction = 0.50f,
+      keyboardVisible = true,
+      anchorButton = FloatingSessionButton.CONTROL,
+      micXFraction = 1.0f,
+      micYFraction = 0.50f,
+      micVisible = true,
+    )
+    assertTrue(distance(identicalThree.controlPx, identicalThree.keyboardPx) >= minSep - 0.05f)
+    assertTrue(distance(identicalThree.controlPx, identicalThree.micPx) >= minSep - 0.05f)
+    assertTrue(distance(identicalThree.keyboardPx, identicalThree.micPx) >= minSep - 0.05f)
+  }
+
+  @Test
   fun controlPanelAnchorsNearDraggedControlButtonPosition() {
     val w = 1200
     val h = 800

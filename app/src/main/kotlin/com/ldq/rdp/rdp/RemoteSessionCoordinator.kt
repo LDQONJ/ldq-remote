@@ -831,6 +831,20 @@ object RemoteSessionCoordinator {
     val pendingFullscreenModalFlow: MutableStateFlow<PendingFullscreenModal> = MutableStateFlow(PendingFullscreenModal.NONE),
     val fullscreenTransitionSnapshotFlow: MutableStateFlow<TransitionSnapshot?> = MutableStateFlow(null),
     val pausedSessionBackdropFlow: MutableStateFlow<TransitionSnapshot?> = MutableStateFlow(null),
+    val toastFlow: MutableStateFlow<SessionToastEvent?> = MutableStateFlow(null),
+  )
+
+  enum class SessionToastTone {
+    INFO,
+    WARNING,
+    DANGER,
+  }
+
+  data class SessionToastEvent(
+    val id: Long,
+    val message: String,
+    val tone: SessionToastTone = SessionToastTone.INFO,
+    val durationMs: Long = 2600L,
   )
 
   data class ActiveSessionUiSummary(
@@ -876,6 +890,7 @@ object RemoteSessionCoordinator {
   private val lock = Any()
   private val sessions = linkedMapOf<String, SessionSlot>()
   private val transitionSnapshotSeq = AtomicLong(0L)
+  private val toastSeq = AtomicLong(0L)
 
   @Volatile private var fullscreenHost: FullscreenActivityHost? = null
   @Volatile private var fullscreenBridgeOverlay: FullscreenTransitionBridgeOverlay? = null
@@ -893,6 +908,52 @@ object RemoteSessionCoordinator {
 
   private val _hasFloatingSessions = MutableStateFlow(false)
   val hasFloatingSessions: StateFlow<Boolean> = _hasFloatingSessions.asStateFlow()
+
+  fun emitSessionToast(
+    context: Context,
+    sessionId: String,
+    message: String,
+    tone: SessionToastTone = SessionToastTone.INFO,
+    durationMs: Long = 2600L,
+  ) {
+    val trimmed = message.trim()
+    if (trimmed.isEmpty()) return
+    val deliveredInFullscreen = synchronized(lock) {
+      val slot = sessions[sessionId]
+      val host = fullscreenHost
+      if (slot != null && host != null && host.sessionId == sessionId && !slot.session.isFloatingFlow.value) {
+        slot.session.toastFlow.value = SessionToastEvent(
+          id = toastSeq.incrementAndGet(),
+          message = trimmed,
+          tone = tone,
+          durationMs = durationMs.coerceIn(1500L, 6000L),
+        )
+        true
+      } else {
+        false
+      }
+    }
+    if (!deliveredInFullscreen) {
+      val appCtx = context.applicationContext
+      val androidDuration = if (durationMs >= 3200L) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+      if (Looper.myLooper() == Looper.getMainLooper()) {
+        Toast.makeText(appCtx, trimmed, androidDuration).show()
+      } else {
+        mainHandler.post {
+          Toast.makeText(appCtx, trimmed, androidDuration).show()
+        }
+      }
+    }
+  }
+
+  fun consumeSessionToast(sessionId: String, eventId: Long) {
+    synchronized(lock) {
+      val flow = sessions[sessionId]?.session?.toastFlow ?: return
+      if (flow.value?.id == eventId) {
+        flow.value = null
+      }
+    }
+  }
 
   fun setPausedSessionBackdrop(sessionId: String, snapshot: Bitmap?) {
     val session = synchronized(lock) { sessions[sessionId]?.session } ?: return
@@ -1959,11 +2020,13 @@ object RemoteSessionCoordinator {
   fun toggleMute(context: Context, sessionId: String): Boolean {
     val slot = synchronized(lock) { sessions[sessionId] } ?: return false
     if (!slot.session.profile.supportsPerWindowMute) {
-      Toast.makeText(
-        context.applicationContext,
+      emitSessionToast(
+        context,
+        sessionId,
         "传统 RDP 模式受底层限制不支持单窗静音，已锁定播放；串流模式可单窗静音",
-        Toast.LENGTH_SHORT,
-      ).show()
+        SessionToastTone.WARNING,
+        3200L,
+      )
       return false
     }
     val nextManual = !slot.session.manualMutedFlow.value
@@ -1996,11 +2059,13 @@ object RemoteSessionCoordinator {
   fun setMuteWhenUnfocused(context: Context, sessionId: String, enabled: Boolean) {
     val slot = synchronized(lock) { sessions[sessionId] } ?: return
     if (!slot.session.profile.supportsPerWindowMute) {
-      Toast.makeText(
-        context.applicationContext,
+      emitSessionToast(
+        context,
+        sessionId,
         "传统 RDP 模式暂不支持失焦静音，串流模式可用",
-        Toast.LENGTH_SHORT,
-      ).show()
+        SessionToastTone.WARNING,
+        3000L,
+      )
       return
     }
     val updated = slot.session.profile.copy(muteWhenUnfocused = enabled)
@@ -2039,7 +2104,7 @@ object RemoteSessionCoordinator {
   fun syncClipboardToRemote(context: Context, sessionId: String) {
     val eng = synchronized(lock) { sessions[sessionId]?.session?.engine } ?: return
     eng.forceSyncClipboardToRemote()
-    Toast.makeText(context.applicationContext, "已同步本机剪贴板到远端设备", Toast.LENGTH_SHORT).show()
+    emitSessionToast(context, sessionId, "已同步本机剪贴板到远端设备", SessionToastTone.INFO, 2600L)
   }
 
   fun reconnectSession(sessionId: String) {
@@ -2057,11 +2122,13 @@ object RemoteSessionCoordinator {
       TunnelClientManager.shouldBlockSwitchToRelay(active.engine.currentTunnelStatus(), isLive) ||
         (isLive && active.engine.connectionStats.value.relayDisabled)
     if (targetMode == TransportMode.RELAY_ONLY && relayUnavailable) {
-      Toast.makeText(
+      emitSessionToast(
         appCtx,
+        sessionId,
         TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
-        Toast.LENGTH_LONG,
-      ).show()
+        SessionToastTone.WARNING,
+        3800L,
+      )
       return false
     }
     val updated = active.profile.copy(
@@ -2098,11 +2165,13 @@ object RemoteSessionCoordinator {
       prevProfile.transportMode != TransportMode.RELAY_ONLY &&
       relayUnavailable
     ) {
-      Toast.makeText(
+      emitSessionToast(
         appCtx,
+        sessionId,
         TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
-        Toast.LENGTH_LONG,
-      ).show()
+        SessionToastTone.WARNING,
+        3800L,
+      )
       return false
     }
     val mergedUpdated = if (
@@ -2123,7 +2192,7 @@ object RemoteSessionCoordinator {
         rules = mergedUpdated.portForwards,
       )
       if (conflictMsg != null) {
-        Toast.makeText(appCtx, conflictMsg, Toast.LENGTH_LONG).show()
+        emitSessionToast(appCtx, sessionId, conflictMsg, SessionToastTone.DANGER, 3800L)
         return false
       }
     }
@@ -2178,13 +2247,13 @@ object RemoteSessionCoordinator {
       if (portForwardsChanged) {
         active.engine.setPortForwards(mergedUpdated.portForwards) { res ->
           res.onFailure { err ->
-            mainHandler.post {
-              Toast.makeText(
-                appCtx,
-                err.message ?: "端口映射生效失败",
-                Toast.LENGTH_LONG,
-              ).show()
-            }
+            emitSessionToast(
+              appCtx,
+              sessionId,
+              err.message ?: "端口映射生效失败",
+              SessionToastTone.DANGER,
+              3800L,
+            )
           }
         }
       }

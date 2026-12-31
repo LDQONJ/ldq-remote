@@ -267,12 +267,29 @@ inline std::string resolveHudTransportModeLabel(const ViewerConfig& cfg, const V
         : (cfg.transportMode == "P2P_FIRST");
     return isAuto ? "Relay (Auto)" : "Relay";
   }
+  if (cfg.transportMode == "DIRECT_TCP" &&
+      (telemetry.activeRoute.empty() ||
+       containsIgnoreCase(telemetry.modeLabel, "tcp") ||
+       containsIgnoreCase(telemetry.modeLabel, "rdp") ||
+       telemetry.modeLabel.find("直连") != std::string::npos)) {
+    return "RDP 直连";
+  }
   if (startsWithIgnoreCase(telemetry.activeRoute, "overlay")) return "vLAN";
   if (startsWithIgnoreCase(telemetry.activeRoute, "lan")) return "LAN";
   if (startsWithIgnoreCase(telemetry.activeRoute, "p2p")) return "P2P";
   if (containsIgnoreCase(telemetry.modeLabel, "vlan")) return "vLAN";
   if (hasStandaloneLanToken(telemetry.modeLabel)) return "LAN";
   return "P2P";
+}
+
+inline std::string formatElapsedMmSs(int64_t totalSeconds) {
+  if (totalSeconds < 0) totalSeconds = 0;
+  int64_t mins = totalSeconds / 60;
+  int64_t secs = totalSeconds % 60;
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "%02lld:%02lld",
+                static_cast<long long>(mins), static_cast<long long>(secs));
+  return std::string(buf);
 }
 
 inline bool isSessionRelayDisabled(const ViewerTelemetry& telemetry) {
@@ -413,7 +430,9 @@ inline std::vector<HudLine> buildNetworkHudLines(
   lines.push_back({formatElapsedHms(elapsedSeconds), false, false});
   lines.push_back({resolveHudTransportModeLabel(cfg, telemetry), false, false});
 
-  std::string codec = streamCodecTag.empty() ? (cfg.preferHevc ? "HEVC" : "H264") : streamCodecTag;
+  std::string codec = streamCodecTag.empty()
+      ? (cfg.preferHevc ? "HEVC" : "H.264")
+      : (streamCodecTag == "H264" ? "H.264" : streamCodecTag);
   lines.push_back({"串流 " + codec, false, false});
 
   int fpsInt = static_cast<int>(std::llround(streamFpsNow > 0.5 ? streamFpsNow : static_cast<double>(cfg.streamFps)));

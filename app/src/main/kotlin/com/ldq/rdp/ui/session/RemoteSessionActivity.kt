@@ -188,6 +188,7 @@ import com.ldq.rdp.input.PointerCaptureController
 import com.ldq.rdp.input.PreferredScreenKeyboard
 import com.ldq.rdp.input.RdpAccessibilityService
 import com.ldq.rdp.input.RdpInputSessionBridge
+import com.ldq.rdp.input.RdpScancode
 import com.ldq.rdp.input.SoftKeyboardDispatcher
 import com.ldq.rdp.input.SoftKeyboardHeldModifiers
 import com.ldq.rdp.input.TouchpadMouseButtonRouter
@@ -283,11 +284,43 @@ class RemoteSessionActivity : FragmentActivity() {
   private val engine: SwitchableRdpEngine
     get() = session.engine
   private var pendingMicSession: RdpSessionState.Connected? = null
+  private fun showSessionToast(
+    message: String,
+    tone: RemoteSessionCoordinator.SessionToastTone = RemoteSessionCoordinator.SessionToastTone.INFO,
+    durationMs: Long = 2600L,
+  ) {
+    if (!::session.isInitialized) {
+      Toast.makeText(this, message, if (durationMs >= 3200L) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+      return
+    }
+    RemoteSessionCoordinator.emitSessionToast(this, session.sessionId, message, tone, durationMs)
+  }
+
+  private fun sendMacShortcutCombo(keyScancode: Int, keyVk: Int, keyLabel: String) {
+    if (isEffectiveViewOnly()) return
+    val lCmd = RdpScancode(
+      code = 0x5B,
+      extended = true,
+      vkCode = WindowsScancodeMap.VK_LWIN or WindowsScancodeMap.VK_EXT_KEY,
+      label = "Cmd",
+    )
+    val key = RdpScancode(
+      code = keyScancode,
+      extended = false,
+      vkCode = keyVk,
+      label = keyLabel,
+    )
+    engine.sendKey(lCmd, true)
+    engine.sendKey(key, true)
+    engine.sendKey(key, false)
+    engine.sendKey(lCmd, false)
+  }
+
   private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
     val requested = pendingMicSession ?: return@registerForActivityResult
     pendingMicSession = null
     if (!granted) {
-      Toast.makeText(this, "未授予麦克风权限", Toast.LENGTH_SHORT).show()
+      showSessionToast("未授予麦克风权限", RemoteSessionCoordinator.SessionToastTone.WARNING, 3600L)
     } else {
       lifecycleScope.launch {
         lifecycle.withResumed {
@@ -677,6 +710,7 @@ class RemoteSessionActivity : FragmentActivity() {
         val pendingFullscreenModal by session.pendingFullscreenModalFlow.collectAsStateWithLifecycle()
         val fullscreenTransitionSnapshot by session.fullscreenTransitionSnapshotFlow.collectAsState()
         val pausedSessionBackdrop by session.pausedSessionBackdropFlow.collectAsState()
+        val sessionToastEvent by session.toastFlow.collectAsStateWithLifecycle()
         val androidKeepUnlocked by session.androidKeepUnlockedFlow.collectAsStateWithLifecycle()
         val androidDimScreen by session.androidDimScreenFlow.collectAsStateWithLifecycle()
         val renderedTransitionSnapshotId by renderedTransitionSnapshotIdState
@@ -1095,6 +1129,12 @@ class RemoteSessionActivity : FragmentActivity() {
           },
           onSendWinKey = { if (!isEffectiveViewOnly()) engine.sendWinKeyTap() },
           onSendCtrlAltDel = { if (!isEffectiveViewOnly()) engine.sendCtrlAltDel() },
+          onSendMacCmdTab = { sendMacShortcutCombo(0x0F, WindowsScancodeMap.VK_TAB, "Tab") },
+          onSendMacSpotlight = { sendMacShortcutCombo(0x39, 0x20, "Space") },
+          sessionToastEvent = sessionToastEvent,
+          onConsumeSessionToast = { id ->
+            RemoteSessionCoordinator.consumeSessionToast(session.sessionId, id)
+          },
           onSendAndroidNav = { action -> if (!isEffectiveViewOnly()) engine.sendSpecialAction(action) },
           onToggleRemoteIme = {
             if (!isEffectiveViewOnly()) {
@@ -1132,7 +1172,7 @@ class RemoteSessionActivity : FragmentActivity() {
           },
           onSyncClipboard = {
             engine.forceSyncClipboardToRemote()
-            Toast.makeText(this, "已同步本机剪贴板到远端设备", Toast.LENGTH_SHORT).show()
+            showSessionToast("已同步本机剪贴板到远端设备", RemoteSessionCoordinator.SessionToastTone.INFO, 2600L)
           },
           onApplySettings = { updated, reconnectNow ->
             applyProfileSettings(updated, reconnectNow)
@@ -1149,11 +1189,11 @@ class RemoteSessionActivity : FragmentActivity() {
               com.ldq.rdp.tunnel.TunnelClientManager.shouldBlockSwitchToRelay(engine.currentTunnelStatus(), isLive) ||
                 (isLive && engine.connectionStats.value.relayDisabled)
             if (targetMode == TransportMode.RELAY_ONLY && relayUnavailable) {
-              Toast.makeText(
-                this,
+              showSessionToast(
                 com.ldq.rdp.tunnel.TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
-                Toast.LENGTH_LONG,
-              ).show()
+                RemoteSessionCoordinator.SessionToastTone.WARNING,
+                3800L,
+              )
               false
             } else {
               val updated = profile.copy(
@@ -1756,11 +1796,11 @@ class RemoteSessionActivity : FragmentActivity() {
       prevProfile.transportMode != TransportMode.RELAY_ONLY &&
       relayUnavailable
     ) {
-      Toast.makeText(
-        this,
+      showSessionToast(
         com.ldq.rdp.tunnel.TunnelClientManager.ERR_RELAY_DISABLED_BY_SERVER,
-        Toast.LENGTH_LONG,
-      ).show()
+        RemoteSessionCoordinator.SessionToastTone.WARNING,
+        3800L,
+      )
       return
     }
     val coordinatorActive = session.profileFlow.value
@@ -1865,13 +1905,11 @@ class RemoteSessionActivity : FragmentActivity() {
       if (portForwardsChanged) {
         engine.setPortForwards(updated.portForwards) { res ->
           res.onFailure { err ->
-            runOnUiThread {
-              Toast.makeText(
-                this,
-                err.message ?: "端口映射生效失败",
-                Toast.LENGTH_LONG,
-              ).show()
-            }
+            showSessionToast(
+              err.message ?: "端口映射生效失败",
+              RemoteSessionCoordinator.SessionToastTone.DANGER,
+              3800L,
+            )
           }
         }
       }
@@ -2143,6 +2181,10 @@ private fun RemoteSessionScreen(
   onClearTransitionSnapshot: (Long) -> Unit,
   onSendWinKey: () -> Unit,
   onSendCtrlAltDel: () -> Unit,
+  onSendMacCmdTab: () -> Unit = {},
+  onSendMacSpotlight: () -> Unit = {},
+  sessionToastEvent: RemoteSessionCoordinator.SessionToastEvent? = null,
+  onConsumeSessionToast: (Long) -> Unit = {},
   onSendAndroidNav: (Int) -> Unit = {},
   onToggleRemoteIme: () -> Unit = {},
   onForwardCanvasBottomSwipe: (
@@ -2196,12 +2238,39 @@ private fun RemoteSessionScreen(
   var lastBackPressElapsedMs by remember { mutableLongStateOf(0L) }
   var backHintVisible by remember { mutableStateOf(false) }
   var backHintToken by remember { mutableIntStateOf(0) }
+  var localToastMessage by remember { mutableStateOf("") }
+  var localToastTone by remember { mutableStateOf(RemoteSessionCoordinator.SessionToastTone.INFO) }
+  var localToastDurationMs by remember { mutableLongStateOf(2600L) }
+  var localToastVisible by remember { mutableStateOf(false) }
+  var localToastToken by remember { mutableIntStateOf(0) }
   var lastObservedMicState by remember { mutableStateOf(micState) }
+  LaunchedEffect(sessionToastEvent?.id) {
+    val ev = sessionToastEvent ?: return@LaunchedEffect
+    localToastMessage = ev.message
+    localToastTone = ev.tone
+    localToastDurationMs = ev.durationMs
+    localToastVisible = true
+    localToastToken += 1
+    onConsumeSessionToast(ev.id)
+  }
   LaunchedEffect(micState, toolbarExpanded) {
     if (lastObservedMicState.enabled && !micState.enabled && micState != MicState.OFF && !toolbarExpanded) {
-      Toast.makeText(panelContext, micState.hintForHost(profile.isLinuxHost, profile.isMacOsHost), Toast.LENGTH_SHORT).show()
+      localToastMessage = micState.hintForHost(profile.isLinuxHost, profile.isMacOsHost)
+      localToastTone = if (micState == MicState.LOCAL_ERROR || micState == MicState.REMOTE_ERROR || micState == MicState.TIMEOUT) {
+        RemoteSessionCoordinator.SessionToastTone.DANGER
+      } else {
+        RemoteSessionCoordinator.SessionToastTone.WARNING
+      }
+      localToastDurationMs = 3800L
+      localToastVisible = true
+      localToastToken += 1
     }
     lastObservedMicState = micState
+  }
+  LaunchedEffect(localToastToken) {
+    if (localToastToken <= 0) return@LaunchedEffect
+    delay(localToastDurationMs)
+    localToastVisible = false
   }
   LaunchedEffect(backHintToken) {
     if (backHintToken <= 0) return@LaunchedEffect
@@ -2957,6 +3026,7 @@ private fun RemoteSessionScreen(
       TransparentNetworkHud(
         modifier = Modifier
           .align(Alignment.TopStart)
+          .safeDrawingPadding()
           .padding(start = 8.dp, top = 6.dp),
         profile = profile,
         elapsedSeconds = elapsedSeconds,
@@ -3182,6 +3252,8 @@ private fun RemoteSessionScreen(
           onToggleScreenOrientation = onToggleScreenOrientation,
           onSendWinKey = onSendWinKey,
           onSendCtrlAltDel = onSendCtrlAltDel,
+          onSendMacCmdTab = onSendMacCmdTab,
+          onSendMacSpotlight = onSendMacSpotlight,
           onSendAndroidNav = onSendAndroidNav,
           onToggleAndroidKeepUnlocked = onToggleAndroidKeepUnlocked,
           onToggleAndroidDimScreen = onToggleAndroidDimScreen,
@@ -3350,19 +3422,40 @@ private fun RemoteSessionScreen(
       )
     }
 
+    val activeToastText = when {
+      backHintVisible && !isFloatingMode && !toolbarExpanded -> SESSION_BACK_TO_HOME_HINT_TEXT
+      localToastVisible && !isFloatingMode && localToastMessage.isNotBlank() -> localToastMessage
+      else -> ""
+    }
+    val activeToastTone = if (backHintVisible && !isFloatingMode && !toolbarExpanded) {
+      RemoteSessionCoordinator.SessionToastTone.INFO
+    } else {
+      localToastTone
+    }
+    val toastDotColor = when (activeToastTone) {
+      RemoteSessionCoordinator.SessionToastTone.WARNING -> StatusWarning
+      RemoteSessionCoordinator.SessionToastTone.DANGER -> StatusDanger
+      RemoteSessionCoordinator.SessionToastTone.INFO -> AccentCool
+    }
+    val toastBorderColor = when (activeToastTone) {
+      RemoteSessionCoordinator.SessionToastTone.WARNING -> StatusWarning.copy(alpha = 0.48f)
+      RemoteSessionCoordinator.SessionToastTone.DANGER -> StatusDanger.copy(alpha = 0.48f)
+      RemoteSessionCoordinator.SessionToastTone.INFO -> BorderStrong.copy(alpha = 0.70f)
+    }
     AnimatedVisibility(
-      visible = backHintVisible && !isFloatingMode,
+      visible = activeToastText.isNotEmpty(),
       enter = fadeIn(animationSpec = tween(140)),
       exit = fadeOut(animationSpec = tween(180)),
       modifier = Modifier
         .align(Alignment.BottomCenter)
         .safeDrawingPadding()
-        .padding(bottom = 28.dp),
+        .padding(start = 16.dp, end = 16.dp, bottom = 28.dp),
     ) {
       Surface(
-        shape = RoundedCornerShape(999.dp),
+        modifier = Modifier.widthIn(max = 460.dp),
+        shape = RoundedCornerShape(22.dp),
         color = SurfaceBase.copy(alpha = 0.92f),
-        border = BorderStroke(1.dp, BorderStrong.copy(alpha = 0.7f)),
+        border = BorderStroke(1.dp, toastBorderColor),
         shadowElevation = 8.dp,
       ) {
         Row(
@@ -3370,14 +3463,14 @@ private fun RemoteSessionScreen(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          StatusDot(color = AccentCool)
+          StatusDot(color = toastDotColor)
           Text(
-            text = SESSION_BACK_TO_HOME_HINT_TEXT,
+            text = activeToastText,
             style = MaterialTheme.typography.labelMedium,
             fontWeight = FontWeight.Medium,
             color = TextPrimary,
-            maxLines = 1,
-            softWrap = false,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
           )
         }
       }
@@ -3477,7 +3570,7 @@ private fun TransparentNetworkHud(
   val hudTransportLabel = resolveHudTransportModeLabel(profile, stats)
   val bwStr = StatsCalculator.formatBitrateSpaced(stats.rxBytesPerSec)
   val rttStr = if (stats.rttMs >= 0) "${stats.rttMs.roundToInt()} ms" else "-- ms"
-  val jitterLine = if (stats.jitterMs >= 0) {
+  val jitterLine = if (stats.rttMs >= 0 && stats.jitterMs >= 0) {
     String.format(Locale.US, "%.1f ms jit.", stats.jitterMs)
   } else {
     null
@@ -3517,7 +3610,7 @@ private fun TransparentNetworkHud(
     color = Color(0xEFFAFAFA),
   )
   val alertFillStyle = baseStyle.copy(
-    color = StatusDanger,
+    color = Color(0xFFEF4444),
   )
 
   Column(
@@ -4221,6 +4314,131 @@ internal fun resolveFloatingButtonCollisionPx(
   return (ax to ay) to bestFallback
 }
 
+/**
+ * Resolves overlap for a yielding button against one or more already-placed buttons.
+ * Preserves smooth single-step chain pushing (A -> B -> C) when the closest blocker suffices,
+ * and falls back to exact multi-circle tangent / wall-intersection candidates when squeezed
+ * between multiple obstacles or in a tight corner.
+ */
+private fun resolveFloatingButtonAgainstObstaclesPx(
+  bounds: FloatingButtonBoundsPx,
+  obstacles: List<Pair<Float, Float>>,
+  targetPx: Pair<Float, Float>,
+  minSeparationPx: Float,
+): Pair<Float, Float> {
+  val raw = bounds.clampPoint(targetPx.first, targetPx.second)
+  if (minSeparationPx <= 0f || obstacles.isEmpty()) return raw
+
+  fun dist(a: Pair<Float, Float>, b: Pair<Float, Float>): Float =
+    hypot((b.first - a.first).toDouble(), (b.second - a.second).toDouble()).toFloat()
+
+  fun clearsAll(p: Pair<Float, Float>): Boolean =
+    obstacles.all { dist(p, it) >= minSeparationPx - 0.05f }
+
+  if (clearsAll(raw)) return raw
+
+  if (obstacles.size == 1) {
+    return resolveFloatingButtonCollisionPx(
+      bounds = bounds,
+      primaryPx = obstacles[0],
+      secondaryPx = raw,
+      minSeparationPx = minSeparationPx,
+    ).second
+  }
+
+  val closestBlocker = obstacles.minByOrNull { dist(raw, it) }!!
+  val singleResolved = resolveFloatingButtonCollisionPx(
+    bounds = bounds,
+    primaryPx = closestBlocker,
+    secondaryPx = raw,
+    minSeparationPx = minSeparationPx,
+  ).second
+  if (clearsAll(singleResolved)) return singleResolved
+
+  val candidates = ArrayList<Pair<Float, Float>>(36)
+  val r = minSeparationPx
+  val rSq = r * r
+  val eps = 1e-3f
+
+  fun addIfInBounds(x: Float, y: Float) {
+    if (x in (bounds.minX - eps)..(bounds.maxX + eps) &&
+      y in (bounds.minY - eps)..(bounds.maxY + eps)
+    ) {
+      candidates.add(bounds.clampPoint(x, y))
+    }
+  }
+
+  // 1. Circle-circle intersections between pairs of placed obstacles (exact 2-obstacle tangent pockets).
+  for (i in obstacles.indices) {
+    val (x0, y0) = obstacles[i]
+    for (j in i + 1 until obstacles.size) {
+      val (x1, y1) = obstacles[j]
+      val dx = x1 - x0
+      val dy = y1 - y0
+      val d = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+      if (d > 1e-3f && d <= 2f * r + 0.05f) {
+        val halfD = (d * 0.5f).coerceAtMost(r)
+        val h = sqrt((rSq - halfD * halfD).coerceAtLeast(0f).toDouble()).toFloat()
+        val mx = (x0 + x1) * 0.5f
+        val my = (y0 + y1) * 0.5f
+        val nx = -dy / d
+        val ny = dx / d
+        addIfInBounds(mx + nx * h, my + ny * h)
+        addIfInBounds(mx - nx * h, my - ny * h)
+      }
+    }
+  }
+
+  // 2. Single-obstacle pushes & circle-wall intersections for every placed obstacle.
+  val wallXs = listOf(bounds.minX, bounds.maxX).distinct()
+  val wallYs = listOf(bounds.minY, bounds.maxY).distinct()
+  for (obs in obstacles) {
+    val (ox, oy) = obs
+    candidates.add(resolveFloatingButtonCollisionPx(bounds, obs, raw, r).second)
+    candidates.add(resolveFloatingButtonCollisionPx(bounds, obs, singleResolved, r).second)
+    for (ex in wallXs) {
+      val remSq = rSq - (ex - ox) * (ex - ox)
+      if (remSq >= 0f) {
+        val remY = sqrt(remSq.toDouble()).toFloat()
+        addIfInBounds(ex, oy + remY)
+        addIfInBounds(ex, oy - remY)
+      }
+    }
+    for (ey in wallYs) {
+      val remSq = rSq - (ey - oy) * (ey - oy)
+      if (remSq >= 0f) {
+        val remX = sqrt(remSq.toDouble()).toFloat()
+        addIfInBounds(ox + remX, ey)
+        addIfInBounds(ox - remX, ey)
+      }
+    }
+  }
+
+  // 3. All 4 corners of bounds.
+  candidates.add(bounds.minX to bounds.minY)
+  candidates.add(bounds.maxX to bounds.minY)
+  candidates.add(bounds.minX to bounds.maxY)
+  candidates.add(bounds.maxX to bounds.maxY)
+
+  val valid = candidates.filter { clearsAll(it) }
+  if (valid.isNotEmpty()) {
+    return valid.minWith(
+      compareBy<Pair<Float, Float>>(
+        { dist(it, singleResolved).toDouble() },
+        { dist(it, raw).toDouble() },
+        { (cx, cy) ->
+          val edgeMargin = minOf(cx - bounds.minX, bounds.maxX - cx, cy - bounds.minY, bounds.maxY - cy)
+          -edgeMargin.toDouble()
+        },
+      ),
+    )
+  }
+
+  return candidates.maxByOrNull { c ->
+    obstacles.minOf { dist(c, it) }
+  } ?: singleResolved
+}
+
 internal fun resolveFloatingSessionLayoutPx(
   containerWidthPx: Float,
   containerHeightPx: Float,
@@ -4291,35 +4509,61 @@ internal fun resolveFloatingSessionLayoutPx(
   }
 
   val positions = linkedMapOf(
-    FloatingSessionButton.CONTROL to rawControl,
-    FloatingSessionButton.KEYBOARD to rawKeyboard,
-    FloatingSessionButton.MICROPHONE to rawMic,
+    FloatingSessionButton.CONTROL to bounds.clampPoint(rawControl.first, rawControl.second),
+    FloatingSessionButton.KEYBOARD to bounds.clampPoint(rawKeyboard.first, rawKeyboard.second),
+    FloatingSessionButton.MICROPHONE to bounds.clampPoint(rawMic.first, rawMic.second),
   )
-  val visibleOrder = buildList {
+  val visibleButtons = buildList {
     add(FloatingSessionButton.CONTROL)
     if (keyboardVisible) add(FloatingSessionButton.KEYBOARD)
     add(FloatingSessionButton.MICROPHONE)
   }
-  val ordered = buildList {
-    if (anchorButton in visibleOrder) add(anchorButton)
-    visibleOrder.forEach { if (it !in this) add(it) }
+  val anchor = if (anchorButton in visibleButtons) anchorButton else visibleButtons.first()
+  val anchorPos = positions.getValue(anchor)
+
+  // Sort non-anchor visible buttons by spatial distance to anchor so chain pushes
+  // (anchor -> middle -> far) always propagate outward regardless of enum declaration order.
+  val others = visibleButtons
+    .filter { it != anchor }
+    .sortedWith(
+      compareBy<FloatingSessionButton>(
+        { btn ->
+          val p = positions.getValue(btn)
+          hypot((p.first - anchorPos.first).toDouble(), (p.second - anchorPos.second).toDouble())
+        },
+        { visibleButtons.indexOf(it) },
+      ),
+    )
+
+  val placed = ArrayList<Pair<Float, Float>>(visibleButtons.size)
+  placed.add(anchorPos)
+
+  if (others.isNotEmpty()) {
+    val firstOther = others[0]
+    val (resolvedAnchor, resolvedFirst) = resolveFloatingButtonCollisionPx(
+      bounds = bounds,
+      primaryPx = positions.getValue(anchor),
+      secondaryPx = positions.getValue(firstOther),
+      minSeparationPx = minSeparationPx,
+    )
+    positions[anchor] = resolvedAnchor
+    positions[firstOther] = resolvedFirst
+    placed[0] = resolvedAnchor
+    placed.add(resolvedFirst)
   }
-  repeat(2) {
-    for (i in ordered.indices) {
-      for (j in i + 1 until ordered.size) {
-        val bi = ordered[i]
-        val bj = ordered[j]
-        val (pi, pj) = resolveFloatingButtonCollisionPx(
-          bounds = bounds,
-          primaryPx = positions.getValue(bi),
-          secondaryPx = positions.getValue(bj),
-          minSeparationPx = minSeparationPx,
-        )
-        positions[bi] = pi
-        positions[bj] = pj
-      }
-    }
+
+  for (idx in 1 until others.size) {
+    val btn = others[idx]
+    val resolved = resolveFloatingButtonAgainstObstaclesPx(
+      bounds = bounds,
+      obstacles = placed,
+      targetPx = positions.getValue(btn),
+      minSeparationPx = minSeparationPx,
+    )
+    positions[btn] = resolved
+    placed.add(resolved)
   }
+
   return FloatingSessionLayoutPx(
     bounds = bounds,
     controlPx = positions.getValue(FloatingSessionButton.CONTROL),

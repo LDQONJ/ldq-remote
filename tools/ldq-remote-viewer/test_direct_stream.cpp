@@ -2091,6 +2091,9 @@ void testHudControlPanelSubLabels() {
   cfg.hostOs = "darwin";
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false, {}, false);
   assert(hud.hasPanelHitLabel(L"Cmd 键"));
+  assert(hud.hasPanelHitLabel(L"Cmd+Tab"));
+  assert(hud.hasPanelHitLabel(L"聚焦搜索"));
+  assert(hud.hasPanelHitLabel(L"同步剪贴板"));
   assert(!hud.hasPanelHitLabel(L"Win 键"));
   assert(!hud.hasPanelHitLabel(L"Ctrl+Alt+Del"));
 
@@ -2303,24 +2306,36 @@ void testHudControlPanelSubLabels() {
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, false,
                   "正在适配分辨率 1680×1480，画面将短暂刷新...", false, true);
   assert(hud.capsuleDisplayText() == L"正在适配分辨率...");
-  assert(!hud.isCompactControlIconMode());
+  assert(hud.isCompactControlIconMode());
+  assert(hud.isControlOrbWarningState());
   RECT adaptCapRc{};
   assert(::GetWindowRect(hud.capsuleWindow(), &adaptCapRc));
-  assert((adaptCapRc.right - adaptCapRc.left) > (adaptCapRc.bottom - adaptCapRc.top));
-  bool foundResizeWarn = false;
+  assert((adaptCapRc.right - adaptCapRc.left) > 0);
+  assert((adaptCapRc.right - adaptCapRc.left) == (adaptCapRc.bottom - adaptCapRc.top));
   for (const auto& ln : hud.netHudLines()) {
-    if (ln.isWarning && ln.text.find(L"1680×1480") != std::wstring::npos) {
-      foundResizeWarn = true;
-    }
+    assert(ln.text.find(L"1680×1480") == std::wstring::npos);
+    assert(ln.text.find(L"热键拦截已暂停") == std::wstring::npos);
   }
-  assert(foundResizeWarn);
   hud.updateState(cfg, ViewerTelemetry{}, 1680, 1480, true, false, false, false, {}, false, false);
   assert(hud.capsuleDisplayText() == L"控制");
   assert(hud.isCompactControlIconMode());
+  assert(!hud.isControlOrbWarningState());
   RECT iconCapRc{};
   assert(::GetWindowRect(hud.capsuleWindow(), &iconCapRc));
   assert((iconCapRc.right - iconCapRc.left) > 0);
   assert((iconCapRc.right - iconCapRc.left) == (iconCapRc.bottom - iconCapRc.top));
+
+  // Microphone errors surface via dedicated bottom pill toast (not HUD line) even when HUD is off.
+  hud.closePanel();
+  hud.updateMicrophone(MicState::Streaming);
+  hud.updateMicrophone(MicState::NoCable);
+  assert(hud.isToastVisibleForTest());
+  assert(hud.toastTextForTest().find(L"VB-CABLE") != std::wstring::npos);
+  for (const auto& ln : hud.netHudLines()) {
+    assert(ln.text.find(L"VB-CABLE") == std::wstring::npos);
+  }
+  hud.clearToast();
+  hud.updateMicrophone(MicState::Off);
 
   // Android-host-only "保持被控端解锁" & "降低被控端亮度" Home toggles: hidden on macOS, toggled & disconnect-reset on Android.
   ViewerConfig macCfg = cfg;
@@ -2887,14 +2902,17 @@ void testHostUpdatingModalAndProtocolJson() {
   assert(!hud.isReconnectingVisible());
   assert(hud.isWaitModalVisible());
   assert(hud.capsuleDisplayText() == L"正在连接...");
-  assert(!hud.isCompactControlIconMode());
+  assert(hud.isCompactControlIconMode());
+  assert(hud.isControlOrbWarningState());
   assert(::IsWindowVisible(hud.waitWindow()) == TRUE);
+  assert(::IsWindowVisible(hud.netHudWindow()) == FALSE);
 
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, false, false, false, false,
                   "更新完成后将自动重连", false, false, true, 7);
   assert(hud.isHostUpdatingVisible());
   assert(hud.capsuleDisplayText() == L"被控端更新中...");
-  assert(!hud.isCompactControlIconMode());
+  assert(hud.isCompactControlIconMode());
+  assert(hud.isControlOrbWarningState());
   assert(::IsWindowVisible(hud.waitWindow()) == TRUE);
   assert(hud.clickWaitRetryForTest());
   assert(retried);
@@ -2905,6 +2923,7 @@ void testHostUpdatingModalAndProtocolJson() {
   assert(!hud.isHostUpdatingVisible());
   assert(!hud.isReconnectingVisible());
   assert(hud.isCompactControlIconMode());
+  assert(!hud.isControlOrbWarningState());
   assert(::IsWindowVisible(hud.waitWindow()) == FALSE);
 
   // 4. Verify transient disconnect displays the non-blocking auto-reconnecting overlay (no modal popup)
@@ -2915,7 +2934,8 @@ void testHostUpdatingModalAndProtocolJson() {
   assert(hud.isReconnectingVisible());
   assert(hud.isWaitModalVisible());
   assert(hud.capsuleDisplayText() == L"正在自动重连...");
-  assert(!hud.isCompactControlIconMode());
+  assert(hud.isCompactControlIconMode());
+  assert(hud.isControlOrbWarningState());
   assert(::IsWindowVisible(hud.waitWindow()) == TRUE);
 
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, true, false, false, true, "", false, false, false, 0, false);
@@ -3218,20 +3238,31 @@ void testSessionEndedProtocolAndHud() {
   assert(!hud.isHostUpdatingVisible());
   assert(!hud.isReconnectingVisible());
   assert(hud.isWaitModalVisible());
-  assert(!hud.isCompactControlIconMode());
+  assert(hud.isCompactControlIconMode());
+  assert(hud.isControlOrbAlertState());
+  assert(hud.isWaitPrimaryButtonVisible());
   assert(hud.capsuleDisplayText() == L"连接已被接管");
 
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, false, false, false, false,
                   "当前远控已被 OFFICE-PC 远程断开", false, false, false, 0, false,
                   true, "kicked");
   assert(hud.isSessionEndedVisible());
+  assert(hud.isWaitPrimaryButtonVisible());
   assert(hud.capsuleDisplayText() == L"连接已被断开");
 
   hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, false, false, false, false,
                   "对方未允许你控制此设备", false, false, false, 0, false,
                   true, "control_denied");
   assert(hud.isSessionEndedVisible());
+  assert(!hud.isWaitPrimaryButtonVisible());
   assert(hud.capsuleDisplayText() == L"对方未允许控制");
+
+  hud.updateState(cfg, ViewerTelemetry{}, 1920, 1080, false, false, false, false,
+                  "对方已解除配对", false, false, false, 0, false,
+                  true, "peer_unpaired");
+  assert(hud.isSessionEndedVisible());
+  assert(!hud.isWaitPrimaryButtonVisible());
+  assert(hud.capsuleDisplayText() == L"对方已解除配对");
 
   hud.destroy();
   ::DestroyWindow(owner);

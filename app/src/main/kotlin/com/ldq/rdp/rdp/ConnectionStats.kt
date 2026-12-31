@@ -231,6 +231,17 @@ fun resolveHudTransportModeLabel(
     stats.transportLabel.contains("中继") ||
     stats.transportLabel.contains("Relay", ignoreCase = true)
   if (!isRelay) {
+    if (
+      profile.transportMode == TransportMode.DIRECT_TCP &&
+      (
+        stats.activeRoute.isBlank() ||
+          stats.transportLabel.contains("tcp", ignoreCase = true) ||
+          stats.transportLabel.contains("rdp", ignoreCase = true) ||
+          stats.transportLabel.contains("直连")
+      )
+    ) {
+      return "RDP 直连"
+    }
     return when {
       stats.activeRoute.startsWith("overlay", ignoreCase = true) -> "vLAN"
       stats.activeRoute.startsWith("lan", ignoreCase = true) -> "LAN"

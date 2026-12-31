@@ -192,7 +192,7 @@ class ConnectionStatsCalculatorTest {
       ),
     )
     assertEquals(
-      "P2P",
+      "RDP 直连",
       resolveHudTransportModeLabel(
         ConnectionProfile(name = "win-pc", host = "127.0.0.1", transportMode = TransportMode.DIRECT_TCP),
         ConnectionStats(activeTunnelMode = "tcp", transportLabel = "TCP 直连"),

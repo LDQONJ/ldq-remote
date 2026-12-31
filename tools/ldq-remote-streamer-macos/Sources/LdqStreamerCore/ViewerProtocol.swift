@@ -4325,14 +4325,14 @@ public func hudBuildWaitModalPresentation(
         } else {
             statusPillText = "自动重连已暂停，可手动重新接管"
         }
-        let primaryBtnTitle = normReason == "control_denied" ? "重试连接" : "重新接管"
+        let primaryBtnTitle = (normReason == "control_denied" || normReason == "peer_unpaired") ? "" : "重新接管"
         return HudWaitModalPresentation(
             tone: .danger,
             badgeText: badgeText,
             titleText: titleText,
             subtitleText: resolveSubtitle(msg, fallback: fallbackSub),
             statusPillText: statusPillText,
-            secondaryButtonTitle: "退出",
+            secondaryButtonTitle: "退出会话",
             secondaryButtonIsDanger: true,
             primaryButtonTitle: primaryBtnTitle,
             capsuleText: capsuleText
@@ -4386,9 +4386,9 @@ public func hudShouldShowSubpageStatusBanner(
 public func hudResolveCodecLabel(cfg: ViewerConfig, telemetry: ViewerTelemetry) -> String {
     guard hudIsStreamSession(cfg) else { return "RDP" }
     if telemetry.streamWidth > 0 || telemetry.decodeFps > 0.5 {
-        return telemetry.isHevc ? "HEVC" : "H264"
+        return telemetry.isHevc ? "HEVC" : "H.264"
     }
-    return cfg.preferHevc ? "HEVC" : "H264"
+    return cfg.preferHevc ? "HEVC" : "H.264"
 }
 
 public func hudBuildNetworkLines(
@@ -4442,14 +4442,9 @@ public func hudBuildNetworkLines(
 
     let net = networkLabel.trimmingCharacters(in: .whitespacesAndNewlines)
     lines.append(HudTextLine(net.isEmpty ? "Network" : net))
-
-    if isTempSuspended {
-        lines.append(HudTextLine("热键拦截已暂停 · 点击画面 / 再聚焦 / Ctrl+Option 恢复", isAlert: true))
-    }
-    if isAdaptingResolution {
-        let msg = statusNotice.isEmpty ? "正在适配分辨率，画面将短暂刷新..." : statusNotice
-        lines.append(HudTextLine(msg, isAlert: false, isWarning: true))
-    }
+    _ = isTempSuspended
+    _ = isAdaptingResolution
+    _ = statusNotice
 
     return lines
 }
@@ -4457,6 +4452,7 @@ public func hudBuildNetworkLines(
 public let kHudDefaultControlPanelWidth: Double = 380.0
 public let kHudHeroTileMinWidth: Double = 74.0
 public let kHudHeroTileOrderDefaultsKey: String = "ldq_hud_hero_tile_order"
+public let kHudCapsuleYFractionDefaultsKey: String = "ldq_hud_capsule_y_fraction"
 public let kHudDefaultHeroTileOrder: [String] = [
     "disconnect",
     "fullscreen",

@@ -298,6 +298,8 @@ internal fun RemoteSessionControlPanelCard(
   onToggleScreenOrientation: () -> Unit,
   onSendWinKey: () -> Unit,
   onSendCtrlAltDel: () -> Unit,
+  onSendMacCmdTab: () -> Unit = {},
+  onSendMacSpotlight: () -> Unit = {},
   onSendAndroidNav: (Int) -> Unit,
   onToggleAndroidKeepUnlocked: (Boolean) -> Unit,
   onToggleAndroidDimScreen: (Boolean) -> Unit,
@@ -1021,56 +1023,77 @@ internal fun RemoteSessionControlPanelCard(
                   color = SurfaceSubtle,
                   border = BorderStroke(1.dp, HairlineBorder),
                 ) {
-                  Row(
-                    modifier = Modifier
-                      .fillMaxWidth()
-                      .padding(horizontal = 10.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                  ) {
-                    when {
-                      profile.isAndroidHost -> {
-                        PanelActionChip(
-                          label = "返回",
-                          enabled = !viewOnly,
-                          onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_BACK) },
-                          modifier = Modifier.weight(0.9f),
-                        )
-                        PanelActionChip(
-                          label = "主页",
-                          enabled = !viewOnly,
-                          onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_HOME) },
-                          modifier = Modifier.weight(0.9f),
-                        )
-                        PanelActionChip(
-                          label = "多任务",
-                          enabled = !viewOnly,
-                          onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_RECENTS) },
-                          modifier = Modifier.weight(1.0f),
-                        )
-                        PanelActionChip(
-                          label = "锁屏",
-                          enabled = !viewOnly,
-                          onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_LOCK_SCREEN) },
-                          modifier = Modifier.weight(0.9f),
-                        )
-                        PanelActionChip(
-                          label = "剪贴板",
-                          onClick = onSyncClipboard,
-                          modifier = Modifier.weight(1.0f),
-                        )
-                      }
-                      profile.isMacOsHost -> {
+                  if (profile.isMacOsHost) {
+                    Column(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                      verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      ) {
                         PanelActionChip(label = "Cmd 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(1f))
+                        PanelActionChip(label = "Cmd+Tab", enabled = !viewOnly, onClick = onSendMacCmdTab, modifier = Modifier.weight(1f))
+                      }
+                      Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                      ) {
+                        PanelActionChip(label = "聚焦搜索", enabled = !viewOnly, onClick = onSendMacSpotlight, modifier = Modifier.weight(1f))
                         PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1f))
                       }
-                      profile.isLinuxHost -> {
-                        PanelActionChip(label = "Super 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(1f))
-                        PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1f))
-                      }
-                      else -> {
-                        PanelActionChip(label = "Win 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(0.9f))
-                        PanelActionChip(label = "Ctrl+Alt+Del", enabled = !viewOnly, onClick = onSendCtrlAltDel, modifier = Modifier.weight(1.25f))
-                        PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1.05f))
+                    }
+                  } else {
+                    Row(
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
+                      horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                      when {
+                        profile.isAndroidHost -> {
+                          PanelActionChip(
+                            label = "返回",
+                            enabled = !viewOnly,
+                            onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_BACK) },
+                            modifier = Modifier.weight(0.9f),
+                          )
+                          PanelActionChip(
+                            label = "主页",
+                            enabled = !viewOnly,
+                            onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_HOME) },
+                            modifier = Modifier.weight(0.9f),
+                          )
+                          PanelActionChip(
+                            label = "多任务",
+                            enabled = !viewOnly,
+                            onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_RECENTS) },
+                            modifier = Modifier.weight(1.0f),
+                          )
+                          PanelActionChip(
+                            label = "锁屏",
+                            enabled = !viewOnly,
+                            onClick = { onSendAndroidNav(DirectStreamProtocol.SPECIAL_ANDROID_LOCK_SCREEN) },
+                            modifier = Modifier.weight(0.9f),
+                          )
+                          PanelActionChip(
+                            label = "剪贴板",
+                            onClick = onSyncClipboard,
+                            modifier = Modifier.weight(1.0f),
+                          )
+                        }
+                        profile.isLinuxHost -> {
+                          PanelActionChip(label = "Super 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(0.9f))
+                          PanelActionChip(label = "Ctrl+Alt+Del", enabled = !viewOnly, onClick = onSendCtrlAltDel, modifier = Modifier.weight(1.25f))
+                          PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1.05f))
+                        }
+                        else -> {
+                          PanelActionChip(label = "Win 键", enabled = !viewOnly, onClick = onSendWinKey, modifier = Modifier.weight(0.9f))
+                          PanelActionChip(label = "Ctrl+Alt+Del", enabled = !viewOnly, onClick = onSendCtrlAltDel, modifier = Modifier.weight(1.25f))
+                          PanelActionChip(label = "同步剪贴板", onClick = onSyncClipboard, modifier = Modifier.weight(1.05f))
+                        }
                       }
                     }
                   }

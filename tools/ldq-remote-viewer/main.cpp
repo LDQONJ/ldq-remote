@@ -364,12 +364,17 @@ void refreshHudState(ViewerApp* app) {
 
 void setTransientStatusNotice(ViewerApp* app, std::string msg, UINT durationMs = 5000) {
   if (!app) return;
+  const std::string toastMsg = msg;
   app->statusNotice = std::move(msg);
   app->transientNoticeActive = true;
   if (app->mainHwnd) {
     SetTimer(app->mainHwnd, kTimerResizeNoticeClear, durationMs, nullptr);
   }
   refreshHudState(app);
+  if (!toastMsg.empty() && !app->hud.isWaitModalVisible() && !app->isFloating) {
+    const UINT toastMs = std::clamp(durationMs, static_cast<UINT>(2200), static_cast<UINT>(4200));
+    app->hud.showToast(toastMsg, toastMs);
+  }
 }
 
 void syncRdpViewport(ViewerApp* app) {
@@ -947,6 +952,10 @@ void setTempInterceptSuspended(ViewerApp* app, bool suspend, const char* reason)
     syncInterceptAndHud(app);
     app->interceptor.promoteHookToFront();
     refreshHudState(app);
+    if (!app->isFloating) {
+      app->hud.showToast("热键拦截已暂停 · 点击画面 / 再聚焦 / Ctrl+Alt 恢复",
+                         ldq_viewer::hud_fmt::HudNoticeTone::Warning, 3800);
+    }
     return;
   }
   if (!app->tempInterceptSuspended) return;
@@ -2097,6 +2106,9 @@ LRESULT CALLBACK mainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 fitAndMoveFloatingWindow(app, ev.width, ev.height, true);
               }
               refreshHudState(app);
+              if (!app->isFloating) {
+                app->hud.showToast(app->statusNotice, ldq_viewer::hud_fmt::HudNoticeTone::Warning, 3500);
+              }
               break;
             }
             case StreamUiEvent::Kind::STATS:
@@ -2746,6 +2758,22 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       app->rdp.sendWinKeyTap();
       app->rdp.focusControl();
     }
+  };
+  hudCb.onSendMacCmdTab = [&]() {
+    if (app->viewOnly || !app->isDirectStream) return;
+    app->directStream.onHookScanCode(0x5B, true, true);
+    app->directStream.onHookScanCode(0x0F, false, true);
+    app->directStream.onHookScanCode(0x0F, false, false);
+    app->directStream.onHookScanCode(0x5B, true, false);
+    ::SetFocus(app->mainHwnd);
+  };
+  hudCb.onSendMacSpotlight = [&]() {
+    if (app->viewOnly || !app->isDirectStream) return;
+    app->directStream.onHookScanCode(0x5B, true, true);
+    app->directStream.onHookScanCode(0x39, false, true);
+    app->directStream.onHookScanCode(0x39, false, false);
+    app->directStream.onHookScanCode(0x5B, true, false);
+    ::SetFocus(app->mainHwnd);
   };
   hudCb.onSendSpecialAction = [&](uint8_t action) {
     if (app->isDirectStream) {

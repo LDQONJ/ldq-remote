@@ -488,7 +488,9 @@ inline std::vector<HudLine> buildNetworkHudLines(
   lines.push_back({utf8ToWide(resolveHudTransportModeLabel(cfg, telemetry)), false});
 
   std::string codec = isStream
-      ? (streamCodecTag.empty() ? (cfg.preferHevc ? "HEVC" : "H264") : streamCodecTag)
+      ? (streamCodecTag.empty()
+             ? (cfg.preferHevc ? "HEVC" : "H.264")
+             : (streamCodecTag == "H264" ? "H.264" : streamCodecTag))
       : "RDP";
   std::string protoLine = isStream ? ("串流 " + codec) : "RDP 桌面";
   lines.push_back({utf8ToWide(protoLine), false});
