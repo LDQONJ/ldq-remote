@@ -16,9 +16,16 @@
 #endif
 #include <pango/pangocairo.h>
 
-#ifdef LDQ_HAVE_WAYLAND_SHORTCUTS_INHIBIT
+#ifdef GDK_WINDOWING_WAYLAND
 #include <gdk/gdkwayland.h>
+#endif
+#ifdef LDQ_HAVE_WAYLAND_SHORTCUTS_INHIBIT
 #include "keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
+#endif
+#ifdef LDQ_HAVE_WAYLAND_LAYER_SHELL
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "xdg-output-unstable-v1-client-protocol.h"
+#include "relative-pointer-unstable-v1-client-protocol.h"
 #endif
 
 #include <dirent.h>
@@ -211,6 +218,401 @@ class WaylandShortcutsInhibitor {
   bool probed_ = false;
   zwp_keyboard_shortcuts_inhibit_manager_v1* mgr_ = nullptr;
   zwp_keyboard_shortcuts_inhibitor_v1* inhibitor_ = nullptr;
+};
+#endif
+
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+// Native Wayland zwlr_layer_shell_v1 controller for the floating PiP window.
+// Uses zxdg_output_v1 for exact compositor logical output dimensions (fixing GTK3's
+// integer wl_output.scale division under fractional scaling such as 1.25x -> 960x540)
+// and zwp_relative_pointer_v1 for jitter-free dragging/resizing with zero surface-origin feedback.
+class WaylandLayerPip {
+ public:
+  ~WaylandLayerPip() {
+    detach();
+    if (relPtrMgr_) {
+      zwp_relative_pointer_manager_v1_destroy(relPtrMgr_);
+      relPtrMgr_ = nullptr;
+    }
+    if (xdgOutMgr_) {
+      zxdg_output_manager_v1_destroy(xdgOutMgr_);
+      xdgOutMgr_ = nullptr;
+    }
+    if (layerShell_) {
+      if (layerShellVer_ >= 3) {
+        zwlr_layer_shell_v1_destroy(layerShell_);
+      }
+      layerShell_ = nullptr;
+    }
+  }
+
+  bool isSupported(GdkDisplay* disp) {
+    ensureGlobal(disp);
+    return layerShell_ != nullptr;
+  }
+
+  bool isActive() const { return layerSurface_ != nullptr; }
+
+  bool queryOutputLogicalSize(GdkDisplay* disp, GdkMonitor* mon, int& outW, int& outH) {
+    outW = 0;
+    outH = 0;
+    if (!disp || !mon || !GDK_IS_WAYLAND_DISPLAY(disp)) return false;
+    ensureGlobal(disp);
+    if (!xdgOutMgr_) return false;
+    wl_display* wlDisp = gdk_wayland_display_get_wl_display(disp);
+    wl_output* wlOut = gdk_wayland_monitor_get_wl_output(mon);
+    if (!wlDisp || !wlOut) return false;
+    struct Probe {
+      int w = 0;
+      int h = 0;
+    } probe{};
+    zxdg_output_v1* xo = zxdg_output_manager_v1_get_xdg_output(xdgOutMgr_, wlOut);
+    if (!xo) return false;
+    static const zxdg_output_v1_listener kProbeListener = {
+        +[](void*, zxdg_output_v1*, int32_t, int32_t) {},
+        +[](void* d, zxdg_output_v1*, int32_t w, int32_t h) {
+          auto* p = static_cast<Probe*>(d);
+          if (w > 0 && h > 0) {
+            p->w = w;
+            p->h = h;
+          }
+        },
+        +[](void*, zxdg_output_v1*) {},
+        +[](void*, zxdg_output_v1*, const char*) {},
+        +[](void*, zxdg_output_v1*, const char*) {},
+    };
+    zxdg_output_v1_add_listener(xo, &kProbeListener, &probe);
+    wl_display_roundtrip(wlDisp);
+    zxdg_output_v1_destroy(xo);
+    if (probe.w > 0 && probe.h > 0) {
+      outW = probe.w;
+      outH = probe.h;
+      return true;
+    }
+    return false;
+  }
+
+  bool attach(GtkWidget* win, GdkMonitor* mon, int initX, int initY, int initW, int initH,
+              int monW, int monH,
+              std::function<void()> onClosed,
+              std::function<void(int, int)> onMonitorResized = nullptr) {
+    detach();
+    if (!win) return false;
+    GdkDisplay* disp = gtk_widget_get_display(win);
+    if (!disp || !GDK_IS_WAYLAND_DISPLAY(disp)) return false;
+    ensureGlobal(disp);
+    if (!layerShell_) return false;
+
+    gtk_widget_realize(win);
+    GdkWindow* gwin = gtk_widget_get_window(win);
+    if (!gwin) return false;
+    gdk_wayland_window_set_use_custom_surface(gwin);
+    wl_surface* surf = gdk_wayland_window_get_wl_surface(gwin);
+    wl_display* wlDisp = gdk_wayland_display_get_wl_display(disp);
+    if (!surf || !wlDisp) return false;
+
+    wl_output* wlOut = mon ? gdk_wayland_monitor_get_wl_output(mon) : nullptr;
+    zwlr_layer_surface_v1* ls = zwlr_layer_shell_v1_get_layer_surface(
+        layerShell_, surf, wlOut, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "ldq-pip");
+    if (!ls) return false;
+
+    win_ = win;
+    wlDisp_ = wlDisp;
+    wlSurf_ = surf;
+    layerSurface_ = ls;
+    monW_ = std::max(320, monW);
+    monH_ = std::max(240, monH);
+    width_ = std::max(1, initW);
+    height_ = std::max(1, initH);
+    targetX_ = initX;
+    targetY_ = initY;
+    dockRight_ = false;
+    hasCommitted_ = false;
+    committedX_ = initX;
+    committedY_ = initY;
+    committedW_ = width_;
+    committedH_ = height_;
+    committedDockRight_ = false;
+    configured_ = false;
+    onClosed_ = std::move(onClosed);
+    onMonitorResized_ = std::move(onMonitorResized);
+
+    // Track live compositor logical output size so runtime scale/mode switches update bounds immediately.
+    if (xdgOutMgr_ && wlOut) {
+      xdgOutput_ = zxdg_output_manager_v1_get_xdg_output(xdgOutMgr_, wlOut);
+      if (xdgOutput_) {
+        static const zxdg_output_v1_listener kXdgOutListener = {
+            onXdgLogicalPos,
+            onXdgLogicalSize,
+            onXdgDone,
+            onXdgName,
+            onXdgDescription,
+        };
+        zxdg_output_v1_add_listener(xdgOutput_, &kXdgOutListener, this);
+      }
+    }
+
+    // Attach relative pointer once onto GDK's own wl_pointer for zero-jitter drag/resize deltas.
+    if (relPtrMgr_) {
+      GdkSeat* seat = gdk_display_get_default_seat(disp);
+      GdkDevice* ptrDev = seat ? gdk_seat_get_pointer(seat) : nullptr;
+      wl_pointer* wlPtr = ptrDev ? gdk_wayland_device_get_wl_pointer(ptrDev) : nullptr;
+      if (wlPtr) {
+        relPtr_ = zwp_relative_pointer_manager_v1_get_relative_pointer(relPtrMgr_, wlPtr);
+        if (relPtr_) {
+          static const zwp_relative_pointer_v1_listener kRelPtrListener = {onRelativeMotion};
+          zwp_relative_pointer_v1_add_listener(relPtr_, &kRelPtrListener, this);
+        }
+      }
+    }
+
+    static const zwlr_layer_surface_v1_listener kListener = {onConfigure, onClosedEvent};
+    zwlr_layer_surface_v1_add_listener(layerSurface_, &kListener, this);
+
+    zwlr_layer_surface_v1_set_anchor(
+        layerSurface_, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
+    zwlr_layer_surface_v1_set_exclusive_zone(layerSurface_, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(
+        layerSurface_, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    zwlr_layer_surface_v1_set_size(layerSurface_, static_cast<uint32_t>(width_), static_cast<uint32_t>(height_));
+    zwlr_layer_surface_v1_set_margin(layerSurface_, targetY_, 0, 0, targetX_);
+    hasCommitted_ = true;
+    committedX_ = targetX_;
+    committedY_ = targetY_;
+    committedW_ = width_;
+    committedH_ = height_;
+    committedDockRight_ = false;
+    wl_surface_commit(wlSurf_);
+    wl_display_roundtrip(wlDisp_);
+
+    if (!layerSurface_) {
+      return false;
+    }
+    gtk_widget_set_size_request(win_, width_, height_);
+    gtk_window_resize(GTK_WINDOW(win_), width_, height_);
+    return true;
+  }
+
+  void detach() {
+    relMotionCb_ = nullptr;
+    if (fallbackSyncCb_) {
+      wl_callback_destroy(fallbackSyncCb_);
+      fallbackSyncCb_ = nullptr;
+    }
+    if (relPtr_) {
+      zwp_relative_pointer_v1_destroy(relPtr_);
+      relPtr_ = nullptr;
+    }
+    if (xdgOutput_) {
+      zxdg_output_v1_destroy(xdgOutput_);
+      xdgOutput_ = nullptr;
+    }
+    if (layerSurface_) {
+      zwlr_layer_surface_v1_destroy(layerSurface_);
+      layerSurface_ = nullptr;
+    }
+    if (wlDisp_) {
+      wl_display_flush(wlDisp_);
+    }
+    win_ = nullptr;
+    wlSurf_ = nullptr;
+    hasCommitted_ = false;
+    configured_ = false;
+    onClosed_ = nullptr;
+    onMonitorResized_ = nullptr;
+  }
+
+  bool hasRelativePointer() const { return relPtr_ != nullptr; }
+
+  void beginRelativeDrag(std::function<void(double, double)> cb) {
+    relMotionCb_ = std::move(cb);
+  }
+
+  void endRelativeDrag() {
+    relMotionCb_ = nullptr;
+  }
+
+  bool isFallbackSyncPending() const { return fallbackSyncCb_ != nullptr; }
+
+  void requestFallbackSync() {
+    if (!wlDisp_ || fallbackSyncCb_) return;
+    fallbackSyncCb_ = wl_display_sync(wlDisp_);
+    if (!fallbackSyncCb_) return;
+    static const wl_callback_listener kSyncListener = {onFallbackSyncDone};
+    wl_callback_add_listener(fallbackSyncCb_, &kSyncListener, this);
+    wl_display_flush(wlDisp_);
+  }
+
+  void setGeometry(int x, int y, int w, int h, bool dockRight, bool /*coalesceSync*/ = false) {
+    if (!layerSurface_ || !wlSurf_ || !wlDisp_) return;
+    w = std::max(1, w);
+    h = std::max(1, h);
+    const bool anchorChanged = !hasCommitted_ || (dockRight != committedDockRight_);
+    const bool sizeChanged = !hasCommitted_ || (w != committedW_ || h != committedH_);
+    const bool posChanged = !hasCommitted_ || (x != committedX_ || y != committedY_);
+    targetX_ = x;
+    targetY_ = y;
+    width_ = w;
+    height_ = h;
+    dockRight_ = dockRight;
+    if (!anchorChanged && !sizeChanged && !posChanged) {
+      return;
+    }
+
+    if (anchorChanged) {
+      zwlr_layer_surface_v1_set_anchor(
+          layerSurface_,
+          ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+              (dockRight ? ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT : ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT));
+    }
+    if (dockRight) {
+      const int marginRight = std::max(0, monW_ - (x + w));
+      zwlr_layer_surface_v1_set_margin(layerSurface_, y, marginRight, 0, 0);
+    } else {
+      zwlr_layer_surface_v1_set_margin(layerSurface_, y, 0, 0, x);
+    }
+    if (sizeChanged) {
+      zwlr_layer_surface_v1_set_size(layerSurface_, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
+      if (win_) {
+        gtk_widget_set_size_request(win_, w, h);
+        gtk_window_resize(GTK_WINDOW(win_), w, h);
+      }
+    }
+    hasCommitted_ = true;
+    committedX_ = x;
+    committedY_ = y;
+    committedW_ = w;
+    committedH_ = h;
+    committedDockRight_ = dockRight;
+    wl_surface_commit(wlSurf_);
+    wl_display_flush(wlDisp_);
+  }
+
+  int targetX() const { return targetX_; }
+  int targetY() const { return targetY_; }
+  int width() const { return width_; }
+  int height() const { return height_; }
+  int monitorW() const { return monW_; }
+  int monitorH() const { return monH_; }
+
+ private:
+  static void onXdgLogicalPos(void*, zxdg_output_v1*, int32_t, int32_t) {}
+  static void onXdgLogicalSize(void* data, zxdg_output_v1*, int32_t w, int32_t h) {
+    auto* self = static_cast<WaylandLayerPip*>(data);
+    if (w <= 0 || h <= 0) return;
+    if (w == self->monW_ && h == self->monH_) return;
+    self->monW_ = w;
+    self->monH_ = h;
+    if (self->onMonitorResized_) {
+      auto cb = self->onMonitorResized_;
+      runOnMainThread([cb, w, h]() { cb(w, h); });
+    }
+  }
+  static void onXdgDone(void*, zxdg_output_v1*) {}
+  static void onXdgName(void*, zxdg_output_v1*, const char*) {}
+  static void onXdgDescription(void*, zxdg_output_v1*, const char*) {}
+
+  static void onRelativeMotion(void* data, zwp_relative_pointer_v1*,
+                               uint32_t, uint32_t,
+                               wl_fixed_t dx, wl_fixed_t dy,
+                               wl_fixed_t, wl_fixed_t) {
+    auto* self = static_cast<WaylandLayerPip*>(data);
+    if (!self->relMotionCb_) return;
+    const double fx = wl_fixed_to_double(dx);
+    const double fy = wl_fixed_to_double(dy);
+    if (fx == 0.0 && fy == 0.0) return;
+    self->relMotionCb_(fx, fy);
+  }
+
+  static void onFallbackSyncDone(void* data, wl_callback* cb, uint32_t) {
+    auto* self = static_cast<WaylandLayerPip*>(data);
+    if (self->fallbackSyncCb_ == cb) {
+      self->fallbackSyncCb_ = nullptr;
+    }
+    wl_callback_destroy(cb);
+  }
+
+  static void onConfigure(void* data, zwlr_layer_surface_v1* ls, uint32_t serial, uint32_t w, uint32_t h) {
+    auto* self = static_cast<WaylandLayerPip*>(data);
+    zwlr_layer_surface_v1_ack_configure(ls, serial);
+    if (!self->configured_ && w > 0 && h > 0) {
+      self->width_ = static_cast<int>(w);
+      self->height_ = static_cast<int>(h);
+      self->committedW_ = self->width_;
+      self->committedH_ = self->height_;
+    }
+    self->configured_ = true;
+  }
+
+  static void onClosedEvent(void* data, zwlr_layer_surface_v1*) {
+    auto* self = static_cast<WaylandLayerPip*>(data);
+    auto cb = std::move(self->onClosed_);
+    self->detach();
+    if (cb) {
+      runOnMainThread(std::move(cb));
+    }
+  }
+
+  static void registryGlobal(void* data, wl_registry* reg, uint32_t name, const char* iface, uint32_t ver) {
+    auto* self = static_cast<WaylandLayerPip*>(data);
+    if (std::strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0) {
+      const uint32_t bindVer = std::min<uint32_t>(ver, 4);
+      self->layerShell_ = static_cast<zwlr_layer_shell_v1*>(
+          wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, bindVer));
+      self->layerShellVer_ = bindVer;
+    } else if (std::strcmp(iface, zxdg_output_manager_v1_interface.name) == 0) {
+      const uint32_t bindVer = std::min<uint32_t>(ver, 3);
+      self->xdgOutMgr_ = static_cast<zxdg_output_manager_v1*>(
+          wl_registry_bind(reg, name, &zxdg_output_manager_v1_interface, bindVer));
+    } else if (std::strcmp(iface, zwp_relative_pointer_manager_v1_interface.name) == 0) {
+      self->relPtrMgr_ = static_cast<zwp_relative_pointer_manager_v1*>(
+          wl_registry_bind(reg, name, &zwp_relative_pointer_manager_v1_interface, 1));
+    }
+  }
+  static void registryGlobalRemove(void*, wl_registry*, uint32_t) {}
+
+  void ensureGlobal(GdkDisplay* disp) {
+    if (probed_ || !disp || !GDK_IS_WAYLAND_DISPLAY(disp)) return;
+    probed_ = true;
+    wl_display* wlDisp = gdk_wayland_display_get_wl_display(disp);
+    if (!wlDisp) return;
+    wl_registry* reg = wl_display_get_registry(wlDisp);
+    if (!reg) return;
+    static const wl_registry_listener kRegListener = {registryGlobal, registryGlobalRemove};
+    wl_registry_add_listener(reg, &kRegListener, this);
+    wl_display_roundtrip(wlDisp);
+    wl_registry_destroy(reg);
+  }
+
+  bool probed_ = false;
+  uint32_t layerShellVer_ = 0;
+  zwlr_layer_shell_v1* layerShell_ = nullptr;
+  zxdg_output_manager_v1* xdgOutMgr_ = nullptr;
+  zwp_relative_pointer_manager_v1* relPtrMgr_ = nullptr;
+  zwlr_layer_surface_v1* layerSurface_ = nullptr;
+  zxdg_output_v1* xdgOutput_ = nullptr;
+  zwp_relative_pointer_v1* relPtr_ = nullptr;
+  wl_callback* fallbackSyncCb_ = nullptr;
+  wl_display* wlDisp_ = nullptr;
+  wl_surface* wlSurf_ = nullptr;
+  GtkWidget* win_ = nullptr;
+  int monW_ = 1920;
+  int monH_ = 1080;
+  int width_ = 480;
+  int height_ = 270;
+  int targetX_ = 0;
+  int targetY_ = 0;
+  bool dockRight_ = false;
+  bool hasCommitted_ = false;
+  int committedX_ = 0;
+  int committedY_ = 0;
+  int committedW_ = 480;
+  int committedH_ = 270;
+  bool committedDockRight_ = false;
+  bool configured_ = false;
+  std::function<void()> onClosed_;
+  std::function<void(int, int)> onMonitorResized_;
+  std::function<void(double, double)> relMotionCb_;
 };
 #endif
 
@@ -1139,6 +1541,13 @@ class RemoteViewerApp {
         "window.csd.ldq-rounded .ldq-wait-scrim {"
         "  border-bottom-left-radius: 10px;"
         "  border-bottom-right-radius: 10px;"
+        "}"
+        "window.ldq-pip-window,"
+        "window.ldq-pip-window:backdrop {"
+        "  background-color: transparent;"
+        "  background-image: none;"
+        "  border: none;"
+        "  box-shadow: none;"
         "}";
     windowRoundedCss_ = gtk_css_provider_new();
     gtk_css_provider_load_from_data(windowRoundedCss_, kRoundedCss, -1, nullptr);
@@ -1240,28 +1649,81 @@ class RemoteViewerApp {
     pipTabCollapsed_ = false;
     pipTabHover_ = false;
     pipDragging_ = false;
+    pipResizing_ = false;
     pipMoved_ = false;
     pipVelCount_ = 0;
 
+    GdkDisplay* disp = gdk_display_get_default();
+    GdkMonitor* pipMon = nullptr;
+    if (disp) {
+      if (mainWin_ && gtk_widget_get_window(mainWin_)) {
+        pipMon = gdk_display_get_monitor_at_window(disp, gtk_widget_get_window(mainWin_));
+      }
+      if (!pipMon) pipMon = gdk_display_get_primary_monitor(disp);
+      if (!pipMon) pipMon = gdk_display_get_monitor(disp, 0);
+    }
+
     GdkRectangle work{0, 0, 1920, 1080};
-    queryPipWorkArea(work);
-    const double scale = mainWin_ ? std::max(1.0, static_cast<double>(gtk_widget_get_scale_factor(mainWin_))) : 1.0;
+    GdkRectangle monGeom{0, 0, 1920, 1080};
+    if (pipMon) {
+      gdk_monitor_get_workarea(pipMon, &work);
+      gdk_monitor_get_geometry(pipMon, &monGeom);
+    } else {
+      queryPipWorkArea(work);
+      monGeom = work;
+    }
+
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+    const bool wantWaylandLayer = isWaylandDisplay() && waylandLayerPip_.isSupported(disp);
+    if (wantWaylandLayer && pipMon) {
+      int lw = 0, lh = 0;
+      if (waylandLayerPip_.queryOutputLogicalSize(disp, pipMon, lw, lh)) {
+        monGeom = {0, 0, lw, lh};
+        work = monGeom;
+      }
+    }
+#else
+    const bool wantWaylandLayer = false;
+#endif
+
+    // zxdg_output_v1 logical dimensions are already scaled; GTK3's integer scale_factor
+    // rounds fractional scales (e.g. 1.25 -> 2) and would double-size the mini-window.
+    const double scale = wantWaylandLayer
+        ? 1.0
+        : (mainWin_ ? std::max(1.0, static_cast<double>(gtk_widget_get_scale_factor(mainWin_))) : 1.0);
     int rw = lastVideoW_ > 0 ? lastVideoW_ : (cfg_.hostScreenWidth > 0 ? cfg_.hostScreenWidth : 1920);
     int rh = lastVideoH_ > 0 ? lastVideoH_ : (cfg_.hostScreenHeight > 0 ? cfg_.hostScreenHeight : 1080);
     int pipW = 480, pipH = 270;
-    stream::computeFloatingWindowSize(work.width, work.height, scale, rw, rh, pipLarge_, pipW, pipH);
+    const int sizeRefW = wantWaylandLayer ? monGeom.width : work.width;
+    const int sizeRefH = wantWaylandLayer ? monGeom.height : work.height;
+    stream::computeFloatingWindowSize(sizeRefW, sizeRefH, scale, rw, rh, pipLarge_, pipW, pipH);
     pipUndockedW_ = pipW;
     pipUndockedH_ = pipH;
 
     pipWin_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+    gtk_style_context_add_class(gtk_widget_get_style_context(pipWin_), "ldq-pip-window");
     gtk_window_set_title(GTK_WINDOW(pipWin_), "LDQ 悬浮小窗");
     gtk_window_set_decorated(GTK_WINDOW(pipWin_), FALSE);
-    gtk_window_set_keep_above(GTK_WINDOW(pipWin_), TRUE);
-    gtk_window_set_skip_taskbar_hint(GTK_WINDOW(pipWin_), TRUE);
-    gtk_window_set_skip_pager_hint(GTK_WINDOW(pipWin_), TRUE);
+    if (!wantWaylandLayer) {
+      gtk_window_set_keep_above(GTK_WINDOW(pipWin_), TRUE);
+      gtk_window_set_skip_taskbar_hint(GTK_WINDOW(pipWin_), TRUE);
+      gtk_window_set_skip_pager_hint(GTK_WINDOW(pipWin_), TRUE);
+    }
     gtk_window_set_resizable(GTK_WINDOW(pipWin_), TRUE);
     gtk_window_set_default_size(GTK_WINDOW(pipWin_), pipW, pipH);
-    applyPipAspectHints(pipWin_, rw, rh, true);
+    if (!wantWaylandLayer) {
+      applyPipAspectHints(pipWin_, rw, rh, true);
+      if (isWaylandDisplay()) {
+        // On Wayland compositors without wlr-layer-shell (e.g. Mutter or SSD-defaulting KWin),
+        // attaching a zero-height hidden titlebar forces GTK3 CSD negotiation so KWin does not
+        // wrap the undecorated xdg_toplevel in a server-side titlebar.
+        GtkWidget* hiddenTitle = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_set_size_request(hiddenTitle, 0, 0);
+        gtk_widget_set_no_show_all(hiddenTitle, TRUE);
+        gtk_widget_hide(hiddenTitle);
+        gtk_window_set_titlebar(GTK_WINDOW(pipWin_), hiddenTitle);
+      }
+    }
 
     GdkScreen* scr = gtk_widget_get_screen(pipWin_);
     if (scr && gdk_screen_is_composited(scr)) {
@@ -1289,12 +1751,30 @@ class RemoteViewerApp {
     g_signal_connect(pipCanvas_, "leave-notify-event", G_CALLBACK(onPipLeave), this);
 
     const int margin = 12;
-    const int initX = work.x + work.width - pipW - margin;
-    const int initY = work.y + work.height - pipH - margin;
-    pipUndockedCenterY_ = initY + pipH / 2;
-    gtk_window_move(GTK_WINDOW(pipWin_), initX, initY);
+    bool layerAttached = false;
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+    if (wantWaylandLayer) {
+      const int initX = std::max(margin, monGeom.width - pipW - margin);
+      // Leave room above typical bottom taskbar/panel on Wayland (workarea lacks panel height).
+      const int initY = std::max(margin, monGeom.height - pipH - 60);
+      pipUndockedCenterY_ = initY + pipH / 2;
+      layerAttached = waylandLayerPip_.attach(
+          pipWin_, pipMon, initX, initY, pipW, pipH,
+          monGeom.width, monGeom.height,
+          [this]() { exitFloatingMode(); },
+          [this](int newW, int newH) { onWaylandPipMonitorResized(newW, newH); });
+    }
+#endif
+    if (!layerAttached) {
+      const int initX = work.x + work.width - pipW - margin;
+      const int initY = work.y + work.height - pipH - margin;
+      pipUndockedCenterY_ = initY + pipH / 2;
+      gtk_window_move(GTK_WINDOW(pipWin_), initX, initY);
+    }
     gtk_widget_show_all(pipWin_);
-    if (!isWaylandDisplay()) {
+    if (!layerAttached && !isWaylandDisplay()) {
+      const int initX = work.x + work.width - pipW - margin;
+      const int initY = work.y + work.height - pipH - margin;
       gtk_window_move(GTK_WINDOW(pipWin_), initX, initY);
     }
     gtk_widget_hide(mainWin_);
@@ -1313,7 +1793,9 @@ class RemoteViewerApp {
     pipTabCollapsed_ = false;
     pipTabHover_ = false;
     pipDragging_ = false;
+    pipResizing_ = false;
     pipMoved_ = false;
+    pipRelSawEvent_ = false;
     if (pipAutoHideTimerId_ != 0) {
       g_source_remove(pipAutoHideTimerId_);
       pipAutoHideTimerId_ = 0;
@@ -1326,6 +1808,9 @@ class RemoteViewerApp {
       g_source_remove(pipAnimTimerId_);
       pipAnimTimerId_ = 0;
     }
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+    waylandLayerPip_.detach();
+#endif
     if (pipWin_) {
       gtk_widget_destroy(pipWin_);
       pipWin_ = nullptr;
@@ -3364,7 +3849,59 @@ class RemoteViewerApp {
 
   // ---------- Floating PiP Rendering & Pointer Handlers ----------
 
+  bool isPipWaylandLayerActive() const {
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+    return waylandLayerPip_.isActive();
+#else
+    return false;
+#endif
+  }
+
+  void getPipWindowBounds(int& outX, int& outY, int& outW, int& outH) const {
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+    if (waylandLayerPip_.isActive()) {
+      outX = waylandLayerPip_.targetX();
+      outY = waylandLayerPip_.targetY();
+      outW = waylandLayerPip_.width();
+      outH = waylandLayerPip_.height();
+      return;
+    }
+#endif
+    outX = 0;
+    outY = 0;
+    outW = pipUndockedW_;
+    outH = pipUndockedH_;
+    if (pipWin_) {
+      gtk_window_get_position(GTK_WINDOW(pipWin_), &outX, &outY);
+      gtk_window_get_size(GTK_WINDOW(pipWin_), &outW, &outH);
+    }
+  }
+
+  void applyPipWindowBounds(int x, int y, int w, int h, bool dockRight = false, bool coalesceSync = false) {
+    if (!pipWin_) return;
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+    if (waylandLayerPip_.isActive()) {
+      waylandLayerPip_.setGeometry(x, y, w, h, dockRight, coalesceSync);
+      return;
+    }
+#endif
+    (void)dockRight;
+    (void)coalesceSync;
+    gtk_window_resize(GTK_WINDOW(pipWin_), w, h);
+    if (GdkWindow* gw = gtk_widget_get_window(pipWin_)) {
+      gdk_window_move_resize(gw, x, y, w, h);
+    } else {
+      gtk_window_move(GTK_WINDOW(pipWin_), x, y);
+    }
+  }
+
   void queryPipWorkArea(GdkRectangle& outWork, int probeX = INT32_MIN, int probeY = INT32_MIN) const {
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+    if (waylandLayerPip_.isActive()) {
+      outWork = {0, 0, waylandLayerPip_.monitorW(), waylandLayerPip_.monitorH()};
+      return;
+    }
+#endif
     outWork = {0, 0, 1920, 1080};
     GdkDisplay* disp = gdk_display_get_default();
     if (!disp) return;
@@ -3388,6 +3925,10 @@ class RemoteViewerApp {
   void queryPipDockAllowance(int probeX, int probeY, bool& allowLeft, bool& allowRight) const {
     allowLeft = true;
     allowRight = true;
+    if (isPipWaylandLayerActive()) {
+      // Layer-shell surface is pinned to a single wl_output, so both edges of that output dock cleanly.
+      return;
+    }
     GdkDisplay* disp = gdk_display_get_default();
     if (!disp) return;
     GdkMonitor* curMon = gdk_display_get_monitor_at_point(disp, probeX, probeY);
@@ -3547,12 +4088,51 @@ class RemoteViewerApp {
     }
   }
 
+  double pipLogicalScale() const {
+    if (isPipWaylandLayerActive()) return 1.0;
+    return pipWin_ ? std::max(1.0, static_cast<double>(gtk_widget_get_scale_factor(pipWin_))) : 1.0;
+  }
+
+  void onWaylandPipMonitorResized(int newW, int newH) {
+    if (!isFloating_ || !pipWin_ || !isPipWaylandLayerActive()) return;
+    if (newW <= 0 || newH <= 0) return;
+    stopPipDockSettleTimer();
+    pipAnimating_ = false;
+    pipAnimDockEdge_ = stream::FloatingDockEdge::NONE;
+    const int peekW = stream::computeFloatingDockPeekWidthPx(1.0);
+    const int margin = 12;
+    if (pipTabCollapsed_ && pipDockEdge_ != stream::FloatingDockEdge::NONE) {
+      int dockW = pipUndockedW_, dockH = pipUndockedH_;
+      stream::computeFloatingDockedWindowSize(
+          newW, newH, 1.0, pipUndockedW_, pipUndockedH_, peekW, dockW, dockH);
+      const int minY = margin;
+      const int maxY = std::max(minY, newH - dockH - margin);
+      const int ty = std::clamp(pipUndockedCenterY_ - dockH / 2, minY, maxY);
+      const bool isRight = (pipDockEdge_ == stream::FloatingDockEdge::RIGHT);
+      const int tx = isRight ? (newW - peekW) : 0;
+      pipDockedFullW_ = dockW;
+      pipDockedFullH_ = dockH;
+      pipDockTargetX_ = tx;
+      pipDockTargetY_ = ty;
+      pipDockTargetW_ = peekW;
+      pipDockTargetH_ = dockH;
+      applyPipWindowBounds(tx, ty, peekW, dockH, isRight, false);
+      if (pipCanvas_) gtk_widget_queue_draw(pipCanvas_);
+      return;
+    }
+    int curX = 0, curY = 0, curW = pipUndockedW_, curH = pipUndockedH_;
+    getPipWindowBounds(curX, curY, curW, curH);
+    const int nx = std::clamp(curX, 0, std::max(0, newW - curW));
+    const int ny = std::clamp(curY, 8, std::max(8, newH - curH - 8));
+    pipUndockedCenterY_ = ny + curH / 2;
+    applyPipWindowBounds(nx, ny, curW, curH, false, false);
+  }
+
   void startPipFrameAnimation(int targetX, int targetY, int targetW, int targetH, bool poppingOut, stream::FloatingDockEdge animEdge) {
     if (!pipWin_) return;
     stopPipDockSettleTimer();
     int sx = 0, sy = 0, sw = pipUndockedW_, sh = pipUndockedH_;
-    gtk_window_get_position(GTK_WINDOW(pipWin_), &sx, &sy);
-    gtk_window_get_size(GTK_WINDOW(pipWin_), &sw, &sh);
+    getPipWindowBounds(sx, sy, sw, sh);
     pipAnimStartX_ = sx;
     pipAnimStartY_ = sy;
     pipAnimStartW_ = std::max(1, sw);
@@ -3587,21 +4167,18 @@ class RemoteViewerApp {
       const int curH = std::max(1, self->pipAnimStartH_ + static_cast<int>(std::lround((self->pipAnimTargetH_ - self->pipAnimStartH_) * cubicOut)));
       const int curY = self->pipAnimStartY_ + static_cast<int>(std::lround((self->pipAnimTargetY_ - self->pipAnimStartY_) * cubicOut));
       int curX = self->pipAnimStartX_ + static_cast<int>(std::lround((self->pipAnimTargetX_ - self->pipAnimStartX_) * easeX));
-      if (!self->pipAnimSpringPop_ && self->pipAnimDockEdge_ == stream::FloatingDockEdge::RIGHT) {
+      const bool anchorRight = (!self->pipAnimSpringPop_ && self->pipAnimDockEdge_ == stream::FloatingDockEdge::RIGHT);
+      if (anchorRight) {
         curX = self->pipAnimTargetX_ + self->pipAnimTargetW_ - curW;
       } else if (!self->pipAnimSpringPop_ && self->pipAnimDockEdge_ == stream::FloatingDockEdge::LEFT) {
         curX = self->pipAnimTargetX_;
       }
-      gtk_window_resize(GTK_WINDOW(self->pipWin_), curW, curH);
-      if (GdkWindow* gw = gtk_widget_get_window(self->pipWin_)) {
-        gdk_window_move_resize(gw, curX, curY, curW, curH);
-      } else {
-        gtk_window_move(GTK_WINDOW(self->pipWin_), curX, curY);
-      }
+      self->applyPipWindowBounds(curX, curY, curW, curH, anchorRight, false);
       if (self->pipCanvas_) gtk_widget_queue_draw(self->pipCanvas_);
       if (t >= 1.0) {
         self->pipAnimating_ = false;
         self->pipAnimTimerId_ = 0;
+        const bool finalAnchorRight = self->pipTabCollapsed_ && (self->pipDockEdge_ == stream::FloatingDockEdge::RIGHT);
         self->pipAnimDockEdge_ = stream::FloatingDockEdge::NONE;
         if (self->pipTabCollapsed_) {
           self->pipDockTargetX_ = self->pipAnimTargetX_;
@@ -3609,13 +4186,9 @@ class RemoteViewerApp {
           self->pipDockTargetW_ = self->pipAnimTargetW_;
           self->pipDockTargetH_ = self->pipAnimTargetH_;
         }
-        gtk_window_resize(GTK_WINDOW(self->pipWin_), self->pipAnimTargetW_, self->pipAnimTargetH_);
-        if (GdkWindow* gw = gtk_widget_get_window(self->pipWin_)) {
-          gdk_window_move_resize(gw, self->pipAnimTargetX_, self->pipAnimTargetY_,
-                                 self->pipAnimTargetW_, self->pipAnimTargetH_);
-        } else {
-          gtk_window_move(GTK_WINDOW(self->pipWin_), self->pipAnimTargetX_, self->pipAnimTargetY_);
-        }
+        self->applyPipWindowBounds(self->pipAnimTargetX_, self->pipAnimTargetY_,
+                                   self->pipAnimTargetW_, self->pipAnimTargetH_,
+                                   finalAnchorRight, false);
         if (self->pipCanvas_) gtk_widget_queue_draw(self->pipCanvas_);
         return G_SOURCE_REMOVE;
       }
@@ -3627,8 +4200,7 @@ class RemoteViewerApp {
     if (!pipWin_ || edge == stream::FloatingDockEdge::NONE) return;
     stopPipDockSettleTimer();
     int wx = 0, wy = 0, ww = pipUndockedW_, wh = pipUndockedH_;
-    gtk_window_get_position(GTK_WINDOW(pipWin_), &wx, &wy);
-    gtk_window_get_size(GTK_WINDOW(pipWin_), &ww, &wh);
+    getPipWindowBounds(wx, wy, ww, wh);
     if (!pipTabCollapsed_) {
       pipUndockedW_ = std::max(160, ww);
       pipUndockedH_ = std::max(100, wh);
@@ -3636,7 +4208,7 @@ class RemoteViewerApp {
     }
     GdkRectangle work{0, 0, 1920, 1080};
     queryPipWorkArea(work, wx + ww / 2, wy + wh / 2);
-    const double scale = std::max(1.0, static_cast<double>(gtk_widget_get_scale_factor(pipWin_)));
+    const double scale = pipLogicalScale();
     const int peekW = stream::computeFloatingDockPeekWidthPx(scale);
     int dockW = pipUndockedW_, dockH = pipUndockedH_;
     stream::computeFloatingDockedWindowSize(
@@ -3663,10 +4235,12 @@ class RemoteViewerApp {
       g_source_remove(pipAutoHideTimerId_);
       pipAutoHideTimerId_ = 0;
     }
-    // Clear aspect/min hints BEFORE animating down to (peekW, dockH) so Mutter X11
-    // smoothly shrinks the exposed live video sliver to the uniform landscape height.
-    gtk_widget_set_size_request(pipWin_, peekW, std::min(dockH, 80));
-    applyPipAspectHints(pipWin_, 0, 0, false);
+    if (!isPipWaylandLayerActive()) {
+      // Clear aspect/min hints BEFORE animating down to (peekW, dockH) so Mutter X11
+      // smoothly shrinks the exposed live video sliver to the uniform landscape height.
+      gtk_widget_set_size_request(pipWin_, peekW, std::min(dockH, 80));
+      applyPipAspectHints(pipWin_, 0, 0, false);
+    }
     startPipFrameAnimation(tx, ty, peekW, dockH, false, edge);
     if (pipCanvas_) gtk_widget_queue_draw(pipCanvas_);
   }
@@ -3675,8 +4249,8 @@ class RemoteViewerApp {
     if (!pipWin_) return;
     stopPipDockSettleTimer();
     const stream::FloatingDockEdge prevEdge = pipDockEdge_;
-    int wx = 0, wy = 0;
-    gtk_window_get_position(GTK_WINDOW(pipWin_), &wx, &wy);
+    int wx = 0, wy = 0, ww = 0, wh = 0;
+    getPipWindowBounds(wx, wy, ww, wh);
     GdkRectangle work{0, 0, 1920, 1080};
     queryPipWorkArea(work, wx + 14, wy + 42);
     const int ow = std::max(160, pipUndockedW_);
@@ -3699,17 +4273,14 @@ class RemoteViewerApp {
     pipTabHover_ = false;
     pipDockEdge_ = moveInside ? stream::FloatingDockEdge::NONE : prevEdge;
     pipDragDockHint_ = pipDockEdge_;
-    gtk_widget_set_size_request(pipWin_, 160, 100);
-    applyPipAspectHints(pipWin_, rw, rh, true);
+    if (!isPipWaylandLayerActive()) {
+      gtk_widget_set_size_request(pipWin_, 160, 100);
+      applyPipAspectHints(pipWin_, rw, rh, true);
+    }
     if (moveInside) {
       startPipFrameAnimation(targetX, targetY, ow, oh, true, prevEdge);
     } else {
-      gtk_window_resize(GTK_WINDOW(pipWin_), ow, oh);
-      if (GdkWindow* gwin = gtk_widget_get_window(pipWin_)) {
-        gdk_window_move_resize(gwin, targetX, targetY, ow, oh);
-      } else {
-        gtk_window_move(GTK_WINDOW(pipWin_), targetX, targetY);
-      }
+      applyPipWindowBounds(targetX, targetY, ow, oh, false, false);
     }
     if (pipCanvas_) gtk_widget_queue_draw(pipCanvas_);
   }
@@ -4000,33 +4571,198 @@ class RemoteViewerApp {
     }
   }
 
+  void applyPipDragDelta(double dx, double dy) {
+    if (!pipWin_ || (!pipDragging_ && !pipResizing_)) return;
+    GdkRectangle work{0, 0, 1920, 1080};
+    queryPipWorkArea(work);
+
+    if (pipResizing_ && isPipWaylandLayerActive()) {
+      pipDragAccumX_ += dx;
+      pipDragAccumY_ += dy;
+      int rw = lastVideoW_ > 0 ? lastVideoW_ : (cfg_.hostScreenWidth > 0 ? cfg_.hostScreenWidth : 1920);
+      int rh = lastVideoH_ > 0 ? lastVideoH_ : (cfg_.hostScreenHeight > 0 ? cfg_.hostScreenHeight : 1080);
+      const double aspect = std::clamp(static_cast<double>(std::max(1, rw)) / static_cast<double>(std::max(1, rh)), 0.35, 3.2);
+      const int maxW = std::max(200, work.width - 24);
+      const int maxH = std::max(120, work.height - 24);
+      const GdkWindowEdge edge = pipResizeEdge_;
+      const bool isLeft = (edge == GDK_WINDOW_EDGE_WEST || edge == GDK_WINDOW_EDGE_NORTH_WEST || edge == GDK_WINDOW_EDGE_SOUTH_WEST);
+      const bool isRight = (edge == GDK_WINDOW_EDGE_EAST || edge == GDK_WINDOW_EDGE_NORTH_EAST || edge == GDK_WINDOW_EDGE_SOUTH_EAST);
+      const bool isTop = (edge == GDK_WINDOW_EDGE_NORTH || edge == GDK_WINDOW_EDGE_NORTH_WEST || edge == GDK_WINDOW_EDGE_NORTH_EAST);
+      const bool isBottom = (edge == GDK_WINDOW_EDGE_SOUTH || edge == GDK_WINDOW_EDGE_SOUTH_WEST || edge == GDK_WINDOW_EDGE_SOUTH_EAST);
+      const double signedDx = isLeft ? -pipDragAccumX_ : (isRight ? pipDragAccumX_ : 0.0);
+      const double signedDy = isTop ? -pipDragAccumY_ : (isBottom ? pipDragAccumY_ : 0.0);
+      int nw = pipResizeStartW_;
+      int nh = pipResizeStartH_;
+      if ((isLeft || isRight) && !(isTop || isBottom)) {
+        nw = std::clamp(static_cast<int>(std::lround(pipResizeStartW_ + signedDx)), 160, maxW);
+        nh = std::clamp(static_cast<int>(std::lround(static_cast<double>(nw) / aspect)), 100, maxH);
+        nw = std::clamp(static_cast<int>(std::lround(static_cast<double>(nh) * aspect)), 160, maxW);
+      } else if ((isTop || isBottom) && !(isLeft || isRight)) {
+        nh = std::clamp(static_cast<int>(std::lround(pipResizeStartH_ + signedDy)), 100, maxH);
+        nw = std::clamp(static_cast<int>(std::lround(static_cast<double>(nh) * aspect)), 160, maxW);
+        nh = std::clamp(static_cast<int>(std::lround(static_cast<double>(nw) / aspect)), 100, maxH);
+      } else {
+        const double dFromH = signedDy * aspect;
+        const double effDw = (std::abs(signedDx) >= std::abs(dFromH)) ? signedDx : dFromH;
+        nw = std::clamp(static_cast<int>(std::lround(pipResizeStartW_ + effDw)), 160, maxW);
+        nh = std::clamp(static_cast<int>(std::lround(static_cast<double>(nw) / aspect)), 100, maxH);
+        nw = std::clamp(static_cast<int>(std::lround(static_cast<double>(nh) * aspect)), 160, maxW);
+      }
+      const int startRight = pipResizeStartX_ + pipResizeStartW_;
+      const int startBottom = pipResizeStartY_ + pipResizeStartH_;
+      int nx = isLeft ? (startRight - nw) : pipResizeStartX_;
+      int ny = isTop ? (startBottom - nh) : pipResizeStartY_;
+      nx = std::clamp(nx, work.x, std::max(work.x, work.x + work.width - nw));
+      ny = std::clamp(ny, work.y, std::max(work.y, work.y + work.height - nh));
+      pipUndockedW_ = nw;
+      pipUndockedH_ = nh;
+      pipUndockedCenterY_ = ny + nh / 2;
+      applyPipWindowBounds(nx, ny, nw, nh, false, false);
+      if (pipCanvas_) gtk_widget_queue_draw(pipCanvas_);
+      return;
+    }
+
+    if (!pipDragging_) return;
+    pipDragAccumX_ += dx;
+    pipDragAccumY_ += dy;
+    const double ptrX = std::clamp(pipDragStartPtrX_ + pipDragAccumX_, static_cast<double>(work.x), static_cast<double>(work.x + work.width));
+    pipLastPtrX_ = ptrX;
+    pipLastPtrY_ = std::clamp(pipDragStartPtrY_ + pipDragAccumY_, static_cast<double>(work.y), static_cast<double>(work.y + work.height));
+    pushPipVelSample(static_cast<int>(std::lround(ptrX)), nowMs());
+
+    if (!pipMoved_ && (pipDragAccumX_ * pipDragAccumX_ + pipDragAccumY_ * pipDragAccumY_) > 16.0) {
+      pipMoved_ = true;
+      if (pipTabCollapsed_) {
+        expandPipFromDockTab(false);
+        int curX = 0, curY = 0, curW = 0, curH = 0;
+        getPipWindowBounds(curX, curY, curW, curH);
+        pipDragStartWinX_ = curX;
+        pipDragStartWinY_ = curY;
+        pipDragAccumX_ = 0.0;
+        pipDragAccumY_ = 0.0;
+        pipDragStartPtrX_ = ptrX;
+        pipDragStartPtrY_ = pipLastPtrY_;
+      }
+      pipHover_ = false;
+      pipHoverBtn_ = -1;
+      if (pipCanvas_) gtk_widget_queue_draw(pipCanvas_);
+    }
+    if (!pipMoved_) return;
+
+    int wxTmp = 0, wyTmp = 0, curW = pipUndockedW_, curH = pipUndockedH_;
+    getPipWindowBounds(wxTmp, wyTmp, curW, curH);
+    const int hideOverlap = std::max(36, static_cast<int>(std::lround(curW * 0.20)));
+    const int maxOvershoot = std::max(hideOverlap + 32, 160);
+    const int minRawX = work.x - maxOvershoot;
+    const int maxRawX = std::max(work.x, work.x + work.width - curW) + maxOvershoot;
+    int rawX = pipDragStartWinX_ + static_cast<int>(std::lround(pipDragAccumX_));
+    if (rawX < minRawX) {
+      rawX = minRawX;
+      pipDragAccumX_ = static_cast<double>(rawX - pipDragStartWinX_);
+    } else if (rawX > maxRawX) {
+      rawX = maxRawX;
+      pipDragAccumX_ = static_cast<double>(rawX - pipDragStartWinX_);
+    }
+    const int minRawY = work.y + 8;
+    const int maxRawY = std::max(minRawY, work.y + work.height - curH - 8);
+    int rawY = pipDragStartWinY_ + static_cast<int>(std::lround(pipDragAccumY_));
+    if (rawY < minRawY) {
+      rawY = minRawY;
+      pipDragAccumY_ = static_cast<double>(rawY - pipDragStartWinY_);
+    } else if (rawY > maxRawY) {
+      rawY = maxRawY;
+      pipDragAccumY_ = static_cast<double>(rawY - pipDragStartWinY_);
+    }
+    pipLastDragRawX_ = rawX;
+    pipLastDragRawY_ = rawY;
+
+    const int cx = std::clamp(rawX, work.x, std::max(work.x, work.x + work.width - curW));
+    const int cy = std::clamp(rawY, minRawY, maxRawY);
+    const bool bezelLeft = ptrX <= work.x + 6.0 && pipDragAccumX_ <= -18.0;
+    const bool bezelRight = ptrX >= work.x + work.width - 6.0 && pipDragAccumX_ >= 18.0;
+    stream::FloatingDockEdge nextHint = stream::FloatingDockEdge::NONE;
+    if (rawX <= work.x - hideOverlap || bezelLeft) {
+      nextHint = stream::FloatingDockEdge::LEFT;
+    } else if (rawX + curW >= work.x + work.width + hideOverlap || bezelRight) {
+      nextHint = stream::FloatingDockEdge::RIGHT;
+    }
+    const bool hintChanged = (nextHint != pipDragDockHint_);
+    pipDragDockHint_ = nextHint;
+    applyPipWindowBounds(cx, cy, curW, curH, false, false);
+    if (hintChanged && pipCanvas_) {
+      gtk_widget_queue_draw(pipCanvas_);
+    }
+  }
+
   static gboolean onPipMotion(GtkWidget* w, GdkEventMotion* ev, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
     const int pw = gtk_widget_get_allocated_width(w);
     const int ph = gtk_widget_get_allocated_height(w);
+    const bool layerActive = self->isPipWaylandLayerActive();
+
+    if (layerActive && (self->pipDragging_ || self->pipResizing_)) {
+      // Primary path: zwp_relative_pointer_v1 feeds unclipped global deltas directly with zero
+      // surface-origin feedback loop.
+      if (self->pipRelSawEvent_) {
+        return TRUE;
+      }
+      // Fallback (e.g., compositor without relative_pointer or portal NotifyPointerMotionAbsolute
+      // when KWin suppresses relative deltas): wait for wl_display_sync + 2 frames (~32ms) so
+      // targetX/targetY matches the latched surface origin, then compute exact global pointer
+      // delta (committedOrigin + ev->pos - startPtr) - accum so neither double-counting nor
+      // screen-edge drift can happen.
+      const int64_t now = nowMs();
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+      if (self->waylandLayerPip_.isFallbackSyncPending() || now < self->pipFallbackUnlockMs_) {
+        return TRUE;
+      }
+      const int prevX = self->waylandLayerPip_.targetX();
+      const int prevY = self->waylandLayerPip_.targetY();
+      const double curPtrX = static_cast<double>(prevX) + ev->x;
+      const double curPtrY = static_cast<double>(prevY) + ev->y;
+      const double dx = (curPtrX - self->pipDragStartPtrX_) - self->pipDragAccumX_;
+      const double dy = (curPtrY - self->pipDragStartPtrY_) - self->pipDragAccumY_;
+      if (std::abs(dx) >= 1.0 || std::abs(dy) >= 1.0) {
+        self->applyPipDragDelta(dx, dy);
+        if (self->waylandLayerPip_.targetX() != prevX || self->waylandLayerPip_.targetY() != prevY) {
+          self->waylandLayerPip_.requestFallbackSync();
+          self->pipFallbackUnlockMs_ = now + 32;
+        }
+      }
+#else
+      (void)now;
+#endif
+      return TRUE;
+    }
+
     if (self->pipDragging_ && self->pipWin_) {
       const double dx = ev->x_root - self->pipDragStartRootX_;
       const double dy = ev->y_root - self->pipDragStartRootY_;
-      self->pushPipVelSample(static_cast<int>(ev->x_root), nowMs());
+      self->pushPipVelSample(static_cast<int>(std::lround(ev->x_root)), nowMs());
       if (!self->pipMoved_ && (dx * dx + dy * dy) > 16.0) {
         self->pipMoved_ = true;
         if (self->pipTabCollapsed_) {
           self->expandPipFromDockTab(false);
-          gtk_window_get_position(GTK_WINDOW(self->pipWin_), &self->pipDragStartWinX_, &self->pipDragStartWinY_);
+          int curX = 0, curY = 0, curW = 0, curH = 0;
+          self->getPipWindowBounds(curX, curY, curW, curH);
+          self->pipDragStartWinX_ = curX;
+          self->pipDragStartWinY_ = curY;
         }
         self->pipHover_ = false;
         self->pipHoverBtn_ = -1;
       }
       if (self->pipMoved_) {
-        int curW = pw, curH = ph;
-        gtk_window_get_size(GTK_WINDOW(self->pipWin_), &curW, &curH);
+        int wxTmp = 0, wyTmp = 0, curW = pw, curH = ph;
+        self->getPipWindowBounds(wxTmp, wyTmp, curW, curH);
         const int rawX = self->pipDragStartWinX_ + static_cast<int>(std::lround(dx));
         const int rawY = self->pipDragStartWinY_ + static_cast<int>(std::lround(dy));
+        self->pipLastDragRawX_ = rawX;
+        self->pipLastDragRawY_ = rawY;
         GdkRectangle work{0, 0, 1920, 1080};
-        self->queryPipWorkArea(work, static_cast<int>(ev->x_root), static_cast<int>(ev->y_root));
+        self->queryPipWorkArea(work, static_cast<int>(std::lround(ev->x_root)), static_cast<int>(std::lround(ev->y_root)));
         bool allowL = true, allowR = true;
-        self->queryPipDockAllowance(static_cast<int>(ev->x_root), static_cast<int>(ev->y_root), allowL, allowR);
-        const int peekW = stream::computeFloatingDockPeekWidthPx(1.0);
+        self->queryPipDockAllowance(static_cast<int>(std::lround(ev->x_root)), static_cast<int>(std::lround(ev->y_root)), allowL, allowR);
+        const int peekW = stream::computeFloatingDockPeekWidthPx(self->pipLogicalScale());
         int cx = rawX, cy = rawY;
         stream::clampFloatingDragPosition(
             rawX, rawY, curW, curH,
@@ -4039,7 +4775,7 @@ class RemoteViewerApp {
         if (allowL && (cx <= work.x - hideOverlap || bezelLeft)) nextHint = stream::FloatingDockEdge::LEFT;
         else if (allowR && (cx + curW >= work.x + work.width + hideOverlap || bezelRight)) nextHint = stream::FloatingDockEdge::RIGHT;
         self->pipDragDockHint_ = nextHint;
-        gtk_window_move(GTK_WINDOW(self->pipWin_), cx, cy);
+        self->applyPipWindowBounds(cx, cy, curW, curH, false, false);
         gtk_widget_queue_draw(w);
       }
       return TRUE;
@@ -4091,7 +4827,7 @@ class RemoteViewerApp {
 
   static gboolean onPipLeave(GtkWidget* w, GdkEventCrossing*, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
-    if (self->pipDragging_) return FALSE;
+    if (self->pipDragging_ || self->pipResizing_) return FALSE;
     self->pipHover_ = false;
     self->pipHoverBtn_ = -1;
     self->pipTabHover_ = false;
@@ -4103,22 +4839,67 @@ class RemoteViewerApp {
     return FALSE;
   }
 
+  void beginPipInteractionDrag(double localX, double localY, double rootX, double rootY) {
+    pipDragging_ = true;
+    pipMoved_ = false;
+    pipRelSawEvent_ = false;
+    pipFallbackUnlockMs_ = 0;
+    pipDragAccumX_ = 0.0;
+    pipDragAccumY_ = 0.0;
+    pipPressLocalX_ = localX;
+    pipPressLocalY_ = localY;
+    int curW = 0, curH = 0;
+    getPipWindowBounds(pipDragStartWinX_, pipDragStartWinY_, curW, curH);
+    pipLastDragRawX_ = pipDragStartWinX_;
+    pipLastDragRawY_ = pipDragStartWinY_;
+    if (isPipWaylandLayerActive()) {
+      pipDragStartPtrX_ = static_cast<double>(pipDragStartWinX_) + localX;
+      pipDragStartPtrY_ = static_cast<double>(pipDragStartWinY_) + localY;
+      pipDragStartRootX_ = pipDragStartPtrX_;
+      pipDragStartRootY_ = pipDragStartPtrY_;
+      pipLastPtrX_ = pipDragStartPtrX_;
+      pipLastPtrY_ = pipDragStartPtrY_;
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+      waylandLayerPip_.beginRelativeDrag([this](double dx, double dy) {
+        pipRelSawEvent_ = true;
+        applyPipDragDelta(dx, dy);
+      });
+#endif
+    } else {
+      pipDragStartPtrX_ = rootX;
+      pipDragStartPtrY_ = rootY;
+      pipDragStartRootX_ = rootX;
+      pipDragStartRootY_ = rootY;
+      pipLastPtrX_ = rootX;
+      pipLastPtrY_ = rootY;
+    }
+    pipVelCount_ = 0;
+    pushPipVelSample(static_cast<int>(std::lround(pipLastPtrX_)), nowMs());
+  }
+
+  void endPipWaylandRelativeDrag() {
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+    waylandLayerPip_.endRelativeDrag();
+#endif
+    pipRelSawEvent_ = false;
+  }
+
   static gboolean onPipButtonPress(GtkWidget* w, GdkEventButton* ev, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
     if (ev->button != 1) return FALSE;
+    const bool layerActive = self->isPipWaylandLayerActive();
+    const bool canCustomDrag = !self->isWaylandDisplay() || layerActive;
+
     if (self->pipTabCollapsed_) {
       if (ev->type == GDK_2BUTTON_PRESS) {
+        self->endPipWaylandRelativeDrag();
+        self->pipDragging_ = false;
+        self->pipMoved_ = false;
         self->expandPipFromDockTab(true);
         return TRUE;
       }
-      if (!self->isWaylandDisplay()) {
-        self->pipDragging_ = true;
-        self->pipMoved_ = false;
-        self->pipDragStartRootX_ = ev->x_root;
-        self->pipDragStartRootY_ = ev->y_root;
-        gtk_window_get_position(GTK_WINDOW(self->pipWin_), &self->pipDragStartWinX_, &self->pipDragStartWinY_);
-        self->pipVelCount_ = 0;
-        self->pushPipVelSample(static_cast<int>(ev->x_root), nowMs());
+      if (canCustomDrag) {
+        self->beginPipInteractionDrag(ev->x, ev->y, ev->x_root, ev->y_root);
         return TRUE;
       }
       self->expandPipFromDockTab(true);
@@ -4139,10 +4920,12 @@ class RemoteViewerApp {
       return dx * dx + dy * dy;
     };
     if (dist2(closeCx, cy) <= hitR * hitR) {
+      self->endPipWaylandRelativeDrag();
       self->shutdownInternal(true);
       return TRUE;
     }
     if (dist2(muteCx, cy) <= hitR * hitR) {
+      self->endPipWaylandRelativeDrag();
       self->cfg_.redirectAudio = !self->cfg_.redirectAudio;
       self->syncLocalAudioMuteState();
       self->pushVideoConfigToRemote(true);
@@ -4151,21 +4934,24 @@ class RemoteViewerApp {
       return TRUE;
     }
     if (dist2(restoreCx, cy) <= hitR * hitR) {
+      self->endPipWaylandRelativeDrag();
       self->exitFloatingMode();
       return TRUE;
     }
     if (ev->type == GDK_2BUTTON_PRESS) {
+      self->endPipWaylandRelativeDrag();
+      self->pipDragging_ = false;
+      self->pipMoved_ = false;
       self->pipLarge_ = !self->pipLarge_;
       GdkRectangle work{0, 0, 1920, 1080};
       self->queryPipWorkArea(work);
-      const double scale = std::max(1.0, static_cast<double>(gtk_widget_get_scale_factor(self->pipWin_)));
+      const double scale = self->pipLogicalScale();
       int rw = self->lastVideoW_ > 0 ? self->lastVideoW_ : (self->cfg_.hostScreenWidth > 0 ? self->cfg_.hostScreenWidth : 1920);
       int rh = self->lastVideoH_ > 0 ? self->lastVideoH_ : (self->cfg_.hostScreenHeight > 0 ? self->cfg_.hostScreenHeight : 1080);
       int nw = 480, nh = 270;
       stream::computeFloatingWindowSize(work.width, work.height, scale, rw, rh, self->pipLarge_, nw, nh);
       int wx = 0, wy = 0, ww = pw, wh = ph;
-      gtk_window_get_position(GTK_WINDOW(self->pipWin_), &wx, &wy);
-      gtk_window_get_size(GTK_WINDOW(self->pipWin_), &ww, &wh);
+      self->getPipWindowBounds(wx, wy, ww, wh);
       const int cx = wx + ww / 2;
       const int cyMid = wy + wh / 2;
       const int margin = 12;
@@ -4174,37 +4960,64 @@ class RemoteViewerApp {
       self->pipUndockedW_ = nw;
       self->pipUndockedH_ = nh;
       self->pipUndockedCenterY_ = ny + nh / 2;
-      gtk_window_resize(GTK_WINDOW(self->pipWin_), nw, nh);
-      gtk_window_move(GTK_WINDOW(self->pipWin_), nx, ny);
+      self->applyPipWindowBounds(nx, ny, nw, nh, false, false);
       return TRUE;
     }
     GdkWindowEdge edge = hitTestPipEdge(ev->x, ev->y, pw, ph);
     if (static_cast<int>(edge) >= 0) {
+      if (layerActive) {
+        self->pipResizing_ = true;
+        self->pipResizeEdge_ = edge;
+        self->pipHover_ = false;
+        self->pipHoverBtn_ = -1;
+        self->pipRelSawEvent_ = false;
+        self->pipFallbackUnlockMs_ = 0;
+        self->pipDragAccumX_ = 0.0;
+        self->pipDragAccumY_ = 0.0;
+        self->pipPressLocalX_ = ev->x;
+        self->pipPressLocalY_ = ev->y;
+        self->getPipWindowBounds(self->pipResizeStartX_, self->pipResizeStartY_,
+                                 self->pipResizeStartW_, self->pipResizeStartH_);
+        self->pipDragStartPtrX_ = static_cast<double>(self->pipResizeStartX_) + ev->x;
+        self->pipDragStartPtrY_ = static_cast<double>(self->pipResizeStartY_) + ev->y;
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+        self->waylandLayerPip_.beginRelativeDrag([self](double dx, double dy) {
+          self->pipRelSawEvent_ = true;
+          self->applyPipDragDelta(dx, dy);
+        });
+#endif
+        gtk_widget_queue_draw(w);
+        return TRUE;
+      }
       gtk_window_begin_resize_drag(GTK_WINDOW(self->pipWin_), edge,
                                    static_cast<gint>(ev->button), static_cast<gint>(ev->x_root),
                                    static_cast<gint>(ev->y_root), ev->time);
       return TRUE;
     }
-    if (self->isWaylandDisplay()) {
+    if (!canCustomDrag) {
       gtk_window_begin_move_drag(GTK_WINDOW(self->pipWin_), static_cast<gint>(ev->button),
                                  static_cast<gint>(ev->x_root), static_cast<gint>(ev->y_root), ev->time);
       return TRUE;
     }
-    self->pipDragging_ = true;
-    self->pipMoved_ = false;
-    self->pipDragStartRootX_ = ev->x_root;
-    self->pipDragStartRootY_ = ev->y_root;
-    gtk_window_get_position(GTK_WINDOW(self->pipWin_), &self->pipDragStartWinX_, &self->pipDragStartWinY_);
-    self->pipVelCount_ = 0;
-    self->pushPipVelSample(static_cast<int>(ev->x_root), nowMs());
+    self->beginPipInteractionDrag(ev->x, ev->y, ev->x_root, ev->y_root);
     return TRUE;
   }
 
   static gboolean onPipButtonRelease(GtkWidget* w, GdkEventButton* ev, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
-    if (ev->button != 1 || !self->pipDragging_) return FALSE;
+    if (ev->button != 1) return FALSE;
+    self->endPipWaylandRelativeDrag();
+    if (self->pipResizing_) {
+      self->pipResizing_ = false;
+      gtk_widget_queue_draw(w);
+      return TRUE;
+    }
+    if (!self->pipDragging_) return FALSE;
+    const bool layerActive = self->isPipWaylandLayerActive();
+    const double ptrRootX = layerActive ? self->pipLastPtrX_ : ev->x_root;
+    const double ptrRootY = layerActive ? self->pipLastPtrY_ : ev->y_root;
     const bool didDrag = self->pipMoved_;
-    const float vx = didDrag ? self->computePipVelocityX(static_cast<int>(ev->x_root), nowMs()) : 0.0f;
+    const float vx = didDrag ? self->computePipVelocityX(static_cast<int>(std::lround(ptrRootX)), nowMs()) : 0.0f;
     self->pipDragging_ = false;
     self->pipMoved_ = false;
     if (!didDrag) {
@@ -4219,22 +5032,28 @@ class RemoteViewerApp {
     }
 
     int wx = 0, wy = 0, ww = self->pipUndockedW_, wh = self->pipUndockedH_;
-    gtk_window_get_position(GTK_WINDOW(self->pipWin_), &wx, &wy);
-    gtk_window_get_size(GTK_WINDOW(self->pipWin_), &ww, &wh);
+    self->getPipWindowBounds(wx, wy, ww, wh);
     GdkRectangle work{0, 0, 1920, 1080};
-    self->queryPipWorkArea(work, static_cast<int>(ev->x_root), static_cast<int>(ev->y_root));
+    self->queryPipWorkArea(work, static_cast<int>(std::lround(ptrRootX)), static_cast<int>(std::lround(ptrRootY)));
     bool allowL = true, allowR = true;
-    self->queryPipDockAllowance(static_cast<int>(ev->x_root), static_cast<int>(ev->y_root), allowL, allowR);
-    const int peekW = stream::computeFloatingDockPeekWidthPx(1.0);
+    self->queryPipDockAllowance(static_cast<int>(std::lround(ptrRootX)), static_cast<int>(std::lround(ptrRootY)), allowL, allowR);
+    const double scale = self->pipLogicalScale();
+    const int peekW = stream::computeFloatingDockPeekWidthPx(scale);
+    const int evalX = layerActive ? self->pipLastDragRawX_ : wx;
+    const int evalY = layerActive ? self->pipLastDragRawY_ : wy;
     auto decision = stream::decideFloatingReleaseTarget(
-        wx, wy, vx, self->pipDockEdge_,
+        evalX, evalY, vx, self->pipDockEdge_,
         ww, wh, work.x, work.y, work.width, work.height,
-        peekW, 12, 1.0, allowL, allowR);
+        peekW, 12, scale, allowL, allowR);
     if (self->pipDockEdge_ == stream::FloatingDockEdge::NONE && decision.dockEdge == stream::FloatingDockEdge::NONE) {
-      const double totalDx = ev->x_root - self->pipDragStartRootX_;
-      if (allowL && ev->x_root <= work.x + 6.0 && totalDx <= -18.0) {
+      const double totalDx = ptrRootX - self->pipDragStartRootX_;
+      if (self->pipDragDockHint_ == stream::FloatingDockEdge::LEFT && allowL) {
         decision.dockEdge = stream::FloatingDockEdge::LEFT;
-      } else if (allowR && ev->x_root >= work.x + work.width - 6.0 && totalDx >= 18.0) {
+      } else if (self->pipDragDockHint_ == stream::FloatingDockEdge::RIGHT && allowR) {
+        decision.dockEdge = stream::FloatingDockEdge::RIGHT;
+      } else if (allowL && ptrRootX <= work.x + 6.0 && totalDx <= -18.0) {
+        decision.dockEdge = stream::FloatingDockEdge::LEFT;
+      } else if (allowR && ptrRootX >= work.x + work.width - 6.0 && totalDx >= 18.0) {
         decision.dockEdge = stream::FloatingDockEdge::RIGHT;
       }
     }
@@ -4249,7 +5068,7 @@ class RemoteViewerApp {
       self->pipUndockedW_ = std::max(160, ww);
       self->pipUndockedH_ = std::max(100, wh);
       self->pipUndockedCenterY_ = decision.targetY + wh / 2;
-      gtk_window_move(GTK_WINDOW(self->pipWin_), decision.targetX, decision.targetY);
+      self->applyPipWindowBounds(decision.targetX, decision.targetY, ww, wh, false, false);
       gtk_widget_queue_draw(w);
     }
     return TRUE;
@@ -4936,6 +5755,9 @@ class RemoteViewerApp {
     }
     if (blankCursor_) { g_object_unref(blankCursor_); blankCursor_ = nullptr; }
     if (imCtx_) { g_object_unref(imCtx_); imCtx_ = nullptr; }
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+    waylandLayerPip_.detach();
+#endif
     if (pipWin_) { gtk_widget_destroy(pipWin_); pipWin_ = nullptr; }
     if (mainWin_) { gtk_widget_destroy(mainWin_); mainWin_ = nullptr; }
     gtk_main_quit();
@@ -5038,11 +5860,29 @@ class RemoteViewerApp {
   bool pipTabCollapsed_ = false;
   bool pipTabHover_ = false;
   bool pipDragging_ = false;
+  bool pipResizing_ = false;
+  GdkWindowEdge pipResizeEdge_ = GDK_WINDOW_EDGE_SOUTH_EAST;
+  int pipResizeStartX_ = 0;
+  int pipResizeStartY_ = 0;
+  int pipResizeStartW_ = 480;
+  int pipResizeStartH_ = 270;
   bool pipMoved_ = false;
   double pipDragStartRootX_ = 0.0;
   double pipDragStartRootY_ = 0.0;
   int pipDragStartWinX_ = 0;
   int pipDragStartWinY_ = 0;
+  int pipLastDragRawX_ = 0;
+  int pipLastDragRawY_ = 0;
+  double pipDragStartPtrX_ = 0.0;
+  double pipDragStartPtrY_ = 0.0;
+  double pipLastPtrX_ = 0.0;
+  double pipLastPtrY_ = 0.0;
+  double pipDragAccumX_ = 0.0;
+  double pipDragAccumY_ = 0.0;
+  double pipPressLocalX_ = 0.0;
+  double pipPressLocalY_ = 0.0;
+  bool pipRelSawEvent_ = false;
+  int64_t pipFallbackUnlockMs_ = 0;
   int pipUndockedW_ = 480;
   int pipUndockedH_ = 270;
   int pipUndockedCenterY_ = 540;
@@ -5175,6 +6015,9 @@ class RemoteViewerApp {
 
 #ifdef LDQ_HAVE_WAYLAND_SHORTCUTS_INHIBIT
   WaylandShortcutsInhibitor wlInhibitor_;
+#endif
+#if defined(GDK_WINDOWING_WAYLAND) && defined(LDQ_HAVE_WAYLAND_LAYER_SHELL)
+  WaylandLayerPip waylandLayerPip_;
 #endif
 };
 

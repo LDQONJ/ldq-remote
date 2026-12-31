@@ -249,6 +249,20 @@ set(LDQ_VIEWER_EXTRA_DEFS "")
 pkg_check_modules(WAYLAND_CLIENT QUIET wayland-client)
 pkg_check_modules(WAYLAND_PROTOCOLS QUIET wayland-protocols)
 find_program(WAYLAND_SCANNER_BIN wayland-scanner)
+if(WAYLAND_CLIENT_FOUND)
+    list(APPEND LDQ_VIEWER_SOURCES
+        src/viewer/wlr-layer-shell-unstable-v1-protocol.c
+        src/viewer/wlr-layer-shell-unstable-v1-client-protocol.h
+        src/viewer/xdg-output-unstable-v1-protocol.c
+        src/viewer/xdg-output-unstable-v1-client-protocol.h
+        src/viewer/relative-pointer-unstable-v1-protocol.c
+        src/viewer/relative-pointer-unstable-v1-client-protocol.h
+        src/viewer/xdg-shell-protocol.c
+    )
+    list(APPEND LDQ_VIEWER_EXTRA_INC ${WAYLAND_CLIENT_INCLUDE_DIRS})
+    list(APPEND LDQ_VIEWER_EXTRA_LIBS ${WAYLAND_CLIENT_LIBRARIES})
+    list(APPEND LDQ_VIEWER_EXTRA_DEFS LDQ_HAVE_WAYLAND_LAYER_SHELL=1)
+endif()
 if(WAYLAND_CLIENT_FOUND AND WAYLAND_PROTOCOLS_FOUND AND WAYLAND_SCANNER_BIN)
     pkg_get_variable(WL_PROTO_DIR wayland-protocols pkgdatadir)
     set(KBD_INHIBIT_XML "${WL_PROTO_DIR}/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml")
@@ -265,8 +279,7 @@ if(WAYLAND_CLIENT_FOUND AND WAYLAND_PROTOCOLS_FOUND AND WAYLAND_SCANNER_BIN)
             COMMENT "Generating Wayland keyboard-shortcuts-inhibit client protocol"
         )
         list(APPEND LDQ_VIEWER_SOURCES "${KBD_INHIBIT_C}" "${KBD_INHIBIT_H}")
-        list(APPEND LDQ_VIEWER_EXTRA_INC "${WL_GEN_DIR}" ${WAYLAND_CLIENT_INCLUDE_DIRS})
-        list(APPEND LDQ_VIEWER_EXTRA_LIBS ${WAYLAND_CLIENT_LIBRARIES})
+        list(APPEND LDQ_VIEWER_EXTRA_INC "${WL_GEN_DIR}")
         list(APPEND LDQ_VIEWER_EXTRA_DEFS LDQ_HAVE_WAYLAND_SHORTCUTS_INHIBIT=1)
     endif()
 endif()
