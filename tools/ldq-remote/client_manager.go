@@ -373,6 +373,9 @@ type activeClientSession struct {
 	sessionEndedReason string
 	sessionEndedBy     string
 	recoveryInFlight   atomic.Bool
+	reconnecting       bool
+	reconnectAttempts  int
+	nextReconnectAt    time.Time
 	lastForceRetryAt   time.Time
 	retryNotifyCh      chan struct{}
 	monitorCancel      context.CancelFunc
@@ -405,6 +408,15 @@ func (s *activeClientSession) triggerRetryNow() {
 	case s.retryNotifyCh <- struct{}{}:
 	default:
 	}
+}
+
+func (s *activeClientSession) resetReconnectStateLocked() {
+	if s == nil {
+		return
+	}
+	s.reconnecting = false
+	s.reconnectAttempts = 0
+	s.nextReconnectAt = time.Time{}
 }
 
 func (s *activeClientSession) trackRdpConn(c net.Conn, owner *tunnel.ClientSession) {
@@ -3712,6 +3724,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 				active.sessionEnded = false
 				active.sessionEndedReason = ""
 				active.sessionEndedBy = ""
+				active.resetReconnectStateLocked()
 				active.setTransientNoticeLocked(notice, 4*time.Second)
 				reuseTargetRdp = active.localPort
 				reuseBridge = active.viewerBridge
@@ -3908,6 +3921,7 @@ func (a *App) rebuildActiveTunnelWithOptions(
 	active.sessionEnded = false
 	active.sessionEndedReason = ""
 	active.sessionEndedBy = ""
+	active.resetReconnectStateLocked()
 	active.setTransientNoticeLocked(notice, 4*time.Second)
 	targetRdpPort := active.localPort
 	bridge := active.viewerBridge
@@ -4049,6 +4063,7 @@ func (a *App) enterSessionEnded(active *activeClientSession, reason, by string) 
 	active.hostUpdatingSince = time.Time{}
 	active.hostUpdatingSettle = time.Time{}
 	active.lastUpdateProbeAt = time.Time{}
+	active.resetReconnectStateLocked()
 	active.lastError = ""
 	active.setTransientNoticeLocked(msg, 0)
 	oldSess := active.sess
@@ -4185,6 +4200,7 @@ func (a *App) enterHostUpdating(active *activeClientSession) {
 		active.lastUpdateProbeAt = time.Time{}
 	}
 	active.lastError = ""
+	active.resetReconnectStateLocked()
 	active.setTransientNoticeLocked("更新完成后将自动重连", 0)
 	oldSess := active.sess
 	oldCancel := active.tunnelCancel
@@ -4252,6 +4268,45 @@ func resolveDesktopRecoveryDialPolicy(
 	}
 	return desktopRecoveryDialPolicy{
 		HostConfirmedOnline:   true,
+		PunchTimeout:          1600 * time.Millisecond,
+		DialTimeout:           2800 * time.Millisecond,
+		MaxTotalTimeout:       maxTotal,
+		SkipUnreachableRelays: false,
+	}
+}
+
+func computeDesktopReconnectBackoff(attempt int) time.Duration {
+	switch {
+	case attempt <= 1:
+		return 1 * time.Second
+	case attempt == 2:
+		return 2 * time.Second
+	case attempt == 3:
+		return 5 * time.Second
+	case attempt == 4:
+		return 10 * time.Second
+	case attempt == 5:
+		return 15 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
+func resolveDesktopTransientReconnectDialPolicy(profile RemoteHostProfile, attempt int, useFallback bool) desktopRecoveryDialPolicy {
+	if attempt <= 0 && !useFallback {
+		return desktopRecoveryDialPolicy{
+			PunchTimeout:          1100 * time.Millisecond,
+			DialTimeout:           1400 * time.Millisecond,
+			MaxTotalTimeout:       3600 * time.Millisecond,
+			SkipUnreachableRelays: true,
+		}
+	}
+	mode := strings.ToUpper(strings.TrimSpace(profile.TransportMode))
+	maxTotal := 5000 * time.Millisecond
+	if mode != TransportRelayOnly && profile.AggressivePunch {
+		maxTotal = 16000 * time.Millisecond
+	}
+	return desktopRecoveryDialPolicy{
 		PunchTimeout:          1600 * time.Millisecond,
 		DialTimeout:           2800 * time.Millisecond,
 		MaxTotalTimeout:       maxTotal,
@@ -4362,14 +4417,19 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 		}
 
 		a.clientMu.Lock()
-		if !a.isActiveSessionLocked(active) || (active.sess == nil && !active.hostUpdating && !active.sessionEnded) {
+		if !a.isActiveSessionLocked(active) {
 			a.clientMu.Unlock()
 			return
 		}
 		sess := active.sess
 		profile := active.profile
 		lastSwitch := active.lastSwitchAt
+		prefRoute := active.preferredRoute
+		prefAddr := active.preferredAddr
 		bridge := active.viewerBridge
+		reconnecting := active.reconnecting
+		nextReconnectAt := active.nextReconnectAt
+		lastForceRetryAt := active.lastForceRetryAt
 		updating := active.hostUpdating
 		updatingConfirmed := active.hostUpdatingConfirmed
 		updatingSince := active.hostUpdatingSince
@@ -4581,71 +4641,120 @@ func (a *App) monitorClientSession(ctx context.Context, active *activeClientSess
 			continue
 		}
 
-		st := sess.Status()
-		if st.SessionEndedReason != "" {
-			a.enterSessionEnded(active, st.SessionEndedReason, st.SessionEndedBy)
-			continue
+		var st tunnel.TunnelStatus
+		if sess != nil {
+			st = sess.Status()
+			if st.SessionEndedReason != "" {
+				a.enterSessionEnded(active, st.SessionEndedReason, st.SessionEndedBy)
+				continue
+			}
+			if endR, endB := sess.SessionEnded(); endR != "" {
+				a.enterSessionEnded(active, endR, endB)
+				continue
+			}
 		}
-		if endR, endB := sess.SessionEnded(); endR != "" {
-			a.enterSessionEnded(active, endR, endB)
-			continue
-		}
-		if !st.Connected {
-			if st.HostUpdating {
+		if sess == nil || !st.Connected {
+			if sess != nil && st.HostUpdating {
 				a.enterHostUpdating(active)
 				continue
 			}
-			if bridge != nil {
+			now := time.Now()
+			shouldAttempt := false
+			if forceRetry {
+				if lastForceRetryAt.IsZero() || now.Sub(lastForceRetryAt) >= 1800*time.Millisecond {
+					shouldAttempt = true
+				}
+			} else if nextReconnectAt.IsZero() || !now.Before(nextReconnectAt) {
+				shouldAttempt = true
+			}
+
+			if !reconnecting || tickCount%2 == 0 || shouldAttempt {
+				var (
+					viewSnap  RemoteClientSessionView
+					sendStats bool
+				)
 				a.clientMu.Lock()
 				if a.isActiveSessionLocked(active) {
+					active.reconnecting = true
 					active.setTransientNoticeLocked("网络波动，正在尝试恢复", 6*time.Second)
+					if bridge != nil {
+						viewSnap = a.buildSessionViewForSessionLocked(active)
+						sendStats = true
+					}
 				}
-				viewSnap := a.buildSessionViewForSessionLocked(active)
 				a.clientMu.Unlock()
-				bridge.SendStats(viewSnap)
+				if sendStats {
+					bridge.SendStats(viewSnap)
+				}
 			}
-			if active.recoveryInFlight.CompareAndSwap(false, true) {
-				go func(prefR, prefA string, useFallback bool) {
+			if shouldAttempt && active.recoveryInFlight.CompareAndSwap(false, true) {
+				a.clientMu.Lock()
+				if !a.isActiveSessionLocked(active) {
+					a.clientMu.Unlock()
+					active.recoveryInFlight.Store(false)
+					return
+				}
+				attemptIdx := active.reconnectAttempts
+				active.reconnecting = true
+				if forceRetry {
+					active.lastForceRetryAt = now
+				}
+				a.clientMu.Unlock()
+
+				go func(curSess *tunnel.ClientSession, curProf RemoteHostProfile, prefR, prefA string, attempt int, isForced bool) {
 					defer active.recoveryInFlight.Store(false)
-					if sess != nil {
-						if endR, endB := sess.SessionEnded(); endR != "" {
+					if curSess != nil {
+						if endR, endB := curSess.SessionEnded(); endR != "" {
 							a.enterSessionEnded(active, endR, endB)
 							return
 						}
 					}
+					policy := resolveDesktopTransientReconnectDialPolicy(curProf, attempt, isForced)
 					rErr := a.rebuildActiveTunnelWithOptions(
 						active,
 						prefR,
 						prefA,
 						"隧道连接中断，已自动重建传输链路",
-						1100*time.Millisecond,
-						1400*time.Millisecond,
-						3600*time.Millisecond,
-						!useFallback,
+						policy.PunchTimeout,
+						policy.DialTimeout,
+						policy.MaxTotalTimeout,
+						policy.SkipUnreachableRelays,
 					)
-					if rErr != nil && sess != nil {
-						if endR, endB := sess.SessionEnded(); endR != "" {
+					if rErr != nil && curSess != nil {
+						if endR, endB := curSess.SessionEnded(); endR != "" {
 							a.enterSessionEnded(active, endR, endB)
 							return
 						}
-						if sess.IsHostUpdating() {
+						if curSess.IsHostUpdating() {
 							a.enterHostUpdating(active)
 							return
 						}
 					}
 					if rErr != nil && (prefR != "" || prefA != "") {
-						_ = a.rebuildActiveTunnelWithOptions(
+						fallbackPolicy := resolveDesktopTransientReconnectDialPolicy(curProf, attempt+1, true)
+						rErr = a.rebuildActiveTunnelWithOptions(
 							active,
 							"",
 							"",
 							"隧道连接中断，已自动重建传输链路",
-							1100*time.Millisecond,
-							1500*time.Millisecond,
-							4000*time.Millisecond,
-							false,
+							fallbackPolicy.PunchTimeout,
+							fallbackPolicy.DialTimeout,
+							fallbackPolicy.MaxTotalTimeout,
+							fallbackPolicy.SkipUnreachableRelays,
 						)
 					}
-				}(active.preferredRoute, active.preferredAddr, forceRetry)
+					if rErr != nil {
+						a.clientMu.Lock()
+						replaced := active.sess != nil && active.sess != curSess
+						stillActive := a.isActiveSessionLocked(active) && !active.hostUpdating && !active.sessionEnded && !replaced
+						if stillActive {
+							active.reconnecting = true
+							active.reconnectAttempts++
+							active.nextReconnectAt = time.Now().Add(computeDesktopReconnectBackoff(active.reconnectAttempts))
+						}
+						a.clientMu.Unlock()
+					}
+				}(sess, profile, prefRoute, prefAddr, attemptIdx, forceRetry)
 			}
 			continue
 		}

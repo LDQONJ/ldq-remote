@@ -2065,6 +2065,250 @@ func TestResolveDesktopRecoveryDialPolicy(t *testing.T) {
 	}
 }
 
+func TestDesktopReconnectBackoffAndDialPolicy(t *testing.T) {
+	wantBackoffs := []struct {
+		attempt int
+		want    time.Duration
+	}{
+		{0, 1 * time.Second},
+		{1, 1 * time.Second},
+		{2, 2 * time.Second},
+		{3, 5 * time.Second},
+		{4, 10 * time.Second},
+		{5, 15 * time.Second},
+		{6, 30 * time.Second},
+		{50, 30 * time.Second},
+	}
+	for _, tc := range wantBackoffs {
+		if got := computeDesktopReconnectBackoff(tc.attempt); got != tc.want {
+			t.Fatalf("attempt=%d: want backoff %v, got %v", tc.attempt, tc.want, got)
+		}
+	}
+
+	p2pProf := RemoteHostProfile{
+		TransportMode:   TransportP2PFirst,
+		AggressivePunch: true,
+	}
+	relayProf := RemoteHostProfile{
+		TransportMode:   TransportRelayOnly,
+		AggressivePunch: true,
+	}
+
+	first := resolveDesktopTransientReconnectDialPolicy(p2pProf, 0, false)
+	if !first.SkipUnreachableRelays || first.MaxTotalTimeout != 3600*time.Millisecond {
+		t.Fatalf("expected fast first transient reconnect policy, got %+v", first)
+	}
+	retryRelay := resolveDesktopTransientReconnectDialPolicy(relayProf, 1, false)
+	if retryRelay.SkipUnreachableRelays || retryRelay.MaxTotalTimeout != 5000*time.Millisecond {
+		t.Fatalf("expected relay retry policy with 5s budget and all relays enabled, got %+v", retryRelay)
+	}
+	forcedP2P := resolveDesktopTransientReconnectDialPolicy(p2pProf, 0, true)
+	if forcedP2P.SkipUnreachableRelays || forcedP2P.MaxTotalTimeout != 16000*time.Millisecond {
+		t.Fatalf("expected forced aggressive P2P retry policy with 16s budget and all relays enabled, got %+v", forcedP2P)
+	}
+}
+
+func TestMonitorClientSessionSurvivesFailedReconnectAndRecovers(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen echo: %v", err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, aErr := echoLn.Accept()
+			if aErr != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
+
+	srv, err := tunnel.StartServer(tunnel.ServerConfig{
+		ListenAddr: "127.0.0.1:0",
+		PublicV4:   "127.0.0.1",
+		Token:      "mgr-rec-srv",
+	})
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer srv.Close()
+	go func() { _ = srv.Run(ctx) }()
+
+	host, err := tunnel.StartHost(tunnel.HostConfig{
+		ServerAddr:     srv.Addr().String(),
+		ServerToken:    "mgr-rec-srv",
+		Room:           "mgr-rec-room",
+		Token:          "mgr-rec-tok",
+		TargetAddr:     echoLn.Addr().String(),
+		BindIP:         "127.0.0.1",
+		StateDir:       t.TempDir(),
+		AutoPinClients: true,
+		LanPairPort:    -1,
+		HostOS:         "windows",
+	})
+	if err != nil {
+		t.Fatalf("StartHost: %v", err)
+	}
+	defer host.Close()
+	go func() { _ = host.Run(ctx) }()
+	time.Sleep(150 * time.Millisecond)
+
+	var (
+		bridgeConn net.Conn
+		dialMu     sync.Mutex
+		dialCount  int
+		skipFlags  []bool
+	)
+	var app *App
+	app = &App{
+		pipeName:         `\\.\pipe\nonexistent-test-pipe`,
+		stateDirOverride: t.TempDir(),
+		clientDialFn: func(dCtx context.Context, cfg tunnel.ClientConfig) (*tunnel.ClientSession, error) {
+			dialMu.Lock()
+			dialCount++
+			n := dialCount
+			if n >= 2 {
+				skipFlags = append(skipFlags, cfg.SkipUnreachableRelays)
+			}
+			dialMu.Unlock()
+			if n == 2 || n == 3 {
+				return nil, fmt.Errorf("simulated transient outage #%d", n)
+			}
+			cfg.BindIP = "127.0.0.1"
+			return tunnel.StartClient(dCtx, cfg)
+		},
+		clientLaunchRdp: func(p RemoteHostProfile, hostAddr string, port int) (rdpLaunchResult, error) {
+			bridge, bErr := startViewerControlBridge(app)
+			if bErr != nil {
+				return rdpLaunchResult{}, bErr
+			}
+			c, dErr := net.DialTimeout("tcp", bridge.Addr(), 2*time.Second)
+			if dErr != nil {
+				bridge.Close()
+				return rdpLaunchResult{}, dErr
+			}
+			bridgeConn = c
+			_, _ = c.Write([]byte(`{"cmd":"hello","token":"` + bridge.token + `"}` + "\n"))
+			time.Sleep(40 * time.Millisecond)
+			return rdpLaunchResult{
+				ViewerBridge: bridge,
+				UsingBuiltIn: true,
+			}, nil
+		},
+	}
+	defer func() {
+		if bridgeConn != nil {
+			_ = bridgeConn.Close()
+		}
+		_, _ = app.DisconnectRemoteClient()
+	}()
+
+	_, srvPortStr, _ := net.SplitHostPort(srv.Addr().String())
+	var srvPort int
+	_, _ = fmt.Sscanf(srvPortStr, "%d", &srvPort)
+
+	if _, err := app.SaveRemoteProfile(RemoteHostProfile{
+		ID:                "rec-test-host",
+		Name:              "Reconnect Test Host",
+		SessionProtocol:   SessionProtocolRDP,
+		TransportMode:     TransportRelayOnly,
+		TunnelServer:      srv.Addr().String(),
+		TunnelPort:        srvPort,
+		TunnelRoom:        "mgr-rec-room",
+		TunnelToken:       "mgr-rec-tok",
+		TunnelServerToken: "mgr-rec-srv",
+	}); err != nil {
+		t.Fatalf("SaveRemoteProfile: %v", err)
+	}
+
+	if _, err := app.ConnectRemoteHost("rec-test-host"); err != nil {
+		t.Fatalf("ConnectRemoteHost: %v", err)
+	}
+
+	reconnectCh := make(chan int, 4)
+	go func() {
+		sc := bufio.NewScanner(bridgeConn)
+		for sc.Scan() {
+			var msg struct {
+				Cmd  string `json:"cmd"`
+				Port int    `json:"port"`
+			}
+			if json.Unmarshal(sc.Bytes(), &msg) == nil && msg.Cmd == "reconnect" && msg.Port > 0 {
+				reconnectCh <- msg.Port
+			}
+		}
+	}()
+
+	app.clientMu.Lock()
+	active := app.activeClients[sessionKeyForProfileID("rec-test-host")]
+	initialSess := active.sess
+	app.clientMu.Unlock()
+	if initialSess == nil {
+		t.Fatalf("expected initial active session")
+	}
+
+	// Simulate an abrupt tunnel drop without HostUpdating or SessionEnded.
+	_ = initialSess.Close()
+
+	// Wait until the first two reconnect attempts fail (leaving active.sess == nil),
+	// verifying the monitor goroutine stays alive and enters backoff instead of exiting.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		app.clientMu.Lock()
+		attempts := active.reconnectAttempts
+		reconn := active.reconnecting
+		curSess := active.sess
+		nextAt := active.nextReconnectAt
+		app.clientMu.Unlock()
+		if attempts >= 2 {
+			if !reconn || curSess != nil || nextAt.IsZero() {
+				t.Fatalf("expected active reconnect backoff state with sess=nil, got reconn=%v sess=%v nextAt=%v", reconn, curSess, nextAt)
+			}
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Wait for automatic recovery on dial #4 (no manual retry sent).
+	select {
+	case port := <-reconnectCh:
+		if port <= 0 {
+			t.Fatalf("expected positive reconnect port, got %d", port)
+		}
+	case <-time.After(8 * time.Second):
+		app.clientMu.Lock()
+		t.Fatalf("timed out waiting for auto-reconnect after failed attempts: dialCount=%d attempts=%d reconn=%v sess=%v lastErr=%q",
+			dialCount, active.reconnectAttempts, active.reconnecting, active.sess, active.lastError)
+	}
+
+	app.clientMu.Lock()
+	reconn := active.reconnecting
+	attempts := active.reconnectAttempts
+	nextAt := active.nextReconnectAt
+	curSess := active.sess
+	lastErr := active.lastError
+	app.clientMu.Unlock()
+	if reconn || attempts != 0 || !nextAt.IsZero() || curSess == nil || lastErr != "" {
+		t.Fatalf("expected clean recovered state, got reconn=%v attempts=%d nextAt=%v sessNil=%v lastErr=%q",
+			reconn, attempts, nextAt, curSess == nil, lastErr)
+	}
+
+	dialMu.Lock()
+	gotDials := dialCount
+	gotSkips := append([]bool(nil), skipFlags...)
+	dialMu.Unlock()
+	if gotDials < 4 {
+		t.Fatalf("expected at least 4 dials (initial + 2 failed + recovery), got %d", gotDials)
+	}
+	if len(gotSkips) < 3 || !gotSkips[0] || gotSkips[1] || gotSkips[2] {
+		t.Fatalf("expected SkipUnreachableRelays=[true, false, false], got %v", gotSkips)
+	}
+}
+
 func TestViewerNetworkConfigAndReconnectIPC(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
