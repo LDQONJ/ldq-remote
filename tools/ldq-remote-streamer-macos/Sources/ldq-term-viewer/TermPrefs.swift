@@ -87,13 +87,15 @@ struct TermPrefs: Codable {
     var winWidthDip: Int = 980
     var winHeightDip: Int = 620
     var winMaximized: Bool = false
+    var winX: Double? = nil
+    var winTopY: Double? = nil
 
     private enum CodingKeys: String, CodingKey {
         case themeOverride, colorSchemeId, contrastBoost, cursorStyle
         case fontSizePt, fontSize, lineHeight, cellWidth, termFontLatin, termFontCjk
         case autoCopySelection, inlineSuggestEnabled, notifyEnabled, notifyAttention, notifyDesktop, notifyTabBadge, notifySound, notifyOnBell
         case floatOnLeft, floatYFraction
-        case winWidthDip, winHeightDip, winMaximized
+        case winWidthDip, winHeightDip, winMaximized, winX, winTopY
     }
 
     init() {}
@@ -126,6 +128,8 @@ struct TermPrefs: Codable {
         winWidthDip = try c.decodeIfPresent(Int.self, forKey: .winWidthDip) ?? winWidthDip
         winHeightDip = try c.decodeIfPresent(Int.self, forKey: .winHeightDip) ?? winHeightDip
         winMaximized = try c.decodeIfPresent(Bool.self, forKey: .winMaximized) ?? winMaximized
+        winX = try c.decodeIfPresent(Double.self, forKey: .winX)
+        winTopY = try c.decodeIfPresent(Double.self, forKey: .winTopY)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -153,6 +157,8 @@ struct TermPrefs: Codable {
         try c.encode(winWidthDip, forKey: .winWidthDip)
         try c.encode(winHeightDip, forKey: .winHeightDip)
         try c.encode(winMaximized, forKey: .winMaximized)
+        try c.encodeIfPresent(winX, forKey: .winX)
+        try c.encodeIfPresent(winTopY, forKey: .winTopY)
     }
 
     mutating func sanitize() {
@@ -180,6 +186,14 @@ struct TermPrefs: Codable {
         }
         winWidthDip = min(4096, max(560, winWidthDip))
         winHeightDip = min(2160, max(360, winHeightDip))
+        if let x = winX, let topY = winTopY, x.isFinite, topY.isFinite,
+           abs(x) <= 32768.0, abs(topY) <= 32768.0 {
+            winX = x.rounded()
+            winTopY = topY.rounded()
+        } else {
+            winX = nil
+            winTopY = nil
+        }
     }
 
     static func prefsURL() -> URL {

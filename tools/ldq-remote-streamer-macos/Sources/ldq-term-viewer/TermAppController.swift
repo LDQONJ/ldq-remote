@@ -185,6 +185,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private let socket = TermSocketClient()
     private var window: NSWindow?
+    private var lastNormalFrame: NSRect?
     private let rootView = NSView()
     private let tabBar = TermTabBarView()
     private let canvas = TermCanvasView()
@@ -607,7 +608,44 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         win.isMovableByWindowBackground = false
         win.minSize = NSSize(width: 560, height: 360)
         win.delegate = self
-        win.center()
+        if let savedX = prefs.winX, let savedTopY = prefs.winTopY, !NSScreen.screens.isEmpty {
+            let curW = Double(win.frame.width)
+            let curH = Double(win.frame.height)
+            let proposedY = savedTopY - curH
+            let cx = savedX + curW * 0.5
+            let cy = proposedY + curH * 0.5
+            var bestVF = NSScreen.screens[0].visibleFrame
+            var bestArea = -1.0
+            var bestDistSq = Double.greatestFiniteMagnitude
+            for scr in NSScreen.screens {
+                let vf = scr.visibleFrame
+                let ix0 = max(savedX, Double(vf.minX))
+                let iy0 = max(proposedY, Double(vf.minY))
+                let ix1 = min(savedX + curW, Double(vf.maxX))
+                let iy1 = min(proposedY + curH, Double(vf.maxY))
+                let area = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                let clampedX = min(max(cx, Double(vf.minX)), Double(vf.maxX))
+                let clampedY = min(max(cy, Double(vf.minY)), Double(vf.maxY))
+                let dx = cx - clampedX
+                let dy = cy - clampedY
+                let distSq = dx * dx + dy * dy
+                if area > bestArea + 0.5 || (abs(area - bestArea) <= 0.5 && distSq < bestDistSq) {
+                    bestArea = area
+                    bestDistSq = distSq
+                    bestVF = vf
+                }
+            }
+            let safeW = min(max(560.0, curW), max(560.0, Double(bestVF.width)))
+            let safeH = min(max(360.0, curH), max(360.0, Double(bestVF.height)))
+            let maxX = max(Double(bestVF.minX), Double(bestVF.maxX) - safeW)
+            let maxY = max(Double(bestVF.minY), Double(bestVF.maxY) - safeH)
+            let clampedX = min(max(savedX, Double(bestVF.minX)), maxX).rounded()
+            let clampedY = min(max(proposedY, Double(bestVF.minY)), maxY).rounded()
+            win.setFrame(NSRect(x: clampedX, y: clampedY, width: safeW.rounded(), height: safeH.rounded()), display: false)
+        } else {
+            win.center()
+        }
+        lastNormalFrame = win.frame
         applyWindowAppearance(win)
 
         rootView.wantsLayer = true
@@ -676,7 +714,23 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func windowDidResize(_ notification: Notification) {
         _ = notification
+        captureNormalFrame()
         layoutSubviews()
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        _ = notification
+        captureNormalFrame()
+    }
+
+    private func captureNormalFrame() {
+        guard let win = window,
+              !win.isZoomed,
+              !win.isMiniaturized,
+              !win.styleMask.contains(.fullScreen) else { return }
+        if win.frame.width >= 560, win.frame.height >= 360 {
+            lastNormalFrame = win.frame
+        }
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -718,10 +772,16 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     private func saveWindowGeometry() {
         guard let win = window else { return }
-        prefs.winMaximized = win.isZoomed
-        if !win.isZoomed {
-            prefs.winWidthDip = max(560, Int(win.frame.width.rounded()))
-            prefs.winHeightDip = max(360, Int(win.frame.height.rounded()))
+        let isNormal = !win.isZoomed && !win.isMiniaturized && !win.styleMask.contains(.fullScreen)
+        prefs.winMaximized = !win.styleMask.contains(.fullScreen) && win.isZoomed
+        let frameToSave = isNormal ? win.frame : lastNormalFrame
+        if let f = frameToSave {
+            prefs.winWidthDip = max(560, Int(f.width.rounded()))
+            prefs.winHeightDip = max(360, Int(f.height.rounded()))
+            if f.origin.x.isFinite && f.maxY.isFinite {
+                prefs.winX = Double(f.origin.x.rounded())
+                prefs.winTopY = Double(f.maxY.rounded())
+            }
         }
         prefs.save()
     }

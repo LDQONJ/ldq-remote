@@ -45,6 +45,9 @@ struct TermPrefs {
   int winWidth = 980;
   int winHeight = 640;
   bool winMaximized = false;
+  bool hasWinPos = false;
+  int winX = 0;
+  int winY = 0;
 };
 
 struct HudPalette {
@@ -234,6 +237,11 @@ inline TermPrefs loadTermPrefs() {
   p.winWidth = std::clamp(static_cast<int>(v.getNumber("winWidth", 980)), 520, 3840);
   p.winHeight = std::clamp(static_cast<int>(v.getNumber("winHeight", 640)), 320, 2160);
   p.winMaximized = v.getBool("winMaximized", false);
+  if (v.objVal.find("winX") != v.objVal.end() && v.objVal.find("winY") != v.objVal.end()) {
+    p.winX = std::clamp(static_cast<int>(v.getNumber("winX", 0)), -32768, 32768);
+    p.winY = std::clamp(static_cast<int>(v.getNumber("winY", 0)), -32768, 32768);
+    p.hasWinPos = true;
+  }
   return p;
 }
 
@@ -263,8 +271,13 @@ inline void saveTermPrefs(const TermPrefs& p) {
       << "  \"floatYFraction\": " << p.floatYFraction << ",\n"
       << "  \"winWidth\": " << p.winWidth << ",\n"
       << "  \"winHeight\": " << p.winHeight << ",\n"
-      << "  \"winMaximized\": " << (p.winMaximized ? "true" : "false") << "\n"
-      << "}\n";
+      << "  \"winMaximized\": " << (p.winMaximized ? "true" : "false");
+  if (p.hasWinPos) {
+    oss << ",\n"
+        << "  \"winX\": " << std::clamp(p.winX, -32768, 32768) << ",\n"
+        << "  \"winY\": " << std::clamp(p.winY, -32768, 32768);
+  }
+  oss << "\n}\n";
   std::ofstream ofs(path, std::ios::trunc);
   if (ofs) ofs << oss.str();
 }

@@ -998,6 +998,89 @@ class TermViewerApp {
     return true;
   }
 
+  static bool isWaylandSession() {
+    GdkDisplay* disp = gdk_display_get_default();
+    if (!disp) return false;
+    return g_strcmp0(G_OBJECT_TYPE_NAME(disp), "GdkWaylandDisplay") == 0;
+  }
+
+  static bool clampPosToGdkMonitors(int savedX, int savedY, int winW, int winH, int& outX, int& outY) {
+    GdkDisplay* disp = gdk_display_get_default();
+    if (!disp) {
+      outX = savedX;
+      outY = savedY;
+      return false;
+    }
+    const int n = gdk_display_get_n_monitors(disp);
+    if (n <= 0) {
+      outX = savedX;
+      outY = savedY;
+      return false;
+    }
+    const int w = std::max(1, winW);
+    const int h = std::max(1, winH);
+    const double cx = savedX + w * 0.5;
+    const double cy = savedY + h * 0.5;
+    GdkRectangle bestWork{};
+    bool hasBest = false;
+    double bestArea = -1.0;
+    double bestDistSq = 1e30;
+    for (int i = 0; i < n; ++i) {
+      GdkMonitor* mon = gdk_display_get_monitor(disp, i);
+      if (!mon) continue;
+      GdkRectangle work{};
+      gdk_monitor_get_workarea(mon, &work);
+      if (work.width <= 0 || work.height <= 0) {
+        gdk_monitor_get_geometry(mon, &work);
+      }
+      if (work.width <= 0 || work.height <= 0) continue;
+      const int ix0 = std::max(savedX, work.x);
+      const int iy0 = std::max(savedY, work.y);
+      const int ix1 = std::min(savedX + w, work.x + work.width);
+      const int iy1 = std::min(savedY + h, work.y + work.height);
+      const double area = static_cast<double>(std::max(0, ix1 - ix0)) *
+                          static_cast<double>(std::max(0, iy1 - iy0));
+      const double clx = std::clamp(cx, static_cast<double>(work.x), static_cast<double>(work.x + work.width));
+      const double cly = std::clamp(cy, static_cast<double>(work.y), static_cast<double>(work.y + work.height));
+      const double dx = cx - clx;
+      const double dy = cy - cly;
+      const double distSq = dx * dx + dy * dy;
+      if (!hasBest || area > bestArea + 0.5 || (std::fabs(area - bestArea) <= 0.5 && distSq < bestDistSq)) {
+        hasBest = true;
+        bestArea = area;
+        bestDistSq = distSq;
+        bestWork = work;
+      }
+    }
+    if (!hasBest) {
+      outX = savedX;
+      outY = savedY;
+      return false;
+    }
+    const int maxX = std::max(bestWork.x, bestWork.x + bestWork.width - w);
+    const int maxY = std::max(bestWork.y, bestWork.y + bestWork.height - h);
+    outX = std::clamp(savedX, bestWork.x, maxX);
+    outY = std::clamp(savedY, bestWork.y, maxY);
+    return true;
+  }
+
+  void captureWindowPosBeforeClose() {
+    if (!window_ || isWaylandSession() || win_maximized_ || !gtk_widget_get_mapped(window_)) return;
+    GdkWindow* gw = gtk_widget_get_window(window_);
+    GdkWindowState st = gw ? gdk_window_get_state(gw) : static_cast<GdkWindowState>(0);
+    const GdkWindowState nonNormal = static_cast<GdkWindowState>(
+        GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_ICONIFIED |
+        GDK_WINDOW_STATE_TILED | GDK_WINDOW_STATE_TOP_TILED | GDK_WINDOW_STATE_BOTTOM_TILED |
+        GDK_WINDOW_STATE_LEFT_TILED | GDK_WINDOW_STATE_RIGHT_TILED);
+    if ((st & nonNormal) == 0) {
+      int wx = 0, wy = 0;
+      gtk_window_get_position(GTK_WINDOW(window_), &wx, &wy);
+      prefs_.winX = wx;
+      prefs_.winY = wy;
+      prefs_.hasWinPos = true;
+    }
+  }
+
   void shutdown() {
     if (shutting_down_) return;
     shutting_down_ = true;
@@ -1638,6 +1721,12 @@ class TermViewerApp {
     gtk_window_set_title(GTK_WINDOW(window_), local_mode ? "LDQ 本机终端" : "LDQ 远程终端");
     gtk_window_set_default_size(GTK_WINDOW(window_), prefs_.winWidth, prefs_.winHeight);
     gtk_widget_set_size_request(window_, 520, 320);
+    if (!isWaylandSession() && prefs_.hasWinPos) {
+      int targetX = prefs_.winX;
+      int targetY = prefs_.winY;
+      clampPosToGdkMonitors(prefs_.winX, prefs_.winY, prefs_.winWidth, prefs_.winHeight, targetX, targetY);
+      gtk_window_move(GTK_WINDOW(window_), targetX, targetY);
+    }
     if (prefs_.winMaximized) gtk_window_maximize(GTK_WINDOW(window_));
 
     // Integrated single-strip CSD titlebar packed inside root (NOT passed to gtk_window_set_titlebar)
@@ -1997,6 +2086,13 @@ class TermViewerApp {
           self->prefs_.winWidth = ww;
           self->prefs_.winHeight = wh;
         }
+        if (!isWaylandSession() && gtk_widget_get_mapped(w)) {
+          int wx = 0, wy = 0;
+          gtk_window_get_position(GTK_WINDOW(w), &wx, &wy);
+          self->prefs_.winX = wx;
+          self->prefs_.winY = wy;
+          self->prefs_.hasWinPos = true;
+        }
       }
       return FALSE;
     };
@@ -2017,6 +2113,14 @@ class TermViewerApp {
       }
     }), this);
     g_signal_connect(window_, "configure-event", G_CALLBACK(winCfgCb), this);
+    g_signal_connect(window_, "delete-event", G_CALLBACK(+[](GtkWidget*, GdkEvent*, gpointer data) -> gboolean {
+      auto* self = static_cast<TermViewerApp*>(data);
+      if (self) {
+        self->captureWindowPosBeforeClose();
+        saveTermPrefs(self->prefs_);
+      }
+      return FALSE;
+    }), this);
     g_signal_connect(window_, "destroy", G_CALLBACK(+[](GtkWidget*, gpointer data) {
       static_cast<TermViewerApp*>(data)->shutdown();
       gtk_main_quit();
@@ -4821,6 +4925,7 @@ class TermViewerApp {
     sendTabDetach(local_id);
     tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(idx));
     if (tabs_.empty()) {
+      captureWindowPosBeforeClose();
       gtk_widget_destroy(window_);
       return;
     }
@@ -5428,6 +5533,7 @@ class TermViewerApp {
       return;
     }
     if (msg_type == kMsgClose) {
+      captureWindowPosBeforeClose();
       if (window_) gtk_widget_destroy(window_);
       return;
     }

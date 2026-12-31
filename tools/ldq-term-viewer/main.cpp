@@ -364,15 +364,23 @@ public:
     wc.lpszClassName = L"LdqNativeTermWindow";
     RegisterClassExW(&wc);
 
-    POINT curPt{};
-    GetCursorPos(&curPt);
-    HMONITOR initMon = MonitorFromPoint(curPt, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR initMon = nullptr;
+    if (prefs_.hasWinPos) {
+      POINT savedPt{prefs_.winX + 40, prefs_.winY + 40};
+      initMon = MonitorFromPoint(savedPt, MONITOR_DEFAULTTONEAREST);
+    } else {
+      POINT curPt{};
+      GetCursorPos(&curPt);
+      initMon = MonitorFromPoint(curPt, MONITOR_DEFAULTTOPRIMARY);
+    }
     MONITORINFO initMi{};
     initMi.cbSize = sizeof(initMi);
+    RECT initWork{0, 0, 1920, 1080};
     int workW = 1920, workH = 1080;
-    if (GetMonitorInfoW(initMon, &initMi)) {
-      workW = std::max(560, static_cast<int>(initMi.rcWork.right - initMi.rcWork.left));
-      workH = std::max(360, static_cast<int>(initMi.rcWork.bottom - initMi.rcWork.top));
+    if (initMon && GetMonitorInfoW(initMon, &initMi)) {
+      initWork = initMi.rcWork;
+      workW = std::max(560, static_cast<int>(initWork.right - initWork.left));
+      workH = std::max(360, static_cast<int>(initWork.bottom - initWork.top));
     }
     UINT sysDpi = GetDpiForSystem();
     float initScale = static_cast<float>(sysDpi ? sysDpi : 96) / 96.0f;
@@ -380,11 +388,19 @@ public:
                            static_cast<int>(std::lround(560 * initScale)), workW);
     int initH = std::clamp(static_cast<int>(std::lround(prefs_.winHeightDip * initScale)),
                            static_cast<int>(std::lround(360 * initScale)), workH);
+    int initX = CW_USEDEFAULT;
+    int initY = CW_USEDEFAULT;
+    if (prefs_.hasWinPos) {
+      const int maxX = std::max<int>(static_cast<int>(initWork.left), static_cast<int>(initWork.right) - initW);
+      const int maxY = std::max<int>(static_cast<int>(initWork.top), static_cast<int>(initWork.bottom) - initH);
+      initX = std::clamp(prefs_.winX, static_cast<int>(initWork.left), maxX);
+      initY = std::clamp(prefs_.winY, static_cast<int>(initWork.top), maxY);
+    }
 
     hwnd_ = CreateWindowExW(
         0, wc.lpszClassName, localMode_ ? L"LDQ 本机终端" : L"LDQ 远程终端",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-        CW_USEDEFAULT, CW_USEDEFAULT, initW, initH,
+        initX, initY, initW, initH,
         nullptr, nullptr, hInst_, this);
     if (!hwnd_) {
       if (localMutex_) { CloseHandle(localMutex_); localMutex_ = nullptr; }
@@ -414,7 +430,17 @@ public:
                                static_cast<int>(std::lround(560 * winScale)), wMax);
       int targetH = std::clamp(static_cast<int>(std::lround(prefs_.winHeightDip * winScale)),
                                static_cast<int>(std::lround(360 * winScale)), hMax);
-      if (std::abs(targetW - initW) > 1 || std::abs(targetH - initH) > 1) {
+      if (prefs_.hasWinPos) {
+        const int maxX = std::max<int>(static_cast<int>(winMi.rcWork.left), static_cast<int>(winMi.rcWork.right) - targetW);
+        const int maxY = std::max<int>(static_cast<int>(winMi.rcWork.top), static_cast<int>(winMi.rcWork.bottom) - targetH);
+        const int targetX = std::clamp(prefs_.winX, static_cast<int>(winMi.rcWork.left), maxX);
+        const int targetY = std::clamp(prefs_.winY, static_cast<int>(winMi.rcWork.top), maxY);
+        if (std::abs(targetW - initW) > 1 || std::abs(targetH - initH) > 1 ||
+            targetX != initX || targetY != initY) {
+          SetWindowPos(hwnd_, nullptr, targetX, targetY, targetW, targetH,
+                       SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+      } else if (std::abs(targetW - initW) > 1 || std::abs(targetH - initH) > 1) {
         SetWindowPos(hwnd_, nullptr, 0, 0, targetW, targetH,
                      SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
       }
@@ -621,11 +647,17 @@ private:
     if (s <= 0.1f) s = 1.0f;
     int nextW = prefs_.winWidthDip;
     int nextH = prefs_.winHeightDip;
+    bool nextHasPos = prefs_.hasWinPos;
+    int nextX = prefs_.winX;
+    int nextY = prefs_.winY;
     if (!zoomed) {
       RECT wr{};
       if (GetWindowRect(hwnd_, &wr)) {
         nextW = std::clamp(static_cast<int>(std::lround((wr.right - wr.left) / s)), 560, 4096);
         nextH = std::clamp(static_cast<int>(std::lround((wr.bottom - wr.top) / s)), 360, 2160);
+        nextX = std::clamp(static_cast<int>(wr.left), -32768, 32768);
+        nextY = std::clamp(static_cast<int>(wr.top), -32768, 32768);
+        nextHasPos = true;
       }
     } else {
       int nw = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
@@ -633,12 +665,27 @@ private:
       if (nw > 0 && nh > 0) {
         nextW = std::clamp(static_cast<int>(std::lround(nw / s)), 560, 4096);
         nextH = std::clamp(static_cast<int>(std::lround(nh / s)), 360, 2160);
+        HMONITOR mon = MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        int offX = 0, offY = 0;
+        if (mon && GetMonitorInfoW(mon, &mi)) {
+          offX = static_cast<int>(mi.rcWork.left - mi.rcMonitor.left);
+          offY = static_cast<int>(mi.rcWork.top - mi.rcMonitor.top);
+        }
+        nextX = std::clamp(static_cast<int>(wp.rcNormalPosition.left) + offX, -32768, 32768);
+        nextY = std::clamp(static_cast<int>(wp.rcNormalPosition.top) + offY, -32768, 32768);
+        nextHasPos = true;
       }
     }
-    if (nextW != prefs_.winWidthDip || nextH != prefs_.winHeightDip || zoomed != prefs_.winMaximized) {
+    if (nextW != prefs_.winWidthDip || nextH != prefs_.winHeightDip || zoomed != prefs_.winMaximized ||
+        nextHasPos != prefs_.hasWinPos || nextX != prefs_.winX || nextY != prefs_.winY) {
       prefs_.winWidthDip = nextW;
       prefs_.winHeightDip = nextH;
       prefs_.winMaximized = zoomed;
+      prefs_.hasWinPos = nextHasPos;
+      prefs_.winX = nextX;
+      prefs_.winY = nextY;
       savePrefs(prefs_);
     }
   }

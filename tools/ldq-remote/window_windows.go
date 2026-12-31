@@ -19,12 +19,15 @@ const (
 
 	swShow          = 5
 	swRestore       = 9
+	swShowMaximized = 3
 	smRemoteSession = 0x1000
 	asfwAny  uint32 = 0xFFFFFFFF
 
-	hwndNoTopMost  = ^uintptr(1) // -2
-	swpNoSize      = 0x0001
-	swpNoMove      = 0x0002
+	hwndNoTopMost         = ^uintptr(1) // -2
+	swpNoSize             = 0x0001
+	swpNoMove             = 0x0002
+	wpfRestoreToMaximized = 0x0002
+	monitorDefaultNearest = 2
 )
 
 var (
@@ -43,11 +46,30 @@ var (
 	procIsWindowWin              = user32WinDLL.NewProc("IsWindow")
 	procIsWindowVisibleWin       = user32WinDLL.NewProc("IsWindowVisible")
 	procIsIconicWin              = user32WinDLL.NewProc("IsIconic")
+	procIsZoomedWin              = user32WinDLL.NewProc("IsZoomed")
+	procGetWindowPlacementWin    = user32WinDLL.NewProc("GetWindowPlacement")
+	procGetWindowRectWin         = user32WinDLL.NewProc("GetWindowRect")
+	procMonitorFromRectWin       = user32WinDLL.NewProc("MonitorFromRect")
+	procGetMonitorInfoWWin       = user32WinDLL.NewProc("GetMonitorInfoW")
 	procGetClassNameW            = user32WinDLL.NewProc("GetClassNameW")
 	procGetWindowTextW           = user32WinDLL.NewProc("GetWindowTextW")
 	procAttachThreadInput        = user32WinDLL.NewProc("AttachThreadInput")
 	procGetCurrentThreadID       = kernel32WinDLL.NewProc("GetCurrentThreadId")
 )
+
+type winPoint struct {
+	X int32
+	Y int32
+}
+
+type windowPlacement struct {
+	Length           uint32
+	Flags            uint32
+	ShowCmd          uint32
+	PtMinPosition    winPoint
+	PtMaxPosition    winPoint
+	RcNormalPosition winRect
+}
 
 type windowEnumState struct {
 	targetPID   uint32
@@ -308,4 +330,168 @@ func bringWindowToForeground(hwnd windows.Handle) bool {
 func isDesktopRemoteSession() bool {
 	r, _, _ := procGetSystemMetrics.Call(uintptr(smRemoteSession))
 	return r != 0
+}
+
+func mulDivInt(n, num, den int) int {
+	if den == 0 {
+		return n
+	}
+	v := int64(n) * int64(num)
+	if v >= 0 {
+		return int((v + int64(den)/2) / int64(den))
+	}
+	return int((v - int64(den)/2) / int64(den))
+}
+
+func getWindowDPIOr96(hwnd windows.Handle) int {
+	if hwnd != 0 && procGetDpiForWnd.Find() == nil {
+		if dpi, _, _ := procGetDpiForWnd.Call(uintptr(hwnd)); dpi > 0 {
+			return int(dpi)
+		}
+	}
+	return 96
+}
+
+func getMonitorDPIOrFallback(mon windows.Handle, fallback int) int {
+	if fallback <= 0 {
+		fallback = 96
+	}
+	if mon != 0 && procGetDpiForMonitorPriv.Find() == nil {
+		var dx, dy uint32
+		if hr, _, _ := procGetDpiForMonitorPriv.Call(
+			uintptr(mon), uintptr(mdtEffectiveDpi),
+			uintptr(unsafe.Pointer(&dx)), uintptr(unsafe.Pointer(&dy)),
+		); hr == 0 && dx > 0 {
+			return int(dx)
+		}
+	}
+	return fallback
+}
+
+func resolvePlacementScreenOrigin(wp windowPlacement) (int, int, int) {
+	mon, _, _ := procMonitorFromRectWin.Call(uintptr(unsafe.Pointer(&wp.RcNormalPosition)), monitorDefaultNearest)
+	offX, offY := 0, 0
+	if mon != 0 {
+		var mi monitorInfo
+		mi.CbSize = uint32(unsafe.Sizeof(mi))
+		if ok, _, _ := procGetMonitorInfoWWin.Call(mon, uintptr(unsafe.Pointer(&mi))); ok != 0 {
+			offX = int(mi.RcWork.Left - mi.RcMonitor.Left)
+			offY = int(mi.RcWork.Top - mi.RcMonitor.Top)
+		}
+	}
+	return int(wp.RcNormalPosition.Left) + offX, int(wp.RcNormalPosition.Top) + offY, getMonitorDPIOrFallback(windows.Handle(mon), 96)
+}
+
+func applyOwnMainWindowGeometry(title string, saved windowGeometry, hasSaved bool, _ bool) bool {
+	hwnd := findOwnMainWindow(title)
+	if hwnd == 0 {
+		return false
+	}
+	if !hasSaved {
+		return true
+	}
+	dpi := getWindowDPIOr96(hwnd)
+	winW := mulDivInt(saved.Width, dpi, 96)
+	winH := mulDivInt(saved.Height, dpi, 96)
+	minWinW := mulDivInt(minMainWindowWidth, dpi, 96)
+	minWinH := mulDivInt(minMainWindowHeight, dpi, 96)
+	if !saved.HasPos {
+		return true
+	}
+
+	probe := winRect{
+		Left:   int32(saved.X),
+		Top:    int32(saved.Y),
+		Right:  int32(saved.X + winW),
+		Bottom: int32(saved.Y + winH),
+	}
+	mon, _, _ := procMonitorFromRectWin.Call(uintptr(unsafe.Pointer(&probe)), monitorDefaultNearest)
+	var mi monitorInfo
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	if mon == 0 {
+		return true
+	}
+	if ok, _, _ := procGetMonitorInfoWWin.Call(mon, uintptr(unsafe.Pointer(&mi))); ok == 0 {
+		return true
+	}
+	monDPI := getMonitorDPIOrFallback(windows.Handle(mon), dpi)
+	winW = mulDivInt(saved.Width, monDPI, 96)
+	winH = mulDivInt(saved.Height, monDPI, 96)
+	minWinW = mulDivInt(minMainWindowWidth, monDPI, 96)
+	minWinH = mulDivInt(minMainWindowHeight, monDPI, 96)
+	workW := int(mi.RcWork.Right - mi.RcWork.Left)
+	workH := int(mi.RcWork.Bottom - mi.RcWork.Top)
+	maxW := workW
+	if maxW < minWinW {
+		maxW = minWinW
+	}
+	maxH := workH
+	if maxH < minWinH {
+		maxH = minWinH
+	}
+	winW = clampInt(winW, minWinW, maxW)
+	winH = clampInt(winH, minWinH, maxH)
+	targetX, targetY := clampWindowPosToRect(
+		saved.X, saved.Y, winW, winH,
+		int(mi.RcWork.Left), int(mi.RcWork.Top),
+		int(mi.RcWork.Right), int(mi.RcWork.Bottom),
+	)
+	_, _, _ = procSetWindowPosWin.Call(
+		uintptr(hwnd), 0,
+		uintptr(int32(targetX)), uintptr(int32(targetY)),
+		uintptr(int32(winW)), uintptr(int32(winH)),
+		swpNoZOrder|swpNoActivate,
+	)
+	return true
+}
+
+func captureOwnMainWindowGeometry(title string) (windowGeometry, bool) {
+	hwnd := findOwnMainWindow(title)
+	if hwnd == 0 || !isWindowVisible(hwnd) {
+		return windowGeometry{}, false
+	}
+	var wp windowPlacement
+	wp.Length = uint32(unsafe.Sizeof(wp))
+	if ok, _, _ := procGetWindowPlacementWin.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&wp))); ok == 0 {
+		return windowGeometry{}, false
+	}
+	zoomedR, _, _ := procIsZoomedWin.Call(uintptr(hwnd))
+	maximized := zoomedR != 0 || wp.ShowCmd == swShowMaximized || (wp.Flags&wpfRestoreToMaximized) != 0
+
+	var pxW, pxH, posX, posY, dpi int
+	hasPos := false
+	if !maximized && !isWindowIconic(hwnd) {
+		var wr winRect
+		if ok, _, _ := procGetWindowRectWin.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&wr))); ok != 0 {
+			pxW = int(wr.Right - wr.Left)
+			pxH = int(wr.Bottom - wr.Top)
+			posX = int(wr.Left)
+			posY = int(wr.Top)
+			dpi = getWindowDPIOr96(hwnd)
+			hasPos = pxW > 0 && pxH > 0
+		}
+	}
+	if pxW <= 0 || pxH <= 0 {
+		pxW = int(wp.RcNormalPosition.Right - wp.RcNormalPosition.Left)
+		pxH = int(wp.RcNormalPosition.Bottom - wp.RcNormalPosition.Top)
+		if pxW > 0 && pxH > 0 {
+			posX, posY, dpi = resolvePlacementScreenOrigin(wp)
+			hasPos = true
+		}
+	}
+	if pxW <= 0 || pxH <= 0 {
+		return windowGeometry{}, false
+	}
+	if dpi <= 0 {
+		dpi = getWindowDPIOr96(hwnd)
+	}
+	g := windowGeometry{
+		Width:     mulDivInt(pxW, 96, dpi),
+		Height:    mulDivInt(pxH, 96, dpi),
+		Maximized: maximized,
+		HasPos:    hasPos,
+		X:         posX,
+		Y:         posY,
+	}
+	return normalizeWindowGeometry(g)
 }

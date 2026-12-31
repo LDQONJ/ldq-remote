@@ -46,6 +46,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private var isFullscreenMode: Bool = false
     private var windowedFrame: NSRect?
     private var lastNormalContentSize: NSSize?
+    private var lastNormalWindowFrame: NSRect?
     private var startZoomed: Bool = false
     private var windowReadyForSave: Bool = false
     private var windowGeometrySaved: Bool = false
@@ -88,6 +89,8 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     private static func swapCmdCtrlDefaultsKey(for profileId: String) -> String {
         profileId.isEmpty ? "ldq.viewer.swapCmdCtrl.default" : "ldq.viewer.swapCmdCtrl.\(profileId)"
     }
+
+    private static let lastWindowPositionDefaultsKey = "ldq.viewer.lastWindowPosition"
 
     private static func windowSizeDefaultsKey(for profileId: String, isHostAndroid: Bool) -> String {
         if !profileId.isEmpty {
@@ -315,6 +318,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
     func windowDidMove(_ notification: Notification) {
         _ = notification
         clampLiveFrameOriginIfNeeded()
+        captureNormalContentSize()
         hudController.layoutOverlaySubviews()
     }
 
@@ -910,6 +914,35 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
             backing: .buffered,
             defer: false
         )
+        if let savedPos = UserDefaults.standard.dictionary(forKey: Self.lastWindowPositionDefaultsKey),
+           let savedX = (savedPos["x"] as? NSNumber)?.doubleValue,
+           let savedTopY = (savedPos["topY"] as? NSNumber)?.doubleValue,
+           savedX.isFinite, savedTopY.isFinite {
+            let curFrame = win.frame
+            let proposedY = savedTopY - Double(curFrame.height)
+            let visibleRects = activeDisplayScreens().map { scr -> ViewerWindowRect in
+                let vf = scr.visibleFrame
+                return ViewerWindowRect(
+                    x: Double(vf.minX),
+                    y: Double(vf.minY),
+                    width: Double(vf.width),
+                    height: Double(vf.height)
+                )
+            }
+            let constrained = constrainWindowFrameToActiveVisibleScreens(
+                proposedX: savedX,
+                proposedY: proposedY,
+                proposedW: Double(curFrame.width),
+                proposedH: Double(curFrame.height),
+                activeVisibleScreens: visibleRects,
+                strictBounds: true
+            )
+            win.setFrame(
+                NSRect(x: constrained.x, y: constrained.y, width: constrained.width, height: constrained.height),
+                display: false
+            )
+        }
+        lastNormalWindowFrame = win.frame
         win.title = resolvedWindowTitle()
         win.titleVisibility = .visible
         win.titlebarAppearsTransparent = false
@@ -2291,6 +2324,7 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         let sz = mainWindow.contentRect(forFrameRect: mainWindow.frame).size
         if sz.width >= 180.0, sz.height >= 240.0 {
             lastNormalContentSize = sz
+            lastNormalWindowFrame = mainWindow.frame
         }
     }
 
@@ -2300,10 +2334,19 @@ final class ViewerAppController: NSObject, NSApplicationDelegate, NSWindowDelega
         let inNormal = !isFullscreenMode && !mainWindow.styleMask.contains(.fullScreen) && !inPipMode
         let zoomed = inNormal && mainWindow.isZoomed
         let size: NSSize?
+        let normalFrame: NSRect?
         if inNormal && !mainWindow.isZoomed && !mainWindow.isMiniaturized {
             size = mainWindow.contentRect(forFrameRect: mainWindow.frame).size
+            normalFrame = mainWindow.frame
         } else {
             size = lastNormalContentSize
+            normalFrame = lastNormalWindowFrame ?? windowedFrame
+        }
+        if let nf = normalFrame, nf.origin.x.isFinite, nf.maxY.isFinite {
+            UserDefaults.standard.set([
+                "x": Double(nf.origin.x.rounded()),
+                "topY": Double(nf.maxY.rounded()),
+            ], forKey: Self.lastWindowPositionDefaultsKey)
         }
         guard let sz = size, sz.width >= 180.0, sz.height >= 240.0 else { return }
         let key = Self.windowSizeDefaultsKey(for: config.profileId, isHostAndroid: config.isHostAndroid)

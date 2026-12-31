@@ -190,10 +190,13 @@ type App struct {
 	dockOpenMu           sync.Mutex
 	pendingDockOpenFiles []string
 
-	uiMu               sync.Mutex
-	uiPrefsLoaded      bool
-	uiPrefs            uiPreferences
-	systemLightThemeFn func() bool
+	uiMu                 sync.Mutex
+	uiPrefsLoaded        bool
+	uiPrefs              uiPreferences
+	systemLightThemeFn   func() bool
+	windowGeomMu         sync.Mutex
+	windowGeomRestored   bool
+	pendingStartMaximize atomic.Bool
 
 	autoBootstrapOnce    sync.Once
 	controlNotifyTracker remoteControlNotifyTracker
@@ -249,6 +252,7 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	platformInitWindowVisibility(a.startMinimized)
 	platformInstallWebViewDragGuard()
+	a.restoreMainWindowGeometry(!a.startMinimized && stdruntime.GOOS != "windows")
 	tray, err := StartTray(TrayCallbacks{
 		OnOpen:                   a.ShowWindow,
 		OnHide:                   a.HideToTray,
@@ -389,6 +393,7 @@ func (a *App) refreshTrayLightweight() {
 }
 
 func (a *App) shutdown(_ context.Context) {
+	a.persistCurrentMainWindowGeometry()
 	a.fileHelperMu.Lock()
 	edits := a.remoteFileEdits
 	a.remoteFileEdits = nil
@@ -421,6 +426,7 @@ func (a *App) shutdown(_ context.Context) {
 }
 
 func (a *App) onDomReady(_ context.Context) {
+	a.restoreMainWindowGeometry(!a.startMinimized && stdruntime.GOOS != "windows")
 	mode := a.GetUITheme()
 	a.applyNativeWindowTheme(mode, a.ResolveEffectiveIsLightTheme(mode))
 	if a.startMinimized || a.quitting.Load() || !a.windowVisible.Load() {
@@ -430,6 +436,7 @@ func (a *App) onDomReady(_ context.Context) {
 	if !a.initialShowDone.CompareAndSwap(false, true) {
 		return
 	}
+	a.applyPendingStartMaximizeIfNeeded()
 	seq := a.showSeq.Add(1)
 	go a.ensureForegroundWindowAfterShow(seq)
 }
@@ -450,6 +457,7 @@ func (a *App) ShowWindow() {
 	if a.ctx == nil {
 		return
 	}
+	a.restoreMainWindowGeometry(false)
 	a.setWindowVisible(true)
 	seq := a.showSeq.Add(1)
 	platformShowMainWindow()
@@ -457,6 +465,7 @@ func (a *App) ShowWindow() {
 		runtime.WindowUnminimise(a.ctx)
 	}
 	runtime.WindowShow(a.ctx)
+	a.applyPendingStartMaximizeIfNeeded()
 	mode := a.GetUITheme()
 	a.applyNativeWindowTheme(mode, a.ResolveEffectiveIsLightTheme(mode))
 	go a.ensureForegroundWindowAfterShow(seq)
@@ -464,6 +473,7 @@ func (a *App) ShowWindow() {
 }
 
 func (a *App) HideToTray() {
+	a.persistCurrentMainWindowGeometry()
 	a.HideExtendCascadeMenu()
 	a.showSeq.Add(1)
 	a.setWindowVisible(false)
@@ -475,6 +485,7 @@ func (a *App) HideToTray() {
 }
 
 func (a *App) onDarwinWindowClosedToTray() {
+	a.persistCurrentMainWindowGeometry()
 	a.HideExtendCascadeMenu()
 	a.showSeq.Add(1)
 	a.setWindowVisible(false)
@@ -581,6 +592,7 @@ func (a *App) QuitAll() {
 }
 
 func (a *App) QuitApp() {
+	a.persistCurrentMainWindowGeometry()
 	a.quitting.Store(true)
 	if a.extendCascade != nil {
 		a.extendCascade.Close()

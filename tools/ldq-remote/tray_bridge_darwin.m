@@ -3,6 +3,8 @@
 #import <Cocoa/Cocoa.h>
 #import <UserNotifications/UserNotifications.h>
 #import <objc/runtime.h>
+#include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -43,6 +45,156 @@ static id gLaunchObserver = nil;
 static IMP gOrigWindowShouldClose = NULL;
 static IMP gOrigAppShouldHandleReopen = NULL;
 static NSInteger gTrayDragToken = 0;
+static pthread_mutex_t gGeomMu = PTHREAD_MUTEX_INITIALIZER;
+static LdqDarwinWindowGeom gCachedWindowGeom;
+static LdqDarwinWindowGeom gPendingRestoreGeom;
+static BOOL gHasPendingRestore = NO;
+static BOOL gPendingRestoreHasSaved = NO;
+static BOOL gPendingRestoreApplyMax = NO;
+static BOOL gWindowGeomRestored = NO;
+static BOOL gWindowGeomObserved = NO;
+static NSRect gLastNormalFrame = {{0, 0}, {0, 0}};
+static NSWindow *gObservedWindow = nil;
+static id gGeomMoveObserver = nil;
+static id gGeomResizeObserver = nil;
+static id gGeomWillCloseObserver = nil;
+
+static void ldqCaptureWindowGeomOnMain(NSWindow *win) {
+    if (!win) {
+        return;
+    }
+    BOOL isFS = ([win styleMask] & NSWindowStyleMaskFullScreen) != 0;
+    BOOL isZoomed = !isFS && [win isZoomed];
+    BOOL isMini = [win isMiniaturized];
+    if (!isFS && !isZoomed && !isMini) {
+        NSRect f = [win frame];
+        if (f.size.width >= 200.0 && f.size.height >= 200.0) {
+            gLastNormalFrame = f;
+        }
+    }
+    NSRect ref = gLastNormalFrame;
+    if (ref.size.width < 200.0 || ref.size.height < 200.0) {
+        return;
+    }
+    pthread_mutex_lock(&gGeomMu);
+    gCachedWindowGeom.valid = true;
+    gCachedWindowGeom.width = (int)llround(ref.size.width);
+    gCachedWindowGeom.height = (int)llround(ref.size.height);
+    gCachedWindowGeom.maximized = isZoomed ? true : false;
+    gCachedWindowGeom.hasPos = (isfinite(ref.origin.x) && isfinite(NSMaxY(ref))) ? true : false;
+    gCachedWindowGeom.x = (int)llround(ref.origin.x);
+    gCachedWindowGeom.y = (int)llround(NSMaxY(ref));
+    pthread_mutex_unlock(&gGeomMu);
+}
+
+static void ldqApplyPendingRestoreOnMain(NSWindow *win) {
+    if (!win) {
+        return;
+    }
+    BOOL shouldApply = NO;
+    BOOL hasSaved = NO;
+    BOOL applyMax = NO;
+    LdqDarwinWindowGeom geom;
+    memset(&geom, 0, sizeof(geom));
+
+    pthread_mutex_lock(&gGeomMu);
+    if (gHasPendingRestore && !gWindowGeomRestored) {
+        shouldApply = YES;
+        hasSaved = gPendingRestoreHasSaved;
+        applyMax = gPendingRestoreApplyMax;
+        geom = gPendingRestoreGeom;
+        gWindowGeomRestored = YES;
+        gHasPendingRestore = NO;
+    }
+    pthread_mutex_unlock(&gGeomMu);
+
+    if (!shouldApply) {
+        return;
+    }
+    if (hasSaved) {
+        NSRect curFrame = [win frame];
+        double desiredW = geom.width >= 840 ? (double)geom.width : (double)curFrame.size.width;
+        double desiredH = geom.height >= 560 ? (double)geom.height : (double)curFrame.size.height;
+        if (geom.hasPos && [[NSScreen screens] count] > 0) {
+            double proposedY = (double)geom.y - desiredH;
+            double cx = (double)geom.x + desiredW * 0.5;
+            double cy = proposedY + desiredH * 0.5;
+            NSRect bestVF = [[[NSScreen screens] objectAtIndex:0] visibleFrame];
+            double bestArea = -1.0;
+            double bestDistSq = HUGE_VAL;
+            for (NSScreen *scr in [NSScreen screens]) {
+                NSRect vf = [scr visibleFrame];
+                double ix0 = fmax((double)geom.x, (double)NSMinX(vf));
+                double iy0 = fmax(proposedY, (double)NSMinY(vf));
+                double ix1 = fmin((double)geom.x + desiredW, (double)NSMaxX(vf));
+                double iy1 = fmin(proposedY + desiredH, (double)NSMaxY(vf));
+                double area = fmax(0.0, ix1 - ix0) * fmax(0.0, iy1 - iy0);
+                double clx = fmin(fmax(cx, (double)NSMinX(vf)), (double)NSMaxX(vf));
+                double cly = fmin(fmax(cy, (double)NSMinY(vf)), (double)NSMaxY(vf));
+                double dx = cx - clx;
+                double dy = cy - cly;
+                double distSq = dx * dx + dy * dy;
+                if (area > bestArea + 0.5 || (fabs(area - bestArea) <= 0.5 && distSq < bestDistSq)) {
+                    bestArea = area;
+                    bestDistSq = distSq;
+                    bestVF = vf;
+                }
+            }
+            double safeW = fmin(fmax(840.0, desiredW), fmax(840.0, (double)bestVF.size.width));
+            double safeH = fmin(fmax(560.0, desiredH), fmax(560.0, (double)bestVF.size.height));
+            double maxX = fmax((double)NSMinX(bestVF), (double)NSMaxX(bestVF) - safeW);
+            double maxY = fmax((double)NSMinY(bestVF), (double)NSMaxY(bestVF) - safeH);
+            double clampedX = round(fmin(fmax((double)geom.x, (double)NSMinX(bestVF)), maxX));
+            double clampedY = round(fmin(fmax(proposedY, (double)NSMinY(bestVF)), maxY));
+            [win setFrame:NSMakeRect(clampedX, clampedY, round(safeW), round(safeH)) display:NO];
+        }
+        gLastNormalFrame = [win frame];
+        ldqCaptureWindowGeomOnMain(win);
+        if (applyMax && geom.maximized && ![win isZoomed]) {
+            [win zoom:nil];
+            ldqCaptureWindowGeomOnMain(win);
+        }
+    } else {
+        gLastNormalFrame = [win frame];
+        ldqCaptureWindowGeomOnMain(win);
+    }
+}
+
+static void ldqEnsureWindowGeomObserversOnMain(NSWindow *win) {
+    if (!win) {
+        return;
+    }
+    if (gWindowGeomObserved && gObservedWindow == win) {
+        return;
+    }
+    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    if (gGeomMoveObserver) { [nc removeObserver:gGeomMoveObserver]; [gGeomMoveObserver release]; gGeomMoveObserver = nil; }
+    if (gGeomResizeObserver) { [nc removeObserver:gGeomResizeObserver]; [gGeomResizeObserver release]; gGeomResizeObserver = nil; }
+    if (gGeomWillCloseObserver) { [nc removeObserver:gGeomWillCloseObserver]; [gGeomWillCloseObserver release]; gGeomWillCloseObserver = nil; }
+    gObservedWindow = win;
+    gWindowGeomObserved = YES;
+    gGeomMoveObserver = [[nc addObserverForName:NSWindowDidMoveNotification
+                                         object:win
+                                          queue:[NSOperationQueue mainQueue]
+                                     usingBlock:^(NSNotification *note) {
+        NSWindow *w = (NSWindow *)[note object];
+        ldqCaptureWindowGeomOnMain(w);
+    }] retain];
+    gGeomResizeObserver = [[nc addObserverForName:NSWindowDidResizeNotification
+                                           object:win
+                                            queue:[NSOperationQueue mainQueue]
+                                       usingBlock:^(NSNotification *note) {
+        NSWindow *w = (NSWindow *)[note object];
+        ldqCaptureWindowGeomOnMain(w);
+    }] retain];
+    gGeomWillCloseObserver = [[nc addObserverForName:NSWindowWillCloseNotification
+                                              object:win
+                                               queue:[NSOperationQueue mainQueue]
+                                          usingBlock:^(NSNotification *note) {
+        NSWindow *w = (NSWindow *)[note object];
+        ldqCaptureWindowGeomOnMain(w);
+    }] retain];
+}
 
 static NSWindow *ldqFindWailsMainWindow(void) {
     if (!NSApp) {
@@ -64,6 +216,7 @@ static NSWindow *ldqFindWailsMainWindow(void) {
 static void ldqApplyHiddenAccessoryOnMain(void) {
     NSWindow *win = ldqFindWailsMainWindow();
     if (win) {
+        ldqCaptureWindowGeomOnMain(win);
         [win orderOut:nil];
     }
     if (NSApp && [NSApp activationPolicy] != NSApplicationActivationPolicyAccessory) {
@@ -179,6 +332,11 @@ static BOOL ldqHookedAppOpenFile(id self, SEL _cmd, NSApplication *sender, NSStr
 static void ldqEnsureCocoaLifecycleHooks(void) {
     if (!NSApp) {
         return;
+    }
+    NSWindow *hookWin = ldqFindWailsMainWindow();
+    if (hookWin) {
+        ldqApplyPendingRestoreOnMain(hookWin);
+        ldqEnsureWindowGeomObserversOnMain(hookWin);
     }
     if (!gWindowCloseHooked) {
         NSWindow *win = ldqFindWailsMainWindow();
@@ -773,6 +931,23 @@ void ldqDarwinTrayClose(void) {
                 [gLaunchObserver release];
                 gLaunchObserver = nil;
             }
+            if (gGeomMoveObserver) {
+                [[NSNotificationCenter defaultCenter] removeObserver:gGeomMoveObserver];
+                [gGeomMoveObserver release];
+                gGeomMoveObserver = nil;
+            }
+            if (gGeomResizeObserver) {
+                [[NSNotificationCenter defaultCenter] removeObserver:gGeomResizeObserver];
+                [gGeomResizeObserver release];
+                gGeomResizeObserver = nil;
+            }
+            if (gGeomWillCloseObserver) {
+                [[NSNotificationCenter defaultCenter] removeObserver:gGeomWillCloseObserver];
+                [gGeomWillCloseObserver release];
+                gGeomWillCloseObserver = nil;
+            }
+            gObservedWindow = nil;
+            gWindowGeomObserved = NO;
             if (gStatusItem) {
                 [[NSStatusBar systemStatusBar] removeStatusItem:gStatusItem];
                 [gStatusItem release];
@@ -842,4 +1017,35 @@ void ldqDarwinInitWindowVisibility(bool startMinimized) {
             }
         }
     });
+}
+
+void ldqDarwinRestoreWindowGeometry(LdqDarwinWindowGeom geom, bool hasSaved, bool applyMaximize) {
+    pthread_mutex_lock(&gGeomMu);
+    if (!gWindowGeomRestored) {
+        gPendingRestoreGeom = geom;
+        gPendingRestoreHasSaved = hasSaved ? YES : NO;
+        gPendingRestoreApplyMax = applyMaximize ? YES : NO;
+        gHasPendingRestore = YES;
+    }
+    pthread_mutex_unlock(&gGeomMu);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSWindow *win = ldqFindWailsMainWindow();
+            if (win) {
+                ldqApplyPendingRestoreOnMain(win);
+                ldqEnsureWindowGeomObserversOnMain(win);
+            }
+        }
+    });
+}
+
+bool ldqDarwinGetWindowGeometry(LdqDarwinWindowGeom *outGeom) {
+    if (!outGeom) {
+        return false;
+    }
+    pthread_mutex_lock(&gGeomMu);
+    *outGeom = gCachedWindowGeom;
+    bool ok = gCachedWindowGeom.valid;
+    pthread_mutex_unlock(&gGeomMu);
+    return ok;
 }

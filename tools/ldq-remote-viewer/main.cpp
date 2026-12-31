@@ -287,6 +287,20 @@ void persistViewerConfigToDesktop(ViewerApp* app) {
   }
 }
 
+void resolvePlacementNormalScreenOrigin(const WINDOWPLACEMENT& wp, int& outX, int& outY) {
+  HMONITOR mon = MonitorFromRect(&wp.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  int offX = 0;
+  int offY = 0;
+  if (mon && GetMonitorInfoW(mon, &mi)) {
+    offX = static_cast<int>(mi.rcWork.left - mi.rcMonitor.left);
+    offY = static_cast<int>(mi.rcWork.top - mi.rcMonitor.top);
+  }
+  outX = static_cast<int>(wp.rcNormalPosition.left) + offX;
+  outY = static_cast<int>(wp.rcNormalPosition.top) + offY;
+}
+
 void saveLastWindowGeometry(ViewerApp* app) {
   if (!app || !app->mainHwnd || !app->windowShown || app->windowGeometrySaved) return;
   app->windowGeometrySaved = true;
@@ -294,16 +308,25 @@ void saveLastWindowGeometry(ViewerApp* app) {
   bool maximized = false;
   int pxW = 0;
   int pxH = 0;
+  SavedWindowPos pos{};
   if (app->isFullscreen) {
     wp = app->savedPlacement;
     maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
     pxW = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
     pxH = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+    if (pxW > 0 && pxH > 0) {
+      resolvePlacementNormalScreenOrigin(wp, pos.x, pos.y);
+      pos.valid = true;
+    }
   } else if (app->isFloating) {
     wp = app->preFloatingFullscreen ? app->savedPlacement : app->preFloatingPlacement;
     maximized = (wp.showCmd == SW_SHOWMAXIMIZED);
     pxW = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
     pxH = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+    if (pxW > 0 && pxH > 0) {
+      resolvePlacementNormalScreenOrigin(wp, pos.x, pos.y);
+      pos.valid = true;
+    }
   } else if (GetWindowPlacement(app->mainHwnd, &wp)) {
     maximized = (IsZoomed(app->mainHwnd) != FALSE) || (wp.showCmd == SW_SHOWMAXIMIZED);
     if (!maximized && !IsIconic(app->mainHwnd)) {
@@ -311,11 +334,20 @@ void saveLastWindowGeometry(ViewerApp* app) {
       if (GetWindowRect(app->mainHwnd, &wr)) {
         pxW = wr.right - wr.left;
         pxH = wr.bottom - wr.top;
+        if (pxW > 0 && pxH > 0) {
+          pos.x = static_cast<int>(wr.left);
+          pos.y = static_cast<int>(wr.top);
+          pos.valid = true;
+        }
       }
     }
     if (pxW <= 0 || pxH <= 0) {
       pxW = wp.rcNormalPosition.right - wp.rcNormalPosition.left;
       pxH = wp.rcNormalPosition.bottom - wp.rcNormalPosition.top;
+      if (pxW > 0 && pxH > 0) {
+        resolvePlacementNormalScreenOrigin(wp, pos.x, pos.y);
+        pos.valid = true;
+      }
     }
   }
   if (pxW <= 0 || pxH <= 0) return;
@@ -325,7 +357,7 @@ void saveLastWindowGeometry(ViewerApp* app) {
   geom.heightDip = MulDiv(pxH, 96, dpi);
   geom.maximized = maximized;
   if (geom.widthDip < 200 || geom.heightDip < 200) return;
-  saveViewerWindowGeom(makeWindowPrefsKey(app->cfg.profileId, app->cfg.isAndroidHost()), geom);
+  saveViewerWindowGeomAndPos(makeWindowPrefsKey(app->cfg.profileId, app->cfg.isAndroidHost()), geom, pos);
 }
 
 void refreshHudState(ViewerApp* app) {
@@ -2592,17 +2624,37 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
       initH);
   int winW = std::min(initW + frameW, std::max(800, workW));
   int winH = std::min(initH + frameH + initNavH, std::max(600, workH));
+  const int minWinW = (cfg.isAndroidHost() ? 180 : 320) + frameW;
+  const int minWinH = 240 + frameH + initNavH;
   SavedWindowGeom savedGeom{};
   if (loadViewerWindowGeom(makeWindowPrefsKey(cfg.profileId, cfg.isAndroidHost()), savedGeom)) {
     const int sysDpi = querySystemDpi();
-    const int minWinW = (cfg.isAndroidHost() ? 180 : 320) + frameW;
-    const int minWinH = 240 + frameH + initNavH;
     winW = std::clamp(MulDiv(savedGeom.widthDip, sysDpi, 96), minWinW, std::max(minWinW, workW));
     winH = std::clamp(MulDiv(savedGeom.heightDip, sysDpi, 96), minWinH, std::max(minWinH, workH));
     app->startMaximized = savedGeom.maximized;
   }
   int winX = static_cast<int>(workRc.left) + std::max(0, (workW - winW) / 2);
   int winY = static_cast<int>(workRc.top) + std::max(0, (workH - winH) / 2);
+  SavedWindowPos savedPos{};
+  if (loadViewerLastWindowPos(savedPos) && savedPos.valid) {
+    RECT probe{savedPos.x, savedPos.y, savedPos.x + winW, savedPos.y + winH};
+    HMONITOR targetMon = MonitorFromRect(&probe, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    RECT targetWork = workRc;
+    if (targetMon && GetMonitorInfoW(targetMon, &mi)) {
+      targetWork = mi.rcWork;
+    }
+    const int monWorkW = std::max<int>(minWinW, static_cast<int>(targetWork.right - targetWork.left));
+    const int monWorkH = std::max<int>(minWinH, static_cast<int>(targetWork.bottom - targetWork.top));
+    winW = std::clamp(winW, minWinW, monWorkW);
+    winH = std::clamp(winH, minWinH, monWorkH);
+    clampWindowPosToWorkArea(
+        savedPos.x, savedPos.y, winW, winH,
+        static_cast<int>(targetWork.left), static_cast<int>(targetWork.top),
+        static_cast<int>(targetWork.right), static_cast<int>(targetWork.bottom),
+        winX, winY);
+  }
 
   const DWORD mainExStyle = app->isDirectStream ? WS_EX_NOREDIRECTIONBITMAP : 0;
   const DWORD mainStyle = WS_OVERLAPPEDWINDOW | (!app->isDirectStream ? WS_CLIPCHILDREN : 0);

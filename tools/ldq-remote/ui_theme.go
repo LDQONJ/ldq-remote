@@ -22,9 +22,10 @@ const (
 )
 
 type uiPreferences struct {
-	Theme       string `json:"theme"`
-	FontFamily  string `json:"fontFamily,omitempty"`
-	MeteredMode string `json:"meteredMode,omitempty"` // "auto" | "on" | "off"
+	Theme          string          `json:"theme"`
+	FontFamily     string          `json:"fontFamily,omitempty"`
+	MeteredMode    string          `json:"meteredMode,omitempty"` // "auto" | "on" | "off"
+	WindowGeometry *windowGeometry `json:"windowGeometry,omitempty"`
 }
 
 // SystemFontOption describes one installed OS font family available for UI rendering.
@@ -85,6 +86,13 @@ func (a *App) loadUIPrefsLocked() uiPreferences {
 		prefs.Theme = normalizeUIThemeMode(prefs.Theme)
 		prefs.FontFamily = normalizeUIFontFamily(prefs.FontFamily)
 		prefs.MeteredMode = tunnel.NormalizeMeteredMode(prefs.MeteredMode)
+		if prefs.WindowGeometry != nil {
+			if clean, ok := normalizeWindowGeometry(*prefs.WindowGeometry); ok {
+				prefs.WindowGeometry = &clean
+			} else {
+				prefs.WindowGeometry = nil
+			}
+		}
 		a.uiPrefs = prefs
 	}
 	return a.uiPrefs
@@ -94,6 +102,13 @@ func (a *App) saveUIPrefsLocked(prefs uiPreferences) error {
 	prefs.Theme = normalizeUIThemeMode(prefs.Theme)
 	prefs.FontFamily = normalizeUIFontFamily(prefs.FontFamily)
 	prefs.MeteredMode = tunnel.NormalizeMeteredMode(prefs.MeteredMode)
+	if prefs.WindowGeometry != nil {
+		if clean, ok := normalizeWindowGeometry(*prefs.WindowGeometry); ok {
+			prefs.WindowGeometry = &clean
+		} else {
+			prefs.WindowGeometry = nil
+		}
+	}
 	a.uiPrefs = prefs
 	a.uiPrefsLoaded = true
 	stateDir := a.resolveClientStateDir()

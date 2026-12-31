@@ -38,6 +38,9 @@ struct TermPrefs {
   int winWidthDip = 980;
   int winHeightDip = 620;
   bool winMaximized = false;
+  bool hasWinPos = false;
+  int winX = 0;
+  int winY = 0;
 };
 
 inline float clampSnapFontSizePt(double pt) {
@@ -146,6 +149,11 @@ inline TermPrefs loadPrefs() {
   p.winWidthDip = std::clamp(static_cast<int>(v.getInt("winWidthDip", p.winWidthDip)), 560, 4096);
   p.winHeightDip = std::clamp(static_cast<int>(v.getInt("winHeightDip", p.winHeightDip)), 360, 2160);
   p.winMaximized = v.getBool("winMaximized", p.winMaximized);
+  if (v.objVal.find("winX") != v.objVal.end() && v.objVal.find("winY") != v.objVal.end()) {
+    p.winX = std::clamp(static_cast<int>(v.getInt("winX", 0)), -32768, 32768);
+    p.winY = std::clamp(static_cast<int>(v.getInt("winY", 0)), -32768, 32768);
+    p.hasWinPos = true;
+  }
   return p;
 }
 
@@ -174,6 +182,10 @@ inline void savePrefs(const TermPrefs& p) {
   obj.objVal["winWidthDip"] = ldq::json::Value::number(p.winWidthDip);
   obj.objVal["winHeightDip"] = ldq::json::Value::number(p.winHeightDip);
   obj.objVal["winMaximized"] = ldq::json::Value::boolean(p.winMaximized);
+  if (p.hasWinPos) {
+    obj.objVal["winX"] = ldq::json::Value::number(std::clamp(p.winX, -32768, 32768));
+    obj.objVal["winY"] = ldq::json::Value::number(std::clamp(p.winY, -32768, 32768));
+  }
   std::string raw = ldq::json::stringify(obj);
   std::wstring path = getPrefsPath();
   std::wstring tmp = path + L".tmp";

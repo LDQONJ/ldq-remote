@@ -263,6 +263,66 @@ class RemoteViewerApp {
     return 0;
   }
 
+  static bool clampPosToGdkMonitors(int savedX, int savedY, int winW, int winH, int& outX, int& outY) {
+    GdkDisplay* disp = gdk_display_get_default();
+    if (!disp) {
+      outX = savedX;
+      outY = savedY;
+      return false;
+    }
+    const int n = gdk_display_get_n_monitors(disp);
+    if (n <= 0) {
+      outX = savedX;
+      outY = savedY;
+      return false;
+    }
+    const int w = std::max(1, winW);
+    const int h = std::max(1, winH);
+    const double cx = savedX + w * 0.5;
+    const double cy = savedY + h * 0.5;
+    GdkRectangle bestWork{};
+    bool hasBest = false;
+    double bestArea = -1.0;
+    double bestDistSq = 1e30;
+    for (int i = 0; i < n; ++i) {
+      GdkMonitor* mon = gdk_display_get_monitor(disp, i);
+      if (!mon) continue;
+      GdkRectangle work{};
+      gdk_monitor_get_workarea(mon, &work);
+      if (work.width <= 0 || work.height <= 0) {
+        gdk_monitor_get_geometry(mon, &work);
+      }
+      if (work.width <= 0 || work.height <= 0) continue;
+      const int ix0 = std::max(savedX, work.x);
+      const int iy0 = std::max(savedY, work.y);
+      const int ix1 = std::min(savedX + w, work.x + work.width);
+      const int iy1 = std::min(savedY + h, work.y + work.height);
+      const double area = static_cast<double>(std::max(0, ix1 - ix0)) *
+                          static_cast<double>(std::max(0, iy1 - iy0));
+      const double clx = std::clamp(cx, static_cast<double>(work.x), static_cast<double>(work.x + work.width));
+      const double cly = std::clamp(cy, static_cast<double>(work.y), static_cast<double>(work.y + work.height));
+      const double dx = cx - clx;
+      const double dy = cy - cly;
+      const double distSq = dx * dx + dy * dy;
+      if (!hasBest || area > bestArea + 0.5 || (std::fabs(area - bestArea) <= 0.5 && distSq < bestDistSq)) {
+        hasBest = true;
+        bestArea = area;
+        bestDistSq = distSq;
+        bestWork = work;
+      }
+    }
+    if (!hasBest) {
+      outX = savedX;
+      outY = savedY;
+      return false;
+    }
+    const int maxX = std::max(bestWork.x, bestWork.x + bestWork.width - w);
+    const int maxY = std::max(bestWork.y, bestWork.y + bestWork.height - h);
+    outX = std::clamp(savedX, bestWork.x, maxX);
+    outY = std::clamp(savedY, bestWork.y, maxY);
+    return true;
+  }
+
   void queryMonitorWorkArea(int& outW, int& outH) const {
     outW = 1920;
     outH = 1080;
@@ -697,6 +757,14 @@ class RemoteViewerApp {
     const bool isWayland = isWaylandDisplay();
     const int minW = minClientWidthDip();
     const int navH = androidBottomNavHeightPx();
+    // Never replace WM_NORMAL_HINTS via gdk_window_set_geometry_hints() before the window is
+    // mapped (or while initial saved position restore is pending): gdk_window_set_geometry_hints
+    // overwrites the entire XSizeHints struct and wipes GDK_HINT_USER_POS | GDK_HINT_POS |
+    // GDK_HINT_WIN_GRAVITY set by gtk_window_move() / gtk_window_set_position(), causing Mutter
+    // to ignore the saved position and drop the window at the top-left workarea corner.
+    if (!isWayland && (!gtk_widget_get_mapped(mainWin_) || restorePosPending_)) {
+      return;
+    }
     int aw = 0, ah = 0;
     const bool lockAspect = !isWayland && !fullscreen_ && !isMaximized_ && !isFloating_ &&
                             resolveLockedAndroidAspect(aw, ah) && aw > 0 && ah > 0;
@@ -706,7 +774,7 @@ class RemoteViewerApp {
       const int caH = gtk_widget_get_allocated_height(canvasArea_);
       const int gwW = gdk_window_get_width(gw);
       const int gwH = gdk_window_get_height(gw);
-      if (caW > 0 && caH > 0 && gwW >= caW && gwH >= caH) {
+      if (caW > 16 && caH > 16 && gwW >= caW && gwH >= caH) {
         const int fw = gwW - caW;
         const int fh = gwH - caH;
         if (!force &&
@@ -727,7 +795,8 @@ class RemoteViewerApp {
         GdkGeometry geom{};
         geom.min_width = fw + minW;
         geom.min_height = fh + 240 + navH;
-        GdkWindowHints hints = GDK_HINT_MIN_SIZE;
+        geom.win_gravity = GDK_GRAVITY_NORTH_WEST;
+        GdkWindowHints hints = static_cast<GdkWindowHints>(GDK_HINT_MIN_SIZE | GDK_HINT_WIN_GRAVITY);
         if (lockAspect) {
           const double ratio = static_cast<double>(aw) / static_cast<double>(ah);
           geom.base_width = fw;
@@ -740,11 +809,17 @@ class RemoteViewerApp {
         gdk_window_set_geometry_hints(gw, &geom, hints);
         return;
       }
+      return;
     }
     GdkGeometry geom{};
     geom.min_width = minW;
     geom.min_height = 240 + navH;
-    gtk_window_set_geometry_hints(GTK_WINDOW(mainWin_), canvasArea_, &geom, GDK_HINT_MIN_SIZE);
+    geom.win_gravity = GDK_GRAVITY_NORTH_WEST;
+    gtk_window_set_geometry_hints(
+        GTK_WINDOW(mainWin_),
+        canvasArea_,
+        &geom,
+        static_cast<GdkWindowHints>(GDK_HINT_MIN_SIZE | GDK_HINT_WIN_GRAVITY));
   }
 
   // ---------- Window Construction & Lifecycle ----------
@@ -811,7 +886,21 @@ class RemoteViewerApp {
     lastStableCanvasH_ = std::max(1, normalH_ - androidBottomNavHeightPx());
 
     gtk_window_set_default_size(GTK_WINDOW(mainWin_), normalW_, normalH_);
-    gtk_window_set_position(GTK_WINDOW(mainWin_), GTK_WIN_POS_CENTER);
+    SavedWindowPos savedPos{};
+    if (!isWaylandDisplay() && loadViewerLastWindowPos(savedPos) && savedPos.valid) {
+      int targetX = savedPos.x;
+      int targetY = savedPos.y;
+      clampPosToGdkMonitors(savedPos.x, savedPos.y, normalW_, normalH_ + 36, targetX, targetY);
+      gtk_window_move(GTK_WINDOW(mainWin_), targetX, targetY);
+      normalX_ = targetX;
+      normalY_ = targetY;
+      hasNormalPos_ = true;
+      restoreTargetX_ = targetX;
+      restoreTargetY_ = targetY;
+      restorePosPending_ = true;
+    } else {
+      gtk_window_set_position(GTK_WINDOW(mainWin_), GTK_WIN_POS_CENTER);
+    }
     gtk_widget_set_size_request(mainWin_, minClientW, 240);
 
     overlay_ = gtk_overlay_new();
@@ -909,6 +998,7 @@ class RemoteViewerApp {
     g_signal_connect(mainWin_, "composited-changed", G_CALLBACK(onCompositedChanged), this);
     g_signal_connect(mainWin_, "focus-in-event", G_CALLBACK(onFocusIn), this);
     g_signal_connect(mainWin_, "focus-out-event", G_CALLBACK(onFocusOut), this);
+    g_signal_connect(mainWin_, "map-event", G_CALLBACK(onMainMapEvent), this);
     g_signal_connect(mainWin_, "configure-event", G_CALLBACK(onMainConfigure), this);
     g_signal_connect(mainWin_, "key-press-event", G_CALLBACK(onKeyPress), this);
     g_signal_connect(mainWin_, "key-release-event", G_CALLBACK(onKeyRelease), this);
@@ -949,11 +1039,33 @@ class RemoteViewerApp {
 
   void persistWindowGeometry() {
     if (normalW_ < 200 || normalH_ < 200) return;
+    if (!isWaylandDisplay() && !fullscreen_ && !isMaximized_ && !isFloating_ &&
+        mainWin_ && gtk_widget_get_mapped(mainWin_)) {
+      GdkWindow* gw = gtk_widget_get_window(mainWin_);
+      GdkWindowState st = gw ? gdk_window_get_state(gw) : static_cast<GdkWindowState>(0);
+      const GdkWindowState nonNormal = static_cast<GdkWindowState>(
+          GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_ICONIFIED |
+          GDK_WINDOW_STATE_TILED | GDK_WINDOW_STATE_TOP_TILED | GDK_WINDOW_STATE_BOTTOM_TILED |
+          GDK_WINDOW_STATE_LEFT_TILED | GDK_WINDOW_STATE_RIGHT_TILED);
+      if ((st & nonNormal) == 0) {
+        int wx = 0, wy = 0;
+        gtk_window_get_position(GTK_WINDOW(mainWin_), &wx, &wy);
+        normalX_ = wx;
+        normalY_ = wy;
+        hasNormalPos_ = true;
+      }
+    }
     SavedWindowGeom g{};
     g.widthDip = normalW_;
     g.heightDip = normalH_;
     g.maximized = isMaximized_;
-    saveViewerWindowGeom(makeWindowPrefsKey(cfg_.profileId, cfg_.isAndroidHost()), g);
+    SavedWindowPos pos{};
+    if (!isWaylandDisplay() && hasNormalPos_) {
+      pos.x = normalX_;
+      pos.y = normalY_;
+      pos.valid = true;
+    }
+    saveViewerWindowGeomAndPos(makeWindowPrefsKey(cfg_.profileId, cfg_.isAndroidHost()), g, pos);
   }
 
   void installWindowRoundedCss(GdkScreen* screen) {
@@ -3463,14 +3575,56 @@ class RemoteViewerApp {
     return FALSE;
   }
 
+  static gboolean onMainMapEvent(GtkWidget*, GdkEvent*, gpointer data) {
+    auto* self = static_cast<RemoteViewerApp*>(data);
+    if (!self || self->isWaylandDisplay() || self->restoreIdleId_ != 0) return FALSE;
+    self->restoreIdleId_ = g_idle_add(+[](gpointer d) -> gboolean {
+      auto* app = static_cast<RemoteViewerApp*>(d);
+      if (!app) return G_SOURCE_REMOVE;
+      app->restoreIdleId_ = 0;
+      if (app->shuttingDown_ || !app->mainWin_) return G_SOURCE_REMOVE;
+      if (app->restorePosPending_) {
+        app->restorePosPending_ = false;
+        if (!app->fullscreen_ && !app->isMaximized_ && !app->isFloating_) {
+          int wx = 0, wy = 0;
+          gtk_window_get_position(GTK_WINDOW(app->mainWin_), &wx, &wy);
+          if (std::abs(wx - app->restoreTargetX_) > 2 || std::abs(wy - app->restoreTargetY_) > 2) {
+            gtk_window_move(GTK_WINDOW(app->mainWin_), app->restoreTargetX_, app->restoreTargetY_);
+          }
+          app->normalX_ = app->restoreTargetX_;
+          app->normalY_ = app->restoreTargetY_;
+          app->hasNormalPos_ = true;
+        }
+      }
+      app->syncX11AspectHints(true);
+      return G_SOURCE_REMOVE;
+    }, self);
+    return FALSE;
+  }
+
   static gboolean onMainConfigure(GtkWidget* w, GdkEventConfigure*, gpointer data) {
     auto* self = static_cast<RemoteViewerApp*>(data);
     if (!self->fullscreen_ && !self->isMaximized_ && !self->isFloating_) {
-      int ww = 0, wh = 0;
-      gtk_window_get_size(GTK_WINDOW(w), &ww, &wh);
-      if (ww >= self->minClientWidthDip() && wh >= 200) {
-        self->normalW_ = ww;
-        self->normalH_ = wh;
+      GdkWindow* gw = gtk_widget_get_window(w);
+      GdkWindowState st = gw ? gdk_window_get_state(gw) : static_cast<GdkWindowState>(0);
+      const GdkWindowState nonNormal = static_cast<GdkWindowState>(
+          GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN | GDK_WINDOW_STATE_ICONIFIED |
+          GDK_WINDOW_STATE_TILED | GDK_WINDOW_STATE_TOP_TILED | GDK_WINDOW_STATE_BOTTOM_TILED |
+          GDK_WINDOW_STATE_LEFT_TILED | GDK_WINDOW_STATE_RIGHT_TILED);
+      if ((st & nonNormal) == 0) {
+        int ww = 0, wh = 0;
+        gtk_window_get_size(GTK_WINDOW(w), &ww, &wh);
+        if (ww >= self->minClientWidthDip() && wh >= 200) {
+          self->normalW_ = ww;
+          self->normalH_ = wh;
+        }
+        if (!self->isWaylandDisplay() && !self->restorePosPending_ && gtk_widget_get_mapped(w)) {
+          int wx = 0, wy = 0;
+          gtk_window_get_position(GTK_WINDOW(w), &wx, &wy);
+          self->normalX_ = wx;
+          self->normalY_ = wy;
+          self->hasNormalPos_ = true;
+        }
       }
     }
     if (self->hudPanel_.isOpen() && self->hudPanel_.isDockedOutside()) {
@@ -3978,6 +4132,7 @@ class RemoteViewerApp {
 
     if (tickTimerId_ != 0) { g_source_remove(tickTimerId_); tickTimerId_ = 0; }
     if (resizeTimerId_ != 0) { g_source_remove(resizeTimerId_); resizeTimerId_ = 0; }
+    if (restoreIdleId_ != 0) { g_source_remove(restoreIdleId_); restoreIdleId_ = 0; }
     if (toastAnimTimerId_ != 0) { g_source_remove(toastAnimTimerId_); toastAnimTimerId_ = 0; }
     if (pipAutoHideTimerId_ != 0) { g_source_remove(pipAutoHideTimerId_); pipAutoHideTimerId_ = 0; }
     if (sizingEdge_ != 0) finishActiveAspectResize();
@@ -4057,6 +4212,13 @@ class RemoteViewerApp {
 
   int normalW_ = 1280;
   int normalH_ = 800;
+  int normalX_ = 0;
+  int normalY_ = 0;
+  bool hasNormalPos_ = false;
+  bool restorePosPending_ = false;
+  int restoreTargetX_ = 0;
+  int restoreTargetY_ = 0;
+  guint restoreIdleId_ = 0;
   int canvasW_ = 1280;
   int canvasH_ = 800;
   int lastStableCanvasW_ = 0;

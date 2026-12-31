@@ -92,12 +92,22 @@ func main() {
 	if initialIsLight {
 		bgCol = &options.RGBA{R: 244, G: 245, B: 247, A: 255}
 	}
+	initW, initH := app.initialMainWindowSize()
+	startState := options.Normal
+	if geom, ok := app.GetSavedWindowGeometry(); ok && geom.Maximized {
+		if *minimized {
+			app.pendingStartMaximize.Store(true)
+		} else if stdruntime.GOOS == "windows" {
+			startState = options.Maximised
+		}
+	}
 	appOpts := &options.App{
 		Title:             mainWindowTitle,
-		Width:             1020,
-		Height:            680,
-		MinWidth:          840,
-		MinHeight:         560,
+		Width:             initW,
+		Height:            initH,
+		MinWidth:          minMainWindowWidth,
+		MinHeight:         minMainWindowHeight,
+		WindowStartState:  startState,
 		StartHidden:       *minimized,
 		HideWindowOnClose: stdruntime.GOOS == "windows",
 		BackgroundColour:  bgCol,
@@ -114,6 +124,7 @@ func main() {
 		OnDomReady: app.onDomReady,
 		OnShutdown: app.shutdown,
 		OnBeforeClose: func(ctx context.Context) bool {
+			app.persistCurrentMainWindowGeometry()
 			if app.quitting.Load() {
 				return false
 			}

@@ -28,6 +28,7 @@
 #include "stream_protocol.hpp"
 #include "stream_renderer.hpp"
 #include "viewer_protocol.hpp"
+#include "window_prefs.hpp"
 
 using namespace ldq_viewer;
 using namespace ldq_viewer::stream;
@@ -4556,6 +4557,35 @@ int main(int argc, char** argv) {
       assert(hud_fmt::computeHeroTileAutoScrollDeltaPx(150, 0, 300, 36, 10) == 0);
       assert(hud_fmt::computeHeroTileAutoScrollDeltaPx(10, 0, 300, 36, 10) < 0);
       assert(hud_fmt::computeHeroTileAutoScrollDeltaPx(295, 0, 300, 36, 10) > 0);
+    }
+    {
+      // Global window position persistence round-trip & work-area clamping.
+      wchar_t tempDir[MAX_PATH]{};
+      const DWORD n = GetTempPathW(MAX_PATH, tempDir);
+      assert(n > 0 && n < MAX_PATH);
+      const std::wstring prefsPath = std::wstring(tempDir) + L"ldq_test_viewer_prefs_pos.json";
+      DeleteFileW(prefsPath.c_str());
+
+      ViewerPrefsData d{};
+      d.windows["prof-a"] = SavedWindowGeom{1280, 720, false};
+      d.windows["prof-b"] = SavedWindowGeom{420, 860, true};
+      d.lastPos = SavedWindowPos{-1620, 120, true};
+      saveViewerPrefsData(prefsPath, d);
+
+      const ViewerPrefsData loaded = loadViewerPrefsData(prefsPath);
+      assert(loaded.windows.size() == 2);
+      assert(loaded.windows.at("prof-a").widthDip == 1280 && !loaded.windows.at("prof-a").maximized);
+      assert(loaded.windows.at("prof-b").heightDip == 860 && loaded.windows.at("prof-b").maximized);
+      assert(loaded.lastPos.valid && loaded.lastPos.x == -1620 && loaded.lastPos.y == 120);
+      DeleteFileW(prefsPath.c_str());
+
+      int cx = 0, cy = 0;
+      clampWindowPosToWorkArea(-1620, 120, 1000, 700, -1920, 0, 0, 1040, cx, cy);
+      assert(cx == -1620 && cy == 120);
+      clampWindowPosToWorkArea(2500, 1200, 1000, 700, 0, 0, 1920, 1040, cx, cy);
+      assert(cx == 920 && cy == 340);
+      clampWindowPosToWorkArea(-500, -50, 1000, 700, 0, 40, 1920, 1080, cx, cy);
+      assert(cx == 0 && cy == 40);
     }
     std::printf("[test_direct_stream] PASS all DirectStream protocol, geometry, HUD, Z-order, shortcut, cursor, MF H.264 decoder, and software SIMD render checks\n");
   } else {

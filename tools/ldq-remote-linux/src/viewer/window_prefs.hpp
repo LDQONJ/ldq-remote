@@ -18,6 +18,17 @@ struct SavedWindowGeom {
   bool maximized = false;
 };
 
+struct SavedWindowPos {
+  int x = 0;
+  int y = 0;
+  bool valid = false;
+};
+
+struct ViewerPrefsData {
+  std::map<std::string, SavedWindowGeom> windows;
+  SavedWindowPos lastPos{};
+};
+
 inline std::string makeWindowPrefsKey(const std::string& profileId, bool isAndroidHost) {
   if (!profileId.empty()) return profileId;
   return isAndroidHost ? "default_android" : "default_desktop";
@@ -127,12 +138,39 @@ inline bool parseBool(const std::string& s, size_t& pos, bool& out) {
   return false;
 }
 
+inline void skipJsonValue(const std::string& s, size_t& pos) {
+  skipWs(s, pos);
+  if (pos >= s.size()) return;
+  if (s[pos] == '"') {
+    std::string dummy;
+    parseJsonString(s, pos, dummy);
+    return;
+  }
+  if (s[pos] == '{' || s[pos] == '[') {
+    const char openCh = s[pos++];
+    const char closeCh = (openCh == '{') ? '}' : ']';
+    int depth = 1;
+    while (pos < s.size() && depth > 0) {
+      if (s[pos] == '"') {
+        std::string dummy;
+        if (!parseJsonString(s, pos, dummy)) break;
+        continue;
+      }
+      if (s[pos] == openCh) ++depth;
+      else if (s[pos] == closeCh) --depth;
+      ++pos;
+    }
+    return;
+  }
+  while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']') ++pos;
+}
+
 }  // namespace wp_detail
 
-inline std::map<std::string, SavedWindowGeom> loadAllViewerWindowGeoms(const std::string& path) {
-  std::map<std::string, SavedWindowGeom> map;
+inline ViewerPrefsData loadViewerPrefsData(const std::string& path) {
+  ViewerPrefsData data{};
   FILE* fp = std::fopen(path.c_str(), "rb");
-  if (!fp) return map;
+  if (!fp) return data;
   std::string raw;
   char buf[4096];
   size_t n = 0;
@@ -144,7 +182,7 @@ inline std::map<std::string, SavedWindowGeom> loadAllViewerWindowGeoms(const std
 
   size_t pos = 0;
   wp_detail::skipWs(raw, pos);
-  if (pos >= raw.size() || raw[pos++] != '{') return map;
+  if (pos >= raw.size() || raw[pos++] != '{') return data;
   while (pos < raw.size()) {
     wp_detail::skipWs(raw, pos);
     if (pos >= raw.size() || raw[pos] == '}') break;
@@ -154,82 +192,102 @@ inline std::map<std::string, SavedWindowGeom> loadAllViewerWindowGeoms(const std
     wp_detail::skipWs(raw, pos);
     if (pos >= raw.size() || raw[pos++] != ':') break;
     wp_detail::skipWs(raw, pos);
-    if (topKey != "windows" || pos >= raw.size() || raw[pos] != '{') break;
-    ++pos;
-    while (pos < raw.size()) {
-      wp_detail::skipWs(raw, pos);
-      if (pos >= raw.size() || raw[pos] == '}') { if (pos < raw.size()) ++pos; break; }
-      if (raw[pos] == ',') { ++pos; continue; }
-      std::string k;
-      if (!wp_detail::parseJsonString(raw, pos, k)) return map;
-      wp_detail::skipWs(raw, pos);
-      if (pos >= raw.size() || raw[pos++] != ':') return map;
-      wp_detail::skipWs(raw, pos);
-      if (pos >= raw.size() || raw[pos++] != '{') return map;
-      SavedWindowGeom g{};
+    if (topKey == "windows" && pos < raw.size() && raw[pos] == '{') {
+      ++pos;
+      while (pos < raw.size()) {
+        wp_detail::skipWs(raw, pos);
+        if (pos >= raw.size() || raw[pos] == '}') { if (pos < raw.size()) ++pos; break; }
+        if (raw[pos] == ',') { ++pos; continue; }
+        std::string k;
+        if (!wp_detail::parseJsonString(raw, pos, k)) return data;
+        wp_detail::skipWs(raw, pos);
+        if (pos >= raw.size() || raw[pos++] != ':') return data;
+        wp_detail::skipWs(raw, pos);
+        if (pos >= raw.size() || raw[pos++] != '{') return data;
+        SavedWindowGeom g{};
+        while (pos < raw.size()) {
+          wp_detail::skipWs(raw, pos);
+          if (pos >= raw.size() || raw[pos] == '}') { if (pos < raw.size()) ++pos; break; }
+          if (raw[pos] == ',') { ++pos; continue; }
+          std::string fk;
+          if (!wp_detail::parseJsonString(raw, pos, fk)) return data;
+          wp_detail::skipWs(raw, pos);
+          if (pos >= raw.size() || raw[pos++] != ':') return data;
+          if (fk == "w") {
+            int v = 0;
+            if (!wp_detail::parseInt(raw, pos, v)) return data;
+            g.widthDip = v;
+          } else if (fk == "h") {
+            int v = 0;
+            if (!wp_detail::parseInt(raw, pos, v)) return data;
+            g.heightDip = v;
+          } else if (fk == "max") {
+            bool b = false;
+            if (!wp_detail::parseBool(raw, pos, b)) return data;
+            g.maximized = b;
+          } else {
+            wp_detail::skipJsonValue(raw, pos);
+          }
+        }
+        if (g.widthDip >= 200 && g.heightDip >= 200) {
+          g.widthDip = std::clamp(g.widthDip, 200, 8192);
+          g.heightDip = std::clamp(g.heightDip, 200, 8192);
+          data.windows[k] = g;
+        }
+      }
+    } else if (topKey == "lastPos" && pos < raw.size() && raw[pos] == '{') {
+      ++pos;
+      bool hasX = false, hasY = false;
+      int lx = 0, ly = 0;
       while (pos < raw.size()) {
         wp_detail::skipWs(raw, pos);
         if (pos >= raw.size() || raw[pos] == '}') { if (pos < raw.size()) ++pos; break; }
         if (raw[pos] == ',') { ++pos; continue; }
         std::string fk;
-        if (!wp_detail::parseJsonString(raw, pos, fk)) return map;
+        if (!wp_detail::parseJsonString(raw, pos, fk)) return data;
         wp_detail::skipWs(raw, pos);
-        if (pos >= raw.size() || raw[pos++] != ':') return map;
-        if (fk == "w") {
-          int v = 0;
-          if (!wp_detail::parseInt(raw, pos, v)) return map;
-          g.widthDip = v;
-        } else if (fk == "h") {
-          int v = 0;
-          if (!wp_detail::parseInt(raw, pos, v)) return map;
-          g.heightDip = v;
-        } else if (fk == "max") {
-          bool b = false;
-          if (!wp_detail::parseBool(raw, pos, b)) return map;
-          g.maximized = b;
+        if (pos >= raw.size() || raw[pos++] != ':') return data;
+        if (fk == "x") {
+          if (!wp_detail::parseInt(raw, pos, lx)) return data;
+          hasX = true;
+        } else if (fk == "y") {
+          if (!wp_detail::parseInt(raw, pos, ly)) return data;
+          hasY = true;
         } else {
-          while (pos < raw.size() && raw[pos] != ',' && raw[pos] != '}') ++pos;
+          wp_detail::skipJsonValue(raw, pos);
         }
       }
-      if (g.widthDip >= 200 && g.heightDip >= 200) {
-        g.widthDip = std::clamp(g.widthDip, 200, 8192);
-        g.heightDip = std::clamp(g.heightDip, 200, 8192);
-        map[k] = g;
+      if (hasX && hasY) {
+        data.lastPos.x = std::clamp(lx, -32768, 32768);
+        data.lastPos.y = std::clamp(ly, -32768, 32768);
+        data.lastPos.valid = true;
       }
+    } else {
+      wp_detail::skipJsonValue(raw, pos);
     }
   }
-  return map;
+  return data;
 }
 
-inline bool loadViewerWindowGeom(const std::string& key, SavedWindowGeom& out) {
-  auto all = loadAllViewerWindowGeoms(getViewerWindowPrefsPath());
-  auto it = all.find(key);
-  if (it == all.end()) return false;
-  out = it->second;
-  return true;
-}
-
-inline void saveViewerWindowGeom(const std::string& key, const SavedWindowGeom& geom) {
-  if (key.empty() || geom.widthDip < 200 || geom.heightDip < 200) return;
-  const std::string path = getViewerWindowPrefsPath();
-  auto all = loadAllViewerWindowGeoms(path);
-  SavedWindowGeom clamped{};
-  clamped.widthDip = std::clamp(geom.widthDip, 200, 8192);
-  clamped.heightDip = std::clamp(geom.heightDip, 200, 8192);
-  clamped.maximized = geom.maximized;
-  all[key] = clamped;
-
+inline void saveViewerPrefsData(const std::string& path, const ViewerPrefsData& data) {
   std::string out = "{\n  \"windows\": {\n";
   size_t idx = 0;
-  for (const auto& kv : all) {
+  for (const auto& kv : data.windows) {
     out += "    \"" + wp_detail::escapeJson(kv.first) + "\": {\"w\": " +
            std::to_string(kv.second.widthDip) + ", \"h\": " +
            std::to_string(kv.second.heightDip) + ", \"max\": " +
            (kv.second.maximized ? "true" : "false") + "}";
-    if (++idx < all.size()) out.push_back(',');
+    if (++idx < data.windows.size()) out.push_back(',');
     out.push_back('\n');
   }
-  out += "  }\n}\n";
+  out += "  }";
+  if (data.lastPos.valid) {
+    out += ",\n  \"lastPos\": {\"x\": " +
+           std::to_string(std::clamp(data.lastPos.x, -32768, 32768)) +
+           ", \"y\": " +
+           std::to_string(std::clamp(data.lastPos.y, -32768, 32768)) + "}";
+  }
+  out += "\n}\n";
 
   const std::string tmp = path + ".tmp";
   FILE* fp = std::fopen(tmp.c_str(), "wb");
@@ -239,6 +297,51 @@ inline void saveViewerWindowGeom(const std::string& key, const SavedWindowGeom& 
   if (ok) {
     ::rename(tmp.c_str(), path.c_str());
   }
+}
+
+inline std::map<std::string, SavedWindowGeom> loadAllViewerWindowGeoms(const std::string& path) {
+  return loadViewerPrefsData(path).windows;
+}
+
+inline bool loadViewerWindowGeom(const std::string& key, SavedWindowGeom& out) {
+  auto data = loadViewerPrefsData(getViewerWindowPrefsPath());
+  auto it = data.windows.find(key);
+  if (it == data.windows.end()) return false;
+  out = it->second;
+  return true;
+}
+
+inline bool loadViewerLastWindowPos(SavedWindowPos& out) {
+  auto data = loadViewerPrefsData(getViewerWindowPrefsPath());
+  if (!data.lastPos.valid) return false;
+  out = data.lastPos;
+  return true;
+}
+
+inline void saveViewerWindowGeomAndPos(
+    const std::string& key,
+    const SavedWindowGeom& geom,
+    const SavedWindowPos& lastPos) {
+  const std::string path = getViewerWindowPrefsPath();
+  auto data = loadViewerPrefsData(path);
+  if (!key.empty() && geom.widthDip >= 200 && geom.heightDip >= 200) {
+    SavedWindowGeom clamped{};
+    clamped.widthDip = std::clamp(geom.widthDip, 200, 8192);
+    clamped.heightDip = std::clamp(geom.heightDip, 200, 8192);
+    clamped.maximized = geom.maximized;
+    data.windows[key] = clamped;
+  }
+  if (lastPos.valid) {
+    data.lastPos.x = std::clamp(lastPos.x, -32768, 32768);
+    data.lastPos.y = std::clamp(lastPos.y, -32768, 32768);
+    data.lastPos.valid = true;
+  }
+  saveViewerPrefsData(path, data);
+}
+
+inline void saveViewerWindowGeom(const std::string& key, const SavedWindowGeom& geom) {
+  if (key.empty() || geom.widthDip < 200 || geom.heightDip < 200) return;
+  saveViewerWindowGeomAndPos(key, geom, SavedWindowPos{});
 }
 
 inline std::string getHudHeroTileOrderPath() {
