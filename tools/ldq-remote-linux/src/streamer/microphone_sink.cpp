@@ -5,6 +5,7 @@
 
 #ifdef LDQ_HAVE_PIPEWIRE
 #include <pipewire/pipewire.h>
+#include <pipewire/version.h>
 #include <spa/param/audio/format-utils.h>
 #endif
 
@@ -514,7 +515,11 @@ class PipeWireMicBackend final : public IAudioMicBackend {
       return;
     }
     const uint32_t max_frames = buf->datas[0].maxsize / static_cast<uint32_t>(sizeof(int16_t));
+#if defined(PW_CHECK_VERSION) && PW_CHECK_VERSION(0, 3, 49)
     uint32_t n_frames = b->requested ? static_cast<uint32_t>(b->requested) : mic::kFrameSamples;
+#else
+    uint32_t n_frames = mic::kFrameSamples;
+#endif
     if (n_frames == 0) n_frames = mic::kFrameSamples;
     if (n_frames > max_frames) n_frames = max_frames;
 
@@ -539,7 +544,7 @@ class PipeWireMicBackend final : public IAudioMicBackend {
       nullptr,  // bound_id
       nullptr,  // add_mem
       nullptr,  // remove_mem
-      nullptr,  // bound_props
+      // Trailing optional fields (e.g. bound_props added in PipeWire 0.3.65) are zero-initialized.
   };
 
   static constexpr pw_proxy_events kVnodeProxyEvents = {
@@ -549,7 +554,7 @@ class PipeWireMicBackend final : public IAudioMicBackend {
       on_vnode_removed,
       nullptr,  // done
       on_vnode_error,
-      nullptr,  // bound_props
+      // Trailing optional fields (e.g. bound_props added in PipeWire 0.3.65) are zero-initialized.
   };
 
   static constexpr pw_registry_events kRegistryEvents = {
