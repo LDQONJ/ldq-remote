@@ -52,6 +52,7 @@ const bashIntegrationBody = `if [ "${LDQ_SHELL_LOGIN:-}" = "1" ]; then
   fi
 else
   unset LDQ_SHELL_LOGIN
+  [ -r /etc/bash.bashrc ] && . /etc/bash.bashrc
   [ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
 fi
 
@@ -114,7 +115,9 @@ else
     __ldq_in_preexec=1
     printf '\033]133;C\033\\'
   }
-  trap '__ldq_preexec' DEBUG
+  if [ -z "$(trap -p DEBUG 2>/dev/null || true)" ]; then
+    trap '__ldq_preexec' DEBUG
+  fi
 fi
 
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
@@ -133,8 +136,23 @@ if ! declare -F sudo >/dev/null 2>&1 && ! alias sudo >/dev/null 2>&1; then
       __s="$(getent passwd "$__u" 2>/dev/null | cut -d: -f7)"
     elif command -v dscl >/dev/null 2>&1; then
       __s="$(dscl . -read "/Users/$__u" UserShell 2>/dev/null | awk '{print $2}')"
+    elif [ -r /etc/passwd ]; then
+      __s="$(awk -F: -v u="$__u" '$1 == u { print $7; exit }' /etc/passwd 2>/dev/null)"
     fi
     printf '%s' "${__s:-${SHELL:-/bin/bash}}"
+  }
+
+  __ldq_can_read_wrapper() {
+    local __u="$1" __p="$2" __cur_u __cur_id
+    [ -r "$__p" ] || return 1
+    case "$__u" in
+      root|0|\#0) return 0 ;;
+    esac
+    __cur_u="$(id -un 2>/dev/null || printf '%s' "${USER:-}")"
+    __cur_id="$(id -u 2>/dev/null || printf '')"
+    if [ -n "$__cur_u" ] && [ "$__u" = "$__cur_u" ]; then return 0; fi
+    if [ -n "$__cur_id" ] && { [ "$__u" = "$__cur_id" ] || [ "$__u" = "#$__cur_id" ]; }; then return 0; fi
+    return 1
   }
 
   sudo() {
@@ -142,7 +160,7 @@ if ! declare -F sudo >/dev/null 2>&1 && ! alias sudo >/dev/null 2>&1; then
       command sudo "$@"
       return $?
     fi
-    local __want_i=0 __want_s=0 __target_user="root" __saw_unknown=0
+    local __want_i=0 __want_s=0 __want_E=0 __target_user="root" __saw_unknown=0
     local -a __flags=() __flags_no_s=() __rest=()
     local __arg="" __i=1 __n="$#"
     while [ "$__i" -le "$__n" ]; do
@@ -165,7 +183,12 @@ if ! declare -F sudo >/dev/null 2>&1 && ! alias sudo >/dev/null 2>&1; then
           __want_s=1
           __flags+=("$__arg")
           ;;
-        -E|-H|-P|-n|-A|-k)
+        -E)
+          __want_E=1
+          __flags+=("$__arg")
+          __flags_no_s+=("$__arg")
+          ;;
+        -H|-P|-n|-A|-k)
           __flags+=("$__arg")
           __flags_no_s+=("$__arg")
           ;;
@@ -214,19 +237,32 @@ if ! declare -F sudo >/dev/null 2>&1 && ! alias sudo >/dev/null 2>&1; then
       return $?
     fi
 
+    local -a __zenv=(LDQ_ZDOTDIR="$__ldq_zdotdir" ZDOTDIR="$__ldq_zdotdir")
+    if [ "$__want_i" -eq 0 ] && { [ "$__want_E" -eq 1 ] || [ "$__target_user" = "$(id -un 2>/dev/null || printf '%s' "${USER:-}")" ]; }; then
+      local __zorig=""
+      if [ -n "${LDQ_ORIG_ZDOTDIR:-}" ]; then
+        __zorig="$LDQ_ORIG_ZDOTDIR"
+      elif [ -n "${ZDOTDIR:-}" ] && [ "$ZDOTDIR" != "$__ldq_zdotdir" ]; then
+        __zorig="$ZDOTDIR"
+      fi
+      if [ -n "$__zorig" ]; then
+        __zenv+=("LDQ_ORIG_ZDOTDIR=$__zorig")
+      fi
+    fi
+
     if [ "$__want_i" -eq 1 ] && [ "${#__rest[@]}" -eq 0 ]; then
       local __sh
       __sh="$(__ldq_lookup_user_shell "$__target_user")"
       case "${__sh##*/}" in
         bash)
-          if [ -r "$__ldq_bash_rc" ]; then
-            command sudo "${__flags[@]}" "$__sh" --rcfile "$__ldq_bash_rc" -i
+          if __ldq_can_read_wrapper "$__target_user" "$__ldq_bash_rc"; then
+            command sudo "${__flags[@]}" env LDQ_SHELL_LOGIN=1 "$__sh" --rcfile "$__ldq_bash_rc" -i
             return $?
           fi
           ;;
         zsh)
-          if [ -d "$__ldq_zdotdir" ]; then
-            command sudo "${__flags[@]}" env LDQ_ZDOTDIR="$__ldq_zdotdir" ZDOTDIR="$__ldq_zdotdir" "$__sh" -l
+          if [ -d "$__ldq_zdotdir" ] && __ldq_can_read_wrapper "$__target_user" "$__ldq_zdotdir"; then
+            command sudo "${__flags[@]}" env "${__zenv[@]}" "$__sh" -l
             return $?
           fi
           ;;
@@ -239,14 +275,14 @@ if ! declare -F sudo >/dev/null 2>&1 && ! alias sudo >/dev/null 2>&1; then
       local __sh="${SHELL:-$(__ldq_lookup_user_shell "$__target_user")}"
       case "${__sh##*/}" in
         bash)
-          if [ -r "$__ldq_bash_rc" ]; then
+          if __ldq_can_read_wrapper "$__target_user" "$__ldq_bash_rc"; then
             command sudo "${__flags_no_s[@]}" "$__sh" --rcfile "$__ldq_bash_rc" -i
             return $?
           fi
           ;;
         zsh)
-          if [ -d "$__ldq_zdotdir" ]; then
-            command sudo "${__flags_no_s[@]}" env LDQ_ZDOTDIR="$__ldq_zdotdir" ZDOTDIR="$__ldq_zdotdir" "$__sh" -i
+          if [ -d "$__ldq_zdotdir" ] && __ldq_can_read_wrapper "$__target_user" "$__ldq_zdotdir"; then
+            command sudo "${__flags_no_s[@]}" env "${__zenv[@]}" "$__sh" -i
             return $?
           fi
           ;;
@@ -259,7 +295,7 @@ if ! declare -F sudo >/dev/null 2>&1 && ! alias sudo >/dev/null 2>&1; then
       local __cmd="${__rest[0]}"
       case "${__cmd##*/}" in
         bash)
-          if [ -r "$__ldq_bash_rc" ]; then
+          if __ldq_can_read_wrapper "$__target_user" "$__ldq_bash_rc"; then
             local __login=0 __ok=1 __r
             for __r in "${__rest[@]:1}"; do
               case "$__r" in
@@ -279,7 +315,7 @@ if ! declare -F sudo >/dev/null 2>&1 && ! alias sudo >/dev/null 2>&1; then
           fi
           ;;
         zsh)
-          if [ -d "$__ldq_zdotdir" ]; then
+          if [ -d "$__ldq_zdotdir" ] && __ldq_can_read_wrapper "$__target_user" "$__ldq_zdotdir"; then
             local __ok=1 __r
             for __r in "${__rest[@]:1}"; do
               case "$__r" in
@@ -288,7 +324,7 @@ if ! declare -F sudo >/dev/null 2>&1 && ! alias sudo >/dev/null 2>&1; then
               esac
             done
             if [ "$__ok" -eq 1 ]; then
-              command sudo "${__flags[@]}" env LDQ_ZDOTDIR="$__ldq_zdotdir" ZDOTDIR="$__ldq_zdotdir" "${__rest[@]}"
+              command sudo "${__flags[@]}" env "${__zenv[@]}" "${__rest[@]}"
               return $?
             fi
           fi
@@ -307,9 +343,19 @@ if [[ -n "${LDQ_ORIG_ZDOTDIR+x}" ]]; then
 else
   unset ZDOTDIR
 fi
+typeset __ldq_prev_zdotdir="${ZDOTDIR-}"
+typeset __ldq_had_prev_zdotdir=${+ZDOTDIR}
 if [[ -r "${ZDOTDIR:-$HOME}/.zshenv" ]]; then
   source "${ZDOTDIR:-$HOME}/.zshenv"
 fi
+if (( ${+ZDOTDIR} != __ldq_had_prev_zdotdir )) || [[ "${ZDOTDIR-}" != "$__ldq_prev_zdotdir" ]]; then
+  if (( ${+ZDOTDIR} )); then
+    export LDQ_ORIG_ZDOTDIR="$ZDOTDIR"
+  else
+    unset LDQ_ORIG_ZDOTDIR
+  fi
+fi
+unset __ldq_prev_zdotdir __ldq_had_prev_zdotdir
 if [[ -o interactive && -n "${LDQ_ZDOTDIR:-}" ]]; then
   export ZDOTDIR="$LDQ_ZDOTDIR"
 fi
@@ -321,9 +367,19 @@ if [[ -n "${LDQ_ORIG_ZDOTDIR+x}" ]]; then
 else
   unset ZDOTDIR
 fi
+typeset __ldq_prev_zdotdir="${ZDOTDIR-}"
+typeset __ldq_had_prev_zdotdir=${+ZDOTDIR}
 if [[ -r "${ZDOTDIR:-$HOME}/.zprofile" ]]; then
   source "${ZDOTDIR:-$HOME}/.zprofile"
 fi
+if (( ${+ZDOTDIR} != __ldq_had_prev_zdotdir )) || [[ "${ZDOTDIR-}" != "$__ldq_prev_zdotdir" ]]; then
+  if (( ${+ZDOTDIR} )); then
+    export LDQ_ORIG_ZDOTDIR="$ZDOTDIR"
+  else
+    unset LDQ_ORIG_ZDOTDIR
+  fi
+fi
+unset __ldq_prev_zdotdir __ldq_had_prev_zdotdir
 if [[ -o interactive && -n "${LDQ_ZDOTDIR:-}" ]]; then
   export ZDOTDIR="$LDQ_ZDOTDIR"
 fi
@@ -334,9 +390,19 @@ const zshRcBody = `if [[ -n "${LDQ_ORIG_ZDOTDIR+x}" ]]; then
 else
   unset ZDOTDIR
 fi
+typeset __ldq_prev_zdotdir="${ZDOTDIR-}"
+typeset __ldq_had_prev_zdotdir=${+ZDOTDIR}
 if [[ -r "${ZDOTDIR:-$HOME}/.zshrc" ]]; then
   source "${ZDOTDIR:-$HOME}/.zshrc"
 fi
+if (( ${+ZDOTDIR} != __ldq_had_prev_zdotdir )) || [[ "${ZDOTDIR-}" != "$__ldq_prev_zdotdir" ]]; then
+  if (( ${+ZDOTDIR} )); then
+    export LDQ_ORIG_ZDOTDIR="$ZDOTDIR"
+  else
+    unset LDQ_ORIG_ZDOTDIR
+  fi
+fi
+unset __ldq_prev_zdotdir __ldq_had_prev_zdotdir
 if [[ -o login && -n "${LDQ_ZDOTDIR:-}" ]]; then
   export ZDOTDIR="$LDQ_ZDOTDIR"
 else
@@ -399,8 +465,23 @@ if (( ! $+functions[sudo] )) && (( ! $+aliases[sudo] )); then
       __s="$(getent passwd "$__u" 2>/dev/null | cut -d: -f7)"
     elif command -v dscl >/dev/null 2>&1; then
       __s="$(dscl . -read "/Users/$__u" UserShell 2>/dev/null | awk '{print $2}')"
+    elif [[ -r /etc/passwd ]]; then
+      __s="$(awk -F: -v u="$__u" '$1 == u { print $7; exit }' /etc/passwd 2>/dev/null)"
     fi
     builtin printf '%s' "${__s:-${SHELL:-/bin/zsh}}"
+  }
+
+  __ldq_can_read_wrapper() {
+    local __u="$1" __p="$2" __cur_u __cur_id
+    [[ -r "$__p" ]] || return 1
+    case "$__u" in
+      root|0|\#0) return 0 ;;
+    esac
+    __cur_u="$(id -un 2>/dev/null || builtin printf '%s' "${USER:-}")"
+    __cur_id="$(id -u 2>/dev/null || builtin printf '')"
+    if [[ -n "$__cur_u" && "$__u" == "$__cur_u" ]]; then return 0; fi
+    if [[ -n "$__cur_id" && ( "$__u" == "$__cur_id" || "$__u" == "#$__cur_id" ) ]]; then return 0; fi
+    return 1
   }
 
   sudo() {
@@ -409,7 +490,7 @@ if (( ! $+functions[sudo] )) && (( ! $+aliases[sudo] )); then
       command sudo "$@"
       return $?
     fi
-    local __want_i=0 __want_s=0 __target_user="root" __saw_unknown=0
+    local __want_i=0 __want_s=0 __want_E=0 __target_user="root" __saw_unknown=0
     local -a __flags=() __flags_no_s=() __rest=()
     local __i=1 __n=$# __arg=""
     while (( __i <= __n )); do
@@ -432,7 +513,12 @@ if (( ! $+functions[sudo] )) && (( ! $+aliases[sudo] )); then
           __want_s=1
           __flags+=("$__arg")
           ;;
-        -E|-H|-P|-n|-A|-k)
+        -E)
+          __want_E=1
+          __flags+=("$__arg")
+          __flags_no_s+=("$__arg")
+          ;;
+        -H|-P|-n|-A|-k)
           __flags+=("$__arg")
           __flags_no_s+=("$__arg")
           ;;
@@ -481,18 +567,31 @@ if (( ! $+functions[sudo] )) && (( ! $+aliases[sudo] )); then
       return $?
     fi
 
+    local -a __zenv=(LDQ_ZDOTDIR="$__ldq_zdotdir" ZDOTDIR="$__ldq_zdotdir")
+    if (( ! __want_i )) && { (( __want_E )) || [[ "$__target_user" == "$(id -un 2>/dev/null || builtin printf '%s' "${USER:-}")" ]]; }; then
+      local __zorig=""
+      if [[ -n "${LDQ_ORIG_ZDOTDIR:-}" ]]; then
+        __zorig="$LDQ_ORIG_ZDOTDIR"
+      elif [[ -n "${ZDOTDIR:-}" && "$ZDOTDIR" != "$__ldq_zdotdir" ]]; then
+        __zorig="$ZDOTDIR"
+      fi
+      if [[ -n "$__zorig" ]]; then
+        __zenv+=("LDQ_ORIG_ZDOTDIR=$__zorig")
+      fi
+    fi
+
     if (( __want_i && ${#__rest} == 0 )); then
       local __sh="$(__ldq_lookup_user_shell "$__target_user")"
       case "${__sh:t}" in
         bash)
-          if [[ -r "$__ldq_bash_rc" ]]; then
-            command sudo "${__flags[@]}" "$__sh" --rcfile "$__ldq_bash_rc" -i
+          if __ldq_can_read_wrapper "$__target_user" "$__ldq_bash_rc"; then
+            command sudo "${__flags[@]}" env LDQ_SHELL_LOGIN=1 "$__sh" --rcfile "$__ldq_bash_rc" -i
             return $?
           fi
           ;;
         zsh)
-          if [[ -d "$__ldq_zdotdir" ]]; then
-            command sudo "${__flags[@]}" env LDQ_ZDOTDIR="$__ldq_zdotdir" ZDOTDIR="$__ldq_zdotdir" "$__sh" -l
+          if [[ -d "$__ldq_zdotdir" ]] && __ldq_can_read_wrapper "$__target_user" "$__ldq_zdotdir"; then
+            command sudo "${__flags[@]}" env "${__zenv[@]}" "$__sh" -l
             return $?
           fi
           ;;
@@ -505,14 +604,14 @@ if (( ! $+functions[sudo] )) && (( ! $+aliases[sudo] )); then
       local __sh="${SHELL:-$(__ldq_lookup_user_shell "$__target_user")}"
       case "${__sh:t}" in
         bash)
-          if [[ -r "$__ldq_bash_rc" ]]; then
+          if __ldq_can_read_wrapper "$__target_user" "$__ldq_bash_rc"; then
             command sudo "${__flags_no_s[@]}" "$__sh" --rcfile "$__ldq_bash_rc" -i
             return $?
           fi
           ;;
         zsh)
-          if [[ -d "$__ldq_zdotdir" ]]; then
-            command sudo "${__flags_no_s[@]}" env LDQ_ZDOTDIR="$__ldq_zdotdir" ZDOTDIR="$__ldq_zdotdir" "$__sh" -i
+          if [[ -d "$__ldq_zdotdir" ]] && __ldq_can_read_wrapper "$__target_user" "$__ldq_zdotdir"; then
+            command sudo "${__flags_no_s[@]}" env "${__zenv[@]}" "$__sh" -i
             return $?
           fi
           ;;
@@ -525,7 +624,7 @@ if (( ! $+functions[sudo] )) && (( ! $+aliases[sudo] )); then
       local __cmd="${__rest[1]}"
       case "${__cmd:t}" in
         bash)
-          if [[ -r "$__ldq_bash_rc" ]]; then
+          if __ldq_can_read_wrapper "$__target_user" "$__ldq_bash_rc"; then
             local __login=0 __ok=1 __r
             for __r in "${__rest[2,-1]}"; do
               case "$__r" in
@@ -545,7 +644,7 @@ if (( ! $+functions[sudo] )) && (( ! $+aliases[sudo] )); then
           fi
           ;;
         zsh)
-          if [[ -d "$__ldq_zdotdir" ]]; then
+          if [[ -d "$__ldq_zdotdir" ]] && __ldq_can_read_wrapper "$__target_user" "$__ldq_zdotdir"; then
             local __ok=1 __r
             for __r in "${__rest[2,-1]}"; do
               case "$__r" in
@@ -554,7 +653,7 @@ if (( ! $+functions[sudo] )) && (( ! $+aliases[sudo] )); then
               esac
             done
             if (( __ok )); then
-              command sudo "${__flags[@]}" env LDQ_ZDOTDIR="$__ldq_zdotdir" ZDOTDIR="$__ldq_zdotdir" "${__rest[@]}"
+              command sudo "${__flags[@]}" env "${__zenv[@]}" "${__rest[@]}"
               return $?
             fi
           fi

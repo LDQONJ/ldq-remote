@@ -50,3 +50,42 @@ func TestParsePasswdUserShellAndPTY(t *testing.T) {
 		t.Fatalf("slave stat failed: %v", err)
 	}
 }
+
+func TestShellArgsForLinuxLoginShells(t *testing.T) {
+	for _, id := range []string{"bash", "zsh", "fish", "ksh", "csh", "tcsh", "sh", "ash", "dash", "mksh", "oksh", "yash"} {
+		args := ShellArgsForLinux(id)
+		if len(args) != 1 || args[0] != "-l" {
+			t.Fatalf("ShellArgsForLinux(%q) = %v, want [-l]", id, args)
+		}
+	}
+	if args := ShellArgsForLinux("pwsh"); len(args) != 1 || args[0] != "-NoLogo" {
+		t.Fatalf("ShellArgsForLinux(pwsh) = %v, want [-NoLogo]", args)
+	}
+}
+
+func TestBuildLinuxPTYEnvStripsStaleVars(t *testing.T) {
+	t.Setenv("LDQ_SHELL_LOGIN", "1")
+	t.Setenv("LDQ_ZDOTDIR", "/tmp/stale-zdot")
+	t.Setenv("LDQ_ORIG_ZDOTDIR", "/tmp/stale-orig")
+	t.Setenv("ENV", "/tmp/stale-ashrc")
+	t.Setenv("BASH_ENV", "/tmp/stale-bashenv")
+	t.Setenv("SHLVL", "4")
+	t.Setenv("OLDPWD", "/tmp/old")
+	t.Setenv("PWD", "/tmp/pwd")
+
+	env := BuildLinuxPTYEnv("alice", "/home/alice", "/bin/ash", "term-abc")
+	kv := make(map[string]string, len(env))
+	for _, item := range env {
+		if idx := strings.IndexByte(item, '='); idx > 0 {
+			kv[item[:idx]] = item[idx+1:]
+		}
+	}
+	for _, stripped := range []string{"LDQ_SHELL_LOGIN", "LDQ_ZDOTDIR", "LDQ_ORIG_ZDOTDIR", "ENV", "BASH_ENV", "SHLVL", "OLDPWD", "PWD"} {
+		if v, ok := kv[stripped]; ok {
+			t.Fatalf("expected %s to be stripped, got %q", stripped, v)
+		}
+	}
+	if kv["HOME"] != "/home/alice" || kv["USER"] != "alice" || kv["LOGNAME"] != "alice" || kv["SHELL"] != "/bin/ash" {
+		t.Fatalf("unexpected identity env: HOME=%q USER=%q LOGNAME=%q SHELL=%q", kv["HOME"], kv["USER"], kv["LOGNAME"], kv["SHELL"])
+	}
+}

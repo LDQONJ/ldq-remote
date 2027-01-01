@@ -119,7 +119,7 @@ func DiscoverDarwinShells(userDefaultShell string) []ShellOption {
 
 func ShellArgsForDarwin(shellID string) []string {
 	switch strings.ToLower(strings.TrimSpace(shellID)) {
-	case "zsh", "bash", "fish", "ksh", "csh", "tcsh":
+	case "zsh", "bash", "fish", "ksh", "csh", "tcsh", "sh", "ash", "dash", "mksh", "oksh", "yash":
 		return []string{"-l"}
 	case "pwsh":
 		return []string{"-NoLogo"}

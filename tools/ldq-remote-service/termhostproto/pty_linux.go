@@ -4,12 +4,15 @@ package termhostproto
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -82,6 +85,16 @@ func LookupLinuxUserShell(username string) string {
 				return sh
 			}
 		}
+		if getentPath, err := exec.LookPath("getent"); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			out, gErr := exec.CommandContext(ctx, getentPath, "passwd", u).Output()
+			cancel()
+			if gErr == nil {
+				if sh := ParsePasswdUserShell(string(out), u); sh != "" {
+					return sh
+				}
+			}
+		}
 	}
 	if env := strings.TrimSpace(os.Getenv("SHELL")); env != "" && !strings.HasSuffix(env, "/nologin") {
 		return env
@@ -145,6 +158,38 @@ func BuildLinuxPTYEnv(targetUser, homeDir, shellPath, sessionID string) []string
 	for _, kv := range os.Environ() {
 		if idx := strings.IndexByte(kv, '='); idx > 0 {
 			envMap[kv[:idx]] = kv[idx+1:]
+		}
+	}
+	for _, k := range []string{
+		"LDQ_SHELL_LOGIN",
+		"LDQ_ZDOTDIR",
+		"LDQ_ORIG_ZDOTDIR",
+		"ENV",
+		"BASH_ENV",
+		"SHLVL",
+		"OLDPWD",
+		"PWD",
+	} {
+		delete(envMap, k)
+	}
+	if targetUser != "" {
+		if cur, err := user.LookupId(strconv.Itoa(os.Geteuid())); err == nil && cur != nil && cur.Username != targetUser {
+			for _, k := range []string{
+				"ZDOTDIR",
+				"XDG_CONFIG_HOME",
+				"XDG_DATA_HOME",
+				"XDG_CACHE_HOME",
+				"XDG_STATE_HOME",
+				"XDG_RUNTIME_DIR",
+				"DBUS_SESSION_BUS_ADDRESS",
+				"MAIL",
+				"SUDO_COMMAND",
+				"SUDO_USER",
+				"SUDO_UID",
+				"SUDO_GID",
+			} {
+				delete(envMap, k)
+			}
 		}
 	}
 	const defaultPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

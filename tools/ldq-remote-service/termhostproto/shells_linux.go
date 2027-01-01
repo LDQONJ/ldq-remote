@@ -121,7 +121,7 @@ func DiscoverLinuxShells(userDefaultShell string) []ShellOption {
 
 func ShellArgsForLinux(shellID string) []string {
 	switch strings.ToLower(strings.TrimSpace(shellID)) {
-	case "bash", "zsh", "fish", "ksh", "csh", "tcsh":
+	case "bash", "zsh", "fish", "ksh", "csh", "tcsh", "sh", "ash", "dash", "mksh", "oksh", "yash":
 		return []string{"-l"}
 	case "pwsh":
 		return []string{"-NoLogo"}
