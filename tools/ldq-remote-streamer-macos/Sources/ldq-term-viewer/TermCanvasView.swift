@@ -473,7 +473,10 @@ final class TermCanvasView: NSView, NSTextInputClient {
                 let w = CGFloat(span) * cellWidth
 
                 if !isConceal && cell.char_count > 0 && firstCp != 0 && firstCp != 0x20 {
-                    if !drawBoxDrawingIfApplicable(ctx: ctx, cp: firstCp, x: x, y: rowY, w: w, h: cellHeight, color: fgColor.cgColor) {
+                    let drewCustom = (cell.char_count == 1 &&
+                        drawBrailleGlyphIfApplicable(ctx: ctx, cp: firstCp, x: x, y: rowY, w: w, h: cellHeight, color: fgColor.cgColor)) ||
+                        drawBoxDrawingIfApplicable(ctx: ctx, cp: firstCp, x: x, y: rowY, w: w, h: cellHeight, color: fgColor.cgColor)
+                    if !drewCustom {
                         let text = TermBuffer.string(from: cell)
                         if !text.isEmpty {
                             let isCjk = Self.isWideOrCjk(firstCp)
@@ -695,6 +698,45 @@ final class TermCanvasView: NSView, NSTextInputClient {
             ctx.fillPath()
             ctx.restoreGState()
         }
+    }
+
+    private func drawBrailleGlyphIfApplicable(ctx: CGContext, cp: UInt32, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, color: CGColor) -> Bool {
+        guard cp >= 0x2800 && cp <= 0x28FF else { return false }
+        let bits = UInt8(cp - 0x2800)
+        if bits == 0 { return true } // U+2800 blank Braille pattern
+        guard w >= 2.0 && h >= 4.0 else { return false }
+
+        // Standard Unicode 2x4 Braille dot mapping:
+        // col 0: bits 0,1,2,6 (rows 0..3)   col 1: bits 3,4,5,7 (rows 0..3)
+        let kBit: [[UInt8]] = [
+            [0x01, 0x08],
+            [0x02, 0x10],
+            [0x04, 0x20],
+            [0x40, 0x80],
+        ]
+        // Match Linux term_viewer drawBrailleGlyph: uniform anti-aliased round dots centered
+        // in a 2x4 grid with subtle vertical top/bottom inset so adjacent 100%-filled rows
+        // (e.g. btop per-core bars) stay distinct.
+        let stepX = w * 0.5
+        let padY = h * 0.075
+        let stepY = (h - 2.0 * padY) * 0.25
+        let r = max(0.8, min(stepX, stepY) * 0.38)
+
+        ctx.saveGState()
+        ctx.setShouldAntialias(true)
+        ctx.setFillColor(color)
+        for row in 0..<4 {
+            let cy = y + padY + (CGFloat(row) + 0.5) * stepY
+            for col in 0..<2 {
+                if (bits & kBit[row][col]) != 0 {
+                    let cx = x + (CGFloat(col) + 0.5) * stepX
+                    ctx.addEllipse(in: CGRect(x: cx - r, y: cy - r, width: r * 2.0, height: r * 2.0))
+                }
+            }
+        }
+        ctx.fillPath()
+        ctx.restoreGState()
+        return true
     }
 
     private func drawBoxDrawingIfApplicable(ctx: CGContext, cp: UInt32, x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat, color: CGColor) -> Bool {

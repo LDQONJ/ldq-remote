@@ -211,17 +211,18 @@ bool drawBrailleGlyph(cairo_t* cr, uint32_t cp,
       {0x04u, 0x20u},
       {0x40u, 0x80u},
   };
-  // Draw uniform anti-aliased round dots centered in a 2x4 grid (constant radius across all
-  // rows and columns, matching Windows Braille glyph appearance).
+  // Draw uniform anti-aliased round dots centered in a 2x4 grid with subtle vertical
+  // top/bottom inset so adjacent 100%-filled rows (e.g. btop per-core bars) stay distinct.
   double step_x = w * 0.5;
-  double step_y = h * 0.25;
-  double r = std::max(0.8, std::min(step_x, step_y) * 0.35);
+  double pad_y = h * 0.075;
+  double step_y = (h - 2.0 * pad_y) * 0.25;
+  double r = std::max(0.8, std::min(step_x, step_y) * 0.38);
 
   cairo_save(cr);
   cairo_set_antialias(cr, CAIRO_ANTIALIAS_DEFAULT);
   cairoSetRgb(cr, fg, 1.0);
   for (int row = 0; row < 4; ++row) {
-    double cy = y0 + (row + 0.5) * step_y;
+    double cy = y0 + pad_y + (row + 0.5) * step_y;
     for (int col = 0; col < 2; ++col) {
       if ((bits & kBit[row][col]) != 0) {
         double cx = x0 + (col + 0.5) * step_x;

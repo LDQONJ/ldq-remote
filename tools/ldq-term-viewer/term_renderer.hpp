@@ -326,6 +326,7 @@ private:
                 DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 bool ellipsis = true);
   bool drawBoxOrBlockGlyph(uint32_t cp, float x, float y, float w, float h, uint32_t fg);
+  bool drawBrailleGlyph(uint32_t cp, float x, float y, float w, float h, uint32_t fg);
   void drawSvgIcon(int iconIdx, float cx, float cy, float size, uint32_t color, float alpha = 1.0f);
   void drawChevron(float cx, float cy, float size, bool down, uint32_t color, float alpha = 1.0f);
 

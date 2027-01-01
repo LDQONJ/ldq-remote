@@ -1137,6 +1137,41 @@ void TermRenderer::drawText(const std::wstring& txt, const D2D1_RECT_F& r, IDWri
                       D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 }
 
+bool TermRenderer::drawBrailleGlyph(uint32_t cp, float x, float y, float w, float h, uint32_t fg) {
+  if (cp < 0x2800u || cp > 0x28FFu) return false;
+  uint8_t bits = static_cast<uint8_t>(cp - 0x2800u);
+  if (bits == 0) return true;  // U+2800 blank Braille pattern
+  if (w < 2.0f || h < 4.0f) return false;
+
+  // Standard Unicode 2x4 Braille dot mapping:
+  // col 0: bits 0,1,2,6 (rows 0..3)   col 1: bits 3,4,5,7 (rows 0..3)
+  static constexpr uint8_t kBit[4][2] = {
+      {0x01u, 0x08u},
+      {0x02u, 0x10u},
+      {0x04u, 0x20u},
+      {0x40u, 0x80u},
+  };
+  // Match Linux term_viewer drawBrailleGlyph: uniform anti-aliased round dots centered
+  // in a 2x4 grid with subtle vertical top/bottom inset so adjacent 100%-filled rows
+  // (e.g. btop per-core bars) stay distinct.
+  float stepX = w * 0.5f;
+  float padY = h * 0.075f;
+  float stepY = (h - 2.0f * padY) * 0.25f;
+  float r = std::max(0.8f, std::min(stepX, stepY) * 0.38f);
+
+  brush_->SetColor(rgb(fg, 1.0f));
+  for (int row = 0; row < 4; ++row) {
+    float cy = y + padY + (static_cast<float>(row) + 0.5f) * stepY;
+    for (int col = 0; col < 2; ++col) {
+      if ((bits & kBit[row][col]) != 0) {
+        float cx = x + (static_cast<float>(col) + 0.5f) * stepX;
+        rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), brush_.get());
+      }
+    }
+  }
+  return true;
+}
+
 bool TermRenderer::drawBoxOrBlockGlyph(uint32_t cp, float x, float y, float w, float h, uint32_t fg) {
   if (cp < 0x2500u || cp > 0x259Fu) return false;
   brush_->SetColor(rgb(fg, 1.0f));
@@ -1667,9 +1702,12 @@ void TermRenderer::drawTerminalGrid(const RenderFrameState& st) {
       float x = gridOriginX_ + static_cast<float>(c) * cellW_;
       float w = cellW_ * static_cast<float>(std::max<uint8_t>(1, cell.width));
 
-      if (cell.charCount == 1 && cell.chars[0] >= 0x2500u && cell.chars[0] <= 0x259Fu) {
+      if (cell.charCount == 1 &&
+          ((cell.chars[0] >= 0x2500u && cell.chars[0] <= 0x259Fu) ||
+           (cell.chars[0] >= 0x2800u && cell.chars[0] <= 0x28FFu))) {
         flushGlyphRun();
-        if (drawBoxOrBlockGlyph(cell.chars[0], x, y, w, cellH_, cell.fg)) {
+        if (drawBoxOrBlockGlyph(cell.chars[0], x, y, w, cellH_, cell.fg) ||
+            drawBrailleGlyph(cell.chars[0], x, y, w, cellH_, cell.fg)) {
           continue;
         }
       }

@@ -5,9 +5,10 @@ import android.graphics.Paint;
 import android.graphics.RectF;
 
 /**
- * Pixel-aligned geometric renderer for Unicode Box Drawing (U+2500..U+257F)
- * and Block Elements (U+2580..U+259F), matching Windows Terminal / GPU terminal
- * rendering without font-metric gaps or anti-aliasing seams.
+ * Pixel-aligned geometric renderer for Unicode Box Drawing (U+2500..U+257F),
+ * Block Elements (U+2580..U+259F), and Braille Patterns (U+2800..U+28FF),
+ * matching cross-platform terminal rendering without font-metric gaps or
+ * fallback-font dot mismatches.
  */
 final class TerminalGlyphDrawer {
 
@@ -16,8 +17,18 @@ final class TerminalGlyphDrawer {
     private static final int LINE_HEAVY = 2;
     private static final int LINE_DOUBLE = 3;
 
+    // Standard Unicode 2x4 Braille dot mapping:
+    // col 0: bits 0,1,2,6 (rows 0..3)   col 1: bits 3,4,5,7 (rows 0..3)
+    private static final int[][] BRAILLE_BITS = {
+        {0x01, 0x08},
+        {0x02, 0x10},
+        {0x04, 0x20},
+        {0x40, 0x80},
+    };
+
     private final Paint mSolidPaint = new Paint();
     private final Paint mStrokePaint = new Paint();
+    private final Paint mDotPaint = new Paint();
     private final RectF mArcRect = new RectF();
 
     TerminalGlyphDrawer() {
@@ -26,18 +37,24 @@ final class TerminalGlyphDrawer {
         mStrokePaint.setAntiAlias(true);
         mStrokePaint.setStyle(Paint.Style.STROKE);
         mStrokePaint.setStrokeCap(Paint.Cap.BUTT);
+        mDotPaint.setAntiAlias(true);
+        mDotPaint.setStyle(Paint.Style.FILL);
     }
 
     static boolean isCustomGlyph(int codePoint) {
-        return codePoint >= 0x2500 && codePoint <= 0x259F;
+        return (codePoint >= 0x2500 && codePoint <= 0x259F)
+            || (codePoint >= 0x2800 && codePoint <= 0x28FF);
     }
 
     /**
-     * Draw a Box Drawing or Block Element glyph snapped to integer pixel bounds
+     * Draw a Box Drawing, Block Element, or Braille Pattern glyph snapped to pixel bounds
      * [left, top, right, bottom]. Returns false if the code point should fall back to font rendering.
      */
     boolean drawGlyph(Canvas canvas, int codePoint, int left, int top, int right, int bottom, int foreColor) {
         if (right <= left || bottom <= top) return false;
+        if (codePoint >= 0x2800 && codePoint <= 0x28FF) {
+            return drawBraille(canvas, codePoint, left, top, right, bottom, foreColor);
+        }
         if (codePoint >= 0x2580 && codePoint <= 0x259F) {
             return drawBlockElement(canvas, codePoint, left, top, right, bottom, foreColor);
         }
@@ -45,6 +62,35 @@ final class TerminalGlyphDrawer {
             return drawBoxDrawing(canvas, codePoint, left, top, right, bottom, foreColor);
         }
         return false;
+    }
+
+    private boolean drawBraille(Canvas canvas, int cp, int left, int top, int right, int bottom, int color) {
+        final int bits = cp - 0x2800;
+        if (bits == 0) return true; // U+2800 blank Braille pattern
+        final float w = right - left;
+        final float h = bottom - top;
+        if (w < 2.0f || h < 4.0f) return false;
+
+        // Match Linux term_viewer drawBrailleGlyph: uniform anti-aliased round dots centered
+        // in a 2x4 grid with subtle vertical top/bottom inset so adjacent 100%-filled rows
+        // (e.g. btop per-core bars) stay distinct.
+        final float stepX = w * 0.5f;
+        final float padY = h * 0.075f;
+        final float stepY = (h - 2.0f * padY) * 0.25f;
+        final float r = Math.max(0.8f, Math.min(stepX, stepY) * 0.38f);
+
+        mDotPaint.setColor(color);
+        for (int row = 0; row < 4; row++) {
+            final float cy = top + padY + (row + 0.5f) * stepY;
+            final int[] rowBits = BRAILLE_BITS[row];
+            for (int col = 0; col < 2; col++) {
+                if ((bits & rowBits[col]) != 0) {
+                    final float cx = left + (col + 0.5f) * stepX;
+                    canvas.drawCircle(cx, cy, r, mDotPaint);
+                }
+            }
+        }
+        return true;
     }
 
     private boolean drawBlockElement(Canvas canvas, int cp, int left, int top, int right, int bottom, int color) {
