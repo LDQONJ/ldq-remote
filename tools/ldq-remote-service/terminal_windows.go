@@ -919,10 +919,11 @@ func startHelperConPTY(spec terminalSpawnSpec, baseTok, spawnTok windows.Token, 
 
 	var rawEnvBlock unsafe.Pointer
 	var envEntries []string
-	if er1, _, _ := procCreateEnvironmentBlock.Call(uintptr(unsafe.Pointer(&rawEnvBlock)), uintptr(baseTok), 0); er1 != 0 && rawEnvBlock != nil {
+	if er1, _, eErr := procCreateEnvironmentBlock.Call(uintptr(unsafe.Pointer(&rawEnvBlock)), uintptr(baseTok), 0); er1 != 0 && rawEnvBlock != nil {
 		envEntries = parseUTF16EnvBlock(rawEnvBlock)
 		_, _, _ = procDestroyEnvBlock.Call(uintptr(rawEnvBlock))
 	} else {
+		log.Printf("[terminal] ⚠️ helper CreateEnvironmentBlock 失败，将回退继承默认环境: %v", eErr)
 		envEntries = os.Environ()
 	}
 

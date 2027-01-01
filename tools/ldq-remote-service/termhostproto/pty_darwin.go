@@ -4,6 +4,7 @@ package termhostproto
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -28,21 +30,38 @@ func LookupDarwinConsoleUID() int {
 	return 0
 }
 
+func lookupDarwinDsclShell(username string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/usr/bin/dscl", ".", "-read", "/Users/"+username, "UserShell").Output()
+	if err != nil {
+		return ""
+	}
+	fields := strings.Fields(string(out))
+	if len(fields) >= 2 && strings.HasPrefix(fields[1], "/") &&
+		!strings.HasSuffix(fields[1], "/nologin") && !strings.HasSuffix(fields[1], "/false") {
+		return fields[1]
+	}
+	return ""
+}
+
 func LookupDarwinUserShell(username string) string {
 	u := strings.TrimSpace(username)
-	if u == "" || u == "root" {
-		if env := strings.TrimSpace(os.Getenv("SHELL")); env != "" {
-			return env
+	if u == "root" {
+		// Stock macOS sets root's UserShell to /bin/sh; honor explicit custom shells
+		// (e.g. bash/zsh/fish via chsh) while keeping /bin/zsh as the interactive default.
+		if sh := lookupDarwinDsclShell("root"); sh != "" && sh != "/bin/sh" {
+			return sh
 		}
 		return "/bin/zsh"
 	}
-	if out, err := exec.Command("/usr/bin/dscl", ".", "-read", "/Users/"+u, "UserShell").Output(); err == nil {
-		fields := strings.Fields(string(out))
-		if len(fields) >= 2 && strings.HasPrefix(fields[1], "/") {
-			return fields[1]
+	if u != "" {
+		if sh := lookupDarwinDsclShell(u); sh != "" {
+			return sh
 		}
 	}
-	if env := strings.TrimSpace(os.Getenv("SHELL")); env != "" {
+	if env := strings.TrimSpace(os.Getenv("SHELL")); env != "" &&
+		!strings.HasSuffix(env, "/nologin") && !strings.HasSuffix(env, "/false") {
 		return env
 	}
 	return "/bin/zsh"
@@ -133,6 +152,37 @@ func BuildDarwinPTYEnv(targetUser, homeDir, shellPath, sessionID string) []strin
 	for _, kv := range os.Environ() {
 		if idx := strings.IndexByte(kv, '='); idx > 0 {
 			envMap[kv[:idx]] = kv[idx+1:]
+		}
+	}
+	for _, k := range []string{
+		"LDQ_SHELL_LOGIN",
+		"LDQ_ZDOTDIR",
+		"LDQ_ORIG_ZDOTDIR",
+		"ENV",
+		"BASH_ENV",
+		"SHLVL",
+		"OLDPWD",
+		"PWD",
+	} {
+		delete(envMap, k)
+	}
+	if targetUser != "" {
+		if cur, err := user.LookupId(strconv.Itoa(os.Geteuid())); err == nil && cur != nil && cur.Username != targetUser {
+			for _, k := range []string{
+				"ZDOTDIR",
+				"XDG_CONFIG_HOME",
+				"XDG_DATA_HOME",
+				"XDG_CACHE_HOME",
+				"XDG_STATE_HOME",
+				"XDG_RUNTIME_DIR",
+				"MAIL",
+				"SUDO_COMMAND",
+				"SUDO_USER",
+				"SUDO_UID",
+				"SUDO_GID",
+			} {
+				delete(envMap, k)
+			}
 		}
 	}
 	const defaultPath = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"

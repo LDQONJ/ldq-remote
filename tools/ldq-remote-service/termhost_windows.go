@@ -619,8 +619,10 @@ func trySpawnTermHostBackend(spec terminalSpawnSpec, clientFP, clientName string
 				Flags:    winProfileInfoNoUI,
 				UserName: userPtr,
 			}
-			if r1, _, _ := procLoadUserProfileW.Call(uintptr(logonTok), uintptr(unsafe.Pointer(&pi))); r1 != 0 {
+			if r1, _, lErr := procLoadUserProfileW.Call(uintptr(logonTok), uintptr(unsafe.Pointer(&pi))); r1 != 0 {
 				profileH = pi.Profile
+			} else {
+				log.Printf("[terminal] ⚠️ daemon LoadUserProfileW 失败 (继续尝试): %v", lErr)
 			}
 		}
 		if logonTok == 0 {
@@ -646,13 +648,15 @@ func trySpawnTermHostBackend(spec terminalSpawnSpec, clientFP, clientName string
 			cwd = resolveConsoleUserHomeDir()
 		}
 		var rawEnvBlock unsafe.Pointer
-		if er1, _, _ := procCreateEnvironmentBlock.Call(uintptr(unsafe.Pointer(&rawEnvBlock)), uintptr(baseTok), 0); er1 != 0 && rawEnvBlock != nil {
+		if er1, _, eErr := procCreateEnvironmentBlock.Call(uintptr(unsafe.Pointer(&rawEnvBlock)), uintptr(baseTok), 0); er1 != 0 && rawEnvBlock != nil {
 			envEntries := parseUTF16EnvBlock(rawEnvBlock)
 			_, _, _ = procDestroyEnvBlock.Call(uintptr(rawEnvBlock))
 			envUTF16 = encodeUTF16EnvBlock(envEntries)
 			if len(envUTF16) > 0 {
 				envPtr = &envUTF16[0]
 			}
+		} else {
+			log.Printf("[terminal] ⚠️ daemon CreateEnvironmentBlock 失败，将回退继承默认环境: %v", eErr)
 		}
 	} else {
 		cwd, _ = os.UserHomeDir()

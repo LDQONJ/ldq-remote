@@ -2,7 +2,10 @@
 
 package termhostproto
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestDarwinSocketNameAndPathLength(t *testing.T) {
 	id := "term-0123456789abcdef01234567"
@@ -31,11 +34,46 @@ func TestDarwinDefaultTitleAndShellArgs(t *testing.T) {
 	if got := FormatDefaultTitleForOS("Zsh", true, "darwin"); got != "root:Zsh" {
 		t.Fatalf("unexpected root title: %q", got)
 	}
-	if args := ShellArgsForDarwin("zsh"); len(args) != 1 || args[0] != "-l" {
-		t.Fatalf("expected login flag for zsh, got %v", args)
+	for _, id := range []string{"zsh", "bash", "fish", "ksh", "csh", "tcsh", "sh", "ash", "dash", "mksh", "oksh", "yash"} {
+		if args := ShellArgsForDarwin(id); len(args) != 1 || args[0] != "-l" {
+			t.Fatalf("ShellArgsForDarwin(%q) = %v, want [-l]", id, args)
+		}
 	}
 	if args := ShellArgsForDarwin("pwsh"); len(args) != 1 || args[0] != "-NoLogo" {
 		t.Fatalf("expected -NoLogo for pwsh, got %v", args)
+	}
+}
+
+func TestBuildDarwinPTYEnvStripsStaleVars(t *testing.T) {
+	t.Setenv("LDQ_SHELL_LOGIN", "1")
+	t.Setenv("LDQ_ZDOTDIR", "/tmp/stale-zdot")
+	t.Setenv("LDQ_ORIG_ZDOTDIR", "/tmp/stale-orig")
+	t.Setenv("ENV", "/tmp/stale-env")
+	t.Setenv("BASH_ENV", "/tmp/stale-bashenv")
+	t.Setenv("SHLVL", "3")
+	t.Setenv("OLDPWD", "/tmp/old")
+	t.Setenv("PWD", "/tmp/pwd")
+	t.Setenv("ZDOTDIR", "/tmp/other-zdot")
+	t.Setenv("XDG_CONFIG_HOME", "/tmp/other-xdg")
+
+	env := BuildDarwinPTYEnv("ldq_other_user_test", "/Users/ldq_other_user_test", "/bin/zsh", "term-xyz")
+	kv := make(map[string]string, len(env))
+	for _, item := range env {
+		if idx := strings.IndexByte(item, '='); idx > 0 {
+			kv[item[:idx]] = item[idx+1:]
+		}
+	}
+	for _, stripped := range []string{
+		"LDQ_SHELL_LOGIN", "LDQ_ZDOTDIR", "LDQ_ORIG_ZDOTDIR",
+		"ENV", "BASH_ENV", "SHLVL", "OLDPWD", "PWD",
+		"ZDOTDIR", "XDG_CONFIG_HOME",
+	} {
+		if v, ok := kv[stripped]; ok {
+			t.Fatalf("expected %s to be stripped, got %q", stripped, v)
+		}
+	}
+	if kv["HOME"] != "/Users/ldq_other_user_test" || kv["USER"] != "ldq_other_user_test" || kv["SHELL"] != "/bin/zsh" {
+		t.Fatalf("unexpected identity env: HOME=%q USER=%q SHELL=%q", kv["HOME"], kv["USER"], kv["SHELL"])
 	}
 }
 
