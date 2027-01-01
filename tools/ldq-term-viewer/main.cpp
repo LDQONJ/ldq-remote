@@ -416,9 +416,7 @@ public:
       ChangeWindowMessageFilterEx(hwnd_, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
     }
 
-    applyDwmTheme();
-    MARGINS margins{0, 0, 0, 1};
-    DwmExtendFrameIntoClientArea(hwnd_, &margins);
+    applyDwmTheme(true);
     // Force initial WM_NCCALCSIZE recalculation so the default caption bar never paints on first show.
     SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -695,14 +693,45 @@ private:
     }
   }
 
-  void applyDwmTheme() {
-    BOOL dark = scheme_.isLight ? FALSE : TRUE;
+  void applyDwmTheme(bool force = true) {
+    if (!hwnd_) return;
+    const bool zoomed = (IsZoomed(hwnd_) != FALSE);
+    const bool isLight = scheme_.isLight;
+    const COLORREF captionCol = rgbToColorRef(scheme_.stripBg);
     constexpr DWORD kDwmUseImmersiveDarkMode = 20;
     constexpr DWORD kDwmWindowCornerPref = 33;
+    constexpr DWORD kDwmBorderColor = 34;
+    constexpr DWORD kDwmCaptionColor = 35;
+    constexpr DWORD kDwmTextColor = 36;
+    constexpr DWORD kDwmCornerDoNotRound = 1;
     constexpr DWORD kDwmCornerRound = 2;
+    constexpr COLORREF kDwmColorNone = static_cast<COLORREF>(0xFFFFFFFEu);
+
+    const COLORREF borderCol = zoomed
+                                   ? kDwmColorNone
+                                   : (isLight ? RGB(209, 213, 219) : RGB(46, 46, 54));
+    if (!force && lastDwmApplied_ && lastDwmZoomed_ == zoomed &&
+        lastDwmCaptionCol_ == captionCol && lastDwmBorderCol_ == borderCol) {
+      return;
+    }
+    lastDwmApplied_ = true;
+    lastDwmZoomed_ = zoomed;
+    lastDwmCaptionCol_ = captionCol;
+    lastDwmBorderCol_ = borderCol;
+
+    BOOL dark = isLight ? FALSE : TRUE;
     DwmSetWindowAttribute(hwnd_, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
-    DWORD corner = kDwmCornerRound;
+    DWORD corner = zoomed ? kDwmCornerDoNotRound : kDwmCornerRound;
     DwmSetWindowAttribute(hwnd_, kDwmWindowCornerPref, &corner, sizeof(corner));
+    DwmSetWindowAttribute(hwnd_, kDwmCaptionColor, &captionCol, sizeof(captionCol));
+    COLORREF textCol = rgbToColorRef(scheme_.textPrimary);
+    DwmSetWindowAttribute(hwnd_, kDwmTextColor, &textCol, sizeof(textCol));
+    DwmSetWindowAttribute(hwnd_, kDwmBorderColor, &borderCol, sizeof(borderCol));
+
+    // Only extend a 1px DWM glass margin while restored (for native drop shadow);
+    // keep margins at zero when maximized so DWM never leaves a transparent edge strip.
+    MARGINS margins = zoomed ? MARGINS{0, 0, 0, 0} : MARGINS{0, 0, 0, 1};
+    DwmExtendFrameIntoClientArea(hwnd_, &margins);
   }
 
   void resetCursorBlink() {
@@ -970,7 +999,10 @@ private:
     } else if (!deviceName_.empty()) {
       wt = (localMode_ ? L"LDQ 本机终端 - " : L"LDQ 远程终端 - ") + deviceName_;
     }
-    SetWindowTextW(hwnd_, wt.c_str());
+    if (wt != lastWindowTitle_) {
+      lastWindowTitle_ = wt;
+      SetWindowTextW(hwnd_, wt.c_str());
+    }
   }
 
   void sendOpenTab(TabState* tab) {
@@ -2764,7 +2796,8 @@ private:
         if (wp) {
           if (IsZoomed(hwnd)) {
             auto* ncc = reinterpret_cast<NCCALCSIZE_PARAMS*>(lp);
-            HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            HMONITOR hm = MonitorFromRect(&ncc->rgrc[0], MONITOR_DEFAULTTONEAREST);
+            if (!hm) hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             MONITORINFO mi{};
             mi.cbSize = sizeof(mi);
             if (GetMonitorInfoW(hm, &mi)) {
@@ -2773,6 +2806,10 @@ private:
           }
           return 0;
         }
+        return 0;
+
+      case WM_DWMCOMPOSITIONCHANGED:
+        applyDwmTheme(true);
         return 0;
 
       case WM_NCACTIVATE:
@@ -2865,6 +2902,7 @@ private:
         if (wp == SIZE_MINIMIZED) return 0;
         UINT w = LOWORD(lp), h = HIWORD(lp);
         if (w == 0 || h == 0) return 0;
+        applyDwmTheme(false);
         renderer_.resize(w, h);
         // While dragging the border, keep libvterm/ConPTY dimensions steady so in-flight
         // ConPTY repaints never overflow a shrinking viewport; sync once on WM_EXITSIZEMOVE.
@@ -3997,6 +4035,11 @@ private:
   bool trayNotifyAdded_ = false;
   uint32_t trayNotifyTabId_ = 0;
   bool windowReady_ = false;
+  bool lastDwmApplied_ = false;
+  bool lastDwmZoomed_ = false;
+  COLORREF lastDwmCaptionCol_ = 0;
+  COLORREF lastDwmBorderCol_ = 0;
+  std::wstring lastWindowTitle_;
   bool inSizeMove_ = false;
   bool cursorBlinkOn_ = true;
   bool mouseTracking_ = false;
