@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -515,5 +516,70 @@ func TestDrainEmuResponsesDoesNotDeadlockOnQueryBurst(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("readLoop did not exit cleanly")
+	}
+}
+
+func TestHandleClientDetachSubClosesPipe(t *testing.T) {
+	pty := &mockQueryPTY{
+		readCh:  make(chan []byte, 4),
+		writeCh: make(chan []byte, 4),
+	}
+	d := newSessionDaemon("term-detach-close-test", "linux", pty, "", "", "", 100, 24)
+	defer d.emu.Close()
+
+	c, s := net.Pipe()
+	defer c.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.handleClient(s)
+	}()
+
+	if err := termhostproto.WriteJSONFrame(c, termhostproto.MsgHello, termhostproto.HelloRequest{
+		Action:     "attach",
+		RenderMode: "vt",
+		Cols:       100,
+		Rows:       24,
+	}); err != nil {
+		t.Fatalf("write hello: %v", err)
+	}
+	var resp termhostproto.HelloResponse
+	if err := termhostproto.ReadJSONFrame(c, termhostproto.MsgHelloResp, &resp); err != nil || !resp.OK {
+		t.Fatalf("read hello resp failed: resp=%+v err=%v", resp, err)
+	}
+	// Drain initial matched VT snapshot frame so handleClient enters its ReadFrame loop.
+	_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _, _ = termhostproto.ReadFrame(c)
+	_ = c.SetReadDeadline(time.Time{})
+
+	// Find subscriber registered in d.subs, then simulate slow-subscriber eviction.
+	var target *daemonSub
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.Lock()
+		for _, sub := range d.subs {
+			target = sub
+		}
+		d.mu.Unlock()
+		if target != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if target == nil {
+		t.Fatalf("subscriber was not registered")
+	}
+	d.detachSub(target)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("handleClient hung after detachSub instead of closing pipe")
+	}
+
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := termhostproto.ReadFrame(c); err == nil {
+		t.Fatalf("expected client read to receive EOF after detachSub")
 	}
 }

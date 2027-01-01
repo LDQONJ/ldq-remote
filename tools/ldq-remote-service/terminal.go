@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"com.ldq/ldq-tunnel/termhostproto"
+	"github.com/quic-go/quic-go"
 )
 
 const (
@@ -30,10 +31,11 @@ const (
 	termMsgPong      byte = 0x08
 	termMsgKill      byte = 0x09
 
-	termMaxFramePayload   = 4 * 1024 * 1024
-	termRingCapacityBytes = 2 * 1024 * 1024 // 2 MiB scrollback per terminal session
-	termReplayChunkBytes  = 32 * 1024
-	termMaxSessions       = 16
+	termMaxFramePayload     = 4 * 1024 * 1024
+	termRingCapacityBytes   = 2 * 1024 * 1024 // 2 MiB scrollback per terminal session
+	termReplayChunkBytes    = 32 * 1024
+	termSubscriberChanCap   = 2048
+	termMaxSessions         = 16
 	termDefaultCols       = 120
 	termDefaultRows       = 30
 	termMinCols           = 20
@@ -466,9 +468,22 @@ type termOutMsg struct {
 }
 
 type termSubscriber struct {
-	id     uint64
-	ch     chan termOutMsg
-	closed atomic.Bool
+	id       uint64
+	ch       chan termOutMsg
+	closed   atomic.Bool
+	onDetach atomic.Pointer[func()]
+}
+
+func (sub *termSubscriber) setOnDetach(fn func()) {
+	if sub == nil || fn == nil {
+		return
+	}
+	sub.onDetach.Store(&fn)
+	if sub.closed.Load() {
+		if p := sub.onDetach.Swap(nil); p != nil {
+			(*p)()
+		}
+	}
 }
 
 func (sub *termSubscriber) trySend(msg termOutMsg) bool {
@@ -789,6 +804,7 @@ func (s *TerminalSession) readLoop() {
 			for _, sub := range subs {
 				if !sub.trySend(termOutMsg{msgType: termMsgData, seqEnd: seqEnd, data: chunk}) {
 					// Subscriber fell far behind: detach it so ConPTY readLoop never stalls.
+					log.Printf("[terminal] ⚠️ 订阅者输出积压已踢出: id=%s sub=%d seq=%d chanCap=%d", s.id, sub.id, seqEnd, cap(sub.ch))
 					s.detachSubscriber(sub)
 				} else if newTitle != "" {
 					sub.trySend(termOutMsg{msgType: termMsgTitle, title: newTitle})
@@ -915,7 +931,7 @@ func (s *TerminalSession) attachSubscriber(sinceSeq uint64) (sub *termSubscriber
 		s.subSeq++
 		sub = &termSubscriber{
 			id: s.subSeq,
-			ch: make(chan termOutMsg, 256),
+			ch: make(chan termOutMsg, termSubscriberChanCap),
 		}
 		s.subs[sub.id] = sub
 	}
@@ -935,6 +951,9 @@ func (s *TerminalSession) detachSubscriber(sub *termSubscriber) {
 
 	if sub.closed.CompareAndSwap(false, true) {
 		close(sub.ch)
+		if p := sub.onDetach.Swap(nil); p != nil {
+			(*p)()
+		}
 	}
 	if exited && remaining == 0 && s.hub != nil {
 		s.hub.removeSession(s.id)
@@ -1587,7 +1606,31 @@ func (h *TerminalHub) HandleStream(rw io.ReadWriter, clientFP, clientName string
 
 func (h *TerminalHub) serveAttachedSession(rw io.ReadWriter, sess *TerminalSession, req TerminalOpenRequest) {
 	sub, info, snapPrefix, replay, replayBase, endSeq, exited, exitCode := sess.attachSubscriber(req.LastSeq)
+	var (
+		writeMu   sync.Mutex
+		closeOnce sync.Once
+	)
+	closeStream := func(resetWrite bool) {
+		closeOnce.Do(func() {
+			if st, ok := rw.(*quic.Stream); ok {
+				if resetWrite {
+					st.CancelWrite(0)
+				}
+				st.CancelRead(0)
+				_ = st.Close()
+				return
+			}
+			if c, ok := rw.(io.Closer); ok {
+				_ = c.Close()
+			}
+		})
+	}
 	if sub != nil {
+		// Register before HelloResp/replay so slow-subscriber eviction can immediately
+		// unblock any stalled Write or ReadFrame call at any point after attach.
+		sub.setOnDetach(func() {
+			closeStream(true)
+		})
 		defer func() {
 			sess.detachSubscriber(sub)
 			h.notifyChange()
@@ -1606,7 +1649,6 @@ func (h *TerminalHub) serveAttachedSession(rw io.ReadWriter, sess *TerminalSessi
 		return
 	}
 
-	var writeMu sync.Mutex
 	writeFrameLocked := func(msgType byte, payload []byte) error {
 		writeMu.Lock()
 		defer writeMu.Unlock()
@@ -1657,6 +1699,13 @@ func (h *TerminalHub) serveAttachedSession(rw io.ReadWriter, sess *TerminalSessi
 
 	// Stream replay + live output concurrently so client input/resize/kill frames are never blocked.
 	go func() {
+		resetWrite := true
+		defer func() {
+			// Always close the transport stream when the writer exits (e.g. slow-subscriber
+			// detach closing sub.ch, external EOF, or write error) so readTermFrame unblocks
+			// and the remote client receives EOF/reset to trigger auto-reconnect.
+			closeStream(resetWrite)
+		}()
 		if err := writeReplayLocked(); err != nil {
 			return
 		}
@@ -1683,7 +1732,9 @@ func (h *TerminalHub) serveAttachedSession(rw io.ReadWriter, sess *TerminalSessi
 			case termMsgExit:
 				var codeBuf [4]byte
 				binary.BigEndian.PutUint32(codeBuf[:], uint32(int32(msg.exitCode)))
-				_ = writeFrameLocked(termMsgExit, codeBuf[:])
+				if err := writeFrameLocked(termMsgExit, codeBuf[:]); err == nil {
+					resetWrite = false
+				}
 				return
 			}
 		}

@@ -646,7 +646,7 @@ func (b *localUIBridge) handleOpenTab(c *uiFrameConn, localID uint32, action, se
 			if b.getTab(localID) == tab {
 				_ = c.writeJSON(uiMsgTabClosed, map[string]any{
 					"localId": localID,
-					"error":   "",
+					"error":   rErr.Error(),
 				})
 			}
 			return

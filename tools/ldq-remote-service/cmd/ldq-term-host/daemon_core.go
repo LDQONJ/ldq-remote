@@ -53,6 +53,7 @@ type daemonSub struct {
 	id               uint64
 	ch               chan daemonOutMsg
 	closed           atomic.Bool
+	onDetach         atomic.Pointer[func()]
 	vtMode           bool
 	viewCols         uint16
 	viewRows         uint16
@@ -60,6 +61,18 @@ type daemonSub struct {
 	framedPrev       *framedScreenState
 	framedDirty      bool
 	needsPrimarySync bool
+}
+
+func (s *daemonSub) setOnDetach(fn func()) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.onDetach.Store(&fn)
+	if s.closed.Load() {
+		if p := s.onDetach.Swap(nil); p != nil {
+			(*p)()
+		}
+	}
 }
 
 func (s *daemonSub) trySend(msg daemonOutMsg) bool {
@@ -426,6 +439,9 @@ func (d *sessionDaemon) detachSub(sub *daemonSub) {
 
 	if sub.closed.CompareAndSwap(false, true) {
 		close(sub.ch)
+		if p := sub.onDetach.Swap(nil); p != nil {
+			(*p)()
+		}
 	}
 	for _, ds := range dropped {
 		d.detachSub(ds)
@@ -841,6 +857,11 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 		for _, ds := range dropped {
 			d.detachSub(ds)
 		}
+		if sub != nil {
+			sub.setOnDetach(func() {
+				_ = pipe.Close()
+			})
+		}
 
 		respMode := ""
 		if vtMode {
@@ -918,6 +939,11 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
+			// Always close pipe when writer exits (including slow-subscriber detach closing
+			// sub.ch) so ReadFrame unblocks and clients reconnect instead of hanging silently.
+			defer func() {
+				_ = pipe.Close()
+			}()
 			for msg := range sub.ch {
 				switch msg.msgType {
 				case termhostproto.MsgData:
@@ -925,19 +951,16 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 					binary.BigEndian.PutUint64(frame[:8], msg.seqEnd)
 					copy(frame[8:], msg.data)
 					if err := writeOut(termhostproto.MsgData, frame); err != nil {
-						_ = pipe.Close()
 						return
 					}
 				case termhostproto.MsgTitle:
 					if err := writeOut(termhostproto.MsgTitle, []byte(msg.title)); err != nil {
-						_ = pipe.Close()
 						return
 					}
 				case termhostproto.MsgExit:
 					var codeBuf [4]byte
 					binary.BigEndian.PutUint32(codeBuf[:], uint32(int32(msg.exitCode)))
 					_ = writeOut(termhostproto.MsgExit, codeBuf[:])
-					_ = pipe.Close()
 					return
 				}
 			}

@@ -679,5 +679,96 @@ func TestTerminalSessionResizeForwardsSameDimsToExternalDaemon(t *testing.T) {
 	}
 }
 
+type blockingStreamBackend struct {
+	readCh chan []byte
+}
+
+func (b *blockingStreamBackend) Read(p []byte) (int, error) {
+	chunk, ok := <-b.readCh
+	if !ok {
+		return 0, io.EOF
+	}
+	return copy(p, chunk), nil
+}
+func (b *blockingStreamBackend) Write(p []byte) (int, error) { return len(p), nil }
+func (b *blockingStreamBackend) Resize(uint16, uint16) error { return nil }
+func (b *blockingStreamBackend) Kill() error                 { return nil }
+func (b *blockingStreamBackend) Wait() int                   { return 0 }
+func (b *blockingStreamBackend) Close() error                { return nil }
+func (b *blockingStreamBackend) PID() uint32                 { return 9999 }
+func (b *blockingStreamBackend) ShellID() string             { return "pwsh" }
+func (b *blockingStreamBackend) ShellLabel() string          { return "PowerShell" }
+func (b *blockingStreamBackend) ResolvedElevated() bool      { return false }
+func (b *blockingStreamBackend) ResolvedUsername() string    { return "user" }
+
+func TestServeAttachedSessionSlowSubscriberClosesStream(t *testing.T) {
+	hub := NewTerminalHub()
+	hub.useExternalDaemon = false
+	backend := &blockingStreamBackend{readCh: make(chan []byte, termSubscriberChanCap+64)}
+	sess := &TerminalSession{
+		hub:     hub,
+		id:      "slow-sub-test",
+		title:   "slow",
+		state:   "running",
+		backend: backend,
+		ring:    newTermRingBuffer(4096),
+		subs:    make(map[uint64]*termSubscriber),
+		doneCh:  make(chan struct{}),
+	}
+	hub.sessions[sess.id] = sess
+	go sess.readLoop()
+	defer close(backend.readCh)
+
+	c, s := net.Pipe()
+	defer c.Close()
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		hub.HandleStream(s, strings.Repeat("e", 64), "SlowClient")
+	}()
+
+	if err := writeTermJSONFrame(c, termMsgHello, TerminalOpenRequest{
+		Action:    "attach",
+		SessionID: sess.id,
+	}); err != nil {
+		t.Fatalf("write attach hello: %v", err)
+	}
+	var resp TerminalOpenResponse
+	if err := readTermJSONFrame(c, termMsgHelloResp, &resp); err != nil || !resp.OK {
+		t.Fatalf("read attach resp failed: resp=%+v err=%v", resp, err)
+	}
+
+	// Verify channel capacity matches termSubscriberChanCap.
+	sess.mu.Lock()
+	if len(sess.subs) != 1 {
+		sess.mu.Unlock()
+		t.Fatalf("expected 1 subscriber, got %d", len(sess.subs))
+	}
+	for _, sub := range sess.subs {
+		if cap(sub.ch) != termSubscriberChanCap {
+			sess.mu.Unlock()
+			t.Fatalf("expected sub.ch cap %d, got %d", termSubscriberChanCap, cap(sub.ch))
+		}
+	}
+	sess.mu.Unlock()
+
+	// Stop reading on client side and overflow sub.ch so readLoop evicts the slow subscriber.
+	payload := []byte("burst-line\r\n")
+	for i := 0; i < termSubscriberChanCap+32; i++ {
+		backend.readCh <- payload
+	}
+
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("HandleStream hung after slow subscriber eviction instead of closing stream")
+	}
+
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := readTermFrame(c); err == nil {
+		t.Fatalf("expected client read to fail with EOF/closed after slow subscriber eviction")
+	}
+}
+
 
 
