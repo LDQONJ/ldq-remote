@@ -29,15 +29,17 @@ const (
 	mediaFeedbackFlagIDR    = 0x01
 
 	mediaRetransmitTTL      = 900 * time.Millisecond
+	mediaIDRRetransmitTTL   = 2600 * time.Millisecond
 	mediaMaxRetransmit      = 512 // max FEC blocks kept in host NACK store
 	mediaMaxRetransmitQueue = 256 // bound queued urgent video retransmits
 )
 
 type queuedMediaShard struct {
-	frameSeq uint32
-	isIDR    bool
-	queuedAt time.Time
-	plain    []byte
+	frameSeq       uint32
+	isIDR          bool
+	frameWireBytes uint32 // total wire bytes of the whole frame (populated for IDR shards)
+	queuedAt       time.Time
+	plain          []byte
 }
 
 type sentFECGroup struct {
@@ -122,11 +124,13 @@ type p2pMediaHost struct {
 	txCtrl             [][]byte
 	txRetransmit       []queuedMediaShard
 	txShards           []queuedMediaShard
-	droppingUntilIDR   bool
-	droppedUntilSeq    uint32
-	keptHeadIDRSeq     uint32
-	discardedBeforeSeq uint32
-	lastEnqueuedSeq    uint32
+	droppingUntilIDR       bool
+	deferIDRAfterHeadDrain bool
+	droppedUntilSeq        uint32
+	keptHeadIDRSeq         uint32
+	discardedBeforeSeq     uint32
+	lastEnqueuedSeq        uint32
+	lastIDRDrainedAt       time.Time
 	txNotifyCh         chan struct{}
 	txClosed           bool
 	cursorSeq          atomic.Uint32
@@ -140,12 +144,13 @@ type p2pMediaHost struct {
 	lastMoveSeq uint32
 	lastDiscSeq uint32
 
-	perfMu     sync.Mutex
-	perfFrames int
-	perfIDRs   int
-	perfBytes  int64
-	perfNacks  int
-	lastPerfAt time.Time
+	perfMu       sync.Mutex
+	perfFrames   int
+	perfIDRs     int
+	perfPreempts int
+	perfBytes    int64
+	perfNacks    int
+	lastPerfAt   time.Time
 
 	lastRxUnixNs atomic.Int64
 	idleTimeout  atomic.Int64
@@ -487,6 +492,54 @@ func computeIDRProtectAge(wireBps float64) time.Duration {
 	return clampDuration(time.Duration((560_000.0/wireBps)*1000.0)*time.Millisecond, 120*time.Millisecond, 300*time.Millisecond)
 }
 
+// computeHeadIDRDrainAge returns the total elapsed-time budget from queuedAt needed for
+// an in-flight head IDR of totalWireBytes to finish draining across wireBps.
+// Using the frame's initial totalWireBytes (instead of remaining shards) keeps the budget
+// constant throughout transmission so large IDRs do not falsely trip overflow mid-drain.
+func computeHeadIDRDrainAge(totalWireBytes int, wireBps float64, rttMs float64) time.Duration {
+	if totalWireBytes <= 0 || wireBps <= 0 {
+		return 240 * time.Millisecond
+	}
+	emitMs := (float64(totalWireBytes) * 8.0 / wireBps) * 1000.0
+	rttPadMs := clampFloat(rttMs*0.75, 15.0, 90.0)
+	budgetMs := emitMs*1.25 + rttPadMs + 120.0
+	return clampDuration(time.Duration(budgetMs)*time.Millisecond, 240*time.Millisecond, 2600*time.Millisecond)
+}
+
+// computeIDRProtectAgeForFrame returns how long a head IDR at txShards[0] should be
+// protected from redundant IDR triggers and premature preemption while actively draining.
+func computeIDRProtectAgeForFrame(totalWireBytes int, wireBps float64) time.Duration {
+	base := computeIDRProtectAge(wireBps)
+	if totalWireBytes <= 0 || wireBps <= 0 {
+		return base
+	}
+	emitMs := (float64(totalWireBytes) * 8.0 / wireBps) * 1000.0
+	return clampDuration(time.Duration(emitMs*1.25+100.0)*time.Millisecond, base, 2400*time.Millisecond)
+}
+
+func headIDRStatsLocked(txShards []queuedMediaShard) (headShards int, totalWireBytes int) {
+	if len(txShards) == 0 || !txShards[0].isIDR {
+		return 0, 0
+	}
+	headSeq := txShards[0].frameSeq
+	recordedBytes := int(txShards[0].frameWireBytes)
+	remWireBytes := 0
+	for _, s := range txShards {
+		if s.isIDR && s.frameSeq == headSeq {
+			headShards++
+			if recordedBytes <= 0 {
+				remWireBytes += len(s.plain) + mediaHeaderBytes + mediaGCMTagBytes
+			}
+		} else {
+			break
+		}
+	}
+	if recordedBytes > 0 {
+		return headShards, recordedBytes
+	}
+	return headShards, remWireBytes
+}
+
 func (h *p2pMediaHost) computeWireBpsLocked() float64 {
 	floorBps := computeAdaptiveBitrateFloor(h.videoWidth, h.videoHeight, h.videoHevc, h.userMaxBps)
 	videoBps := h.adaptiveBps
@@ -524,6 +577,7 @@ func (h *p2pMediaHost) RequestIDR() {
 func (h *p2pMediaHost) triggerIDR(now time.Time) {
 	h.cfgMu.Lock()
 	wireBps := h.computeWireBpsLocked()
+	rttMs := h.rttMs
 	h.cfgMu.Unlock()
 
 	cooldown := 240 * time.Millisecond
@@ -533,10 +587,24 @@ func (h *p2pMediaHost) triggerIDR(now time.Time) {
 			cooldown = dyn
 		}
 	}
-	protectAge := computeIDRProtectAge(wireBps)
 
 	h.txMu.Lock()
-	freshHeadIDR := !h.droppingUntilIDR && len(h.txShards) > 0 && h.txShards[0].isIDR && now.Sub(h.txShards[0].queuedAt) < protectAge
+	freshHeadIDR := false
+	if headShards, headWireBytes := headIDRStatsLocked(h.txShards); headShards > 0 {
+		protectAge := computeIDRProtectAgeForFrame(headWireBytes, wireBps)
+		if now.Sub(h.txShards[0].queuedAt) < protectAge {
+			if !h.droppingUntilIDR || (h.deferIDRAfterHeadDrain && h.txShards[0].frameSeq == h.keptHeadIDRSeq) {
+				freshHeadIDR = true
+			}
+		}
+	} else if !h.droppingUntilIDR && !h.lastIDRDrainedAt.IsZero() {
+		// Suppress stale client IDR retries sent right before the final shard of a
+		// just-drained IDR reached the client (within ~1 RTT + scheduling slack).
+		postDrainGrace := clampDuration(time.Duration(rttMs+40.0)*time.Millisecond, 50*time.Millisecond, 180*time.Millisecond)
+		if now.Sub(h.lastIDRDrainedAt) < postDrainGrace {
+			freshHeadIDR = true
+		}
+	}
 	h.txMu.Unlock()
 	if freshHeadIDR {
 		return
@@ -904,6 +972,16 @@ func (h *p2pMediaHost) EnqueueVideoFrame(payload []byte) {
 		}
 	}
 
+	if isIDR && len(outPkts) > 0 {
+		var totalWireBytes uint32
+		for _, p := range outPkts {
+			totalWireBytes += uint32(len(p.plain) + mediaHeaderBytes + mediaGCMTagBytes)
+		}
+		for i := range outPkts {
+			outPkts[i].frameWireBytes = totalWireBytes
+		}
+	}
+
 	h.perfMu.Lock()
 	h.perfFrames++
 	if isIDR {
@@ -913,8 +991,8 @@ func (h *p2pMediaHost) EnqueueVideoFrame(payload []byte) {
 	h.perfMu.Unlock()
 
 	var needIDRAfterOverflow bool
+	var preemptedInFlightIDR bool
 	var purgeBeforeSeq, purgeRangeAfter, purgeRangeUntil uint32
-	idrProtectAge := computeIDRProtectAge(wireBps)
 	h.txMu.Lock()
 	if !h.txClosed {
 		if frameSeq > h.lastEnqueuedSeq {
@@ -922,14 +1000,19 @@ func (h *p2pMediaHost) EnqueueVideoFrame(payload []byte) {
 		}
 		if isIDR {
 			maxShards, _ := computeDynamicTxQueueLimitsForShard(wireBps, rttMs, true, shardPayload)
-			shouldPreempt := h.droppingUntilIDR ||
-				len(h.txShards) == 0 ||
-				!h.txShards[0].isIDR ||
-				now.Sub(h.txShards[0].queuedAt) > idrProtectAge ||
-				len(h.txShards)+len(outPkts) > maxShards
+			headShards, headWireBytes := headIDRStatsLocked(h.txShards)
+			headProtectAge := computeIDRProtectAgeForFrame(headWireBytes, wireBps)
+			headFresh := !h.droppingUntilIDR && headShards > 0 && now.Sub(h.txShards[0].queuedAt) <= headProtectAge
+			// Never truncate a fresh in-flight IDR that is already within maxShards of completing
+			// (or whose combined queue fits in maxShards); only preempt if stale, broken, or barely started.
+			shouldPreempt := !headFresh || (headShards > maxShards && len(h.txShards)+len(outPkts) > maxShards)
 			h.droppingUntilIDR = false
+			h.deferIDRAfterHeadDrain = false
 			h.keptHeadIDRSeq = 0
 			if shouldPreempt {
+				if headShards > 0 {
+					preemptedInFlightIDR = true
+				}
 				// Preempt broken delta queues or stale IDRs without truncating a fresh in-flight IDR.
 				h.txShards = h.txShards[:0]
 				keptRetx := h.txRetransmit[:0]
@@ -943,29 +1026,30 @@ func (h *p2pMediaHost) EnqueueVideoFrame(payload []byte) {
 					h.discardedBeforeSeq = frameSeq
 				}
 				purgeBeforeSeq = frameSeq
+			} else if headShards < len(h.txShards) {
+				// Preserve the fresh in-flight head IDR, but drop superseded intervening P-frames before appending the new IDR.
+				headSeq := h.txShards[0].frameSeq
+				h.txShards = h.txShards[:headShards]
+				keptRetx := h.txRetransmit[:0]
+				for _, rs := range h.txRetransmit {
+					if rs.frameSeq <= headSeq || rs.frameSeq >= frameSeq {
+						keptRetx = append(keptRetx, rs)
+					}
+				}
+				h.txRetransmit = keptRetx
+				if frameSeq > headSeq+1 {
+					purgeRangeAfter = headSeq
+					purgeRangeUntil = frameSeq - 1
+				}
 			}
 			h.txShards = append(h.txShards, outPkts...)
 		} else {
-			headIsIDR := len(h.txShards) > 0 && h.txShards[0].isIDR
-			headIDRShards := 0
-			if headIsIDR {
-				headSeq := h.txShards[0].frameSeq
-				for _, s := range h.txShards {
-					if s.isIDR && s.frameSeq == headSeq {
-						headIDRShards++
-					} else {
-						break
-					}
-				}
-			}
+			headIDRShards, headIDRWireBytes := headIDRStatsLocked(h.txShards)
+			headIsIDR := headIDRShards > 0
 			deltaQueuedShards := len(h.txShards) - headIDRShards
 			maxShards, maxAge := computeDynamicTxQueueLimitsForShard(wireBps, rttMs, headIsIDR, shardPayload)
-			if headIDRShards > 0 && wireBps > 0 {
-				idrDrain := clampDuration(
-					time.Duration((float64(headIDRShards*shardPayload)*8.0/wireBps)*1000.0)*time.Millisecond+120*time.Millisecond,
-					240*time.Millisecond,
-					900*time.Millisecond,
-				)
+			if headIsIDR && wireBps > 0 {
+				idrDrain := computeHeadIDRDrainAge(headIDRWireBytes, wireBps, rttMs)
 				if idrDrain > maxAge {
 					maxAge = idrDrain
 				}
@@ -976,7 +1060,14 @@ func (h *p2pMediaHost) EnqueueVideoFrame(payload []byte) {
 					maxAge = 320 * time.Millisecond
 				}
 			}
-			overloaded := len(h.txShards) > 0 && (deltaQueuedShards+len(outPkts) > maxShards || now.Sub(h.txShards[0].queuedAt) > maxAge)
+			effectiveQueuedAt := time.Time{}
+			if len(h.txShards) > 0 {
+				effectiveQueuedAt = h.txShards[0].queuedAt
+				if !headIsIDR && !h.lastIDRDrainedAt.IsZero() && h.lastIDRDrainedAt.After(effectiveQueuedAt) {
+					effectiveQueuedAt = h.lastIDRDrainedAt
+				}
+			}
+			overloaded := len(h.txShards) > 0 && (deltaQueuedShards+len(outPkts) > maxShards || now.Sub(effectiveQueuedAt) > maxAge)
 			if overloaded {
 				// Never drop an isolated middle P-frame while continuing to emit later dependent P-frames:
 				// keep only an in-flight head IDR (if any), flush broken delta tail, and recover with IDR.
@@ -997,6 +1088,15 @@ func (h *p2pMediaHost) EnqueueVideoFrame(payload []byte) {
 				}
 				h.keptHeadIDRSeq = keptIDR
 				h.droppingUntilIDR = true
+				// When an oversized head IDR (larger than the dynamic queue byte budget) is still
+				// actively draining within its protection window, let it finish reaching the client
+				// before requesting the next recovery IDR instead of self-preempting in a storm.
+				headProtectAge := computeIDRProtectAgeForFrame(headIDRWireBytes, wireBps)
+				deferIDR := keptIDR != 0 &&
+					len(h.txShards) > 0 &&
+					headIDRWireBytes > maxShards*shardPayload &&
+					now.Sub(h.txShards[0].queuedAt) < headProtectAge
+				h.deferIDRAfterHeadDrain = deferIDR
 				if frameSeq > h.droppedUntilSeq {
 					h.droppedUntilSeq = frameSeq
 				}
@@ -1009,13 +1109,18 @@ func (h *p2pMediaHost) EnqueueVideoFrame(payload []byte) {
 				h.txRetransmit = keptRetx
 				purgeRangeAfter = keptIDR
 				purgeRangeUntil = frameSeq
-				needIDRAfterOverflow = true
+				needIDRAfterOverflow = !deferIDR
 			} else {
 				h.txShards = append(h.txShards, outPkts...)
 			}
 		}
 	}
 	h.txMu.Unlock()
+	if preemptedInFlightIDR {
+		h.perfMu.Lock()
+		h.perfPreempts++
+		h.perfMu.Unlock()
+	}
 	if purgeBeforeSeq > 0 || purgeRangeUntil > 0 {
 		h.purgeNackGroups(purgeBeforeSeq, purgeRangeAfter, purgeRangeUntil)
 	}
@@ -1062,7 +1167,11 @@ func (h *p2pMediaHost) storeFECGroup(grp *sentFECGroup) {
 	for pruneIdx < len(h.nackOrder) {
 		oldest := h.nackMap[h.nackOrder[pruneIdx]]
 		if len(h.nackOrder)-pruneIdx <= mediaMaxRetransmit {
-			if oldest != nil && now.Sub(oldest.createdAt) <= mediaRetransmitTTL {
+			ttl := mediaRetransmitTTL
+			if oldest != nil && (oldest.flags&streamVideoFlagIDR) != 0 {
+				ttl = mediaIDRRetransmitTTL
+			}
+			if oldest != nil && now.Sub(oldest.createdAt) <= ttl {
 				break
 			}
 		}
@@ -1095,6 +1204,7 @@ func (h *p2pMediaHost) txLoop() {
 
 			var plain []byte
 			var pacingMult float64
+			var triggerAfterDrain bool
 			nowPick := time.Now()
 			h.txMu.Lock()
 			if len(h.txCtrl) > 0 {
@@ -1107,8 +1217,16 @@ func (h *p2pMediaHost) txLoop() {
 				pacingMult = 1.15
 				retxBurst++
 			} else if len(h.txShards) > 0 {
-				plain = h.txShards[0].plain
+				popped := h.txShards[0]
+				plain = popped.plain
 				h.txShards = h.txShards[1:]
+				if popped.isIDR && (len(h.txShards) == 0 || !h.txShards[0].isIDR || h.txShards[0].frameSeq != popped.frameSeq) {
+					h.lastIDRDrainedAt = nowPick
+					if h.deferIDRAfterHeadDrain && popped.frameSeq == h.keptHeadIDRSeq {
+						h.deferIDRAfterHeadDrain = false
+						triggerAfterDrain = true
+					}
+				}
 				pacingMult = 1.0
 				retxBurst = 0
 			} else if len(h.txRetransmit) > 0 {
@@ -1192,6 +1310,9 @@ func (h *p2pMediaHost) txLoop() {
 			h.peerMu.RUnlock()
 			if dst != nil && h.mux.SendRawAddr(wire, dst) == nil {
 				h.bytesSent.Add(uint64(len(wire)))
+			}
+			if triggerAfterDrain {
+				h.triggerIDR(time.Now())
 			}
 		}
 	}
@@ -1385,10 +1506,17 @@ func (h *p2pMediaHost) handleFeedback(plain []byte) {
 	h.txMu.Lock()
 	qShards := len(h.txShards)
 	var oldestAgeMs int64
-	if qShards > 0 {
-		oldestAgeMs = now.Sub(h.txShards[0].queuedAt).Milliseconds()
-	}
 	headIsIDR := qShards > 0 && h.txShards[0].isIDR
+	if qShards > 0 {
+		oldestAt := h.txShards[0].queuedAt
+		if !headIsIDR && !h.lastIDRDrainedAt.IsZero() && h.lastIDRDrainedAt.After(oldestAt) {
+			oldestAt = h.lastIDRDrainedAt
+		}
+		oldestAgeMs = now.Sub(oldestAt).Milliseconds()
+		if oldestAgeMs < 0 {
+			oldestAgeMs = 0
+		}
+	}
 	liveStream := h.lastEnqueuedSeq > 0
 	h.txMu.Unlock()
 
@@ -1832,8 +1960,8 @@ func (h *p2pMediaHost) metricsLoop() {
 			h.perfMu.Lock()
 			dt := now.Sub(h.lastPerfAt).Seconds()
 			if dt >= 1.0 {
-				frames, idrs, bytes, nacks := h.perfFrames, h.perfIDRs, h.perfBytes, h.perfNacks
-				h.perfFrames, h.perfIDRs, h.perfBytes, h.perfNacks = 0, 0, 0, 0
+				frames, idrs, preempts, bytes, nacks := h.perfFrames, h.perfIDRs, h.perfPreempts, h.perfBytes, h.perfNacks
+				h.perfFrames, h.perfIDRs, h.perfPreempts, h.perfBytes, h.perfNacks = 0, 0, 0, 0, 0
 				h.lastPerfAt = now
 				h.perfMu.Unlock()
 				if frames > 0 {
@@ -1841,10 +1969,17 @@ func (h *p2pMediaHost) metricsLoop() {
 					qLen := len(h.txShards)
 					h.txMu.Unlock()
 					avgKB := int(bytes/int64(frames)) / 1024
-					log.Printf("[p2p-media] fps=%.1f mbps=%.2f avgKB=%d idr=%d capKbps=%d rawLoss=%.1f%% effLoss=%.1f%% rttMs=%.1f owdDelta=%.1f nackTx=%d qPkts=%d lan=%v shard=%dB",
-						float64(frames)/dt, (float64(bytes)*8.0/dt)/1_000_000.0, avgKB, idrs,
-						m.capKbps, m.rawLossPct, m.effLossPct, m.rttMs, owd, nacks, qLen,
-						h.isLanPeer.Load(), shardBytes)
+					if preempts > 0 {
+						log.Printf("[p2p-media] fps=%.1f mbps=%.2f avgKB=%d idr=%d preempt=%d capKbps=%d rawLoss=%.1f%% effLoss=%.1f%% rttMs=%.1f owdDelta=%.1f nackTx=%d qPkts=%d lan=%v shard=%dB",
+							float64(frames)/dt, (float64(bytes)*8.0/dt)/1_000_000.0, avgKB, idrs, preempts,
+							m.capKbps, m.rawLossPct, m.effLossPct, m.rttMs, owd, nacks, qLen,
+							h.isLanPeer.Load(), shardBytes)
+					} else {
+						log.Printf("[p2p-media] fps=%.1f mbps=%.2f avgKB=%d idr=%d capKbps=%d rawLoss=%.1f%% effLoss=%.1f%% rttMs=%.1f owdDelta=%.1f nackTx=%d qPkts=%d lan=%v shard=%dB",
+							float64(frames)/dt, (float64(bytes)*8.0/dt)/1_000_000.0, avgKB, idrs,
+							m.capKbps, m.rawLossPct, m.effLossPct, m.rttMs, owd, nacks, qLen,
+							h.isLanPeer.Load(), shardBytes)
+					}
 				}
 			} else {
 				h.perfMu.Unlock()
@@ -2718,9 +2853,9 @@ func isIDRTimedOut(fr *rxVideoFrame, now time.Time, idrTimeout time.Duration) bo
 	if now.Sub(fr.lastAt) > idrTimeout {
 		return true
 	}
-	extra := time.Duration(fr.groupCount) * 32 * time.Millisecond
-	if extra > 1200*time.Millisecond {
-		extra = 1200 * time.Millisecond
+	extra := time.Duration(fr.groupCount) * 40 * time.Millisecond
+	if extra > 2400*time.Millisecond {
+		extra = 2400 * time.Millisecond
 	}
 	return now.Sub(fr.firstAt) > idrTimeout+extra
 }
@@ -2937,15 +3072,37 @@ func (c *p2pMediaClient) collectPendingNacks(now time.Time, fbFloor, nackRetry t
 	return nacks
 }
 
+func (c *p2pMediaClient) hasActivelyReceivingPendingIDR(now time.Time, idrRetry, idrTimeout time.Duration) bool {
+	if !c.awaitingIDR || c.pendingIDRSeq == 0 {
+		return false
+	}
+	fr := c.frames[c.pendingIDRSeq]
+	if fr == nil || fr.complete || isIDRTimedOut(fr, now, idrTimeout) {
+		return false
+	}
+	stallLimit := idrRetry
+	if stallLimit < 120*time.Millisecond {
+		stallLimit = 120 * time.Millisecond
+	}
+	return now.Sub(fr.lastAt) < stallLimit
+}
+
+func (c *p2pMediaClient) shouldRequestIDR(now time.Time, idrRetry, idrTimeout time.Duration) bool {
+	if c.hasActivelyReceivingPendingIDR(now, idrRetry, idrTimeout) {
+		return false
+	}
+	return (c.wantIDR && (c.lastIDRSentAt.IsZero() || now.Sub(c.lastIDRSentAt) >= idrRetry/2)) ||
+		(c.awaitingIDR && (c.lastIDRSentAt.IsZero() || now.Sub(c.lastIDRSentAt) >= idrRetry))
+}
+
 func (c *p2pMediaClient) shouldFlushImmediateFeedback(now, lastAt time.Time) bool {
 	fbFloor := c.feedbackFloor()
 	if now.Sub(lastAt) < fbFloor {
 		return false
 	}
 	rttMs, rttSampled := c.currentRttState()
-	_, _, nackRetry, idrRetry := clientTimingForPath(rttMs, c.isLanPeer, rttSampled)
-	if (c.wantIDR && (c.lastIDRSentAt.IsZero() || now.Sub(c.lastIDRSentAt) >= idrRetry/2)) ||
-		(c.awaitingIDR && (c.lastIDRSentAt.IsZero() || now.Sub(c.lastIDRSentAt) >= idrRetry)) {
+	_, idrTimeout, nackRetry, idrRetry := clientTimingForPath(rttMs, c.isLanPeer, rttSampled)
+	if c.shouldRequestIDR(now, idrRetry, idrTimeout) {
 		return true
 	}
 	return len(c.collectPendingNacks(now, fbFloor, nackRetry, false, 1)) > 0
@@ -2954,7 +3111,7 @@ func (c *p2pMediaClient) shouldFlushImmediateFeedback(now, lastAt time.Time) boo
 func (c *p2pMediaClient) sendFeedback(now time.Time) {
 	fbFloor := c.feedbackFloor()
 	rttMs, rttSampled := c.currentRttState()
-	_, _, nackRetry, idrRetry := clientTimingForPath(rttMs, c.isLanPeer, rttSampled)
+	_, idrTimeout, nackRetry, idrRetry := clientTimingForPath(rttMs, c.isLanPeer, rttSampled)
 
 	c.statMu.Lock()
 	echoSendMs := c.latestEchoSendMs
@@ -2996,8 +3153,7 @@ func (c *p2pMediaClient) sendFeedback(now time.Time) {
 	nacks := c.collectPendingNacks(now, fbFloor, nackRetry, true, mediaMaxNackEntries)
 
 	var fbFlags byte
-	if (c.wantIDR && (c.lastIDRSentAt.IsZero() || now.Sub(c.lastIDRSentAt) >= idrRetry/2)) ||
-		(c.awaitingIDR && (c.lastIDRSentAt.IsZero() || now.Sub(c.lastIDRSentAt) >= idrRetry)) {
+	if c.shouldRequestIDR(now, idrRetry, idrTimeout) {
 		fbFlags |= mediaFeedbackFlagIDR
 		c.lastIDRSentAt = now
 		c.wantIDR = false

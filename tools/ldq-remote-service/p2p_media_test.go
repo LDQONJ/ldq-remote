@@ -1768,3 +1768,371 @@ func TestNormalizeMediaVideoDimensionsAllowsPortraitEnvelopes(t *testing.T) {
 		}
 	}
 }
+
+func TestP2PMediaOversizedIDRAt15MbpsNoSelfPreemptDeadlock(t *testing.T) {
+	uHost, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("listen host: %v", err)
+	}
+	defer uHost.Close()
+	uCli, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("listen client: %v", err)
+	}
+	defer uCli.Close()
+	_ = uHost.SetWriteBuffer(4 << 20)
+	_ = uHost.SetReadBuffer(4 << 20)
+	_ = uCli.SetWriteBuffer(4 << 20)
+	_ = uCli.SetReadBuffer(4 << 20)
+
+	muxHost := newMediaMuxPacketConn(uHost)
+	muxCli := newMediaMuxPacketConn(uCli)
+	mcHost, mcCli, cleanup := makeTestCipherPair(t, muxHost, muxCli, uHost.LocalAddr().(*net.UDPAddr))
+	defer cleanup()
+
+	var hostIDRReqs atomic.Int32
+	mh := newP2PMediaHost(
+		context.Background(),
+		muxHost,
+		mcHost,
+		uCli.LocalAddr().(*net.UDPAddr),
+		0,
+		15_000_000,
+		nil,
+		nil,
+		func() { hostIDRReqs.Add(1) },
+		nil,
+		nil,
+	)
+	defer mh.Close()
+	mh.isLanPeer.Store(false)
+	mh.SetVideoProfile(2800, 1646, 30, 15_000_000, false)
+	mh.cfgMu.Lock()
+	mh.rttMs = 19.0
+	mh.minRttMs = 18.0
+	mh.adaptiveBps = 15_000_000
+	mh.cfgMu.Unlock()
+
+	var delivMu sync.Mutex
+	delivered := make(map[uint32]int)
+	cli := newP2PMediaClient(
+		context.Background(),
+		muxCli,
+		mcCli,
+		uHost.LocalAddr().(*net.UDPAddr),
+		func(pl []byte) {
+			if len(pl) >= 13 {
+				seq := binary.BigEndian.Uint32(pl[9:13])
+				delivMu.Lock()
+				delivered[seq] = len(pl) - 13
+				delivMu.Unlock()
+			}
+		},
+		nil,
+	)
+	defer cli.Close()
+	cli.isLanPeer = false
+	cli.UpdateRTT(19.0)
+
+	makeFrame := func(seq uint32, isIDR bool, size int) []byte {
+		pl := make([]byte, 13+size)
+		if isIDR {
+			pl[0] = streamVideoFlagIDR
+		}
+		binary.BigEndian.PutUint64(pl[1:9], uint64(seq*33333))
+		binary.BigEndian.PutUint32(pl[9:13], seq)
+		for i := 13; i < len(pl); i++ {
+			pl[i] = byte((i + int(seq)) & 0xFF)
+		}
+		return pl
+	}
+
+	const bigIDRBytes = 830 * 1024
+	// Enqueue an 830 KB IDR (like 2800x1646 H264-SW full-screen terminal text at 15 Mbps),
+	// stream trailing P-frames across its ~420ms drain window, and poke RequestIDR() every 180ms
+	// (modeling an older client that still retries IDR while awaiting recovery).
+	mh.EnqueueVideoFrame(makeFrame(1, true, bigIDRBytes))
+	for seq := uint32(2); seq <= 13; seq++ {
+		time.Sleep(55 * time.Millisecond)
+		if seq == 5 || seq == 8 {
+			mh.RequestIDR()
+		}
+		mh.EnqueueVideoFrame(makeFrame(seq, false, 4*1024))
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		delivMu.Lock()
+		got1 := delivered[1]
+		gotLast := delivered[13]
+		delivMu.Unlock()
+		if got1 == bigIDRBytes && gotLast == 4*1024 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	delivMu.Lock()
+	got1 := delivered[1]
+	got13 := delivered[13]
+	delivCount := len(delivered)
+	delivMu.Unlock()
+	if got1 != bigIDRBytes {
+		t.Fatalf("expected complete 830 KB IDR #1 delivered intact, got %d bytes (total delivered=%d)", got1, delivCount)
+	}
+	if got13 != 4*1024 || delivCount != 13 {
+		t.Fatalf("expected all 13 frames delivered after 830 KB IDR without overflow, got count=%d frame13=%d", delivCount, got13)
+	}
+
+	mh.txMu.Lock()
+	dropping := mh.droppingUntilIDR
+	mh.txMu.Unlock()
+	mh.perfMu.Lock()
+	preempts := mh.perfPreempts
+	mh.perfMu.Unlock()
+	if dropping || preempts != 0 || hostIDRReqs.Load() != 0 {
+		t.Fatalf("expected zero overflow/preemption/redundant IDR for 830 KB IDR @ 15 Mbps, got dropping=%v preempts=%d idrReqs=%d",
+			dropping, preempts, hostIDRReqs.Load())
+	}
+}
+
+func TestP2PMediaHostOversizedIDRWithHeavyScrollOverflowDrainsBeforeNextIDR(t *testing.T) {
+	uHost, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("listen host: %v", err)
+	}
+	defer uHost.Close()
+	uCli, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatalf("listen client: %v", err)
+	}
+	defer uCli.Close()
+	_ = uHost.SetWriteBuffer(4 << 20)
+	_ = uHost.SetReadBuffer(4 << 20)
+	_ = uCli.SetWriteBuffer(4 << 20)
+	_ = uCli.SetReadBuffer(4 << 20)
+
+	muxHost := newMediaMuxPacketConn(uHost)
+	muxCli := newMediaMuxPacketConn(uCli)
+	mcHost, mcCli, cleanup := makeTestCipherPair(t, muxHost, muxCli, uHost.LocalAddr().(*net.UDPAddr))
+	defer cleanup()
+
+	var hostIDRReqs atomic.Int32
+	idrReqCh := make(chan struct{}, 8)
+	mh := newP2PMediaHost(
+		context.Background(),
+		muxHost,
+		mcHost,
+		uCli.LocalAddr().(*net.UDPAddr),
+		0,
+		15_000_000,
+		nil,
+		nil,
+		func() {
+			hostIDRReqs.Add(1)
+			select {
+			case idrReqCh <- struct{}{}:
+			default:
+			}
+		},
+		nil,
+		nil,
+	)
+	defer mh.Close()
+	mh.isLanPeer.Store(false)
+	mh.SetVideoProfile(2800, 1646, 30, 15_000_000, false)
+	mh.cfgMu.Lock()
+	mh.rttMs = 20.0
+	mh.minRttMs = 19.0
+	mh.adaptiveBps = 15_000_000
+	mh.cfgMu.Unlock()
+
+	var delivMu sync.Mutex
+	delivered := make(map[uint32]int)
+	cli := newP2PMediaClient(
+		context.Background(),
+		muxCli,
+		mcCli,
+		uHost.LocalAddr().(*net.UDPAddr),
+		func(pl []byte) {
+			if len(pl) >= 13 {
+				seq := binary.BigEndian.Uint32(pl[9:13])
+				delivMu.Lock()
+				delivered[seq] = len(pl) - 13
+				delivMu.Unlock()
+			}
+		},
+		nil,
+	)
+	defer cli.Close()
+	cli.isLanPeer = false
+	cli.UpdateRTT(20.0)
+
+	makeFrame := func(seq uint32, isIDR bool, size int) []byte {
+		pl := make([]byte, 13+size)
+		if isIDR {
+			pl[0] = streamVideoFlagIDR
+		}
+		binary.BigEndian.PutUint64(pl[1:9], uint64(seq*33333))
+		binary.BigEndian.PutUint32(pl[9:13], seq)
+		return pl
+	}
+
+	const bigIDRBytes = 830 * 1024
+	// Enqueue an 830 KB IDR followed immediately by heavy 75 KB P-frames that exceed maxShards:
+	// host must drop the trailing P-frames but let IDR #1 finish draining before requesting IDR #2.
+	mh.EnqueueVideoFrame(makeFrame(1, true, bigIDRBytes))
+	for seq := uint32(2); seq <= 12; seq++ {
+		mh.EnqueueVideoFrame(makeFrame(seq, false, 75*1024))
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// While IDR #1 is still draining, host must NOT have requested a preempting IDR yet.
+	if reqsDuringDrain := hostIDRReqs.Load(); reqsDuringDrain != 0 {
+		t.Fatalf("expected recovery IDR request deferred until oversized head IDR finishes draining, got %d early requests", reqsDuringDrain)
+	}
+
+	// Wait for host to finish draining IDR #1 and then emit the deferred recovery IDR request.
+	select {
+	case <-idrReqCh:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for deferred recovery IDR request after oversized head IDR drained")
+	}
+
+	// Client must have received complete IDR #1 intact.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		delivMu.Lock()
+		got1 := delivered[1]
+		delivMu.Unlock()
+		if got1 == bigIDRBytes {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	delivMu.Lock()
+	got1 := delivered[1]
+	delivMu.Unlock()
+	if got1 != bigIDRBytes {
+		t.Fatalf("expected complete 830 KB IDR #1 delivered before deferred recovery IDR, got %d bytes", got1)
+	}
+
+	// Now feed recovery IDR #13 and verify it also delivers cleanly into the empty queue.
+	mh.EnqueueVideoFrame(makeFrame(13, true, bigIDRBytes))
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		delivMu.Lock()
+		got13 := delivered[13]
+		delivMu.Unlock()
+		if got13 == bigIDRBytes {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	delivMu.Lock()
+	got13 := delivered[13]
+	delivMu.Unlock()
+	if got13 != bigIDRBytes {
+		t.Fatalf("expected recovery 830 KB IDR #13 delivered cleanly, got %d bytes", got13)
+	}
+}
+
+func TestP2PMediaClientSuppressesIDRSpamWhileLargeIDRActivelyArriving(t *testing.T) {
+	uHost, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uHost.Close()
+	uCli, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uCli.Close()
+
+	muxHost := newMediaMuxPacketConn(uHost)
+	muxCli := newMediaMuxPacketConn(uCli)
+	_, mcCli, cleanup := makeTestCipherPair(t, muxHost, muxCli, uHost.LocalAddr().(*net.UDPAddr))
+	defer cleanup()
+
+	var delivered []uint32
+	c := newP2PMediaClient(
+		context.Background(),
+		muxCli,
+		mcCli,
+		uHost.LocalAddr().(*net.UDPAddr),
+		func(pl []byte) {
+			if len(pl) >= 13 {
+				delivered = append(delivered, binary.BigEndian.Uint32(pl[9:13]))
+			}
+		},
+		nil,
+	)
+	c.Close()
+	c.isLanPeer = false
+	c.UpdateRTT(19.0)
+
+	var idrReqs atomic.Int32
+	c.SetOnRequestIDR(func() { idrReqs.Add(1) })
+
+	t0 := time.Now()
+	s1 := encodeMediaVideoShard(1, 33333, streamVideoFlagIDR, 0, 1, 1, 0, 0, 64, 100, make([]byte, 64))
+	c.handleVideoShard(s1, t0)
+	c.tryDeliverFrames(t0)
+
+	// Gap at #2 -> timeout -> enter awaitingIDR and emit initial IDR request.
+	s3 := encodeMediaVideoShard(3, 99999, 0, 0, 1, 1, 0, 0, 64, 120, make([]byte, 64))
+	c.handleVideoShard(s3, t0.Add(20*time.Millisecond))
+	tAwait := t0.Add(260 * time.Millisecond)
+	c.checkFrameTimeoutsAndDeliver(tAwait)
+	c.sendFeedback(tAwait.Add(5 * time.Millisecond))
+	if idrReqs.Load() != 1 {
+		t.Fatalf("expected 1 initial IDR request upon entering awaitingIDR, got %d", idrReqs.Load())
+	}
+
+	// Stream a 32-group recovery IDR #10 steadily across 480ms (well past idrRetry=180ms & base idrTimeout=300ms):
+	// client must NOT spam redundant IDR requests or time out #10 while shards keep arriving.
+	const gCount = 32
+	for g := 0; g < gCount; g++ {
+		at := tAwait.Add(time.Duration(25+g*15) * time.Millisecond)
+		sh := encodeMediaVideoShard(10, 333330, streamVideoFlagIDR, uint8(g), gCount, 1, 0, 0, 64, uint32(300+g*15), make([]byte, 64))
+		c.handleVideoShard(sh, at)
+		c.checkFrameTimeoutsAndDeliver(at)
+		if g < gCount-1 {
+			c.sendFeedback(at)
+		}
+	}
+	if idrReqs.Load() != 1 {
+		t.Fatalf("expected 0 redundant IDR requests while 32-group IDR #10 was actively arriving, total=%d", idrReqs.Load())
+	}
+	if len(delivered) != 2 || delivered[1] != 10 {
+		t.Fatalf("expected large IDR #10 delivered intact without false timeout, got %v", delivered)
+	}
+
+	// Now verify a genuinely stalled partial IDR still resumes IDR retries and times out promptly.
+	tStallBase := tAwait.Add(700 * time.Millisecond)
+	s12 := encodeMediaVideoShard(12, 400000, 0, 0, 1, 1, 0, 0, 64, 900, make([]byte, 64))
+	c.handleVideoShard(s12, tStallBase) // gap at #11
+	c.checkFrameTimeoutsAndDeliver(tStallBase.Add(240 * time.Millisecond))
+	c.sendFeedback(tStallBase.Add(245 * time.Millisecond))
+	reqsBeforePartial := idrReqs.Load()
+
+	// Receive only group 0 of a 16-group IDR #20, then stall completely.
+	tPartial := tStallBase.Add(260 * time.Millisecond)
+	p20 := encodeMediaVideoShard(20, 666660, streamVideoFlagIDR, 0, 16, 1, 0, 0, 64, 1100, make([]byte, 64))
+	c.handleVideoShard(p20, tPartial)
+	// At +50ms (still active) -> suppressed.
+	c.sendFeedback(tPartial.Add(50 * time.Millisecond))
+	if idrReqs.Load() != reqsBeforePartial {
+		t.Fatalf("expected active partial IDR #20 at +50ms not to trigger redundant IDR")
+	}
+	// At +220ms (> idrRetry=180ms with zero new shards) -> must resume requesting IDR!
+	c.sendFeedback(tPartial.Add(220 * time.Millisecond))
+	if idrReqs.Load() <= reqsBeforePartial {
+		t.Fatalf("expected stalled partial IDR #20 after >idrRetry to resume IDR request, got %d vs %d", idrReqs.Load(), reqsBeforePartial)
+	}
+	// At +350ms (> idrTimeout=300ms since lastAt) -> must time out #20 and clear pendingIDRSeq.
+	c.checkFrameTimeoutsAndDeliver(tPartial.Add(350 * time.Millisecond))
+	if c.pendingIDRSeq != 0 || !c.awaitingIDR {
+		t.Fatalf("expected stalled IDR #20 timed out after >idrTimeout, got pending=%d awaiting=%v", c.pendingIDRSeq, c.awaitingIDR)
+	}
+}
