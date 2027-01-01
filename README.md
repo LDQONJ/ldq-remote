@@ -8,7 +8,7 @@
 
 [![GitHub Release](https://img.shields.io/github/v/release/LDQONJ/ldq-remote?include_prereleases&style=flat-square)](https://github.com/LDQONJ/ldq-remote/releases)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg?style=flat-square)](./LICENSE)
-[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Android%20%7C%20Linux%20Relay-black?style=flat-square)](#快速上手)
+[![Platforms](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux%20%7C%20Android%20%7C%20Linux%20Relay-black?style=flat-square)](#快速上手)
 
 </div>
 
@@ -16,7 +16,7 @@
   <img src="./docs/images/banner.png" alt="LDQ Remote Preview" width="820" />
 </p>
 
-**LDQ远程** 是一套面向个人与自建节点场景的跨平台远程桌面方案，包含 **Windows 客户端**、**macOS 客户端**、**Android 客户端** 与 **Linux 中转服务端**。
+**LDQ远程** 是一套面向个人与自建节点场景的跨平台远程桌面方案，包含 **Windows 客户端**、**macOS 客户端**、**Linux 客户端**、**Android 客户端** 与 **Linux 中转服务端**。
 
 > [!IMPORTANT]
 > **合规使用提示**：本项目仅用于个人设备远控、授权技术支持与跨端协作等合法场景，**严禁将本项目源码、构建产物或公共 P2P 节点用于电信网络诈骗、未经授权接入或控制他人设备等任何违法违规活动**。详见文末[合规使用与免责声明](#合规使用与免责声明)。
@@ -24,7 +24,7 @@
 
 ### 快速上手
 
-1. **下载安装**：前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包，**[安卓端](https://github.com/LDQONJ/ldq-remote/releases/tag/android-v0.3.9)**、**[Windows 端](https://github.com/LDQONJ/ldq-remote/releases/tag/windows-v0.3.9)**、**[macOS 端](https://github.com/LDQONJ/ldq-remote/releases/tag/darwin-v0.3.9)**。
+1. **下载安装**：前往 **[GitHub Releases](https://github.com/LDQONJ/ldq-remote/releases)** 下载对应安装包，**[安卓端](https://github.com/LDQONJ/ldq-remote/releases/tag/android-v0.3.10)**、**[Windows 端](https://github.com/LDQONJ/ldq-remote/releases/tag/windows-v0.3.10)**、**[macOS 端](https://github.com/LDQONJ/ldq-remote/releases/tag/darwin-v0.3.10)**、**[Linux 端](https://github.com/LDQONJ/ldq-remote/releases/tag/linux-v0.3.10)**。
 2. **Windows 被控端**：首次安装启动时自动配置服务并运行。
 3. **macOS 被控端**：需要授予 **录屏与系统录音**、**辅助功能** 两项系统权限。
 3. **Android 被控端**：需要授予 **无障碍服务** 等系统权限。
