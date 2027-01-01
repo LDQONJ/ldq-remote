@@ -115,6 +115,9 @@ func TestParseGnomeBackgroundXMLCandidates(t *testing.T) {
 }
 
 func TestReadActiveWallpaperSnapshotLive(t *testing.T) {
+	if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+		t.Skip("skipping live Linux wallpaper test in headless environment")
+	}
 	snap, src, err := readActiveWallpaperSnapshot(wallpaperCandidateSource{}, WallpaperSnapshot{})
 	if err != nil {
 		t.Fatalf("readActiveWallpaperSnapshot: %v", err)
