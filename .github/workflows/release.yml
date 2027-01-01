@@ -409,6 +409,8 @@ jobs:
       - name: Run Windows Go unit tests
         if: matrix.arch == 'amd64'
         shell: pwsh
+        env:
+          CGO_ENABLED: "0"
         run: |
           $ErrorActionPreference = "Stop"
           foreach ($mod in @("tools/ldq-remote-service", "tools/ldq-remote-installer", "tools/ldq-remote", "tools/p2p-probe")) {
