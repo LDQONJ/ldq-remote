@@ -26,6 +26,7 @@ struct TermBufferState {
     var mouseMode: Int
     var altScreen: Bool
     var framedMode: Bool
+    var win32InputMode: Bool
     var cursorVisible: Bool
     var hasSelection: Bool
 }
@@ -200,6 +201,7 @@ final class TermBuffer {
             mouseMode: Int(st.mouse_mode),
             altScreen: st.alt_screen,
             framedMode: st.framed_mode,
+            win32InputMode: st.win32_input_mode,
             cursorVisible: st.cursor_visible,
             hasSelection: st.has_selection
         )
@@ -309,6 +311,18 @@ final class TermBuffer {
         }
         defer { ldq_term_free_string(cstr) }
         return String(cString: cstr)
+    }
+
+    func urlSpanAtViewport(viewRow: Int, col: Int) -> (url: String, startCol: Int, endCol: Int)? {
+        guard let handle else { return nil }
+        var sc: Int32 = 0
+        var ec: Int32 = 0
+        guard let cstr = ldq_term_buffer_copy_url_span_at_viewport(handle, Int32(viewRow), Int32(col), &sc, &ec) else {
+            return nil
+        }
+        defer { ldq_term_free_string(cstr) }
+        let url = String(cString: cstr)
+        return url.isEmpty ? nil : (url, Int(sc), Int(ec))
     }
 
     func readViewportRow(_ viewRow: Int, into buffer: inout [LdqTermCell], cols: Int) -> Int {

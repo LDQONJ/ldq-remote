@@ -1788,8 +1788,40 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         refreshUI()
     }
 
-    func canvasDidOpenURL(_ url: URL) {
-        NSWorkspace.shared.open(url)
+    func canvasDidOpenURLString(_ urlString: String) {
+        let lower = urlString.lowercased()
+        if lower.hasPrefix("file://") {
+            var rest = String(urlString.dropFirst(7))
+            if let cut = rest.firstIndex(where: { $0 == "#" || $0 == "?" }) {
+                rest = String(rest[..<cut])
+            }
+            let decoded = rest.removingPercentEncoding ?? rest
+            let posixPath: String
+            if decoded.lowercased().hasPrefix("localhost/") {
+                posixPath = String(decoded.dropFirst(9))
+            } else {
+                posixPath = decoded
+            }
+            guard posixPath.hasPrefix("/") else { return }
+            guard FileManager.default.fileExists(atPath: posixPath) else {
+                showToast(localMode ? "文件不存在: \(posixPath)" : "该文件不在本机: \(posixPath)")
+                return
+            }
+            NSWorkspace.shared.open(URL(fileURLWithPath: posixPath))
+            return
+        }
+        if lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            let url = URL(string: urlString) ?? {
+                var allowed = CharacterSet.urlQueryAllowed
+                allowed.formUnion(.urlFragmentAllowed)
+                allowed.insert(charactersIn: ":/?#[]@!$&'()*+,;=%")
+                guard let encoded = urlString.addingPercentEncoding(withAllowedCharacters: allowed) else { return nil }
+                return URL(string: encoded)
+            }()
+            if let url {
+                NSWorkspace.shared.open(url)
+            }
+        }
     }
 
     func canvasDidClickCanvas() {

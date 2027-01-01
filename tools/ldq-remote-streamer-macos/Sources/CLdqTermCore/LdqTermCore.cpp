@@ -245,6 +245,7 @@ void ldq_term_buffer_get_state(const LdqTermBuffer* buf, LdqTermState* out_state
     out_state->mouse_mode = buf->impl->mouseMode();
     out_state->alt_screen = buf->impl->altScreen();
     out_state->framed_mode = buf->impl->framedMode();
+    out_state->win32_input_mode = buf->impl->win32InputMode();
     out_state->cursor_visible = buf->impl->cursorVisible();
     out_state->has_selection = buf->impl->hasSelection();
 }
@@ -351,6 +352,24 @@ char* ldq_term_buffer_copy_selected_text(const LdqTermBuffer* buf) {
 char* ldq_term_buffer_copy_url_at_viewport(const LdqTermBuffer* buf, int32_t view_row, int32_t col) {
     if (!buf || !buf->impl) return nullptr;
     return dupString(buf->impl->urlAtViewportCell(view_row, col));
+}
+
+char* ldq_term_buffer_copy_url_span_at_viewport(const LdqTermBuffer* buf,
+                                                int32_t view_row,
+                                                int32_t col,
+                                                int32_t* out_start_col,
+                                                int32_t* out_end_col) {
+    if (out_start_col) *out_start_col = 0;
+    if (out_end_col) *out_end_col = 0;
+    if (!buf || !buf->impl) return nullptr;
+    std::string url;
+    int sc = 0, ec = 0;
+    if (!buf->impl->urlSpanAtViewportCell(view_row, col, url, sc, ec)) {
+        return nullptr;
+    }
+    if (out_start_col) *out_start_col = sc;
+    if (out_end_col) *out_end_col = ec;
+    return dupString(url);
 }
 
 char* ldq_term_buffer_copy_last_title(const LdqTermBuffer* buf) {

@@ -245,6 +245,9 @@ struct RenderFrameState {
   float floatDragY = -1.0f;
   float scrollbarAlpha = 0.0f;
   float spinnerAngle = 0.0f;
+  int hoverUrlRow = -1;
+  int hoverUrlStartCol = 0;
+  int hoverUrlEndCol = 0;
   TermPrefs prefs{};
   ColorScheme scheme{};
   bool panelIsLight = false;

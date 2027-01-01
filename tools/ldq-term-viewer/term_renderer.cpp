@@ -1747,7 +1747,8 @@ void TermRenderer::drawTerminalGrid(const RenderFrameState& st) {
                               D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         }
       }
-      if (cell.underline) {
+      if (cell.underline ||
+          (r == st.hoverUrlRow && c >= st.hoverUrlStartCol && c < st.hoverUrlEndCol)) {
         rowDecos.push_back({x, y + cellH_ - 2.0f, w, 1.0f, cell.fg});
       }
       if (cell.strike) {

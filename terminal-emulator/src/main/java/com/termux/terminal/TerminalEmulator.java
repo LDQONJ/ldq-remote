@@ -202,6 +202,8 @@ public final class TerminalEmulator {
     private static final int DECSET_BIT_MOUSE_TRACKING_BUTTON_EVENT = 1 << 7;
     /** DECSET 1003 - report mouse press, release, and all motion events. */
     private static final int DECSET_BIT_MOUSE_TRACKING_ANY_EVENT = 1 << 13;
+    /** DECSET 9001 - Windows Terminal win32-input-mode (ConPTY lossless key encoding). */
+    private static final int DECSET_BIT_WIN32_INPUT_MODE = 1 << 14;
     /** DECSET 1004 - NOT implemented. */
     private static final int DECSET_BIT_SEND_FOCUS_EVENTS = 1 << 8;
     /** DECSET 1006 - SGR-like mouse protocol (the modern sane choice). */
@@ -228,6 +230,22 @@ public final class TerminalEmulator {
         final StringBuilder body = new StringBuilder();
     }
     private final java.util.LinkedHashMap<String, Osc99Pending> mOsc99Pending = new java.util.LinkedHashMap<>();
+
+    private static final int MAX_OSC_LINKS = 4096;
+    private int mActiveOscLinkId = 0;
+    private int mNextOscLinkId = 1;
+    private final java.util.HashMap<String, Integer> mOscLinkToId = new java.util.HashMap<>();
+    private final java.util.LinkedHashMap<Integer, String> mOscLinks =
+        new java.util.LinkedHashMap<Integer, String>(64, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(java.util.Map.Entry<Integer, String> eldest) {
+                if (size() > MAX_OSC_LINKS) {
+                    mOscLinkToId.remove(eldest.getValue());
+                    return true;
+                }
+                return false;
+            }
+        };
 
     public void setNotificationsSuppressed(boolean suppressed) {
         mNotificationsSuppressed = suppressed;
@@ -513,6 +531,8 @@ public final class TerminalEmulator {
                 return DECSET_BIT_MOUSE_PROTOCOL_SGR;
             case 2004:
                 return DECSET_BIT_BRACKETED_PASTE_MODE;
+            case 9001:
+                return DECSET_BIT_WIN32_INPUT_MODE;
             default:
                 return -1;
             // throw new IllegalArgumentException("Unsupported decset: " + decsetBit);
@@ -710,6 +730,10 @@ public final class TerminalEmulator {
 
     public boolean isCursorKeysApplicationMode() {
         return isDecsetInternalBitSet(DECSET_BIT_APPLICATION_CURSOR_KEYS);
+    }
+
+    public boolean isWin32InputMode() {
+        return isDecsetInternalBitSet(DECSET_BIT_WIN32_INPUT_MODE);
     }
 
     /** If mouse events are being sent as escape codes to the terminal. */
@@ -2875,6 +2899,9 @@ public final class TerminalEmulator {
                     if (endOfInput) break;
                 }
                 break;
+            case 8: // OSC 8 explicit hyperlink: OSC 8 ; params ; uri ST
+                handleOsc8Hyperlink(textParameter);
+                break;
             case 9: // iTerm2 / ConEmu notification: OSC 9;<message> (excluding ConEmu 9;4 progress and WT 9;9 CWD).
                 if (!textParameter.isEmpty() &&
                     !textParameter.equals("4") &&
@@ -3523,7 +3550,7 @@ public final class TerminalEmulator {
         // so was mCursorCol changed after the offsetDueToCombiningChar conditional by another thread?
         // TODO: Check if there are thread synchronization issues with mCursorCol and mCursorRow, possibly causing others bugs too.
         if (column < 0) column = 0;
-        mScreen.setChar(column, mCursorRow, codePoint, getStyle());
+        mScreen.setChar(column, mCursorRow, codePoint, getStyle(), mActiveOscLinkId);
 
         if (autoWrap && displayWidth > 0)
             mAboutToAutoWrap = (mCursorCol == mRightMargin - displayWidth);
@@ -3615,8 +3642,73 @@ public final class TerminalEmulator {
         clearTerminalControlArgs();
         clearOscTypeVariables();
         mOsc99Pending.clear();
+        mActiveOscLinkId = 0;
         mFramedMode = false;
         mITermImage = null;
+    }
+
+    private int allocateOscLinkIdLocked() {
+        for (int attempt = 0; attempt < MAX_OSC_LINKS + 2; attempt++) {
+            int id = mNextOscLinkId++;
+            if (id <= 0) {
+                mNextOscLinkId = 2;
+                id = 1;
+            }
+            if (!mOscLinks.containsKey(id)) return id;
+        }
+        return 0;
+    }
+
+    private void handleOsc8Hyperlink(String textParameter) {
+        if (textParameter == null) {
+            mActiveOscLinkId = 0;
+            return;
+        }
+        int semi = textParameter.indexOf(';');
+        if (semi < 0) {
+            mActiveOscLinkId = 0;
+            return;
+        }
+        String uri = textParameter.substring(semi + 1).trim();
+        if (uri.isEmpty() || uri.length() > 4096) {
+            mActiveOscLinkId = 0;
+            return;
+        }
+        for (int i = 0; i < uri.length(); i++) {
+            char ch = uri.charAt(i);
+            if (ch < 0x20 || ch == 0x7F) {
+                mActiveOscLinkId = 0;
+                return;
+            }
+        }
+        String lower = uri.toLowerCase(Locale.ROOT);
+        if (!lower.startsWith("http://") && !lower.startsWith("https://") && !lower.startsWith("file://")) {
+            mActiveOscLinkId = 0;
+            return;
+        }
+        synchronized (mOscLinks) {
+            Integer existing = mOscLinkToId.get(uri);
+            if (existing != null && mOscLinks.get(existing) != null) {
+                mActiveOscLinkId = existing;
+                return;
+            }
+            int id = allocateOscLinkIdLocked();
+            if (id == 0) {
+                mActiveOscLinkId = 0;
+                return;
+            }
+            mOscLinks.put(id, uri);
+            mOscLinkToId.put(uri, id);
+            mActiveOscLinkId = id;
+        }
+    }
+
+    public String getOscLinkAt(int externalRow, int column) {
+        int linkId = mScreen.getLinkIdAt(externalRow, column);
+        if (linkId == 0) return null;
+        synchronized (mOscLinks) {
+            return mOscLinks.get(linkId);
+        }
     }
 
     private void emitTerminalNotification(String rawTitle, String rawBody) {

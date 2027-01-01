@@ -47,6 +47,8 @@ public final class TerminalRow {
     boolean mLineWrap;
     /** The style bits of each cell in the row. See {@link TextStyle}. */
     final long[] mStyle;
+    /** Optional OSC 8 hyperlink IDs per column (lazily allocated when any cell carries a link). */
+    private int[] mLinkIds;
     /** If this row might contain chars with width != 1, used for deactivating fast path */
     boolean mHasNonOneWidthOrSurrogateChars;
     /** If this row has a {@link TerminalBitmap}. Used for performance only. */
@@ -67,10 +69,14 @@ public final class TerminalRow {
         final int x2 = line.findStartOfColumn(sourceX2);
         boolean startingFromSecondHalfOfWideChar = (sourceX1 > 0 && line.wideDisplayCharacterStartingAt(sourceX1 - 1));
         final char[] sourceChars = (this == line) ? Arrays.copyOf(line.mText, line.mText.length) : line.mText;
+        final long[] sourceStyles = (this == line) ? Arrays.copyOf(line.mStyle, line.mStyle.length) : line.mStyle;
+        final int[] sourceLinks = (line.mLinkIds == null) ? null
+            : ((this == line) ? Arrays.copyOf(line.mLinkIds, line.mLinkIds.length) : line.mLinkIds);
         int latestNonCombiningWidth = 0;
         for (int i = x1; i < x2; i++) {
             char sourceChar = sourceChars[i];
             int codePoint = Character.isHighSurrogate(sourceChar) ? Character.toCodePoint(sourceChar, sourceChars[++i]) : sourceChar;
+            boolean wasSecondHalf = startingFromSecondHalfOfWideChar;
             if (startingFromSecondHalfOfWideChar) {
                 // Just treat copying second half of wide char as copying whitespace.
                 codePoint = ' ';
@@ -82,7 +88,24 @@ public final class TerminalRow {
                 sourceX1 += latestNonCombiningWidth;
                 latestNonCombiningWidth = w;
             }
-            setChar(destinationX, codePoint, line.getStyle(sourceX1));
+            int linkId = (!wasSecondHalf && sourceLinks != null && sourceX1 >= 0 && sourceX1 < sourceLinks.length)
+                ? sourceLinks[sourceX1] : 0;
+            setChar(destinationX, codePoint, sourceStyles[sourceX1], linkId);
+        }
+    }
+
+    public int getLinkId(int column) {
+        if (mLinkIds == null || column < 0 || column >= mLinkIds.length) return 0;
+        return mLinkIds[column];
+    }
+
+    public void setLinkId(int column, int linkId) {
+        if (column < 0 || column >= mColumns) return;
+        if (linkId == 0) {
+            if (mLinkIds != null) mLinkIds[column] = 0;
+        } else {
+            if (mLinkIds == null) mLinkIds = new int[mColumns];
+            mLinkIds[column] = linkId;
         }
     }
 
@@ -177,6 +200,7 @@ public final class TerminalRow {
     public void clear(long style) {
         Arrays.fill(mText, ' ');
         Arrays.fill(mStyle, style);
+        mLinkIds = null;
         mSpaceUsed = mColumns;
         mHasNonOneWidthOrSurrogateChars = false;
         mHasTerminalBitmap = false;
@@ -185,6 +209,10 @@ public final class TerminalRow {
 
     // https://github.com/steven676/Android-Terminal-Emulator/commit/9a47042620bec87617f0b4f5d50568535668fe26
     public void setChar(int columnToSet, int codePoint, long style) {
+        setChar(columnToSet, codePoint, style, 0);
+    }
+
+    public void setChar(int columnToSet, int codePoint, long style, int linkId) {
         if (columnToSet  < 0 || columnToSet >= mStyle.length)
             throw new IllegalArgumentException("TerminalRow.setChar(): columnToSet=" + columnToSet + ", codePoint=" + codePoint + ", style=" + style);
 
@@ -202,6 +230,7 @@ public final class TerminalRow {
                 mHasNonOneWidthOrSurrogateChars = true;
             } else {
                 mText[columnToSet] = (char) codePoint;
+                setLinkId(columnToSet, linkId);
                 return;
             }
         }
@@ -215,10 +244,10 @@ public final class TerminalRow {
             if (wasExtraColForWideChar) columnToSet--;
         } else {
             // Check if we are overwriting the second half of a wide character starting at the previous column:
-            if (wasExtraColForWideChar) setChar(columnToSet - 1, ' ', style);
+            if (wasExtraColForWideChar) setChar(columnToSet - 1, ' ', style, 0);
             // Check if we are overwriting the first half of a wide character starting at the next column:
             boolean overwritingWideCharInNextColumn = newCodePointDisplayWidth == 2 && wideDisplayCharacterStartingAt(columnToSet + 1);
-            if (overwritingWideCharInNextColumn) setChar(columnToSet + 1, ' ', style);
+            if (overwritingWideCharInNextColumn) setChar(columnToSet + 1, ' ', style, 0);
         }
 
         char[] text = mText;
@@ -305,6 +334,15 @@ public final class TerminalRow {
                 // Shift the array leftwards.
                 System.arraycopy(text, newNextNextColumnIndex, text, newNextColumnIndex, mSpaceUsed - newNextNextColumnIndex);
                 mSpaceUsed -= nextLen;
+            }
+        }
+
+        if (!newIsCombining) {
+            setLinkId(columnToSet, linkId);
+            if (newCodePointDisplayWidth == 2) {
+                if (columnToSet + 1 < mColumns) setLinkId(columnToSet + 1, linkId);
+            } else if (oldCodePointDisplayWidth == 2 && columnToSet + 1 < mColumns) {
+                setLinkId(columnToSet + 1, 0);
             }
         }
     }

@@ -248,6 +248,72 @@ static bool setClipboardUtf8(HWND hwnd, const std::string& utf8) {
   return true;
 }
 
+static bool asciiStartsWithCI(const std::string& s, const char* prefix) {
+  size_t plen = std::strlen(prefix);
+  if (s.size() < plen) return false;
+  for (size_t i = 0; i < plen; ++i) {
+    unsigned char a = static_cast<unsigned char>(s[i]);
+    unsigned char b = static_cast<unsigned char>(prefix[i]);
+    if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+    if (a != b) return false;
+  }
+  return true;
+}
+
+static int hexValCI(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+
+static std::string percentDecodeUtf8(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  for (size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '%' && i + 2 < in.size()) {
+      int hi = hexValCI(in[i + 1]);
+      int lo = hexValCI(in[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(in[i]);
+  }
+  return out;
+}
+
+// Converts a file:// URI (optionally carrying #L10-L20 or ?query anchors) to a Windows path.
+static std::string fileUriToWindowsPath(const std::string& uri) {
+  if (!asciiStartsWithCI(uri, "file://")) return {};
+  std::string rest = uri.substr(7);
+  size_t cut = rest.find_first_of("#?");
+  if (cut != std::string::npos) rest.resize(cut);
+  rest = percentDecodeUtf8(rest);
+  if (asciiStartsWithCI(rest, "localhost/")) {
+    rest = rest.substr(9);
+  }
+  std::string path;
+  if (!rest.empty() && rest[0] == '/') {
+    // Local path: file:///D:/foo/bar -> /D:/foo/bar -> D:\foo\bar
+    if (rest.size() >= 3 && ((rest[1] >= 'A' && rest[1] <= 'Z') || (rest[1] >= 'a' && rest[1] <= 'z')) && rest[2] == ':') {
+      path = rest.substr(1);
+    } else {
+      path = rest;
+    }
+  } else {
+    // Authority/UNC path: file://server/share/file -> \\server\share\file
+    path = "//" + rest;
+  }
+  for (char& ch : path) {
+    if (ch == '/') ch = '\\';
+  }
+  return path;
+}
+
 static std::wstring getTermLogPath() {
   wchar_t buf[MAX_PATH] = {};
   if (GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH) == 0) return L"ldq-term-viewer.log";
@@ -2640,6 +2706,11 @@ private:
       repaint();
       return true;
     }
+    // While an IME composition is active, let the IME handle editing/cancellation keys
+    // instead of forwarding Ctrl+C/Esc/Backspace/Enter prematurely to the remote terminal.
+    if (!imeCompStr_.empty()) {
+      return false;
+    }
     if (ctrl && shift && vk == 'T') {
       std::string sh = shells_.empty() ? "" : shells_[0].id;
       std::string lb = defaultShellLabel();
@@ -2651,7 +2722,7 @@ private:
       if (auto* t = getActiveTab()) closeAndKillTab(t->localId);
       return true;
     }
-    if (ctrl && vk == VK_TAB) {
+    if (ctrl && !alt && vk == VK_TAB && tabs_.size() > 1) {
       cycleTab(shift ? -1 : 1);
       return true;
     }
@@ -2666,18 +2737,23 @@ private:
       setFontSize(prefs_.fontSizePt + 0.5f);
       return true;
     }
-    if (ctrl && !alt && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT)) {
+    if (ctrl && !alt && !shift && (vk == VK_OEM_MINUS || vk == VK_SUBTRACT)) {
       setFontSize(prefs_.fontSizePt - 0.5f);
       return true;
     }
-    if (ctrl && !alt && (vk == '0' || vk == VK_NUMPAD0)) {
+    if (ctrl && !alt && !shift && (vk == '0' || vk == VK_NUMPAD0)) {
       setFontSize(10.5f);
       return true;
     }
 
     auto* t = getActiveTab();
     if (!t || !t->buf) return false;
-    if ((ctrl && shift && vk == 'C') || (ctrl && vk == VK_INSERT)) {
+    if (ctrl && shift && !alt && vk == 'A') {
+      t->buf->selectAll();
+      repaint();
+      return true;
+    }
+    if ((ctrl && !alt && !shift && vk == 'C') || (ctrl && shift && vk == 'C') || (ctrl && vk == VK_INSERT)) {
       if (t->buf->hasSelection()) {
         setClipboardUtf8(hwnd_, t->buf->getSelectedTextUtf8());
         t->buf->clearSelection();
@@ -2685,20 +2761,41 @@ private:
         repaint();
         return true;
       }
-      return false;
+      // Match Windows Terminal: Ctrl+C copies when text is selected, otherwise sends SIGINT (0x03).
+      if (shift || vk == VK_INSERT) return false;
     }
     if ((ctrl && shift && vk == 'V') || (shift && vk == VK_INSERT)) {
       if (t->status == TabStatus::Connected) {
+        t->buf->clearGhostSuggestion();
+        resetCursorBlink();
         t->buf->scrollToBottom();
         t->buf->sendPaste(getClipboardUtf8(hwnd_));
       }
       return true;
+    }
+    if (ctrl && !alt && !shift && vk == 'V') {
+      if (t->status == TabStatus::Connected) {
+        // Match Windows Terminal (and fix Win+V clipboard history): paste controller clipboard text;
+        // if clipboard holds no text (e.g. image or empty), fall through to send raw 0x16 (^V).
+        std::string clip = getClipboardUtf8(hwnd_);
+        if (!clip.empty()) {
+          t->buf->clearGhostSuggestion();
+          resetCursorBlink();
+          t->buf->scrollToBottom();
+          t->buf->sendPaste(clip);
+          return true;
+        }
+      }
     }
     if (t->status != TabStatus::Connected) return false;
 
     if (vk == VK_BACK) {
       resetCursorBlink();
       t->buf->scrollToBottom();
+      if (shift && !alt && t->buf->win32InputMode()) {
+        t->buf->sendKey(VTERM_KEY_BACKSPACE, currentVTermMod());
+        return true;
+      }
       // Match Windows Terminal & ConPTY (and Android TerminalInputTranslator):
       // Ctrl+Backspace sends BS (0x08), which ConPTY maps to Ctrl+VK_BACK (PSReadLine BackwardKillWord).
       if (ctrl && alt) {
@@ -2758,9 +2855,20 @@ private:
     if (ctrl && !alt && vk >= 'A' && vk <= 'Z') {
       t->buf->clearGhostSuggestion();
       resetCursorBlink();
-      char ch = static_cast<char>(vk - 'A' + 1);
       t->buf->scrollToBottom();
-      pipe_.sendTabInput(t->localId, &ch, 1);
+      if (shift && t->buf->win32InputMode()) {
+        t->buf->sendUnichar(static_cast<uint32_t>(vk), vmod);
+      } else {
+        char ch = static_cast<char>(vk - 'A' + 1);
+        pipe_.sendTabInput(t->localId, &ch, 1);
+      }
+      return true;
+    }
+    if (vk == VK_SPACE && !alt && ((ctrl && shift) || (shift && !ctrl && t->buf->win32InputMode()))) {
+      t->buf->clearGhostSuggestion();
+      resetCursorBlink();
+      t->buf->scrollToBottom();
+      t->buf->sendUnichar(' ', vmod);
       return true;
     }
     if (ctrl && !alt && vk == VK_SPACE) {
@@ -2770,9 +2878,10 @@ private:
       return true;
     }
     if (ctrl && !alt && vk == VK_OEM_4) {
-      char ch = 0x1B;
+      t->buf->clearGhostSuggestion();
+      resetCursorBlink();
       t->buf->scrollToBottom();
-      pipe_.sendTabInput(t->localId, &ch, 1);
+      t->buf->sendKey(VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
       return true;
     }
     if (ctrl && !alt && vk == VK_OEM_5) {
@@ -2787,7 +2896,46 @@ private:
       pipe_.sendTabInput(t->localId, &ch, 1);
       return true;
     }
+    if (ctrl && shift && !alt && vk == '6') {
+      char ch = 0x1E;
+      t->buf->scrollToBottom();
+      pipe_.sendTabInput(t->localId, &ch, 1);
+      return true;
+    }
+    if (ctrl && !alt && (vk == VK_OEM_2 || (shift && vk == VK_OEM_MINUS))) {
+      char ch = 0x1F;
+      t->buf->scrollToBottom();
+      pipe_.sendTabInput(t->localId, &ch, 1);
+      return true;
+    }
     return false;
+  }
+
+  void openTerminalUrl(const std::string& url) {
+    if (url.empty()) return;
+    if (asciiStartsWithCI(url, "file://")) {
+      std::string winPath = fileUriToWindowsPath(url);
+      if (winPath.empty()) return;
+      std::wstring wpath = utf8ToWideStr(winPath);
+      DWORD attrs = GetFileAttributesW(wpath.c_str());
+      if (attrs == INVALID_FILE_ATTRIBUTES) {
+        showToast(localMode_ ? (L"文件不存在: " + wpath) : (L"该文件不在本机: " + wpath));
+        return;
+      }
+      ShellExecuteW(nullptr, L"open", wpath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      return;
+    }
+    if (asciiStartsWithCI(url, "http://") || asciiStartsWithCI(url, "https://")) {
+      ShellExecuteW(nullptr, L"open", utf8ToWideStr(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
+  }
+
+  void updateHoverUrl(int row, int startCol, int endCol) {
+    if (hoverUrlRow_ == row && hoverUrlStartCol_ == startCol && hoverUrlEndCol_ == endCol) return;
+    hoverUrlRow_ = row;
+    hoverUrlStartCol_ = startCol;
+    hoverUrlEndCol_ = endCol;
+    repaint();
   }
 
   LRESULT wndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -2949,6 +3097,7 @@ private:
 
       case WM_KILLFOCUS:
         focused_ = false;
+        updateHoverUrl(-1, 0, 0);
         if (auto* t = getActiveTab(); t && t->buf) t->buf->setFocus(false);
         repaint();
         return 0;
@@ -3075,6 +3224,9 @@ private:
         st.floatDragY = orbDragging_ ? orbDragCurY_ : -1.0f;
         st.scrollbarAlpha = scrollbarAlpha_;
         st.spinnerAngle = spinnerAngle_;
+        st.hoverUrlRow = hoverUrlRow_;
+        st.hoverUrlStartCol = hoverUrlStartCol_;
+        st.hoverUrlEndCol = hoverUrlEndCol_;
         st.prefs = prefs_;
         st.scheme = scheme_;
         st.panelIsLight = (appTheme_ == "light");
@@ -3183,17 +3335,50 @@ private:
         return FALSE;
       }
 
+      case WM_KEYUP:
+      case WM_SYSKEYUP:
+        if (wp == VK_CONTROL && (GetKeyState(VK_CONTROL) & 0x8000) == 0) {
+          updateHoverUrl(-1, 0, 0);
+        }
+        break;
+
       case WM_KEYDOWN:
       case WM_SYSKEYDOWN:
         suppressNextChar_ = handleKeyDown(wp);
         if (suppressNextChar_) return 0;
-        if (msg == WM_SYSKEYDOWN && wp == VK_F4) break;
-        if (msg == WM_SYSKEYDOWN && wp >= 0x20 && wp <= 0x7E) {
-          if (auto* t = getActiveTab(); t && t->status == TabStatus::Connected) {
-            char seq[2] = {0x1B, static_cast<char>(std::tolower(static_cast<unsigned char>(wp)))};
-            pipe_.sendTabInput(t->localId, seq, 2);
-            return 0;
+        if (msg == WM_SYSKEYDOWN) {
+          // Keep system window shortcuts (Alt+F4, Alt+Space) and AltGr (Ctrl+Alt) intact.
+          if (wp == VK_F4 || wp == VK_SPACE) break;
+          if (!imeCompStr_.empty()) break;
+          bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+          if (ctrlHeld) break;
+          if (auto* t = getActiveTab(); t && t->status == TabStatus::Connected && t->buf) {
+            BYTE kb[256] = {};
+            if (GetKeyboardState(kb)) {
+              // Strip Alt/Ctrl bits so ToUnicode resolves shifted/OEM keys (e.g. Alt+., Alt+/, Alt+Shift+B).
+              kb[VK_MENU] = kb[VK_LMENU] = kb[VK_RMENU] = 0;
+              kb[VK_CONTROL] = kb[VK_LCONTROL] = kb[VK_RCONTROL] = 0;
+              wchar_t uni[4] = {};
+              UINT sc = (static_cast<UINT>(lp) >> 16) & 0xFFu;
+              int rc = ToUnicode(static_cast<UINT>(wp), sc, kb, uni, 4, 0);
+              if (rc == 1 && uni[0] >= 0x20 && uni[0] <= 0x7E) {
+                t->buf->clearGhostSuggestion();
+                resetCursorBlink();
+                t->buf->scrollToBottom();
+                char seq[2] = {0x1B, static_cast<char>(uni[0])};
+                pipe_.sendTabInput(t->localId, seq, 2);
+                suppressNextChar_ = true;
+                return 0;
+              }
+            }
           }
+        }
+        break;
+
+      case WM_SYSCHAR:
+        if (suppressNextChar_) {
+          suppressNextChar_ = false;
+          return 0;
         }
         break;
 
@@ -3476,6 +3661,18 @@ private:
         scrollbarHovered_ = (dx >= renderer_.viewWidthDip() - 16.0f && dy >= TermRenderer::kTitlebarDip);
         if (scrollbarHovered_) scrollbarAlpha_ = 1.0f;
 
+        if (auto* t = getActiveTab(); t && t->buf && !panelOpen_ && dy >= TermRenderer::kTitlebarDip && hr.kind == HitKind::None &&
+            (GetKeyState(VK_CONTROL) & 0x8000)) {
+          int ur = 0, uc = 0, usc = 0, uec = 0;
+          std::string url;
+          if (renderer_.pointToCell(dx, dy, ur, uc) && t->buf->urlSpanAtViewportCell(ur, uc, url, usc, uec)) {
+            updateHoverUrl(ur, usc, uec);
+          } else {
+            updateHoverUrl(-1, 0, 0);
+          }
+        } else {
+          updateHoverUrl(-1, 0, 0);
+        }
         if (auto* t = getActiveTab(); t && t->buf && !panelOpen_ && t->buf->mouseMode() != VTERM_PROP_MOUSE_NONE &&
             !(GetKeyState(VK_SHIFT) & 0x8000)) {
           int r = 0, c = 0;
@@ -3496,6 +3693,7 @@ private:
         hoveredTabIdx_ = -1;
         hoveredTabClose_ = false;
         scrollbarHovered_ = false;
+        updateHoverUrl(-1, 0, 0);
         repaint();
         return 0;
 
@@ -3620,7 +3818,7 @@ private:
           if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
             std::string url = t->buf->urlAtViewportCell(r, c);
             if (!url.empty()) {
-              ShellExecuteW(nullptr, L"open", utf8ToWideStr(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+              openTerminalUrl(url);
               return 0;
             }
           }
@@ -4045,6 +4243,9 @@ private:
   bool mouseTracking_ = false;
   int hoveredTabIdx_ = -1;
   bool hoveredTabClose_ = false;
+  int hoverUrlRow_ = -1;
+  int hoverUrlStartCol_ = 0;
+  int hoverUrlEndCol_ = 0;
   HitKind hoveredKind_ = HitKind::None;
   std::string hoveredData_;
 

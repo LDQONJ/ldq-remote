@@ -18,7 +18,9 @@ extern "C" {
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace ldq::termui {
@@ -123,6 +125,7 @@ public:
   int totalLines() const { return scrollbackSize() + rows_; }
   bool altScreen() const { return altScreen_; }
   bool framedMode() const { return framedMode_; }
+  bool win32InputMode() const { return win32InputMode_; }
   bool cursorVisible() const { return cursorVisible_; }
   int mouseMode() const { return mouseMode_; } // VTERM_PROP_MOUSE_*
   VTermPos cursorPos() const { return cursorPos_; }
@@ -148,6 +151,7 @@ public:
   bool isCellSelected(int absLine, int col) const;
   std::string getSelectedTextUtf8() const;
   std::string urlAtViewportCell(int viewRow, int col) const;
+  bool urlSpanAtViewportCell(int viewRow, int col, std::string& outUrl, int& outStartCol, int& outEndCol) const;
 
   // Map a viewport row (0..rows-1) to absolute line index
   int viewportRowToAbsLine(int viewRow) const;
@@ -204,6 +208,9 @@ private:
   void handleOscNotification(int command, const std::string& payload);
   void handleOsc99Notification(const std::string& payload);
   void handleOsc7771Suggestion(const std::string& payload);
+  void handleOsc8Hyperlink(const std::string& payload);
+  void scanWin32InputMode(const uint8_t* data, size_t len);
+  static bool isAllowedUrlScheme(const std::string& url);
 
   VTerm* vt_ = nullptr;
   VTermState* state_ = nullptr;
@@ -213,12 +220,22 @@ private:
   VTermSelectionCallbacks selCbs_{};
   static constexpr size_t kMaxOsc52Bytes = 1024 * 1024;
   static constexpr size_t kMaxOscNotifyBytes = 8192;
+  static constexpr size_t kMaxOscLinks = 4096;
+  static constexpr size_t kMaxOscLinkBytes = 2048;
   char selDecodeBuf_[4096]{};
   std::string selAccum_;
   bool selOverflow_ = false;
   int oscNotifyCmd_ = -1;
   std::string oscNotifyAccum_;
   bool oscNotifyOverflow_ = false;
+  std::unordered_map<uint32_t, std::string> oscLinks_;
+  std::unordered_map<std::string, uint32_t> oscLinkIds_;
+  std::list<uint32_t> oscLinkLru_;
+  std::unordered_map<uint32_t, std::list<uint32_t>::iterator> oscLinkLruPos_;
+  uint32_t nextOscLinkId_ = 1;
+  uint8_t win32ModeScanState_ = 0;
+  std::string win32ModeScanBuf_;
+  bool win32InputMode_ = false;
   struct PendingOsc99 {
     std::string id;
     std::string title;

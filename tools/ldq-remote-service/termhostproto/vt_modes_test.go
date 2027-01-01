@@ -52,12 +52,19 @@ func TestVTModeTrackerRestorePrefix(t *testing.T) {
 	if got := tr.RestorePrefix(); len(got) != 0 {
 		t.Fatalf("expected empty prefix on default state, got %q", string(got))
 	}
-	tr.Feed([]byte("\x1b[?1049h\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[?25l"))
+	tr.Feed([]byte("\x1b[?1049h\x1b[?1h\x1b[?1004h\x1b[?2004h\x1b[?9001h\x1b[?1002h\x1b[?1006h\x1b[?25l"))
+	if !tr.Win32InputActive() || !tr.FocusReportActive() {
+		t.Fatalf("expected Win32InputActive and FocusReportActive after ?9001h/?1004h")
+	}
 	got := string(tr.RestorePrefix())
-	for _, want := range []string{"\x1b[?1049h\x1b[2J\x1b[H", "\x1b[?1h", "\x1b[?2004h", "\x1b[?1002h", "\x1b[?1006h", "\x1b[?25l"} {
+	for _, want := range []string{"\x1b[?1049h\x1b[2J\x1b[H", "\x1b[?1h", "\x1b[?1004h", "\x1b[?2004h", "\x1b[?9001h", "\x1b[?1002h", "\x1b[?1006h", "\x1b[?25l"} {
 		if !containsSubstr(got, want) {
 			t.Fatalf("RestorePrefix missing %q: %q", want, got)
 		}
+	}
+	tr.Feed([]byte("\x1b[?9001l\x1b[?1004l"))
+	if tr.Win32InputActive() || tr.FocusReportActive() {
+		t.Fatalf("expected Win32InputActive and FocusReportActive cleared after ?9001l/?1004l")
 	}
 }
 

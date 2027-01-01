@@ -81,6 +81,7 @@ void TerminalBuffer::writeBytes(const void* data, size_t len) {
     ~WriteGuard() { flag = prev; }
   } guard(inWriteBytes_);
   vterm_input_write(vt_, static_cast<const char*>(data), len);
+  scanWin32InputMode(static_cast<const uint8_t*>(data), len);
   if (healCursorAfterWrite_) {
     healCursorAfterWrite_ = false;
     if (!altScreen_ && !cursorVisible_) {
@@ -119,18 +120,113 @@ void TerminalBuffer::resize(int cols, int rows) {
 
 void TerminalBuffer::sendUnichar(uint32_t cp, int vtermMod) {
   if (!vt_) return;
+  if (win32InputMode_) {
+    int cs = 0;
+    if (vtermMod & VTERM_MOD_ALT) cs |= 0x0002;
+    if (vtermMod & VTERM_MOD_CTRL) cs |= 0x0008;
+    if (vtermMod & VTERM_MOD_SHIFT) cs |= 0x0010;
+    if (cp == ' ' && (vtermMod & VTERM_MOD_SHIFT)) {
+      // ConPTY drops CSI u Shift+Space / Ctrl+Shift+Space; encode via win32-input-mode.
+      int uc = (vtermMod & VTERM_MOD_CTRL) ? 0 : 32;
+      char seq[64];
+      int n = std::snprintf(seq, sizeof(seq), "\x1b[32;57;%d;1;%d;1_\x1b[32;57;%d;0;%d;1_", uc, cs, uc, cs);
+      if (n > 0 && onOutput_) onOutput_(seq, static_cast<size_t>(n));
+      return;
+    }
+    if ((vtermMod & VTERM_MOD_CTRL) && (vtermMod & VTERM_MOD_SHIFT) &&
+        ((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z'))) {
+      int vk = (cp >= 'a' && cp <= 'z') ? static_cast<int>(cp - 'a' + 'A') : static_cast<int>(cp);
+      int uc = vk - 'A' + 1;
+      char seq[64];
+      int n = std::snprintf(seq, sizeof(seq), "\x1b[%d;0;%d;1;%d;1_\x1b[%d;0;%d;0;%d;1_", vk, uc, cs, vk, uc, cs);
+      if (n > 0 && onOutput_) onOutput_(seq, static_cast<size_t>(n));
+      return;
+    }
+  }
   vterm_keyboard_unichar(vt_, cp, static_cast<VTermModifier>(vtermMod));
 }
 
 void TerminalBuffer::sendKey(int vtermKey, int vtermMod) {
   if (!vt_) return;
+  if (win32InputMode_) {
+    int cs = 0;
+    if (vtermMod & VTERM_MOD_ALT) cs |= 0x0002;   // LEFT_ALT_PRESSED
+    if (vtermMod & VTERM_MOD_CTRL) cs |= 0x0008;  // LEFT_CTRL_PRESSED
+    if (vtermMod & VTERM_MOD_SHIFT) cs |= 0x0010; // SHIFT_PRESSED
+    if (vtermKey == VTERM_KEY_ENTER && cs != 0) {
+      // Match Windows Terminal win32-input-mode (DECSET ?9001) for modified Enter so Windows ConPTY
+      // preserves Shift+Enter (uc=13, cs=16) and Ctrl+Enter (uc=10, cs=8) instead of dropping CSI u.
+      int uc = (vtermMod & VTERM_MOD_CTRL) ? 10 : 13;
+      char seq[48];
+      int n = std::snprintf(seq, sizeof(seq), "\x1b[13;28;%d;1;%d;1_", uc, cs);
+      if (n > 0 && onOutput_) {
+        onOutput_(seq, static_cast<size_t>(n));
+      }
+      return;
+    }
+    if (vtermKey == VTERM_KEY_ESCAPE) {
+      // Emit self-contained keydown+keyup win32-input-mode records for Escape so ConPTY delivers
+      // VK_ESCAPE immediately (1-2ms) without ambiguity: bare 0x1B waits ~20ms and merges rapid
+      // double-Esc or following bytes into Alt+<key> chords.
+      char seq[64];
+      int n = std::snprintf(seq, sizeof(seq), "\x1b[27;1;27;1;%d;1_\x1b[27;1;27;0;%d;1_", cs, cs);
+      if (n > 0 && onOutput_) {
+        onOutput_(seq, static_cast<size_t>(n));
+      }
+      return;
+    }
+    if (vtermKey == VTERM_KEY_BACKSPACE && (vtermMod & VTERM_MOD_SHIFT)) {
+      int uc = (vtermMod & VTERM_MOD_CTRL) ? 127 : 8;
+      char seq[64];
+      int n = std::snprintf(seq, sizeof(seq), "\x1b[8;14;%d;1;%d;1_\x1b[8;14;%d;0;%d;1_", uc, cs, uc, cs);
+      if (n > 0 && onOutput_) {
+        onOutput_(seq, static_cast<size_t>(n));
+      }
+      return;
+    }
+    if (vtermKey == VTERM_KEY_TAB && (vtermMod & VTERM_MOD_CTRL)) {
+      char seq[64];
+      int n = std::snprintf(seq, sizeof(seq), "\x1b[9;15;9;1;%d;1_\x1b[9;15;9;0;%d;1_", cs, cs);
+      if (n > 0 && onOutput_) {
+        onOutput_(seq, static_cast<size_t>(n));
+      }
+      return;
+    }
+  }
   vterm_keyboard_key(vt_, static_cast<VTermKey>(vtermKey), static_cast<VTermModifier>(vtermMod));
 }
 
 void TerminalBuffer::sendPaste(const std::string& utf8) {
   if (!vt_ || utf8.empty()) return;
+  // Sanitize pasted text (matching Android TerminalEmulator.paste & Windows Terminal):
+  // strip ESC (0x1B) and UTF-8 C1 controls (U+0080..U+009F) to prevent bracketed-paste
+  // escape injection (\x1b[201~), and normalize CRLF / LF to CR.
+  std::string clean;
+  clean.reserve(utf8.size());
+  for (size_t i = 0; i < utf8.size(); ++i) {
+    unsigned char b = static_cast<unsigned char>(utf8[i]);
+    if (b == 0x1Bu) continue;
+    if (b == 0xC2u && i + 1 < utf8.size()) {
+      unsigned char b2 = static_cast<unsigned char>(utf8[i + 1]);
+      if (b2 >= 0x80u && b2 <= 0x9Fu) {
+        ++i;
+        continue;
+      }
+    }
+    if (b == '\r') {
+      clean.push_back('\r');
+      if (i + 1 < utf8.size() && utf8[i + 1] == '\n') ++i;
+      continue;
+    }
+    if (b == '\n') {
+      clean.push_back('\r');
+      continue;
+    }
+    clean.push_back(static_cast<char>(b));
+  }
+  if (clean.empty()) return;
   vterm_keyboard_start_paste(vt_);
-  if (onOutput_) onOutput_(utf8.data(), utf8.size());
+  if (onOutput_) onOutput_(clean.data(), clean.size());
   vterm_keyboard_end_paste(vt_);
 }
 
@@ -420,9 +516,196 @@ bool TerminalBuffer::isCellSelected(int absLine, int col) const {
   return getSelectedRangeOnLine(absLine, s, e) && col >= s && col < e;
 }
 
+bool TerminalBuffer::isAllowedUrlScheme(const std::string& url) {
+  auto startsCI = [&](const char* prefix) {
+    size_t plen = std::strlen(prefix);
+    if (url.size() < plen) return false;
+    for (size_t i = 0; i < plen; ++i) {
+      unsigned char a = static_cast<unsigned char>(url[i]);
+      unsigned char b = static_cast<unsigned char>(prefix[i]);
+      if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+      if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+      if (a != b) return false;
+    }
+    return true;
+  };
+  return startsCI("https://") || startsCI("http://") || startsCI("file://");
+}
+
+void TerminalBuffer::scanWin32InputMode(const uint8_t* data, size_t len) {
+  if (!data || len == 0) return;
+  for (size_t i = 0; i < len; ++i) {
+    uint8_t b = data[i];
+    switch (win32ModeScanState_) {
+      case 0: // ground
+        if (b == 0x1Bu) win32ModeScanState_ = 1;
+        break;
+      case 1: // ESC
+        if (b == '[') {
+          win32ModeScanState_ = 2;
+          win32ModeScanBuf_.clear();
+        } else if (b == 'c') {
+          win32InputMode_ = false;
+          if (screen_) vterm_screen_set_active_link(screen_, 0);
+          win32ModeScanState_ = 0;
+        } else if (b == 0x1Bu) {
+          win32ModeScanState_ = 1;
+        } else {
+          win32ModeScanState_ = 0;
+        }
+        break;
+      case 2: // CSI
+        if (b == '?') {
+          win32ModeScanState_ = 3;
+          win32ModeScanBuf_.clear();
+        } else if (b == 0x1Bu) {
+          win32ModeScanState_ = 1;
+        } else if (b >= 0x40u && b <= 0x7Eu) {
+          win32ModeScanState_ = 0;
+        } else if (b < 0x20u || b > 0x3Fu) {
+          win32ModeScanState_ = 0;
+        }
+        break;
+      case 3: // CSI ?
+        if ((b >= '0' && b <= '9') || b == ';') {
+          if (win32ModeScanBuf_.size() < 64) {
+            win32ModeScanBuf_.push_back(static_cast<char>(b));
+          } else {
+            win32ModeScanBuf_.clear();
+            win32ModeScanState_ = 0;
+          }
+        } else if (b == 'h' || b == 'l') {
+          bool enable = (b == 'h');
+          int val = 0;
+          bool hasDigit = false;
+          auto flush = [&]() {
+            if (hasDigit && val == 9001) {
+              win32InputMode_ = enable;
+            }
+            val = 0;
+            hasDigit = false;
+          };
+          for (char ch : win32ModeScanBuf_) {
+            if (ch == ';') {
+              flush();
+            } else if (ch >= '0' && ch <= '9') {
+              val = val * 10 + (ch - '0');
+              hasDigit = true;
+            }
+          }
+          flush();
+          win32ModeScanBuf_.clear();
+          win32ModeScanState_ = 0;
+        } else if (b == 0x1Bu) {
+          win32ModeScanBuf_.clear();
+          win32ModeScanState_ = 1;
+        } else {
+          win32ModeScanBuf_.clear();
+          win32ModeScanState_ = 0;
+        }
+        break;
+    }
+  }
+}
+
+void TerminalBuffer::handleOsc8Hyperlink(const std::string& payload) {
+  if (!screen_) return;
+  size_t semi = payload.find(';');
+  if (semi == std::string::npos) {
+    vterm_screen_set_active_link(screen_, 0);
+    return;
+  }
+  std::string uri = payload.substr(semi + 1);
+  // Trim leading/trailing ASCII whitespace and reject control characters.
+  while (!uri.empty() && static_cast<unsigned char>(uri.front()) <= 0x20u) uri.erase(uri.begin());
+  while (!uri.empty() && static_cast<unsigned char>(uri.back()) <= 0x20u) uri.pop_back();
+  if (uri.empty() || !isAllowedUrlScheme(uri)) {
+    vterm_screen_set_active_link(screen_, 0);
+    return;
+  }
+  for (unsigned char ch : uri) {
+    if (ch < 0x20u || ch == 0x7Fu) {
+      vterm_screen_set_active_link(screen_, 0);
+      return;
+    }
+  }
+  auto it = oscLinkIds_.find(uri);
+  if (it != oscLinkIds_.end()) {
+    uint32_t existingId = it->second;
+    auto posIt = oscLinkLruPos_.find(existingId);
+    if (posIt != oscLinkLruPos_.end()) {
+      oscLinkLru_.splice(oscLinkLru_.end(), oscLinkLru_, posIt->second);
+    }
+    vterm_screen_set_active_link(screen_, existingId);
+    return;
+  }
+  while (oscLinks_.size() >= kMaxOscLinks && !oscLinkLru_.empty()) {
+    uint32_t evictId = oscLinkLru_.front();
+    oscLinkLru_.pop_front();
+    oscLinkLruPos_.erase(evictId);
+    auto linkIt = oscLinks_.find(evictId);
+    if (linkIt != oscLinks_.end()) {
+      oscLinkIds_.erase(linkIt->second);
+      oscLinks_.erase(linkIt);
+    }
+  }
+  uint32_t id = nextOscLinkId_++;
+  if (id == 0) id = nextOscLinkId_++;
+  while (oscLinks_.find(id) != oscLinks_.end()) {
+    id = nextOscLinkId_++;
+    if (id == 0) id = nextOscLinkId_++;
+  }
+  oscLinkLru_.push_back(id);
+  oscLinkLruPos_[id] = std::prev(oscLinkLru_.end());
+  oscLinkIds_.emplace(uri, id);
+  oscLinks_.emplace(id, std::move(uri));
+  vterm_screen_set_active_link(screen_, id);
+}
+
 std::string TerminalBuffer::urlAtViewportCell(int viewRow, int col) const {
-  if (viewRow < 0 || viewRow >= rows_ || col < 0 || col >= cols_) return {};
+  std::string url;
+  int sc = 0, ec = 0;
+  if (urlSpanAtViewportCell(viewRow, col, url, sc, ec)) {
+    return url;
+  }
+  return {};
+}
+
+bool TerminalBuffer::urlSpanAtViewportCell(int viewRow, int col, std::string& outUrl, int& outStartCol, int& outEndCol) const {
+  outUrl.clear();
+  outStartCol = 0;
+  outEndCol = 0;
+  if (viewRow < 0 || viewRow >= rows_ || col < 0 || col >= cols_) return false;
   int absLine = viewportRowToAbsLine(viewRow);
+
+  // 1. Prefer authoritative OSC 8 hyperlink attached to the hovered cell.
+  VTermScreenCell target{};
+  getRawCell(absLine, col, target);
+  if (target.link_id != 0) {
+    auto it = oscLinks_.find(target.link_id);
+    if (it != oscLinks_.end()) {
+      int startCol = col;
+      while (startCol > 0) {
+        VTermScreenCell prev{};
+        getRawCell(absLine, startCol - 1, prev);
+        if (prev.link_id != target.link_id) break;
+        startCol--;
+      }
+      int endCol = col + 1;
+      while (endCol < cols_) {
+        VTermScreenCell next{};
+        getRawCell(absLine, endCol, next);
+        if (next.link_id != target.link_id) break;
+        endCol++;
+      }
+      outUrl = it->second;
+      outStartCol = startCol;
+      outEndCol = endCol;
+      return true;
+    }
+  }
+
+  // 2. Fallback: scan plaintext line for http://, https://, and file:// URLs.
   std::string line;
   std::vector<int> colToByte;
   colToByte.reserve(static_cast<size_t>(cols_) + 1);
@@ -442,10 +725,11 @@ std::string TerminalBuffer::urlAtViewportCell(int viewRow, int col) const {
   colToByte.push_back(static_cast<int>(line.size()));
   int bytePos = colToByte[static_cast<size_t>(std::clamp(col, 0, cols_ - 1))];
   auto isUrlChar = [](unsigned char ch) {
+    if (ch >= 0x80u) return true; // allow UTF-8 characters in file:// and IRI paths
     return ch > 0x20u && ch < 0x7Fu && ch != '"' && ch != '\'' && ch != '<' && ch != '>' &&
            ch != '`' && ch != '(' && ch != ')' && ch != '[' && ch != ']' && ch != '{' && ch != '}';
   };
-  for (const char* scheme : {"https://", "http://"}) {
+  for (const char* scheme : {"https://", "http://", "file://"}) {
     size_t slen = std::strlen(scheme);
     size_t search = 0;
     while ((search = line.find(scheme, search)) != std::string::npos) {
@@ -455,12 +739,19 @@ std::string TerminalBuffer::urlAtViewportCell(int viewRow, int col) const {
         end--;
       }
       if (static_cast<size_t>(bytePos) >= search && static_cast<size_t>(bytePos) < end && end > search + slen + 2) {
-        return line.substr(search, end - search);
+        int sc = 0;
+        while (sc < cols_ && colToByte[static_cast<size_t>(sc + 1)] <= static_cast<int>(search)) sc++;
+        int ec = sc + 1;
+        while (ec < cols_ && colToByte[static_cast<size_t>(ec)] < static_cast<int>(end)) ec++;
+        outUrl = line.substr(search, end - search);
+        outStartCol = sc;
+        outEndCol = ec;
+        return true;
       }
       search = end;
     }
   }
-  return {};
+  return false;
 }
 
 void TerminalBuffer::getRawCell(int absLine, int col, VTermScreenCell& out) const {
@@ -1427,7 +1718,7 @@ void TerminalBuffer::handleOscNotification(int command, const std::string& paylo
 int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* user) {
   auto* self = static_cast<TerminalBuffer*>(user);
   if (!self) return 0;
-  if (command != 9 && command != 99 && command != 133 && command != 777 && command != 7771 && command != 7773) {
+  if (command != 8 && command != 9 && command != 99 && command != 133 && command != 777 && command != 7771 && command != 7773) {
     return 0;
   }
   if (frag.initial) {
@@ -1438,8 +1729,9 @@ int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* u
   if (self->oscNotifyCmd_ != command) {
     return 1;
   }
+  const size_t limit = (command == 8) ? kMaxOscLinkBytes : kMaxOscNotifyBytes;
   if (frag.str && frag.len > 0 && !self->oscNotifyOverflow_) {
-    if (self->oscNotifyAccum_.size() + frag.len > kMaxOscNotifyBytes) {
+    if (self->oscNotifyAccum_.size() + frag.len > limit) {
       self->oscNotifyAccum_.clear();
       self->oscNotifyOverflow_ = true;
     } else {
@@ -1447,7 +1739,13 @@ int TerminalBuffer::cbOscFallback(int command, VTermStringFragment frag, void* u
     }
   }
   if (frag.final) {
-    if (!self->oscNotifyOverflow_ && !self->oscNotifyAccum_.empty()) {
+    if (command == 8) {
+      if (self->oscNotifyOverflow_) {
+        if (self->screen_) vterm_screen_set_active_link(self->screen_, 0);
+      } else {
+        self->handleOsc8Hyperlink(self->oscNotifyAccum_);
+      }
+    } else if (!self->oscNotifyOverflow_ && !self->oscNotifyAccum_.empty()) {
       if (command == 133) {
         // FinalTerm/VSCode shell prompt marker: self-heal cursor visibility if an interrupted
         // TUI exited on the primary screen without emitting DECTCEM show (?25h).

@@ -32,6 +32,7 @@ typedef struct
   unsigned int protected_cell : 1;
   unsigned int dwl            : 1; /* on a DECDWL or DECDHL line */
   unsigned int dhl            : 2; /* on a DECDHL line (1=top 2=bottom) */
+  uint32_t     link_id;
 } ScreenPen;
 
 /* Internal representation of a screen cell */
@@ -727,6 +728,7 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 
         dst->pen.fg = src->fg;
         dst->pen.bg = src->bg;
+        dst->pen.link_id = src->link_id;
 
         if(src->width == 2 && pos.col < (new_cols-1)) {
           (dst + 1)->chars[0] = (uint32_t) -1;
@@ -915,6 +917,7 @@ static VTermScreen *screen_new(VTerm *vt)
   screen->buffer = screen->buffers[BUFIDX_PRIMARY];
 
   screen->sb_buffer = vterm_allocator_malloc(screen->vt, sizeof(VTermScreenCell) * cols);
+  memset(&screen->pen, 0, sizeof(screen->pen));
 
   vterm_state_set_callbacks(screen->state, &state_cbs, screen);
 
@@ -936,6 +939,8 @@ void vterm_screen_reset(VTermScreen *screen, int hard)
 {
   screen->damaged.start_row = -1;
   screen->pending_scrollrect.start_row = -1;
+  if(hard)
+    screen->pen.link_id = 0;
   vterm_state_reset(screen->state, hard);
   vterm_screen_flush_damage(screen);
 }
@@ -1029,6 +1034,7 @@ int vterm_screen_get_cell(const VTermScreen *screen, VTermPos pos, VTermScreenCe
 
   cell->fg = intcell->pen.fg;
   cell->bg = intcell->pen.bg;
+  cell->link_id = intcell->pen.link_id;
 
   if(pos.col < (screen->cols - 1) &&
      getcell(screen, pos.row, pos.col + 1)->chars[0] == (uint32_t)-1)
@@ -1065,6 +1071,13 @@ VTermScreen *vterm_obtain_screen(VTerm *vt)
 void vterm_screen_enable_reflow(VTermScreen *screen, bool reflow)
 {
   screen->reflow = reflow;
+}
+
+void vterm_screen_set_active_link(VTermScreen *screen, uint32_t link_id)
+{
+  if(!screen)
+    return;
+  screen->pen.link_id = link_id;
 }
 
 #undef vterm_screen_set_reflow

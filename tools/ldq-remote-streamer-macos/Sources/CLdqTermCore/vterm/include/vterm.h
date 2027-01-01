@@ -530,6 +530,7 @@ typedef struct {
   char     width;
   VTermScreenCellAttrs attrs;
   VTermColor fg, bg;
+  uint32_t link_id;
 } VTermScreenCell;
 
 typedef struct {
@@ -611,6 +612,7 @@ void vterm_screen_convert_color_to_rgb(const VTermScreen *screen, VTermColor *co
  * screen buffer(s)
  */
 void vterm_screen_set_default_colors(VTermScreen *screen, const VTermColor *default_fg, const VTermColor *default_bg);
+void vterm_screen_set_active_link(VTermScreen *screen, uint32_t link_id);
 
 // ---------
 // Utilities

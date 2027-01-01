@@ -6,6 +6,8 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.graphics.Canvas;
 import android.graphics.DashPathEffect;
 import android.graphics.Paint;
@@ -38,7 +40,9 @@ import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.widget.Scroller;
+import android.widget.Toast;
 
+import java.util.Locale;
 import java.util.Objects;
 
 import androidx.annotation.Nullable;
@@ -1024,9 +1028,14 @@ public final class TerminalView extends View {
             else if ((event.getButtonState() & MotionEvent.BUTTON_SECONDARY) != 0) btnCode = 2;
 
             final boolean shiftBypass = (event.getMetaState() & KeyEvent.META_SHIFT_ON) != 0;
+            final boolean ctrlClick = (event.getMetaState() & KeyEvent.META_CTRL_ON) != 0
+                || (mClient != null && mClient.readControlKey());
             switch (action) {
                 case MotionEvent.ACTION_DOWN:
                     mMouseDownBtnCode = btnCode >= 0 ? btnCode : 0;
+                    if (mMouseDownBtnCode == 0 && ctrlClick && tryOpenUrlAtPixel(event.getX(), event.getY())) {
+                        return true;
+                    }
                     pointerMouseDown(event.getX(), event.getY(), mMouseDownBtnCode, shiftBypass);
                     return true;
                 case MotionEvent.ACTION_MOVE:
@@ -1225,6 +1234,36 @@ public final class TerminalView extends View {
             return true;
         }
         if (mEmulator == null) return true;
+        final boolean earlyCtrl = event.isCtrlPressed() || (mClient != null && mClient.readControlKey());
+        final boolean earlyShift = event.isShiftPressed() || (mClient != null && mClient.readShiftKey());
+        final boolean earlyAlt = event.isAltPressed() || (mClient != null && mClient.readAltKey());
+        if (earlyCtrl && !earlyAlt && (keyCode == KeyEvent.KEYCODE_C || keyCode == KeyEvent.KEYCODE_V)) {
+            if (keyCode == KeyEvent.KEYCODE_C) {
+                if (isSelectingText()) {
+                    String txt = getSelectedText();
+                    if (txt != null && !txt.isEmpty()) {
+                        if (mLdqCallbacks != null) mLdqCallbacks.onAutoCopySelection(txt);
+                        else if (mTermSession != null) mTermSession.onCopyTextToClipboard(txt);
+                    }
+                    stopTextSelectionMode(true);
+                    invalidate();
+                    return true;
+                }
+                if (earlyShift) return true;
+            } else {
+                String clip = readClipboardPlainText();
+                if (!clip.isEmpty() || earlyShift) {
+                    if (!clip.isEmpty()) {
+                        if (isSelectingText()) stopTextSelectionMode(true);
+                        mEmulator.clearGhostSuggestion();
+                        if (mTopRow != 0) setTopRow(0);
+                        mEmulator.paste(clip);
+                        invalidate();
+                    }
+                    return true;
+                }
+            }
+        }
         if (isSelectingText() && !KeyEvent.isModifierKey(keyCode)) {
             stopTextSelectionMode(true);
         }
@@ -1387,6 +1426,48 @@ public final class TerminalView extends View {
         if (term != null && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER
             || keyCode == KeyEvent.KEYCODE_ESCAPE || keyCode == KeyEvent.KEYCODE_TAB)) {
             term.clearGhostSuggestion();
+        }
+        if (term != null && term.isWin32InputMode()) {
+            final boolean ctrl = (keyMod & KeyHandler.KEYMOD_CTRL) != 0;
+            final boolean alt = (keyMod & KeyHandler.KEYMOD_ALT) != 0;
+            final boolean shift = (keyMod & KeyHandler.KEYMOD_SHIFT) != 0;
+            int cs = 0;
+            if (alt) cs |= 0x0002;
+            if (ctrl) cs |= 0x0008;
+            if (shift) cs |= 0x0010;
+            if ((keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) && cs != 0) {
+                int uc = ctrl ? 10 : 13;
+                mTermSession.write("\u001b[13;28;" + uc + ";1;" + cs + ";1_");
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                mTermSession.write("\u001b[27;1;27;1;" + cs + ";1_\u001b[27;1;27;0;" + cs + ";1_");
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_LEFT_BRACKET && ctrl && !alt && !shift) {
+                mTermSession.write("\u001b[27;1;27;1;0;1_\u001b[27;1;27;0;0;1_");
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DEL && shift) {
+                int uc = ctrl ? 127 : 8;
+                mTermSession.write("\u001b[8;14;" + uc + ";1;" + cs + ";1_\u001b[8;14;" + uc + ";0;" + cs + ";1_");
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_TAB && ctrl) {
+                mTermSession.write("\u001b[9;15;9;1;" + cs + ";1_\u001b[9;15;9;0;" + cs + ";1_");
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_SPACE && shift) {
+                int uc = ctrl ? 0 : 32;
+                mTermSession.write("\u001b[32;57;" + uc + ";1;" + cs + ";1_\u001b[32;57;" + uc + ";0;" + cs + ";1_");
+                return true;
+            }
+            if (ctrl && shift && keyCode >= KeyEvent.KEYCODE_A && keyCode <= KeyEvent.KEYCODE_Z) {
+                int vk = 'A' + (keyCode - KeyEvent.KEYCODE_A);
+                int uc = (keyCode - KeyEvent.KEYCODE_A) + 1;
+                mTermSession.write("\u001b[" + vk + ";0;" + uc + ";1;" + cs + ";1_\u001b[" + vk + ";0;" + uc + ";0;" + cs + ";1_");
+                return true;
+            }
         }
         String code = KeyHandler.getCode(keyCode, keyMod, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode());
         if (code == null) return false;
@@ -2638,6 +2719,82 @@ public final class TerminalView extends View {
         mLastMouseClickDragged = false;
         mMouseLastMoveCol = -1;
         mMouseLastMoveRow = -1;
+    }
+
+    private String readClipboardPlainText() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) return "";
+            ClipData cd = cm.getPrimaryClip();
+            if (cd == null || cd.getItemCount() == 0) return "";
+            CharSequence cs = cd.getItemAt(0).coerceToText(getContext());
+            return cs != null ? cs.toString() : "";
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private boolean tryOpenUrlAtPixel(float xPx, float yPx) {
+        if (mEmulator == null || mRenderer == null) return false;
+        int col = Math.max(0, Math.min(mEmulator.mColumns - 1, getCursorX(xPx)));
+        int absRow = getCursorY(yPx);
+        String hit = mEmulator.getOscLinkAt(absRow, col);
+        if (hit == null || hit.isEmpty()) {
+            com.termux.terminal.TerminalRow row = mEmulator.getScreen().getLineForExternalRow(absRow);
+            if (row == null) return false;
+            int spaceUsed = row.getSpaceUsed();
+            if (spaceUsed <= 0) return false;
+            String line = new String(row.mText, 0, spaceUsed);
+            int snappedCol = row.snapToCharStart(col);
+            int charPos = Math.max(0, Math.min(spaceUsed - 1, row.findStartOfColumn(snappedCol)));
+            hit = findUrlAtCharPos(line, charPos);
+        }
+        if (hit == null || hit.isEmpty()) return false;
+        String lower = hit.toLowerCase(Locale.ROOT);
+        if (lower.startsWith("file://")) {
+            Toast.makeText(getContext(), "远程终端中的文件路径不在本机设备", Toast.LENGTH_SHORT).show();
+            return true;
+        }
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(hit));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                getContext().startActivity(intent);
+            } catch (Exception ignored) {
+                Toast.makeText(getContext(), "无法打开链接: " + hit, Toast.LENGTH_SHORT).show();
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static String findUrlAtCharPos(String line, int charPos) {
+        String[] schemes = new String[]{"https://", "http://", "file://"};
+        int lineLen = line.length();
+        for (String scheme : schemes) {
+            int sLen = scheme.length();
+            for (int search = 0; search + sLen <= lineLen; search++) {
+                if (!line.regionMatches(true, search, scheme, 0, sLen)) continue;
+                int end = search + sLen;
+                while (end < lineLen && isUrlChar(line.charAt(end))) end++;
+                while (end > search + sLen) {
+                    char tail = line.charAt(end - 1);
+                    if (tail == '.' || tail == ',' || tail == ';' || tail == ':') end--;
+                    else break;
+                }
+                if (charPos >= search && charPos < end && end > search + sLen + 2) {
+                    return line.substring(search, end);
+                }
+                search = Math.max(end - 1, search);
+            }
+        }
+        return null;
+    }
+
+    private static boolean isUrlChar(char ch) {
+        if (ch >= 0x80) return true;
+        return ch > 0x20 && ch < 0x7F && ch != '"' && ch != '\'' && ch != '<' && ch != '>'
+            && ch != '`' && ch != '(' && ch != ')' && ch != '[' && ch != ']' && ch != '{' && ch != '}';
     }
 
     public void pointerMouseDown(float xPx, float yPx, int btnCode) {

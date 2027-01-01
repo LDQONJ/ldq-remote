@@ -20,7 +20,9 @@ type trackedDECModes struct {
 	mouse1002           bool
 	mouse1003           bool
 	mouse1006           bool
+	focusReport         bool
 	bracketedPaste      bool
+	win32Input          bool
 	cursorStyleExplicit bool
 	cursorVisible       bool
 }
@@ -59,8 +61,12 @@ func (m *trackedDECModes) set(mode ansi.Mode, enabled bool) {
 		m.mouse1003 = enabled
 	case ansi.ModeMouseExtSgr:
 		m.mouse1006 = enabled
+	case ansi.ModeFocusEvent:
+		m.focusReport = enabled
 	case ansi.ModeBracketedPaste:
 		m.bracketedPaste = enabled
+	case ansi.ModeWin32Input:
+		m.win32Input = enabled
 	}
 }
 
@@ -73,7 +79,9 @@ func (m trackedDECModes) writeTo(buf *bytes.Buffer) {
 		}
 	}
 	writeToggle(m.cursorKeys, ansi.SetModeCursorKeys, ansi.ResetModeCursorKeys)
+	writeToggle(m.focusReport, ansi.SetModeFocusEvent, ansi.ResetModeFocusEvent)
 	writeToggle(m.bracketedPaste, ansi.SetModeBracketedPaste, ansi.ResetModeBracketedPaste)
+	writeToggle(m.win32Input, ansi.SetModeWin32Input, ansi.ResetModeWin32Input)
 	// Reset inactive mouse tracking modes before enabling the active one so emulators
 	// that treat ?1000/?1002/?1003 as mutually exclusive (e.g. libvterm) don't wipe it.
 	if !m.mouse1000 {
@@ -211,9 +219,9 @@ func renderMatchedSnapshot(emu *cvt.Emulator, modes trackedDECModes) []byte {
 	curHidden := !modes.cursorVisible
 	curStyle, curBlink := emu.CursorStyle()
 
-	// Always reset attributes and disable stale mouse/paste/wrap before painting.
+	// Always reset attributes and disable stale mouse/focus/paste/win32-input/wrap before painting.
 	// Signal OSC 7773;0 so viewers know this is a matched (non-framed) stream.
-	buf.WriteString("\x1b]7773;0\x1b\\\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?7l")
+	buf.WriteString("\x1b]7773;0\x1b\\\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?9001l\x1b[?7l")
 	if alt {
 		// Emit ?25h before ?1049h so emulators like libvterm save cursor_visible=1 on alt-screen
 		// entry; hide cursor only after entering alt-screen so exiting nano/vim/agy never restores
@@ -483,7 +491,7 @@ func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenSt
 	if fullPaint {
 		// Signal OSC 7773;1 so viewers still claim active PTY size on click/scroll while
 		// skipping synthetic alt-screen Up/Down arrow emission during the framed transition.
-		buf.WriteString("\x1b]7773;1\x1b\\\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?25h\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[2J\x1b[H")
+		buf.WriteString("\x1b]7773;1\x1b\\\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?2004l\x1b[?9001l\x1b[?25h\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[2J\x1b[H")
 		for y := 0; y < viewH; y++ {
 			fmt.Fprintf(&buf, "\x1b[%d;1H", y+1)
 			writeCellSlice(&buf, next.rows[y], true)

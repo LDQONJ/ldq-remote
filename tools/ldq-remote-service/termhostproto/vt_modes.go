@@ -11,8 +11,10 @@ type VTModeTracker struct {
 	mouse1002      bool
 	mouse1003      bool
 	mouse1006      bool
+	focusReport    bool
 	cursorKeys     bool
 	bracketedPaste bool
+	win32Input     bool
 	altScreen      bool
 	cursorHidden   bool
 }
@@ -40,10 +42,18 @@ func (t *VTModeTracker) CursorHidden() bool {
 	return t.cursorHidden
 }
 
+func (t *VTModeTracker) Win32InputActive() bool {
+	return t.win32Input
+}
+
+func (t *VTModeTracker) FocusReportActive() bool {
+	return t.focusReport
+}
+
 // RestorePrefix builds a minimal DEC private mode prefix suitable for prepending
 // to a truncated replay tail whose original enter-alt-screen/mode sequences were evicted.
 func (t *VTModeTracker) RestorePrefix() []byte {
-	if !t.altScreen && !t.cursorKeys && !t.bracketedPaste && !t.MouseTrackingActive() && !t.mouse1006 && !t.cursorHidden {
+	if !t.altScreen && !t.cursorKeys && !t.focusReport && !t.bracketedPaste && !t.win32Input && !t.MouseTrackingActive() && !t.mouse1006 && !t.cursorHidden {
 		return nil
 	}
 	out := make([]byte, 0, 64)
@@ -53,8 +63,14 @@ func (t *VTModeTracker) RestorePrefix() []byte {
 	if t.cursorKeys {
 		out = append(out, "\x1b[?1h"...)
 	}
+	if t.focusReport {
+		out = append(out, "\x1b[?1004h"...)
+	}
 	if t.bracketedPaste {
 		out = append(out, "\x1b[?2004h"...)
+	}
+	if t.win32Input {
+		out = append(out, "\x1b[?9001h"...)
 	}
 	if t.mouse1000 {
 		out = append(out, "\x1b[?1000h"...)
@@ -81,8 +97,10 @@ func (t *VTModeTracker) Reset() {
 	t.mouse1002 = false
 	t.mouse1003 = false
 	t.mouse1006 = false
+	t.focusReport = false
 	t.cursorKeys = false
 	t.bracketedPaste = false
+	t.win32Input = false
 	t.altScreen = false
 	t.cursorHidden = false
 }
@@ -157,6 +175,8 @@ func (t *VTModeTracker) applyPrivateMode(enable bool) {
 			t.cursorKeys = enable
 		case 2004:
 			t.bracketedPaste = enable
+		case 9001:
+			t.win32Input = enable
 		case 1000:
 			t.mouse1000 = enable
 		case 1002:
@@ -165,6 +185,8 @@ func (t *VTModeTracker) applyPrivateMode(enable bool) {
 			t.mouse1003 = enable
 		case 1006:
 			t.mouse1006 = enable
+		case 1004:
+			t.focusReport = enable
 		case 1049, 1047, 47:
 			t.altScreen = enable
 		case 25:

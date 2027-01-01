@@ -583,3 +583,27 @@ func TestHandleClientDetachSubClosesPipe(t *testing.T) {
 		t.Fatalf("expected client read to receive EOF after detachSub")
 	}
 }
+
+func TestTrackedDECModesWin32InputSnapshot(t *testing.T) {
+	emu := cvt.NewEmulator(80, 24)
+	defer emu.Close()
+	modes := newTrackedDECModes()
+	emu.SetCallbacks(cvt.Callbacks{
+		EnableMode:  func(m ansi.Mode) { modes.set(m, true) },
+		DisableMode: func(m ansi.Mode) { modes.set(m, false) },
+	})
+	_, _ = emu.Write([]byte("\x1b[?9001h\x1b[?1004hhello"))
+	snapOn := string(renderMatchedSnapshot(emu, modes))
+	if !strings.Contains(snapOn, "\x1b[?9001h") || !strings.Contains(snapOn, "\x1b[?1004h") {
+		t.Fatalf("expected matched snapshot to restore ?9001h and ?1004h, got %q", snapOn)
+	}
+	framed, _ := renderFramedFrame(emu, 60, 20, nil, modes)
+	if !strings.Contains(string(framed), "\x1b[?9001l") || !strings.Contains(string(framed), "\x1b[?1004l") {
+		t.Fatalf("expected framed full paint to reset ?9001l and ?1004l, got %q", string(framed))
+	}
+	_, _ = emu.Write([]byte("\x1b[?9001l\x1b[?1004l"))
+	snapOff := string(renderMatchedSnapshot(emu, modes))
+	if !strings.Contains(snapOff, "\x1b[?9001l") || !strings.Contains(snapOff, "\x1b[?1004l") {
+		t.Fatalf("expected matched snapshot to reset ?9001l and ?1004l, got %q", snapOff)
+	}
+}

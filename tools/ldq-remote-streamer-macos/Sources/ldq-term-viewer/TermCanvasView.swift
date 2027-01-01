@@ -12,7 +12,7 @@ protocol TermCanvasDelegate: AnyObject {
     func canvasDidRequestCloseActiveTab()
     func canvasDidChangeFontSize(delta: Int)
     func canvasDidResetFontSize()
-    func canvasDidOpenURL(_ url: URL)
+    func canvasDidOpenURLString(_ urlString: String)
     func canvasDidClickCanvas()
     func canvasDidScrollWheel()
 }
@@ -68,6 +68,9 @@ final class TermCanvasView: NSView, NSTextInputClient {
     private var lastMouseCol: Int = -1
     private var rightMouseForwarded = false
     private var lastUrlHover = false
+    private var hoverUrlRow: Int = -1
+    private var hoverUrlStartCol: Int = 0
+    private var hoverUrlEndCol: Int = 0
 
     // IME preedit state
     private var markedTextStorage = NSMutableAttributedString()
@@ -133,6 +136,9 @@ final class TermCanvasView: NSView, NSTextInputClient {
     func setWindowFocused(_ focused: Bool) {
         if windowFocused != focused {
             windowFocused = focused
+            if !focused {
+                updateHoverUrl(row: -1, startCol: 0, endCol: 0)
+            }
             buffer?.setFocus(focused)
             needsDisplay = true
         }
@@ -509,7 +515,7 @@ final class TermCanvasView: NSView, NSTextInputClient {
                     }
                 }
 
-                if cell.underline > 0 {
+                if cell.underline > 0 || (viewRow == hoverUrlRow && col >= hoverUrlStartCol && col < hoverUrlEndCol) {
                     ctx.setFillColor(fgColor.cgColor)
                     ctx.fill(CGRect(x: x, y: baselineY + 2.0, width: w, height: cell.underline >= 2 ? 2.0 : 1.0))
                 }
@@ -890,9 +896,14 @@ final class TermCanvasView: NSView, NSTextInputClient {
             needsDisplay = true
         }
 
+        let st = buffer.state()
+        let mod = vtermMods(from: flags)
+
         // Intercept Backspace directly to match Windows Terminal & pwsh (`Ctrl+Backspace` -> 0x08).
         if event.keyCode == 51 {
-            if hasCtrl && hasOpt {
+            if hasShift && !hasOpt && st.win32InputMode {
+                buffer.sendKey(LDQ_TERM_KEY_BACKSPACE, mod: mod)
+            } else if hasCtrl && hasOpt {
                 delegate?.canvasDidSendBytes(Data([0x1B, 0x08]))
             } else if hasCtrl {
                 delegate?.canvasDidSendBytes(Data([0x08]))
@@ -904,8 +915,13 @@ final class TermCanvasView: NSView, NSTextInputClient {
             return
         }
 
+        if event.keyCode == 49 && !hasOpt && !hasCmd && ((hasCtrl && hasShift) || (hasShift && !hasCtrl && st.win32InputMode)) {
+            buffer.clearGhostSuggestion()
+            buffer.sendUnichar(Unicode.Scalar(0x20)!, mod: mod)
+            return
+        }
+
         // Special non-character keys routed through libvterm
-        let mod = vtermMods(from: flags)
         let specialKey: Int32?
         switch event.keyCode {
         case 36, 76: specialKey = LDQ_TERM_KEY_ENTER
@@ -969,6 +985,10 @@ final class TermCanvasView: NSView, NSTextInputClient {
             if let ch = event.charactersIgnoringModifiers?.unicodeScalars.first {
                 let v = ch.value
                 if (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) {
+                    if hasShift && !hasOpt && st.win32InputMode {
+                        buffer.sendUnichar(ch, mod: mod)
+                        return
+                    }
                     let ctrlByte = UInt8(v & 0x1F)
                     delegate?.canvasDidSendBytes(hasOpt ? Data([0x1B, ctrlByte]) : Data([ctrlByte]))
                     return
@@ -977,7 +997,7 @@ final class TermCanvasView: NSView, NSTextInputClient {
                     delegate?.canvasDidSendBytes(Data([0x00]))
                     return
                 }
-                if v == 0x5B { delegate?.canvasDidSendBytes(Data([0x1B])); return }
+                if v == 0x5B { buffer.sendKey(LDQ_TERM_KEY_ESCAPE, mod: LDQ_TERM_MOD_NONE); return }
                 if v == 0x5C { delegate?.canvasDidSendBytes(Data([0x1C])); return }
                 if v == 0x5D { delegate?.canvasDidSendBytes(Data([0x1D])); return }
                 if v == 0x5E { delegate?.canvasDidSendBytes(Data([0x1E])); return }
@@ -1136,8 +1156,8 @@ final class TermCanvasView: NSView, NSTextInputClient {
 
         if flags.contains(.command) {
             let urlStr = buffer.urlAtViewport(viewRow: row, col: col)
-            if !urlStr.isEmpty, let url = URL(string: urlStr) {
-                delegate?.canvasDidOpenURL(url)
+            if !urlStr.isEmpty {
+                delegate?.canvasDidOpenURLString(urlStr)
                 return
             }
         }
@@ -1299,6 +1319,30 @@ final class TermCanvasView: NSView, NSTextInputClient {
         }
     }
 
+    private func updateHoverUrl(row: Int, startCol: Int, endCol: Int) {
+        let active = (row >= 0 && endCol > startCol)
+        if active && !lastUrlHover {
+            lastUrlHover = true
+            NSCursor.pointingHand.set()
+        } else if !active && lastUrlHover {
+            lastUrlHover = false
+            NSCursor.iBeam.set()
+        }
+        if hoverUrlRow != row || hoverUrlStartCol != startCol || hoverUrlEndCol != endCol {
+            hoverUrlRow = row
+            hoverUrlStartCol = startCol
+            hoverUrlEndCol = endCol
+            needsDisplay = true
+        }
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        super.flagsChanged(with: event)
+        if !event.modifierFlags.contains(.command) {
+            updateHoverUrl(row: -1, startCol: 0, endCol: 0)
+        }
+    }
+
     override func mouseMoved(with event: NSEvent) {
         guard let buffer else { return }
         let pt = convert(event.locationInWindow, from: nil)
@@ -1309,17 +1353,12 @@ final class TermCanvasView: NSView, NSTextInputClient {
             return
         }
         let (row, col, _) = pointToCell(pt)
-        if event.modifierFlags.contains(.command) && !buffer.urlAtViewport(viewRow: row, col: col).isEmpty {
-            if !lastUrlHover {
-                lastUrlHover = true
-                NSCursor.pointingHand.set()
-            }
+        if event.modifierFlags.contains(.command),
+           let span = buffer.urlSpanAtViewport(viewRow: row, col: col) {
+            updateHoverUrl(row: row, startCol: span.startCol, endCol: span.endCol)
             return
         }
-        if lastUrlHover {
-            lastUrlHover = false
-            NSCursor.iBeam.set()
-        }
+        updateHoverUrl(row: -1, startCol: 0, endCol: 0)
         if st.mouseMode >= LDQ_TERM_MOUSE_MOVE {
             if row != lastMouseRow || col != lastMouseCol {
                 lastMouseRow = row

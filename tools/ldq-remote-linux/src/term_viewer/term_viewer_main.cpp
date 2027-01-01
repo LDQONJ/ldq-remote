@@ -80,6 +80,57 @@ std::string codepointToUtf8(uint32_t cp) {
   return out;
 }
 
+bool asciiStartsWithCI(const std::string& s, const char* prefix) {
+  size_t plen = std::strlen(prefix);
+  if (s.size() < plen) return false;
+  for (size_t i = 0; i < plen; ++i) {
+    unsigned char a = static_cast<unsigned char>(s[i]);
+    unsigned char b = static_cast<unsigned char>(prefix[i]);
+    if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+    if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+    if (a != b) return false;
+  }
+  return true;
+}
+
+int hexValCI(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+
+std::string percentDecodeUtf8(const std::string& in) {
+  std::string out;
+  out.reserve(in.size());
+  for (size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '%' && i + 2 < in.size()) {
+      int hi = hexValCI(in[i + 1]);
+      int lo = hexValCI(in[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(in[i]);
+  }
+  return out;
+}
+
+std::string fileUriToPosixPath(const std::string& uri) {
+  if (!asciiStartsWithCI(uri, "file://")) return {};
+  std::string rest = uri.substr(7);
+  size_t cut = rest.find_first_of("#?");
+  if (cut != std::string::npos) rest.resize(cut);
+  rest = percentDecodeUtf8(rest);
+  if (asciiStartsWithCI(rest, "localhost/")) {
+    rest = rest.substr(9);
+  }
+  if (rest.empty() || rest[0] != '/') return {};
+  return rest;
+}
+
 std::string hexColor(uint32_t rgb) {
   char buf[16]{};
   std::snprintf(buf, sizeof(buf), "#%06x", rgb & 0xFFFFFFu);
@@ -1105,6 +1156,7 @@ class TermViewerApp {
     shutting_down_ = true;
     saveTermPrefs(prefs_);
     if (blink_timer_id_ != 0) { g_source_remove(blink_timer_id_); blink_timer_id_ = 0; }
+    if (temp_banner_timer_id_ != 0) { g_source_remove(temp_banner_timer_id_); temp_banner_timer_id_ = 0; }
     if (reconnect_timer_id_ != 0) { g_source_remove(reconnect_timer_id_); reconnect_timer_id_ = 0; }
     if (resize_timer_id_ != 0) { g_source_remove(resize_timer_id_); resize_timer_id_ = 0; }
     if (dpi_recheck_id_ != 0) { g_source_remove(dpi_recheck_id_); dpi_recheck_id_ = 0; }
@@ -1325,6 +1377,11 @@ class TermViewerApp {
   std::map<uint32_t, uint32_t> dbus_notif_to_tab_;
   bool mouse_dragging_sel_ = false;
   bool right_button_forwarded_ = false;
+  int hover_url_row_ = -1;
+  int hover_url_start_col_ = 0;
+  int hover_url_end_col_ = 0;
+  bool url_cursor_hand_ = false;
+  guint temp_banner_timer_id_ = 0;
   bool updating_scroll_adj_ = false;
   int64_t last_claim_ms_ = 0;
   int64_t last_scroll_ms_ = 0;
@@ -1980,8 +2037,8 @@ class TermViewerApp {
     gtk_widget_add_events(canvas_,
                           GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK |
                           GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK |
-                          GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK |
-                          GDK_SMOOTH_SCROLL_MASK | GDK_FOCUS_CHANGE_MASK);
+                          GDK_POINTER_MOTION_MASK | GDK_LEAVE_NOTIFY_MASK |
+                          GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK | GDK_FOCUS_CHANGE_MASK);
     gtk_box_pack_start(GTK_BOX(term_row), canvas_, TRUE, TRUE, 0);
 
     scroll_adj_ = gtk_adjustment_new(0, 0, 24, 1, 10, 24);
@@ -2071,6 +2128,10 @@ class TermViewerApp {
     g_signal_connect(canvas_, "button-press-event", G_CALLBACK(&TermViewerApp::onButtonPress), this);
     g_signal_connect(canvas_, "button-release-event", G_CALLBACK(&TermViewerApp::onButtonRelease), this);
     g_signal_connect(canvas_, "motion-notify-event", G_CALLBACK(&TermViewerApp::onMotionNotify), this);
+    g_signal_connect(canvas_, "leave-notify-event", G_CALLBACK(+[](GtkWidget*, GdkEventCrossing*, gpointer data) -> gboolean {
+      static_cast<TermViewerApp*>(data)->updateHoverUrl(-1, 0, 0);
+      return FALSE;
+    }), this);
     g_signal_connect(canvas_, "scroll-event", G_CALLBACK(&TermViewerApp::onScrollEvent), this);
     g_signal_connect(canvas_, "focus-in-event", G_CALLBACK(&TermViewerApp::onFocusIn), this);
     g_signal_connect(canvas_, "focus-out-event", G_CALLBACK(&TermViewerApp::onFocusOut), this);
@@ -5890,14 +5951,99 @@ class TermViewerApp {
     gtk_clipboard_store(cb);
   }
 
-  void pasteClipboard(GdkAtom selection = GDK_SELECTION_CLIPBOARD) {
+  std::string readClipboardText(GdkAtom selection = GDK_SELECTION_CLIPBOARD) {
     GtkClipboard* cb = gtk_clipboard_get(selection);
     gchar* txt = gtk_clipboard_wait_for_text(cb);
-    if (!txt) return;
+    if (!txt) return {};
     std::string utf8(txt);
     g_free(txt);
+    return utf8;
+  }
+
+  void pasteClipboard(GdkAtom selection = GDK_SELECTION_CLIPBOARD) {
+    std::string utf8 = readClipboardText(selection);
     if (utf8.empty()) return;
-    if (auto* t = activeTab(); t && t->buffer) t->buffer->sendPaste(utf8);
+    if (auto* t = activeTab(); t && t->buffer) {
+      t->buffer->clearGhostSuggestion();
+      t->buffer->scrollToBottom();
+      t->buffer->sendPaste(utf8);
+    }
+  }
+
+  void setCanvasCursorHand(bool hand) {
+    if (url_cursor_hand_ == hand || !canvas_) return;
+    url_cursor_hand_ = hand;
+    GdkWindow* gw = gtk_widget_get_window(canvas_);
+    if (!gw) return;
+    if (hand) {
+      GdkCursor* cur = gdk_cursor_new_from_name(gtk_widget_get_display(canvas_), "pointer");
+      gdk_window_set_cursor(gw, cur);
+      if (cur) g_object_unref(cur);
+    } else {
+      gdk_window_set_cursor(gw, nullptr);
+    }
+  }
+
+  void updateHoverUrl(int row, int start_col, int end_col) {
+    bool hand = (row >= 0 && end_col > start_col);
+    setCanvasCursorHand(hand);
+    if (hover_url_row_ == row && hover_url_start_col_ == start_col && hover_url_end_col_ == end_col) return;
+    hover_url_row_ = row;
+    hover_url_start_col_ = start_col;
+    hover_url_end_col_ = end_col;
+    if (canvas_) gtk_widget_queue_draw(canvas_);
+  }
+
+  void showTempBanner(const std::string& msg) {
+    if (!banner_box_ || !banner_label_ || msg.empty()) return;
+    // Do not overwrite an active disconnect/reconnect banner.
+    if (gtk_widget_get_visible(banner_box_) && temp_banner_timer_id_ == 0) return;
+    if (temp_banner_timer_id_ != 0) {
+      g_source_remove(temp_banner_timer_id_);
+      temp_banner_timer_id_ = 0;
+    }
+    gtk_label_set_text(GTK_LABEL(banner_label_), msg.c_str());
+    if (banner_retry_btn_) gtk_widget_hide(banner_retry_btn_);
+    gtk_widget_show(banner_box_);
+    auto alive = alive_flag_;
+    temp_banner_timer_id_ = g_timeout_add(3200, +[](gpointer data) -> gboolean {
+      auto* self = static_cast<TermViewerApp*>(data);
+      self->temp_banner_timer_id_ = 0;
+      self->updateBanner();
+      return G_SOURCE_REMOVE;
+    }, this);
+    (void)alive;
+  }
+
+  void openTerminalUrl(const std::string& url) {
+    if (url.empty()) return;
+    std::string target = url;
+    if (asciiStartsWithCI(url, "file://")) {
+      std::string posixPath = fileUriToPosixPath(url);
+      if (posixPath.empty()) return;
+      struct stat st{};
+      if (stat(posixPath.c_str(), &st) != 0) {
+        showTempBanner((local_mode ? "文件不存在: " : "该文件不在本机: ") + posixPath);
+        return;
+      }
+      gchar* cleanUri = g_filename_to_uri(posixPath.c_str(), nullptr, nullptr);
+      if (!cleanUri) return;
+      target = cleanUri;
+      g_free(cleanUri);
+    } else if (!asciiStartsWithCI(url, "http://") && !asciiStartsWithCI(url, "https://")) {
+      return;
+    }
+    GError* gerr = nullptr;
+    if (window_) {
+      if (!gtk_show_uri_on_window(GTK_WINDOW(window_), target.c_str(), GDK_CURRENT_TIME, &gerr)) {
+        if (gerr) { g_error_free(gerr); gerr = nullptr; }
+        g_app_info_launch_default_for_uri(target.c_str(), nullptr, &gerr);
+        if (gerr) g_error_free(gerr);
+      }
+    } else {
+      g_app_info_launch_default_for_uri(target.c_str(), nullptr, &gerr);
+      if (gerr) g_error_free(gerr);
+    }
   }
 
   void drawCanvas(cairo_t* cr) {
@@ -6130,7 +6276,8 @@ class TermViewerApp {
             }
             glyph_batch_.push_back(cairo_glyph_t{
                 it->second.glyph_id, x + it->second.x_off, y + it->second.y_off});
-            if (cell.underline > 0) {
+            if (cell.underline > 0 ||
+                (r == hover_url_row_ && c >= hover_url_start_col_ && c < hover_url_end_col_)) {
               row_decos_.push_back(DecoLine{x, x + run_w, y + std::min(cell_h_ - 1.5, baseline_ + 2.0), fg});
             }
             if (cell.strike) {
@@ -6189,7 +6336,8 @@ class TermViewerApp {
           pango_cairo_show_layout(cr, layout);
         }
 
-        if (cell.underline > 0) {
+        if (cell.underline > 0 ||
+            (r == hover_url_row_ && c >= hover_url_start_col_ && c < hover_url_end_col_)) {
           cairo_set_line_width(cr, 1.0);
           double uy = y + std::min(cell_h_ - 1.5, baseline_ + 2.0);
           cairo_move_to(cr, x, uy); cairo_line_to(cr, x + run_w, uy);
@@ -6427,8 +6575,8 @@ class TermViewerApp {
       g_signal_connect(mi, "activate", G_CALLBACK(cb), this);
       gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
     };
-    addItem("复制 (Ctrl+Shift+C)", +[](GtkMenuItem*, gpointer d) { static_cast<TermViewerApp*>(d)->copySelection(); });
-    addItem("粘贴 (Ctrl+Shift+V)", +[](GtkMenuItem*, gpointer d) { static_cast<TermViewerApp*>(d)->pasteClipboard(); });
+    addItem("复制 (Ctrl+C)", +[](GtkMenuItem*, gpointer d) { static_cast<TermViewerApp*>(d)->copySelection(); });
+    addItem("粘贴 (Ctrl+V)", +[](GtkMenuItem*, gpointer d) { static_cast<TermViewerApp*>(d)->pasteClipboard(); });
     addItem("全选 (Ctrl+Shift+A)", +[](GtkMenuItem*, gpointer d) {
       auto* s = static_cast<TermViewerApp*>(d);
       if (auto* t = s->activeTab(); t && t->buffer) { t->buffer->selectAll(); gtk_widget_queue_draw(s->canvas_); }
@@ -6512,6 +6660,7 @@ class TermViewerApp {
   static gboolean onFocusOut(GtkWidget*, GdkEventFocus*, gpointer data) {
     auto* self = static_cast<TermViewerApp*>(data);
     self->canvas_focused_ = false;
+    self->updateHoverUrl(-1, 0, 0);
     if (self->im_ctx_) gtk_im_context_focus_out(self->im_ctx_);
     if (auto* t = self->activeTab(); t && t->buffer) t->buffer->setFocus(false);
     if (self->canvas_) gtk_widget_queue_draw(self->canvas_);
@@ -6587,18 +6736,18 @@ class TermViewerApp {
         if (auto* t = self->activeTab(); t && t->buffer) { t->buffer->selectAll(); gtk_widget_queue_draw(self->canvas_); }
         return TRUE;
       }
-      if (kv == GDK_KEY_ISO_Left_Tab || kv == GDK_KEY_Tab) { self->cycleTab(-1); return TRUE; }
+      if ((kv == GDK_KEY_ISO_Left_Tab || kv == GDK_KEY_Tab) && self->tabs_.size() > 1) { self->cycleTab(-1); return TRUE; }
     }
-    if (ctrl && !shift && !alt && kv == GDK_KEY_Tab) { self->cycleTab(1); return TRUE; }
+    if (ctrl && !shift && !alt && kv == GDK_KEY_Tab && self->tabs_.size() > 1) { self->cycleTab(1); return TRUE; }
     if (ctrl && !alt && (kv == GDK_KEY_equal || kv == GDK_KEY_plus || kv == GDK_KEY_KP_Add)) {
       self->adjustFontSize(0.5);
       return TRUE;
     }
-    if (ctrl && !alt && (kv == GDK_KEY_minus || kv == GDK_KEY_underscore || kv == GDK_KEY_KP_Subtract)) {
+    if (ctrl && !alt && !shift && (kv == GDK_KEY_minus || kv == GDK_KEY_KP_Subtract)) {
       self->adjustFontSize(-0.5);
       return TRUE;
     }
-    if (ctrl && !alt && (kv == GDK_KEY_0 || kv == GDK_KEY_KP_0)) {
+    if (ctrl && !alt && !shift && (kv == GDK_KEY_0 || kv == GDK_KEY_KP_0)) {
       self->adjustFontSize(0.0, true);
       return TRUE;
     }
@@ -6606,6 +6755,29 @@ class TermViewerApp {
     auto* t = self->activeTab();
     if (!t || !t->buffer) return TRUE;
     self->cursor_blink_on_ = true;
+
+    // Match Windows Terminal: Ctrl+C copies selection (else sends SIGINT 0x03);
+    // Ctrl+V pastes clipboard text if non-empty (else passes raw 0x16 /^V through).
+    if (ctrl && !shift && !alt && (kv == GDK_KEY_c || kv == GDK_KEY_C)) {
+      if (t->buffer->hasSelection()) {
+        self->copySelection();
+        t->buffer->clearSelection();
+        gtk_widget_queue_draw(self->canvas_);
+        return TRUE;
+      }
+    }
+    if (ctrl && !shift && !alt && (kv == GDK_KEY_v || kv == GDK_KEY_V)) {
+      if (t->status == TabStatus::Connected) {
+        std::string clip = self->readClipboardText(GDK_SELECTION_CLIPBOARD);
+        if (!clip.empty()) {
+          t->buffer->clearGhostSuggestion();
+          t->buffer->scrollToBottom();
+          t->buffer->sendPaste(clip);
+          gtk_widget_queue_draw(self->canvas_);
+          return TRUE;
+        }
+      }
+    }
 
     bool is_ime_toggle = ctrl && !alt && (kv == GDK_KEY_space);
     if ((!ctrl && !alt) || is_ime_toggle) {
@@ -6642,6 +6814,29 @@ class TermViewerApp {
     }
 
     int vmod = gdkStateToVtermMod(ev->state);
+    if (kv == GDK_KEY_BackSpace) {
+      t->buffer->scrollToBottom();
+      if (shift && !alt && t->buffer->win32InputMode()) {
+        t->buffer->sendKey(VTERM_KEY_BACKSPACE, vmod);
+      } else if (ctrl && alt) {
+        self->sendTabInput(t->local_id, "\x1b\x08", 2);
+      } else if (ctrl) {
+        self->sendTabInput(t->local_id, "\x08", 1);
+      } else if (alt) {
+        self->sendTabInput(t->local_id, "\x1b\x7f", 2);
+      } else {
+        self->sendTabInput(t->local_id, "\x7f", 1);
+      }
+      gtk_widget_queue_draw(self->canvas_);
+      return TRUE;
+    }
+    if (ctrl && !alt && kv == GDK_KEY_bracketleft) {
+      t->buffer->clearGhostSuggestion();
+      t->buffer->scrollToBottom();
+      t->buffer->sendKey(VTERM_KEY_ESCAPE, VTERM_MOD_NONE);
+      gtk_widget_queue_draw(self->canvas_);
+      return TRUE;
+    }
     int vkey = gdkKeyToVtermKey(kv);
     if (self->prefs_.inlineSuggestEnabled && vkey == VTERM_KEY_RIGHT && !shift && !alt &&
         t->buffer->canAcceptGhostAtCursor()) {
@@ -6676,6 +6871,9 @@ class TermViewerApp {
 
   static gboolean onKeyRelease(GtkWidget*, GdkEventKey* ev, gpointer data) {
     auto* self = static_cast<TermViewerApp*>(data);
+    if (ev->keyval == GDK_KEY_Control_L || ev->keyval == GDK_KEY_Control_R) {
+      self->updateHoverUrl(-1, 0, 0);
+    }
     return self->im_ctx_ ? gtk_im_context_filter_keypress(self->im_ctx_, ev) : FALSE;
   }
 
@@ -6722,6 +6920,13 @@ class TermViewerApp {
         self->pasteClipboard(GDK_SELECTION_CLIPBOARD);
       }
       return TRUE;
+    }
+    if (ev->button == 1 && ev->type == GDK_BUTTON_PRESS && ctrl) {
+      std::string url = t->buffer->urlAtViewportCell(r, c);
+      if (!url.empty()) {
+        self->openTerminalUrl(url);
+        return TRUE;
+      }
     }
     if (t->buffer->mouseMode() != VTERM_PROP_MOUSE_NONE && !shift) {
       self->claimActiveTabSize(false);
@@ -6784,6 +6989,18 @@ class TermViewerApp {
     int r = 0, c = 0;
     self->pointToCell(ev->x, ev->y, r, c);
     bool shift = (ev->state & GDK_SHIFT_MASK) != 0;
+    bool ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
+    if (!self->mouse_dragging_sel_ && !self->hud_open_ && ctrl) {
+      std::string url;
+      int usc = 0, uec = 0;
+      if (t->buffer->urlSpanAtViewportCell(r, c, url, usc, uec)) {
+        self->updateHoverUrl(r, usc, uec);
+      } else {
+        self->updateHoverUrl(-1, 0, 0);
+      }
+    } else {
+      self->updateHoverUrl(-1, 0, 0);
+    }
     if (self->mouse_dragging_sel_) {
       t->buffer->updateSelection(t->buffer->viewportToAbs(r, c));
       gtk_widget_queue_draw(self->canvas_);

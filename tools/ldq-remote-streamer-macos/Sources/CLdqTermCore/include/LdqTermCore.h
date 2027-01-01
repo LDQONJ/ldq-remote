@@ -90,6 +90,7 @@ typedef struct LdqTermState {
     int32_t mouse_mode;
     bool alt_screen;
     bool framed_mode;
+    bool win32_input_mode;
     bool cursor_visible;
     bool has_selection;
 } LdqTermState;
@@ -173,6 +174,11 @@ LdqTermPos ldq_term_buffer_viewport_to_abs(const LdqTermBuffer* buf, int32_t vie
 /* Returns malloc'd UTF-8 C string; caller must free with ldq_term_free_string. */
 char* ldq_term_buffer_copy_selected_text(const LdqTermBuffer* buf);
 char* ldq_term_buffer_copy_url_at_viewport(const LdqTermBuffer* buf, int32_t view_row, int32_t col);
+char* ldq_term_buffer_copy_url_span_at_viewport(const LdqTermBuffer* buf,
+                                                int32_t view_row,
+                                                int32_t col,
+                                                int32_t* out_start_col,
+                                                int32_t* out_end_col);
 char* ldq_term_buffer_copy_last_title(const LdqTermBuffer* buf);
 void ldq_term_free_string(char* str);
 
