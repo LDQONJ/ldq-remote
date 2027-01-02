@@ -53,6 +53,7 @@ struct RenderCell {
   uint32_t fg = 0xE4E4E7;
   uint32_t bg = 0x0C0C0C;
   bool bold = false;
+  bool faint = false;
   bool italic = false;
   bool strike = false;
   uint8_t underline = 0;
@@ -186,7 +187,7 @@ public:
 
 private:
   uint32_t adaptBackgroundForTheme(uint32_t bg, uint32_t termBg) const;
-  uint32_t ensureMinContrast(uint32_t fg, uint32_t bg) const;
+  uint32_t ensureMinContrast(uint32_t fg, uint32_t bg, bool faint = false) const;
   void syncTitleFromBuffer(const char* data, size_t len, bool initial, bool finalFrag);
   bool isLineContinuation(int absLine) const;
   static int classifyCodePoint(uint32_t cp);
@@ -274,6 +275,7 @@ private:
     uint32_t fg = 0;
     uint32_t bg = 0;
     uint32_t out = 0;
+    bool faint = false;
     bool valid = false;
   };
   static constexpr size_t kContrastCacheSize = 128;

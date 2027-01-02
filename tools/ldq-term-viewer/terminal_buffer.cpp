@@ -929,14 +929,16 @@ uint32_t TerminalBuffer::adaptBackgroundForTheme(uint32_t bg, uint32_t termBg) c
   return hslToRgb(h, targetS, targetL);
 }
 
-uint32_t TerminalBuffer::ensureMinContrast(uint32_t fg, uint32_t bg) const {
+uint32_t TerminalBuffer::ensureMinContrast(uint32_t fg, uint32_t bg, bool faint) const {
   if (contrastBoostMode_ == 0) return fg & 0x00FFFFFFu;
-  const double minRatio = (contrastBoostMode_ == 2) ? 4.5 : 3.0;
+  const double minRatio = faint
+      ? ((contrastBoostMode_ == 2) ? 3.2 : 2.4)
+      : ((contrastBoostMode_ == 2) ? 4.5 : 3.0);
   uint32_t fgRgb = fg & 0x00FFFFFFu;
   uint32_t bgRgb = bg & 0x00FFFFFFu;
-  size_t slot = static_cast<size_t>(((fgRgb * 31u) ^ (bgRgb * 17u)) & (kContrastCacheSize - 1));
+  size_t slot = static_cast<size_t>((((fgRgb * 31u) ^ (bgRgb * 17u)) ^ (faint ? 0x5Au : 0u)) & (kContrastCacheSize - 1));
   auto& entry = contrastCache_[slot];
-  if (entry.valid && entry.fg == fgRgb && entry.bg == bgRgb) {
+  if (entry.valid && entry.fg == fgRgb && entry.bg == bgRgb && entry.faint == faint) {
     return entry.out;
   }
 
@@ -1004,6 +1006,7 @@ uint32_t TerminalBuffer::ensureMinContrast(uint32_t fg, uint32_t bg) const {
   entry.fg = fgRgb;
   entry.bg = bgRgb;
   entry.out = result;
+  entry.faint = faint;
   entry.valid = true;
   return result;
 }
@@ -1032,6 +1035,8 @@ bool TerminalBuffer::getViewportCell(int viewRow, int col, RenderCell& out) cons
   uint32_t fg = resolveColor(colorSrc.fg, true);
   uint32_t bg = resolveColor(colorSrc.bg, false);
   bool rev = colorSrc.attrs.reverse != 0;
+  bool faint = colorSrc.attrs.faint != 0;
+  bool conceal = raw.attrs.conceal != 0;
   if (rev) std::swap(fg, bg);
   out.selected = isCellSelected(absLine, col);
   if (out.selected) {
@@ -1044,18 +1049,35 @@ bool TerminalBuffer::getViewportCell(int viewRow, int col, RenderCell& out) cons
     if (!rev) {
       bg = adaptBackgroundForTheme(bg, scheme_.bg);
     }
-    if (out.width > 0 && !out.conceal && out.charCount > 0 && out.chars[0] != 0 && out.chars[0] != ' ') {
-      fg = ensureMinContrast(fg, bg);
+    const bool hasVisibleGlyph = out.width > 0 && !conceal && out.charCount > 0 && out.chars[0] != 0 && out.chars[0] != ' ';
+    if (hasVisibleGlyph) {
+      fg = ensureMinContrast(fg, bg, false);
+    }
+    if (faint) {
+      // Blend 50% toward the effective cell background so SGR 2 (faint/dim) renders as
+      // half-intensity gray on dark themes (matching Windows Terminal for pwsh inline
+      // predictions) and softens toward light backgrounds without darkening light themes.
+      const uint32_t fgR = (fg >> 16) & 0xFFu;
+      const uint32_t fgG = (fg >> 8) & 0xFFu;
+      const uint32_t fgB = fg & 0xFFu;
+      const uint32_t bgR = (bg >> 16) & 0xFFu;
+      const uint32_t bgG = (bg >> 8) & 0xFFu;
+      const uint32_t bgB = bg & 0xFFu;
+      fg = (((fgR + bgR) >> 1) << 16) | (((fgG + bgG) >> 1) << 8) | ((fgB + bgB) >> 1);
+      if (hasVisibleGlyph) {
+        fg = ensureMinContrast(fg, bg, true);
+      }
     }
   }
   out.fg = fg;
   out.bg = bg;
   out.bold = raw.attrs.bold != 0;
+  out.faint = faint;
   out.italic = raw.attrs.italic != 0;
   out.strike = raw.attrs.strike != 0;
   out.underline = static_cast<uint8_t>(raw.attrs.underline);
   out.reverse = rev;
-  out.conceal = raw.attrs.conceal != 0;
+  out.conceal = conceal;
   return true;
 }
 
