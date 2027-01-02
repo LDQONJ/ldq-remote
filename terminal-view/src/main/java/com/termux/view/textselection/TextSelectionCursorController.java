@@ -677,6 +677,12 @@ public class TextSelectionCursorController implements CursorController {
         return terminalView.mEmulator.getSelectedText(mSelX1, mSelY1, mSelX2, mSelY2);
     }
 
+    /** Get the currently selected text collapsed to a single line. */
+    public String getSelectedTextSingleLine() {
+        if (!mIsSelectingText || terminalView.mEmulator == null) return "";
+        return terminalView.mEmulator.getSelectedTextSingleLine(mSelX1, mSelY1, mSelX2, mSelY2);
+    }
+
     @Nullable
     public String getStoredSelectedText() {
         return mStoredSelectedText;

@@ -127,6 +127,7 @@ public:
   bool altScreen() const { return altScreen_; }
   bool framedMode() const { return framedMode_; }
   bool win32InputMode() const { return win32InputMode_; }
+  bool bracketedPaste() const { return bracketedPaste_; }
   bool cursorVisible() const { return cursorVisible_; }
   int mouseMode() const { return mouseMode_; } // VTERM_PROP_MOUSE_*
   VTermPos cursorPos() const { return cursorPos_; }
@@ -150,7 +151,7 @@ public:
   void selectAll();
   bool getSelectedRangeOnLine(int absLine, int& outStart, int& outEnd) const;
   bool isCellSelected(int absLine, int col) const;
-  std::string getSelectedTextUtf8() const;
+  std::string getSelectedTextUtf8(bool singleLine = false) const;
   std::string urlAtViewportCell(int viewRow, int col) const;
   bool urlSpanAtViewportCell(int viewRow, int col, std::string& outUrl, int& outStartCol, int& outEndCol) const;
 
@@ -189,6 +190,7 @@ private:
   uint32_t adaptBackgroundForTheme(uint32_t bg, uint32_t termBg) const;
   uint32_t ensureMinContrast(uint32_t fg, uint32_t bg, bool faint = false) const;
   void syncTitleFromBuffer(const char* data, size_t len, bool initial, bool finalFrag);
+  void reflowScrollback(int newCols);
   bool isLineContinuation(int absLine) const;
   static int classifyCodePoint(uint32_t cp);
 
@@ -200,7 +202,9 @@ private:
   static int cbBell(void* user);
   static int cbResize(int rows, int cols, void* user);
   static int cbSbPushLine(int cols, const VTermScreenCell* cells, void* user);
+  static int cbSbPushLine4(int cols, const VTermScreenCell* cells, bool continuation, void* user);
   static int cbSbPopLine(int cols, VTermScreenCell* cells, void* user);
+  static int cbSbPopLine4(int cols, VTermScreenCell* cells, bool* continuation, void* user);
   static int cbSbClear(void* user);
   static int cbSelectionSet(VTermSelectionMask mask, VTermStringFragment frag, void* user);
   static int cbOscFallback(int command, VTermStringFragment frag, void* user);
@@ -237,6 +241,7 @@ private:
   uint8_t win32ModeScanState_ = 0;
   std::string win32ModeScanBuf_;
   bool win32InputMode_ = false;
+  bool bracketedPaste_ = false;
   struct PendingOsc99 {
     std::string id;
     std::string title;

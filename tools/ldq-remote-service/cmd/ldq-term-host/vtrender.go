@@ -205,10 +205,23 @@ func snapshotEmulatorRow(emu *cvt.Emulator, y, w int) []uv.Cell {
 	return row
 }
 
+func rowHasVisibleCell(line []uv.Cell) bool {
+	for i := range line {
+		if !isCellPlainBlank(line[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 // renderMatchedSnapshot produces a clean, self-contained VT stream restoring scrollback,
 // current screen contents, exact cursor position/style, and DEC modes for a client
 // whose viewport matches emu.Width() x emu.Height().
 func renderMatchedSnapshot(emu *cvt.Emulator, modes trackedDECModes) []byte {
+	return renderMatchedSnapshotWithWraps(emu, modes, nil)
+}
+
+func renderMatchedSnapshotWithWraps(emu *cvt.Emulator, modes trackedDECModes, wraps *softWrapTracker) []byte {
 	var buf bytes.Buffer
 	w, h := emu.Width(), emu.Height()
 	alt := emu.IsAltScreen()
@@ -239,10 +252,6 @@ func renderMatchedSnapshot(emu *cvt.Emulator, modes trackedDECModes) []byte {
 		sbLen := 0
 		if sb != nil {
 			sbLen = sb.Len()
-			for i := 0; i < sbLen; i++ {
-				writeCellSlice(&buf, sb.Line(i), true)
-				buf.WriteString("\r\n")
-			}
 		}
 
 		lastRow := cur.Y
@@ -265,11 +274,69 @@ func renderMatchedSnapshot(emu *cvt.Emulator, modes trackedDECModes) []byte {
 		if lastRow < 0 {
 			lastRow = 0
 		}
-		for y := 0; y <= lastRow; y++ {
-			if y > 0 {
+
+		total := sbLen + lastRow + 1
+		getLine := func(idx int) []uv.Cell {
+			if idx < sbLen {
+				return sb.Line(idx)
+			}
+			return snapshotEmulatorRow(emu, idx-sbLen, w)
+		}
+
+		autoWrapOn := false
+		prevWrapped := false
+		for idx := 0; idx < total; idx++ {
+			line := getLine(idx)
+			var nextLine []uv.Cell
+			wrappedToNext := false
+			if idx+1 < total && wraps != nil && wraps.RowWraps(idx, sbLen) {
+				nextLine = getLine(idx + 1)
+				if rowHasVisibleCell(line) && rowHasVisibleCell(nextLine) {
+					wrappedToNext = true
+				}
+			}
+
+			if idx > 0 && !prevWrapped {
 				buf.WriteString("\r\n")
 			}
-			writeCellSlice(&buf, snapshotEmulatorRow(emu, y, w), true)
+
+			wantAutoWrap := prevWrapped || wrappedToNext
+			if wantAutoWrap != autoWrapOn {
+				if wantAutoWrap {
+					buf.WriteString("\x1b[?7h")
+				} else {
+					buf.WriteString("\x1b[?7l")
+				}
+				autoWrapOn = wantAutoWrap
+			}
+
+			if wrappedToNext {
+				nextStartsWide := len(nextLine) > 0 && nextLine[0].Width > 1
+				paintSlice := line
+				if len(paintSlice) > w {
+					paintSlice = paintSlice[:w]
+				}
+				if nextStartsWide && len(paintSlice) == w && isCellPlainBlank(paintSlice[w-1]) {
+					// Wide char wrapped from col w-1 to next row col 0: omit trailing blank cell
+					// so DECAWM wraps the wide glyph naturally without inserting a bogus space.
+					paintSlice = paintSlice[:w-1]
+				}
+				written := writeCellSlice(&buf, paintSlice, false)
+				targetCols := w
+				if nextStartsWide && written == w-1 {
+					targetCols = w - 1
+				}
+				// Reconstruct trailing spaces trimmed by cvt.Scrollback on soft-wrapped rows
+				// so the cursor reaches column w-1 (pending wrap) and preserves word separators.
+				for written < targetCols {
+					buf.WriteByte(' ')
+					written++
+				}
+			} else {
+				writeCellSlice(&buf, line, true)
+			}
+
+			prevWrapped = wrappedToNext
 		}
 	}
 

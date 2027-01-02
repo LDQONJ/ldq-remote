@@ -906,7 +906,9 @@ void TermRenderer::rebuildTextFormats() {
   makeFmt(uiTinyFmt_, uiFamily, 10.5f, DWRITE_FONT_WEIGHT_MEDIUM);
   makeFmt(uiSemiFmt_, uiFamily, 12.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
   makeFmt(uiTitleFmt_, uiFamily, 13.5f, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+  makeFmt(uiModalTitleFmt_, uiFamily, 15.5f, DWRITE_FONT_WEIGHT_BOLD);
   makeFmt(uiMonoFmt_, resolvedLatinFamily_.c_str(), 12.0f, DWRITE_FONT_WEIGHT_MEDIUM, latinColl);
+  makeFmt(uiPreviewMonoFmt_, resolvedLatinFamily_.c_str(), 11.5f, DWRITE_FONT_WEIGHT_NORMAL, latinColl);
   if (fontExists(L"Segoe Fluent Icons")) {
     makeFmt(uiCaptionIconFmt_, L"Segoe Fluent Icons", 10.0f, DWRITE_FONT_WEIGHT_NORMAL);
   } else if (fontExists(L"Segoe MDL2 Assets")) {
@@ -1137,6 +1139,49 @@ void TermRenderer::drawText(const std::wstring& txt, const D2D1_RECT_F& r, IDWri
                       D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
 }
 
+float TermRenderer::measureTextWidth(const std::wstring& txt, IDWriteTextFormat* fmt) const {
+  if (!fmt || txt.empty() || !dwFactory_) return 0.0f;
+  ComRef<IDWriteTextLayout> layout;
+  if (FAILED(dwFactory_->CreateTextLayout(txt.c_str(), static_cast<UINT32>(txt.size()), fmt,
+                                          2000.0f, 100.0f, layout.put()))) {
+    return 0.0f;
+  }
+  layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+  DWRITE_TEXT_METRICS tm{};
+  if (FAILED(layout->GetMetrics(&tm))) return 0.0f;
+  return tm.widthIncludingTrailingWhitespace;
+}
+
+float TermRenderer::measureWrappedTextHeight(const std::wstring& txt, float maxW, IDWriteTextFormat* fmt) const {
+  if (!fmt || txt.empty() || !dwFactory_) return 0.0f;
+  ComRef<IDWriteTextLayout> layout;
+  if (FAILED(dwFactory_->CreateTextLayout(txt.c_str(), static_cast<UINT32>(txt.size()), fmt,
+                                          std::max(1.0f, maxW), 600.0f, layout.put()))) {
+    return 0.0f;
+  }
+  layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+  DWRITE_TEXT_METRICS tm{};
+  if (FAILED(layout->GetMetrics(&tm))) return 0.0f;
+  return tm.height;
+}
+
+void TermRenderer::drawWrappedText(const std::wstring& txt, const D2D1_RECT_F& r, IDWriteTextFormat* fmt,
+                                   uint32_t c, float alpha) {
+  if (!fmt || txt.empty() || !dwFactory_) return;
+  float rw = std::max(1.0f, r.right - r.left);
+  float rh = std::max(1.0f, r.bottom - r.top);
+  ComRef<IDWriteTextLayout> layout;
+  if (FAILED(dwFactory_->CreateTextLayout(txt.c_str(), static_cast<UINT32>(txt.size()), fmt, rw, rh, layout.put()))) {
+    return;
+  }
+  layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+  layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+  layout->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+  brush_->SetColor(rgb(c, alpha));
+  rt_->DrawTextLayout(D2D1::Point2F(r.left, r.top), layout.get(), brush_.get(),
+                      D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+}
+
 bool TermRenderer::drawBrailleGlyph(uint32_t cp, float x, float y, float w, float h, uint32_t fg) {
   if (cp < 0x2800u || cp > 0x28FFu) return false;
   uint8_t bits = static_cast<uint8_t>(cp - 0x2800u);
@@ -1297,6 +1342,7 @@ void TermRenderer::render(const RenderFrameState& st) {
     drawControlPanel(st, orbRect);
   }
   drawFloatOrb(st);
+  if (st.pasteModalOpen) drawPasteConfirmModal(st);
   if (!st.toastText.empty()) drawToast(st);
 
   HRESULT hr = rt_->EndDraw();
@@ -3216,6 +3262,172 @@ void TermRenderer::drawControlPanel(const RenderFrameState& st, const D2D1_RECT_
                   thumbW * 0.5f, thumbCol, sbActive ? 1.0f : 0.85f);
     hits_.push_back({panelScrollTrackRect_, HitKind::PanelScrollbar, 0, {}});
   }
+}
+
+void TermRenderer::drawPasteConfirmModal(const RenderFrameState& st) {
+  const auto& th = viewerHudPalette(st.panelIsLight);
+
+  // Scrim covering terminal viewport (keeps titlebar accessible for move/min/max/close).
+  D2D1_RECT_F scrim = D2D1::RectF(0.0f, kTitlebarDip, viewW_, viewH_);
+  fillRect(scrim, st.panelIsLight ? 0x0F172Au : 0x000000u, st.panelIsLight ? 0.26f : 0.54f);
+  hits_.push_back({scrim, HitKind::PasteModalBackdrop, 0, {}});
+
+  const float pad = 20.0f;
+  const float cardW = std::min(448.0f, std::max(288.0f, viewW_ - 36.0f));
+  const float innerW = cardW - pad * 2.0f;
+  const std::wstring subText = L"当前终端未开启括号粘贴模式，直接粘贴可能导致命令立即自动执行。";
+  const float subH = std::max(18.0f, std::ceil(measureWrappedTextHeight(subText, innerW, uiFmt_.get())));
+
+  const float badgeH = 24.0f;
+  const float titleH = 24.0f;
+  const float previewHeaderH = 26.0f;
+  const float previewLineH = 18.0f;
+  const float previewPadY = 7.0f;
+  const float btnH = 36.0f;
+  const float availH = std::max(180.0f, viewH_ - kTitlebarDip - 24.0f);
+
+  const int totalPreviewVec = static_cast<int>(st.pasteModalPreviewLines.size());
+  int showLines = std::min(4, std::max(1, totalPreviewVec));
+  auto calcPreviewH = [&](int lines) -> float {
+    int extraHidden = std::max(0, totalPreviewVec - lines);
+    bool hasMore = (st.pasteModalHiddenLines + extraHidden) > 0;
+    return previewHeaderH + previewPadY + static_cast<float>(lines) * previewLineH + (hasMore ? 17.0f : 0.0f) + previewPadY;
+  };
+  auto calcCardH = [&](int lines) -> float {
+    return 18.0f + badgeH + 10.0f + titleH + 6.0f + subH + 14.0f + calcPreviewH(lines) + 16.0f + btnH + 18.0f;
+  };
+  while (showLines > 1 && calcCardH(showLines) > availH) {
+    --showLines;
+  }
+
+  const int displayHiddenLines = st.pasteModalHiddenLines + std::max(0, totalPreviewVec - showLines);
+  const float previewH = calcPreviewH(showLines);
+  const float cardH = calcCardH(showLines);
+
+  const float cardX = std::floor((viewW_ - cardW) * 0.5f);
+  const float cardY = std::floor(kTitlebarDip + std::max(12.0f, (viewH_ - kTitlebarDip - cardH) * 0.5f));
+  const D2D1_RECT_F cardRc = D2D1::RectF(cardX, cardY, cardX + cardW, cardY + cardH);
+
+  // Soft elevation shadow matching remote-viewer floating modal cards.
+  fillRoundRect(D2D1::RectF(cardRc.left - 8.0f, cardRc.top - 4.0f, cardRc.right + 8.0f, cardRc.bottom + 12.0f),
+                22.0f, 0x000000u, st.panelIsLight ? 0.06f : 0.24f);
+  fillRoundRect(D2D1::RectF(cardRc.left - 4.0f, cardRc.top - 2.0f, cardRc.right + 4.0f, cardRc.bottom + 6.0f),
+                19.0f, 0x000000u, st.panelIsLight ? 0.08f : 0.28f);
+  fillRoundRect(D2D1::RectF(cardRc.left - 1.0f, cardRc.top - 1.0f, cardRc.right + 1.0f, cardRc.bottom + 2.0f),
+                17.0f, 0x000000u, st.panelIsLight ? 0.07f : 0.20f);
+
+  // Card surface & border (exact match to ldq-remote-viewer renderWaitModal).
+  fillRoundRect(cardRc, 16.0f, th.panelSurface, 0.98f);
+  drawRoundRect(cardRc, 16.0f, th.panelBorder, 1.0f, th.panelBorderAlpha);
+  hits_.push_back({cardRc, HitKind::PasteModalSurface, 0, {}});
+
+  float y = cardY + 18.0f;
+
+  // 1. Warning status badge pill (exact match to renderWaitModal top pill).
+  const std::wstring badgeTxt =
+      L"多行粘贴提醒 · " + std::to_wstring(std::max(1, st.pasteModalBreaks)) + L" 处换行";
+  const float badgeW = std::min(innerW, std::max(124.0f, measureTextWidth(badgeTxt, uiSmallFmt_.get()) + 34.0f));
+  const D2D1_RECT_F badgeRc = D2D1::RectF(cardX + pad, y, cardX + pad + badgeW, y + badgeH);
+  fillRoundRect(badgeRc, badgeH * 0.5f, th.statusWarning, st.panelIsLight ? 0.12f : 0.14f);
+  drawRoundRect(badgeRc, badgeH * 0.5f, th.statusWarning, 1.0f, st.panelIsLight ? 0.36f : 0.42f);
+  brush_->SetColor(rgb(th.statusWarning, 1.0f));
+  rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(badgeRc.left + 13.5f, y + badgeH * 0.5f), 3.5f, 3.5f), brush_.get());
+  drawText(badgeTxt, D2D1::RectF(badgeRc.left + 23.0f, y, badgeRc.right - 8.0f, y + badgeH),
+           uiSmallFmt_.get(), th.statusWarning, 1.0f, DWRITE_TEXT_ALIGNMENT_LEADING,
+           DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  y += badgeH + 10.0f;
+
+  // 2. Title & description.
+  drawText(L"确认粘贴多行文本", D2D1::RectF(cardX + pad, y, cardX + cardW - pad, y + titleH),
+           uiModalTitleFmt_ ? uiModalTitleFmt_.get() : uiTitleFmt_.get(), th.textPrimary, 1.0f,
+           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  y += titleH + 6.0f;
+
+  drawWrappedText(subText, D2D1::RectF(cardX + pad, y, cardX + cardW - pad, y + subH + 2.0f),
+                  uiFmt_.get(), th.textSecondary, 1.0f);
+  y += subH + 14.0f;
+
+  // 3. Monospace preview container (aligned with remote-viewer dialog preview card).
+  const D2D1_RECT_F pvRc = D2D1::RectF(cardX + pad, y, cardX + cardW - pad, y + previewH);
+  fillRoundRect(pvRc, 10.0f, th.appBg, 1.0f);
+  drawRoundRect(pvRc, 10.0f, th.hairlineBorder, 1.0f, 1.0f);
+
+  const D2D1_RECT_F pvHdr = D2D1::RectF(pvRc.left + 12.0f, pvRc.top, pvRc.right - 12.0f, pvRc.top + previewHeaderH);
+  drawText(L"内容预览", pvHdr, uiTinyFmt_.get(), th.textMuted, 1.0f,
+           DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+  const std::wstring pvMeta =
+      std::to_wstring(std::max(1, st.pasteModalLineCount)) + L" 行 · " +
+      std::to_wstring(std::max(0, st.pasteModalCharCount)) + L" 字符";
+  drawText(pvMeta, pvHdr, uiTinyFmt_.get(), th.textMuted, 1.0f,
+           DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+  fillRect(D2D1::RectF(pvRc.left + 1.0f, pvRc.top + previewHeaderH, pvRc.right - 1.0f, pvRc.top + previewHeaderH + 1.0f),
+           th.hairlineBorder, 0.65f);
+
+  float ly = pvRc.top + previewHeaderH + previewPadY;
+  IDWriteTextFormat* monoFmt = uiPreviewMonoFmt_ ? uiPreviewMonoFmt_.get() : uiMonoFmt_.get();
+  for (int i = 0; i < showLines; ++i) {
+    const std::wstring numStr = std::to_wstring(i + 1);
+    drawText(numStr, D2D1::RectF(pvRc.left + 8.0f, ly, pvRc.left + 26.0f, ly + previewLineH),
+             uiTinyFmt_.get(), th.textMuted, 0.65f, DWRITE_TEXT_ALIGNMENT_TRAILING,
+             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    const std::wstring& lineTxt =
+        (i < totalPreviewVec) ? st.pasteModalPreviewLines[static_cast<size_t>(i)] : std::wstring{};
+    if (lineTxt.empty()) {
+      drawText(L"↵", D2D1::RectF(pvRc.left + 34.0f, ly, pvRc.right - 10.0f, ly + previewLineH),
+               monoFmt, th.textMuted, 0.45f, DWRITE_TEXT_ALIGNMENT_LEADING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    } else {
+      drawText(lineTxt, D2D1::RectF(pvRc.left + 34.0f, ly, pvRc.right - 10.0f, ly + previewLineH),
+               monoFmt, th.textPrimary, 1.0f, DWRITE_TEXT_ALIGNMENT_LEADING,
+               DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+    }
+    ly += previewLineH;
+  }
+  if (displayHiddenLines > 0) {
+    const std::wstring moreTxt = L"… 还有 " + std::to_wstring(displayHiddenLines) + L" 行未显示";
+    drawText(moreTxt, D2D1::RectF(pvRc.left + 34.0f, ly, pvRc.right - 10.0f, ly + 17.0f),
+             uiTinyFmt_.get(), th.textMuted, 0.85f, DWRITE_TEXT_ALIGNMENT_LEADING,
+             DWRITE_PARAGRAPH_ALIGNMENT_CENTER, true);
+  }
+
+  y = pvRc.bottom + 16.0f;
+
+  // 4. Bottom action buttons row (aligned with renderWaitModal & renderPortForwardDialog).
+  const bool compact = innerW < 344.0f;
+  const float gap = 8.0f;
+  const float cancelW = compact ? 60.0f : 74.0f;
+  const float rawW = compact ? 92.0f : 122.0f;
+  const float singleW = std::max(96.0f, innerW - cancelW - rawW - gap * 2.0f);
+  const wchar_t* cancelLbl = L"取消";
+  const wchar_t* rawLbl = compact ? L"原样粘贴" : L"原样多行粘贴";
+  const wchar_t* singleLbl = compact ? L"单行粘贴" : L"合并为单行粘贴";
+
+  const D2D1_RECT_F rCancel = D2D1::RectF(cardX + pad, y, cardX + pad + cancelW, y + btnH);
+  const D2D1_RECT_F rRaw = D2D1::RectF(rCancel.right + gap, y, rCancel.right + gap + rawW, y + btnH);
+  const D2D1_RECT_F rSingle = D2D1::RectF(rRaw.right + gap, y, cardX + cardW - pad, y + btnH);
+  (void)singleW;
+
+  const bool hovCancel = (st.hoveredKind == HitKind::PasteModalCancel);
+  fillRoundRect(rCancel, 9.0f, hovCancel ? th.chipHoverBg : th.surfaceElevated);
+  drawRoundRect(rCancel, 9.0f, hovCancel ? th.borderStrong : th.hairlineBorder, 1.0f);
+  drawText(cancelLbl, rCancel, uiFmt_.get(), hovCancel ? th.textPrimary : th.textSecondary, 1.0f,
+           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+  hits_.push_back({rCancel, HitKind::PasteModalCancel, 0, {}});
+
+  const bool hovRaw = (st.hoveredKind == HitKind::PasteModalRaw);
+  fillRoundRect(rRaw, 9.0f, th.statusWarning,
+                hovRaw ? (st.panelIsLight ? 0.18f : 0.22f) : (st.panelIsLight ? 0.09f : 0.11f));
+  drawRoundRect(rRaw, 9.0f, th.statusWarning, 1.0f, hovRaw ? 0.72f : 0.46f);
+  drawText(rawLbl, rRaw, uiSemiFmt_.get(), th.statusWarning, 1.0f,
+           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+  hits_.push_back({rRaw, HitKind::PasteModalRaw, 0, {}});
+
+  const bool hovSingle = (st.hoveredKind == HitKind::PasteModalSingleLine);
+  fillRoundRect(rSingle, 9.0f, hovSingle ? th.accentPrimaryHover : th.accentPrimary);
+  drawRoundRect(rSingle, 9.0f, th.borderStrong, 1.0f, 0.35f);
+  drawText(singleLbl, rSingle, uiSemiFmt_.get(), th.accentOnPrimary, 1.0f,
+           DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+  hits_.push_back({rSingle, HitKind::PasteModalSingleLine, 0, {}});
 }
 
 void TermRenderer::drawToast(const RenderFrameState& st) {

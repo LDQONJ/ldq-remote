@@ -160,8 +160,26 @@ public class TerminalEmulatorOsc8AndWin32ModeTest {
         };
         TerminalEmulator emu = new TerminalEmulator(output, 80, 10, 8, 16, 200, client);
         feed(emu, "\u001B[?2004h");
+        assertTrue(emu.isBracketedPasteMode());
         emu.paste("/tmp/ldq-paste-1000/img-1.png");
         assertEquals(1, writes.size());
         assertEquals("\u001B[200~/tmp/ldq-paste-1000/img-1.png\u001B[201~", writes.get(0));
+        feed(emu, "\u001B[?2004l");
+        assertFalse(emu.isBracketedPasteMode());
+    }
+
+    @Test
+    public void softWrapCopyAndSingleLineCopyJoinLinesCleanly() {
+        TerminalEmulator emu = newEmulator(10, 6);
+        // Row 0..1: soft-wrapped command with explicit trailing space at col 9
+        // Row 2: short hard-broken line
+        // Row 3: indented continuation line
+        feed(emu, "echo abcd efgh\r\ngit status\r\n  --short");
+
+        // Normal copy joins soft-wrapped row 0+1 (preserving space) and keeps hard newlines on row 1->2->3.
+        assertEquals("echo abcd efgh\ngit status\n  --short", emu.getSelectedText(0, 0, 9, 3));
+
+        // Single-line copy joins soft wrap AND collapses hard newlines cleanly.
+        assertEquals("echo abcd efgh git status --short", emu.getSelectedTextSingleLine(0, 0, 9, 3));
     }
 }

@@ -107,6 +107,7 @@ public final class TerminalView extends View {
         default void onTerminalSizeChanged(int cols, int rows) {}
         default void onSelectionStateChanged(String selectedText, boolean isFinalSelection) {}
         default void onAutoCopySelection(String selectedText) {}
+        default void onAutoCopySelectionSingleLine(String selectedText) { onAutoCopySelection(selectedText); }
         default void onRequestPaste() {}
         default void onPasteImageUri(Uri uri, @Nullable Runnable onDone) {}
         default void onPointerClickNonTracked() {}
@@ -1280,6 +1281,18 @@ public final class TerminalView extends View {
         final boolean earlyCtrl = event.isCtrlPressed() || (mClient != null && mClient.readControlKey());
         final boolean earlyShift = event.isShiftPressed() || (mClient != null && mClient.readShiftKey());
         final boolean earlyAlt = event.isAltPressed() || (mClient != null && mClient.readAltKey());
+        if (earlyAlt && earlyShift && !earlyCtrl && keyCode == KeyEvent.KEYCODE_C) {
+            if (isSelectingText()) {
+                String txt = getSelectedTextSingleLine();
+                if (txt != null && !txt.isEmpty()) {
+                    if (mLdqCallbacks != null) mLdqCallbacks.onAutoCopySelectionSingleLine(txt);
+                    else if (mTermSession != null) mTermSession.onCopyTextToClipboard(txt);
+                }
+                stopTextSelectionMode(true);
+                invalidate();
+                return true;
+            }
+        }
         if (earlyCtrl && !earlyAlt && (keyCode == KeyEvent.KEYCODE_C || keyCode == KeyEvent.KEYCODE_V)) {
             if (keyCode == KeyEvent.KEYCODE_C) {
                 if (isSelectingText()) {
@@ -1297,6 +1310,12 @@ public final class TerminalView extends View {
                 String clip = readClipboardPlainText();
                 if (!clip.isEmpty()) {
                     if (isSelectingText()) stopTextSelectionMode(true);
+                    if (mLdqCallbacks != null && !mEmulator.isBracketedPasteMode()
+                        && (clip.indexOf('\n') >= 0 || clip.indexOf('\r') >= 0)) {
+                        mLdqCallbacks.onRequestPaste();
+                        invalidate();
+                        return true;
+                    }
                     mEmulator.clearGhostSuggestion();
                     if (mTopRow != 0) setTopRow(0);
                     mEmulator.paste(clip);
@@ -2337,6 +2356,14 @@ public final class TerminalView extends View {
     public String getSelectedText() {
         if (isSelectingText() && mTextSelectionCursorController != null)
             return mTextSelectionCursorController.getSelectedText();
+        else
+            return null;
+    }
+
+    /** Get the currently selected text collapsed to a single line if selecting. */
+    public String getSelectedTextSingleLine() {
+        if (isSelectingText() && mTextSelectionCursorController != null)
+            return mTextSelectionCursorController.getSelectedTextSingleLine();
         else
             return null;
     }

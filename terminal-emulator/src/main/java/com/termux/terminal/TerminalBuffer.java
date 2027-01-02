@@ -172,6 +172,67 @@ public final class TerminalBuffer {
         return builder.toString();
     }
 
+    /**
+     * Collapses all selected rows into a single line (matching Windows Terminal singleLine copy):
+     * soft-wrapped rows and full-width TUI-wrapped rows concatenate directly, while shorter
+     * hard-broken rows join with a single space and trim leading indentation.
+     */
+    public String getSelectedTextSingleLine(int selX1, int selY1, int selX2, int selY2) {
+        final StringBuilder builder = new StringBuilder();
+        final int columns = mColumns;
+
+        if (selY1 < -getActiveTranscriptRows()) selY1 = -getActiveTranscriptRows();
+        if (selY2 >= mScreenRows) selY2 = mScreenRows - 1;
+
+        boolean prevWrapped = false;
+        boolean prevHitEdge = false;
+        for (int row = selY1; row <= selY2; row++) {
+            int x1 = (row == selY1) ? selX1 : 0;
+            int x2;
+            if (row == selY2) {
+                x2 = selX2 + 1;
+                if (x2 > columns) x2 = columns;
+            } else {
+                x2 = columns;
+            }
+            TerminalRow lineObject = mLines[externalToInternalRow(row)];
+            int x1Index = lineObject.findStartOfColumn(x1);
+            int x2Index = (x2 < mColumns) ? lineObject.findStartOfColumn(x2) : lineObject.getSpaceUsed();
+            if (x2Index == x1Index) {
+                x2Index = lineObject.findStartOfColumn(x2 + 1);
+            }
+            char[] line = lineObject.mText;
+            boolean rowLineWrap = getLineWrap(row);
+            int lastNonSpaceIndex = -1;
+            for (int i = x1Index; i < x2Index; ++i) {
+                if (line[i] != ' ') lastNonSpaceIndex = i;
+            }
+            boolean hitEdge = (x2 == columns) && (lastNonSpaceIndex >= x2Index - 2) && (lastNonSpaceIndex >= x1Index);
+            int lastIndex = (rowLineWrap && x2 == columns) ? (x2Index - 1) : lastNonSpaceIndex;
+
+            int segStart = x1Index;
+            int segEnd = lastIndex + 1;
+            boolean nextStartsWithSpace = segStart < segEnd && (line[segStart] == ' ' || line[segStart] == '\t');
+            if (builder.length() > 0 && !prevWrapped && (!prevHitEdge || nextStartsWithSpace)) {
+                while (segStart < segEnd && (line[segStart] == ' ' || line[segStart] == '\t')) {
+                    segStart++;
+                }
+                if (segStart < segEnd) {
+                    char tail = builder.charAt(builder.length() - 1);
+                    if (tail != ' ' && tail != '\t') {
+                        builder.append(' ');
+                    }
+                }
+            }
+            if (segStart < segEnd) {
+                builder.append(line, segStart, segEnd - segStart);
+            }
+            prevWrapped = rowLineWrap && x2 == columns;
+            prevHitEdge = hitEdge;
+        }
+        return builder.toString();
+    }
+
     /** Snap a column on a given external row to the character start or inclusive end column. */
     public int snapColumnForSelection(int row, int column, boolean endInclusive) {
         int clampedRow = Math.max(-getActiveTranscriptRows(), Math.min(mScreenRows - 1, row));

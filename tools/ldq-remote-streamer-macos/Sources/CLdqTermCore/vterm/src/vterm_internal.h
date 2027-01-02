@@ -87,6 +87,9 @@ struct VTermState
 
   /* lineinfo will == lineinfos[0] or lineinfos[1], depending on altscreen */
   VTermLineInfo *lineinfo;
+#define VTERM_MAX_SCROLLOFF_CONT 256
+  uint8_t scrolloff_cont[VTERM_MAX_SCROLLOFF_CONT];
+  int scrolloff_rows;
 #define ROWWIDTH(state,row) ((state)->lineinfo[(row)].doublewidth ? ((state)->cols / 2) : (state)->cols)
 #define THISROWWIDTH(state) ROWWIDTH(state, (state)->pos.row)
 

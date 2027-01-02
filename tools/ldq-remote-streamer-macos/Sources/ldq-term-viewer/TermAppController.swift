@@ -1759,11 +1759,11 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: work)
     }
 
-    func canvasDidRequestCopy(_ text: String) {
+    func canvasDidRequestCopy(_ text: String, singleLine: Bool = false) {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
-        showToast("已复制到剪贴板")
+        showToast(singleLine ? "已单行复制到剪贴板" : "已复制到剪贴板")
     }
 
     private func isImagePath(_ path: String) -> Bool {
@@ -1868,9 +1868,16 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
         }
         if let str = pb.string(forType: .string), !str.isEmpty {
+            var pasteStr = str
+            if !tab.buffer.state().bracketedPaste && Self.hasPasteLineBreak(pasteStr) {
+                guard let resolved = confirmUnsafeMultilinePaste(pasteStr) else {
+                    return
+                }
+                pasteStr = resolved
+            }
             tab.buffer.clearGhostSuggestion()
             tab.buffer.scrollToBottom()
-            tab.buffer.sendPaste(str)
+            tab.buffer.sendPaste(pasteStr)
             return
         }
         var pngData = pb.data(forType: .png)
@@ -2062,9 +2069,69 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         window?.makeFirstResponder(canvas)
     }
 
+    private static func hasPasteLineBreak(_ s: String) -> Bool {
+        s.contains("\n") || s.contains("\r")
+    }
+
+    private static func collapseMultilineToSingleLine(_ raw: String) -> String {
+        var norm = raw.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        while norm.hasSuffix("\n") {
+            norm.removeLast()
+        }
+        let parts = norm.split(separator: "\n", omittingEmptySubsequences: false)
+        var out = ""
+        for (idx, rawSeg) in parts.enumerated() {
+            var seg = String(rawSeg)
+            let hasMore = idx + 1 < parts.count
+            if !out.isEmpty {
+                while seg.first == " " || seg.first == "\t" {
+                    seg.removeFirst()
+                }
+            }
+            if hasMore && seg.hasSuffix("\\") {
+                seg.removeLast()
+                while seg.last == " " || seg.last == "\t" {
+                    seg.removeLast()
+                }
+            }
+            if !seg.isEmpty {
+                if !out.isEmpty && out.last != " " && out.last != "\t" {
+                    out.append(" ")
+                }
+                out.append(seg)
+            }
+        }
+        return out
+    }
+
+    private func confirmUnsafeMultilinePaste(_ text: String) -> String? {
+        let norm = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let breaks = norm.filter { $0 == "\n" }.count
+        let preview = text.count > 140 ? String(text.prefix(140)) + "..." : text
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "多行粘贴确认"
+        alert.informativeText = "剪贴板文本包含 \(breaks) 处换行，当前终端未开启括号粘贴模式，直接粘贴可能导致命令立即自动执行。\n\n预览：\n\(preview)"
+        alert.addButton(withTitle: "合并为单行粘贴")
+        alert.addButton(withTitle: "原样粘贴")
+        alert.addButton(withTitle: "取消")
+        let resp = alert.runModal()
+        switch resp {
+        case .alertFirstButtonReturn:
+            let collapsed = Self.collapseMultilineToSingleLine(text)
+            return collapsed.isEmpty ? nil : collapsed
+        case .alertSecondButtonReturn:
+            return text
+        default:
+            return nil
+        }
+    }
+
     func hudDidRequestCopy() {
         if let text = activeTab()?.buffer.copySelectedText(), !text.isEmpty {
-            canvasDidRequestCopy(text)
+            canvasDidRequestCopy(text, singleLine: false)
         }
     }
 

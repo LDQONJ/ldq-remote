@@ -27,6 +27,7 @@ struct TermBufferState {
     var altScreen: Bool
     var framedMode: Bool
     var win32InputMode: Bool
+    var bracketedPaste: Bool
     var cursorVisible: Bool
     var hasSelection: Bool
 }
@@ -202,6 +203,7 @@ final class TermBuffer {
             altScreen: st.alt_screen,
             framedMode: st.framed_mode,
             win32InputMode: st.win32_input_mode,
+            bracketedPaste: st.bracketed_paste,
             cursorVisible: st.cursor_visible,
             hasSelection: st.has_selection
         )
@@ -299,8 +301,12 @@ final class TermBuffer {
         return ldq_term_buffer_viewport_to_abs(handle, Int32(viewRow), Int32(col))
     }
 
-    func copySelectedText() -> String {
-        guard let handle, let cstr = ldq_term_buffer_copy_selected_text(handle) else { return "" }
+    func copySelectedText(singleLine: Bool = false) -> String {
+        guard let handle else { return "" }
+        let cstr = singleLine
+            ? ldq_term_buffer_copy_selected_text_single_line(handle)
+            : ldq_term_buffer_copy_selected_text(handle)
+        guard let cstr else { return "" }
         defer { ldq_term_free_string(cstr) }
         return String(cString: cstr)
     }

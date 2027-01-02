@@ -246,6 +246,7 @@ void ldq_term_buffer_get_state(const LdqTermBuffer* buf, LdqTermState* out_state
     out_state->alt_screen = buf->impl->altScreen();
     out_state->framed_mode = buf->impl->framedMode();
     out_state->win32_input_mode = buf->impl->win32InputMode();
+    out_state->bracketed_paste = buf->impl->bracketedPaste();
     out_state->cursor_visible = buf->impl->cursorVisible();
     out_state->has_selection = buf->impl->hasSelection();
 }
@@ -346,7 +347,12 @@ LdqTermPos ldq_term_buffer_viewport_to_abs(const LdqTermBuffer* buf, int32_t vie
 
 char* ldq_term_buffer_copy_selected_text(const LdqTermBuffer* buf) {
     if (!buf || !buf->impl) return nullptr;
-    return dupString(buf->impl->getSelectedTextUtf8());
+    return dupString(buf->impl->getSelectedTextUtf8(false));
+}
+
+char* ldq_term_buffer_copy_selected_text_single_line(const LdqTermBuffer* buf) {
+    if (!buf || !buf->impl) return nullptr;
+    return dupString(buf->impl->getSelectedTextUtf8(true));
 }
 
 char* ldq_term_buffer_copy_url_at_viewport(const LdqTermBuffer* buf, int32_t view_row, int32_t col) {

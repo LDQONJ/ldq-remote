@@ -6,7 +6,7 @@ import Foundation
 protocol TermCanvasDelegate: AnyObject {
     func canvasDidSendBytes(_ data: Data)
     func canvasDidRequestGridResize(cols: Int, rows: Int)
-    func canvasDidRequestCopy(_ text: String)
+    func canvasDidRequestCopy(_ text: String, singleLine: Bool)
     func canvasDidRequestPaste()
     func canvasDidDropFilePaths(_ paths: [String])
     func canvasDidRequestNewTab()
@@ -872,8 +872,9 @@ final class TermCanvasView: NSView, NSTextInputClient {
         if markedTextStorage.length == 0 && hasCmd && !hasCtrl {
             let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
             if chars == "c" {
-                if let text = buffer?.copySelectedText(), !text.isEmpty {
-                    delegate?.canvasDidRequestCopy(text)
+                let singleLine = hasShift && !hasOpt
+                if let text = buffer?.copySelectedText(singleLine: singleLine), !text.isEmpty {
+                    delegate?.canvasDidRequestCopy(text, singleLine: singleLine)
                     buffer?.clearSelection()
                     needsDisplay = true
                 }
@@ -901,6 +902,17 @@ final class TermCanvasView: NSView, NSTextInputClient {
                 delegate?.canvasDidResetFontSize()
                 return
             }
+        }
+
+        if markedTextStorage.length == 0 && hasOpt && hasShift && !hasCtrl && !hasCmd,
+           let chars = event.charactersIgnoringModifiers?.lowercased(), chars == "c",
+           buffer?.state().hasSelection == true {
+            if let text = buffer?.copySelectedText(singleLine: true), !text.isEmpty {
+                delegate?.canvasDidRequestCopy(text, singleLine: true)
+                buffer?.clearSelection()
+                needsDisplay = true
+            }
+            return
         }
 
         guard let buffer else { return }
@@ -1306,7 +1318,7 @@ final class TermCanvasView: NSView, NSTextInputClient {
             if prefs.autoCopySelection {
                 let txt = buffer.copySelectedText()
                 if !txt.isEmpty {
-                    delegate?.canvasDidRequestCopy(txt)
+                    delegate?.canvasDidRequestCopy(txt, singleLine: false)
                 }
             }
             needsDisplay = true
@@ -1325,7 +1337,7 @@ final class TermCanvasView: NSView, NSTextInputClient {
         if st.hasSelection {
             let txt = buffer.copySelectedText()
             if !txt.isEmpty {
-                delegate?.canvasDidRequestCopy(txt)
+                delegate?.canvasDidRequestCopy(txt, singleLine: false)
             }
             buffer.clearSelection()
             needsDisplay = true

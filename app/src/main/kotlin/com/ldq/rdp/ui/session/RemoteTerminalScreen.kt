@@ -1461,6 +1461,7 @@ internal fun RemoteTerminalScreen(
   // Selection action pill, context bar & pinch-zoom feedback
   var selectionText by remember { mutableStateOf("") }
   var showQuickActionPill by remember { mutableStateOf(false) }
+  var pendingUnsafePasteText by remember { mutableStateOf<String?>(null) }
   var pinchFontBadgePt by remember { mutableFloatStateOf(0f) }
   var pinchHideNonce by remember { mutableIntStateOf(0) }
   val connectedPeripherals by rememberConnectedPeripherals()
@@ -1833,6 +1834,20 @@ internal fun RemoteTerminalScreen(
             }
           }
         } else {
+          if (isDown && !sc.extended && sc.code == 0x2E) {
+            val mods = scancodeTranslator.currentModifiers()
+            if (mods.alt && mods.shift && !mods.ctrl && termViewRef?.isSelectingText == true) {
+              val single = termViewRef?.selectedTextSingleLine.orEmpty()
+              if (single.isNotEmpty()) {
+                writeClipboardText(single)
+                Toast.makeText(context, "已单行复制选中文本", Toast.LENGTH_SHORT).show()
+              }
+              termViewRef?.clearSelection()
+              selectionText = ""
+              showQuickActionPill = false
+              return
+            }
+          }
           val bytes = scancodeTranslator.onScancodeEvent(sc, isDown = isDown, numLockOverride = numLockOverride)
           if (bytes.isNotEmpty()) {
             sendBytesToActive(bytes)
@@ -2309,11 +2324,11 @@ internal fun RemoteTerminalScreen(
     }
   }
 
-  fun copyTextToClipboard(txt: String, notify: Boolean = true) {
+  fun copyTextToClipboard(txt: String, notify: Boolean = true, singleLine: Boolean = false) {
     if (txt.isEmpty()) return
     writeClipboardText(txt)
     if (notify) {
-      Toast.makeText(context, "已复制选中文本", Toast.LENGTH_SHORT).show()
+      Toast.makeText(context, if (singleLine) "已单行复制选中文本" else "已复制选中文本", Toast.LENGTH_SHORT).show()
     }
   }
 
@@ -2405,6 +2420,44 @@ internal fun RemoteTerminalScreen(
     }
   }
 
+  fun collapseMultilineForPaste(raw: String): String {
+    var norm = raw.replace("\r\n", "\n").replace('\r', '\n')
+    while (norm.endsWith('\n')) {
+      norm = norm.dropLast(1)
+    }
+    val sb = StringBuilder(norm.length)
+    val parts = norm.split('\n')
+    for (idx in parts.indices) {
+      var seg = parts[idx]
+      val hasMore = idx + 1 < parts.size
+      if (sb.isNotEmpty()) {
+        seg = seg.trimStart(' ', '\t')
+      }
+      if (hasMore && seg.endsWith('\\')) {
+        seg = seg.dropLast(1).trimEnd(' ', '\t')
+      }
+      if (seg.isNotEmpty()) {
+        if (sb.isNotEmpty() && sb[sb.length - 1] != ' ' && sb[sb.length - 1] != '\t') {
+          sb.append(' ')
+        }
+        sb.append(seg)
+      }
+    }
+    return sb.toString()
+  }
+
+  fun performPasteTextToActive(txt: String) {
+    if (txt.isEmpty()) return
+    val active = activeTabId?.let { sessionMap[it] }
+    if (active?.emulator != null) {
+      active.emulator.clearGhostSuggestion()
+      active.emulator.paste(txt)
+      termViewRef?.invalidate()
+    } else {
+      sendUtf8ToActive(txt)
+    }
+  }
+
   fun pasteClipboardToActive() {
     val txt = readClipboardText()
     if (txt.isEmpty()) {
@@ -2422,17 +2475,22 @@ internal fun RemoteTerminalScreen(
       return
     }
     val active = activeTabId?.let { sessionMap[it] }
-    if (active?.emulator != null) {
-      active.emulator.paste(txt)
-    } else {
-      sendUtf8ToActive(txt)
+    val bracketed = active?.emulator?.isBracketedPasteMode == true
+    if (!bracketed && (txt.contains('\n') || txt.contains('\r'))) {
+      pendingUnsafePasteText = txt
+      return
     }
+    performPasteTextToActive(txt)
   }
 
-  fun copySelectionFromTerminal() {
-    val cleaned = termViewRef?.selectedText.orEmpty()
+  fun copySelectionFromTerminal(singleLine: Boolean = false) {
+    val cleaned = if (singleLine) {
+      termViewRef?.selectedTextSingleLine.orEmpty()
+    } else {
+      termViewRef?.selectedText.orEmpty()
+    }
     if (cleaned.isNotEmpty()) {
-      copyTextToClipboard(cleaned)
+      copyTextToClipboard(cleaned, notify = true, singleLine = singleLine)
     } else {
       Toast.makeText(context, "当前未选中文本", Toast.LENGTH_SHORT).show()
     }
@@ -3584,10 +3642,11 @@ internal fun RemoteTerminalScreen(
   // or when renaming a tab title with System IME (no physical keyboard + System IME preference).
   // Physical-keyboard & VirtualPcKeyboard renaming keep pointer capture and full keyboard interception active.
   val overlaySuspendsPointerCapture =
-    menuExpanded || useSystemImeForTabRename || showShortcutEditor || showGestureGuide || showCredDialog || showAccessibilityGuide
+    menuExpanded || useSystemImeForTabRename || showShortcutEditor || showGestureGuide || showCredDialog || showAccessibilityGuide || pendingUnsafePasteText != null
   val latestOverlaySuspendsPointerCapture by rememberUpdatedState(overlaySuspendsPointerCapture)
   val blockPhysicalKeyboardIntercept by rememberUpdatedState(
     toolbarExpanded || useSystemImeForTabRename || showShortcutEditor || showGestureGuide || showCredDialog || showAccessibilityGuide ||
+      pendingUnsafePasteText != null ||
       activeKeyboardMode == ActiveScreenKeyboardMode.SYSTEM_IME,
   )
   val latestInterceptSystemKeys by rememberUpdatedState(settings.interceptSystemKeys)
@@ -4140,7 +4199,15 @@ internal fun RemoteTerminalScreen(
 
                   override fun onAutoCopySelection(selectedText: String) {
                     post {
-                      copyTextToClipboard(selectedText, notify = true)
+                      copyTextToClipboard(selectedText, notify = true, singleLine = false)
+                      selectionText = ""
+                      showQuickActionPill = false
+                    }
+                  }
+
+                  override fun onAutoCopySelectionSingleLine(selectedText: String) {
+                    post {
+                      copyTextToClipboard(selectedText, notify = true, singleLine = true)
                       selectionText = ""
                       showQuickActionPill = false
                     }
@@ -4319,7 +4386,8 @@ internal fun RemoteTerminalScreen(
           selectionText = selectionText,
           toolbarExpanded = toolbarExpanded,
           overlayRegistry = overlayRegistry,
-          onCopySelection = { copySelectionFromTerminal() },
+          onCopySelection = { copySelectionFromTerminal(singleLine = false) },
+          onCopySelectionSingleLine = { copySelectionFromTerminal(singleLine = true) },
           onPasteClipboard = {
             showQuickActionPill = false
             pasteClipboardToActive()
@@ -4549,7 +4617,7 @@ internal fun RemoteTerminalScreen(
             }
           },
           onSendCtrlC = { sendBytesToActive(byteArrayOf(0x03)) },
-          onCopySelection = { copySelectionFromTerminal() },
+          onCopySelection = { copySelectionFromTerminal(singleLine = false) },
           onPasteClipboard = { pasteClipboardToActive() },
           onSelectAll = { termViewRef?.selectAll() },
           onSyncRemoteSessions = { syncRemoteSessions(autoCreateIfEmpty = false) },
@@ -4694,7 +4762,7 @@ internal fun RemoteTerminalScreen(
       hasPhysicalMouse = hasPhysicalMouse,
       usePointerCapture = settings.usePointerCapture,
       pointerCaptured = pointerCaptured,
-      overlayBlocksPrompt = menuExpanded || showShortcutEditor || showGestureGuide || showCredDialog || showAccessibilityGuide,
+      overlayBlocksPrompt = menuExpanded || showShortcutEditor || showGestureGuide || showCredDialog || showAccessibilityGuide || pendingUnsafePasteText != null,
       overlaySuspendsPointerCapture = overlaySuspendsPointerCapture,
       isAnyKeyboardOpen = isAnyKeyboardOpen,
       overlayRegistry = overlayRegistry,
@@ -4892,6 +4960,60 @@ internal fun RemoteTerminalScreen(
       }
     },
   )
+
+  pendingUnsafePasteText?.let { unsafeText ->
+    val breaks = remember(unsafeText) {
+      unsafeText.replace("\r\n", "\n").replace('\r', '\n').count { it == '\n' }
+    }
+    val preview = remember(unsafeText) {
+      if (unsafeText.length > 140) unsafeText.take(140) + "..." else unsafeText
+    }
+    AlertDialog(
+      onDismissRequest = { pendingUnsafePasteText = null },
+      title = { Text("多行粘贴确认", style = MaterialTheme.typography.titleMedium) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "剪贴板文本包含 $breaks 处换行，当前终端未开启括号粘贴模式，直接粘贴可能导致命令立即自动执行。",
+            style = MaterialTheme.typography.bodySmall,
+          )
+          Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+          ) {
+            Text(
+              text = preview,
+              style = MaterialTheme.typography.bodySmall,
+              fontFamily = FontFamily.Monospace,
+              modifier = Modifier.padding(8.dp),
+            )
+          }
+        }
+      },
+      confirmButton = {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          TextButton(
+            onClick = {
+              pendingUnsafePasteText = null
+              performPasteTextToActive(unsafeText)
+            },
+          ) { Text("原样粘贴") }
+          Button(
+            onClick = {
+              pendingUnsafePasteText = null
+              val collapsed = collapseMultilineForPaste(unsafeText)
+              if (collapsed.isNotEmpty()) {
+                performPasteTextToActive(collapsed)
+              }
+            },
+          ) { Text("合并为单行") }
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { pendingUnsafePasteText = null }) { Text("取消") }
+      },
+    )
+  }
 }
 
 @Composable
@@ -5415,6 +5537,7 @@ private fun androidx.compose.foundation.layout.BoxScope.TerminalViewportOverlays
   toolbarExpanded: Boolean,
   overlayRegistry: OverlayBoundsRegistry,
   onCopySelection: () -> Unit,
+  onCopySelectionSingleLine: () -> Unit,
   onPasteClipboard: () -> Unit,
   onSelectAll: () -> Unit,
   onSendCtrlC: () -> Unit,
@@ -5454,6 +5577,9 @@ private fun androidx.compose.foundation.layout.BoxScope.TerminalViewportOverlays
       ) {
         if (selectionText.isNotEmpty()) {
           MinimalChip(label = "复制", selected = true, onClick = onCopySelection)
+          if (selectionText.contains('\n')) {
+            MinimalChip(label = "单行复制", selected = false, onClick = onCopySelectionSingleLine)
+          }
         }
         MinimalChip(label = "粘贴", selected = false, onClick = onPasteClipboard)
         MinimalChip(label = "全选", selected = false, onClick = onSelectAll)

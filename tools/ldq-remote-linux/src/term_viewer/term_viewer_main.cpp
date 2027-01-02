@@ -5992,14 +5992,105 @@ class TermViewerApp {
     }
   }
 
-  void copySelection() {
+  void copySelection(bool single_line = false) {
     auto* t = activeTab();
     if (!t || !t->buffer || !t->buffer->hasSelection()) return;
-    std::string text = t->buffer->getSelectedTextUtf8();
+    std::string text = t->buffer->getSelectedTextUtf8(single_line);
     if (text.empty()) return;
     GtkClipboard* cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
     gtk_clipboard_set_text(cb, text.c_str(), static_cast<gint>(text.size()));
     gtk_clipboard_store(cb);
+    if (single_line) {
+      t->buffer->clearSelection();
+      showTempBanner("已单行复制到剪贴板");
+      gtk_widget_queue_draw(canvas_);
+    }
+  }
+
+  static bool hasPasteLineBreakLinux(const std::string& s) {
+    return s.find('\n') != std::string::npos || s.find('\r') != std::string::npos;
+  }
+
+  static std::string collapseMultilineToSingleLineLinux(const std::string& raw) {
+    std::string norm;
+    norm.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+      if (raw[i] == '\r') {
+        norm.push_back('\n');
+        if (i + 1 < raw.size() && raw[i + 1] == '\n') ++i;
+      } else {
+        norm.push_back(raw[i]);
+      }
+    }
+    while (!norm.empty() && norm.back() == '\n') norm.pop_back();
+    std::string out;
+    out.reserve(norm.size());
+    size_t pos = 0;
+    while (pos < norm.size()) {
+      size_t nl = norm.find('\n', pos);
+      std::string seg = (nl == std::string::npos) ? norm.substr(pos) : norm.substr(pos, nl - pos);
+      bool has_more = (nl != std::string::npos);
+      if (!out.empty()) {
+        size_t lead = 0;
+        while (lead < seg.size() && (seg[lead] == ' ' || seg[lead] == '\t')) ++lead;
+        seg.erase(0, lead);
+      }
+      if (has_more && !seg.empty() && seg.back() == '\\') {
+        seg.pop_back();
+        while (!seg.empty() && (seg.back() == ' ' || seg.back() == '\t')) seg.pop_back();
+      }
+      if (!seg.empty()) {
+        if (!out.empty() && out.back() != ' ' && out.back() != '\t') {
+          out.push_back(' ');
+        }
+        out += seg;
+      }
+      if (!has_more) break;
+      pos = nl + 1;
+    }
+    return out;
+  }
+
+  bool confirmUnsafeMultilinePasteLinux(std::string& utf8) {
+    int breaks = 0;
+    for (size_t i = 0; i < utf8.size(); ++i) {
+      if (utf8[i] == '\r') {
+        ++breaks;
+        if (i + 1 < utf8.size() && utf8[i + 1] == '\n') ++i;
+      } else if (utf8[i] == '\n') {
+        ++breaks;
+      }
+    }
+    std::string preview = utf8;
+    if (preview.size() > 160) {
+      size_t cut = 160;
+      while (cut > 0 && (static_cast<unsigned char>(preview[cut]) & 0xC0u) == 0x80u) --cut;
+      preview.resize(cut);
+      preview += "...";
+    }
+    std::string msg = "剪贴板文本包含 " + std::to_string(breaks) +
+                      " 处换行，当前终端未开启括号粘贴模式，直接粘贴可能导致命令立即自动执行。\n\n预览：\n" +
+                      preview;
+    GtkWidget* dlg = gtk_message_dialog_new(
+        GTK_WINDOW(window_),
+        static_cast<GtkDialogFlags>(GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT),
+        GTK_MESSAGE_WARNING,
+        GTK_BUTTONS_NONE,
+        "多行粘贴确认");
+    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dlg), "%s", msg.c_str());
+    constexpr gint kRespSingleLine = 101;
+    constexpr gint kRespRaw = 102;
+    gtk_dialog_add_button(GTK_DIALOG(dlg), "取消", GTK_RESPONSE_CANCEL);
+    gtk_dialog_add_button(GTK_DIALOG(dlg), "原样粘贴", kRespRaw);
+    gtk_dialog_add_button(GTK_DIALOG(dlg), "合并为单行粘贴", kRespSingleLine);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), kRespSingleLine);
+    gint resp = gtk_dialog_run(GTK_DIALOG(dlg));
+    gtk_widget_destroy(dlg);
+    if (resp == kRespSingleLine) {
+      utf8 = collapseMultilineToSingleLineLinux(utf8);
+      return !utf8.empty();
+    }
+    return resp == kRespRaw;
   }
 
   std::string readClipboardText(GdkAtom selection = GDK_SELECTION_CLIPBOARD) {
@@ -6128,6 +6219,11 @@ class TermViewerApp {
     }
     std::string utf8 = readClipboardText(selection);
     if (!utf8.empty()) {
+      if (!t->buffer->bracketedPaste() && hasPasteLineBreakLinux(utf8)) {
+        if (!confirmUnsafeMultilinePasteLinux(utf8)) {
+          return true;
+        }
+      }
       t->buffer->clearGhostSuggestion();
       t->buffer->scrollToBottom();
       t->buffer->sendPaste(utf8);
@@ -6942,8 +7038,15 @@ class TermViewerApp {
     if (!t || !t->buffer) return TRUE;
     self->cursor_blink_on_ = true;
 
-    // Match Windows Terminal: Ctrl+C copies selection (else sends SIGINT 0x03);
+    // Match Windows Terminal: Alt+Shift+C collapses selection to single line;
+    // Ctrl+C copies selection (else sends SIGINT 0x03);
     // Ctrl+V pastes clipboard text if non-empty (else passes raw 0x16 /^V through).
+    if (alt && shift && !ctrl && (kv == GDK_KEY_c || kv == GDK_KEY_C)) {
+      if (t->buffer->hasSelection()) {
+        self->copySelection(true);
+        return TRUE;
+      }
+    }
     if (ctrl && !shift && !alt && (kv == GDK_KEY_c || kv == GDK_KEY_C)) {
       if (t->buffer->hasSelection()) {
         self->copySelection();

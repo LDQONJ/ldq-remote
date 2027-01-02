@@ -736,6 +736,10 @@ public final class TerminalEmulator {
         return isDecsetInternalBitSet(DECSET_BIT_WIN32_INPUT_MODE);
     }
 
+    public boolean isBracketedPasteMode() {
+        return isDecsetInternalBitSet(DECSET_BIT_BRACKETED_PASTE_MODE);
+    }
+
     /** If mouse events are being sent as escape codes to the terminal. */
     public boolean isMouseTrackingActive() {
         return isDecsetInternalBitSet(DECSET_BIT_MOUSE_TRACKING_PRESS_RELEASE)
@@ -4066,6 +4070,10 @@ public final class TerminalEmulator {
 
     public String getSelectedText(int x1, int y1, int x2, int y2) {
         return mScreen.getSelectedText(x1, y1, x2, y2);
+    }
+
+    public String getSelectedTextSingleLine(int x1, int y1, int x2, int y2) {
+        return mScreen.getSelectedTextSingleLine(x1, y1, x2, y2);
     }
 
     /** Get the terminal session's title (null if not set). */

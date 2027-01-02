@@ -210,25 +210,72 @@ static int putglyph(VTermGlyphInfo *info, VTermPos pos, void *user)
   return 1;
 }
 
-static void sb_pushline_from_row(VTermScreen *screen, int row)
+static void convert_screen_cell(const VTermScreen *screen, const ScreenCell *intcell, int col, int cols, VTermScreenCell *cell)
 {
-  VTermPos pos = { .row = row };
-  for(pos.col = 0; pos.col < screen->cols; pos.col++)
-    vterm_screen_get_cell(screen, pos, screen->sb_buffer + pos.col);
+  for(int i = 0; i < VTERM_MAX_CHARS_PER_CELL; i++) {
+    cell->chars[i] = intcell->chars[i];
+    if(!intcell->chars[i])
+      break;
+  }
 
-  (screen->callbacks->sb_pushline)(screen->cols, screen->sb_buffer, screen->cbdata);
+  cell->attrs.bold      = intcell->pen.bold;
+  cell->attrs.underline = intcell->pen.underline;
+  cell->attrs.italic    = intcell->pen.italic;
+  cell->attrs.blink     = intcell->pen.blink;
+  cell->attrs.reverse   = intcell->pen.reverse ^ screen->global_reverse;
+  cell->attrs.conceal   = intcell->pen.conceal;
+  cell->attrs.strike    = intcell->pen.strike;
+  cell->attrs.font      = intcell->pen.font;
+  cell->attrs.small     = intcell->pen.small;
+  cell->attrs.baseline  = intcell->pen.baseline;
+  cell->attrs.faint     = intcell->pen.faint;
+
+  cell->attrs.dwl = intcell->pen.dwl;
+  cell->attrs.dhl = intcell->pen.dhl;
+
+  cell->fg = intcell->pen.fg;
+  cell->bg = intcell->pen.bg;
+  cell->link_id = intcell->pen.link_id;
+
+  if(col < (cols - 1) && (intcell + 1)->chars[0] == (uint32_t)-1)
+    cell->width = 2;
+  else
+    cell->width = 1;
+}
+
+static void sb_pushline_from_cells(VTermScreen *screen, const ScreenCell *row_cells, int cols, bool continuation)
+{
+  if(!screen->callbacks || (!screen->callbacks->sb_pushline4 && !screen->callbacks->sb_pushline))
+    return;
+
+  for(int col = 0; col < cols; col++)
+    convert_screen_cell(screen, &row_cells[col], col, cols, screen->sb_buffer + col);
+
+  if(screen->callbacks->sb_pushline4)
+    (screen->callbacks->sb_pushline4)(cols, screen->sb_buffer, continuation, screen->cbdata);
+  else if(screen->callbacks->sb_pushline)
+    (screen->callbacks->sb_pushline)(cols, screen->sb_buffer, screen->cbdata);
+}
+
+static void sb_pushline_from_row(VTermScreen *screen, int row, bool continuation)
+{
+  sb_pushline_from_cells(screen, screen->buffer + (row * screen->cols), screen->cols, continuation);
 }
 
 static int moverect_internal(VTermRect dest, VTermRect src, void *user)
 {
   VTermScreen *screen = user;
 
-  if(screen->callbacks && screen->callbacks->sb_pushline &&
+  if(screen->callbacks && (screen->callbacks->sb_pushline4 || screen->callbacks->sb_pushline) &&
      dest.start_row == 0 && dest.start_col == 0 &&        // starts top-left corner
      dest.end_col == screen->cols &&                      // full width
      screen->buffer == screen->buffers[BUFIDX_PRIMARY]) { // not altscreen
-    for(int row = 0; row < src.start_row; row++)
-      sb_pushline_from_row(screen, row);
+    for(int row = 0; row < src.start_row; row++) {
+      bool cont = (row >= 0 && row < screen->state->scrolloff_rows)
+          ? (screen->state->scrolloff_cont[row] != 0)
+          : false;
+      sb_pushline_from_row(screen, row, cont);
+    }
   }
 
   int cols = src.end_col - src.start_col;
@@ -521,7 +568,7 @@ static int line_popcount(ScreenCell *buffer, int row, int rows, int cols)
   return col + 1;
 }
 
-#define REFLOW (screen->reflow)
+#define REFLOW (screen->reflow && bufidx == BUFIDX_PRIMARY)
 
 static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new_cols, bool active, VTermStateFields *statefields)
 {
@@ -533,6 +580,7 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 
   ScreenCell *new_buffer = vterm_allocator_malloc(screen->vt, sizeof(ScreenCell) * new_rows * new_cols);
   VTermLineInfo *new_lineinfo = vterm_allocator_malloc(screen->vt, sizeof(new_lineinfo[0]) * new_rows);
+  memset(new_lineinfo, 0, sizeof(new_lineinfo[0]) * new_rows);
 
   int old_row = old_rows - 1;
   int new_row = new_rows - 1;
@@ -563,19 +611,40 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
     int old_row_start = old_row;
 
     int width = 0;
-    for(int row = old_row_start; row <= old_row_end; row++) {
-      if(REFLOW && row < (old_rows - 1) && old_lineinfo[row + 1].continuation)
-        width += old_cols;
-      else
-        width += line_popcount(old_buffer, row, old_rows, old_cols);
+    int new_height = 1;
+    if(REFLOW) {
+      int sim_rows = 1;
+      int sim_col = 0;
+      for(int row = old_row_start; row <= old_row_end; row++) {
+        int r_end = (row < old_row_end)
+            ? old_cols
+            : line_popcount(old_buffer, row, old_rows, old_cols);
+        if(row < old_row_end && r_end == old_cols && old_cols >= 2 &&
+           old_buffer[row * old_cols + old_cols - 1].chars[0] == 0 &&
+           old_buffer[(row + 1) * old_cols + 1].chars[0] == (uint32_t)-1) {
+          r_end--;
+        }
+        for(int c = 0; c < r_end; ) {
+          int cw = (c + 1 < r_end && old_buffer[row * old_cols + c + 1].chars[0] == (uint32_t)-1) ? 2 : 1;
+          if(cw > new_cols) cw = 1;
+          if(sim_col > 0 && sim_col + cw > new_cols) {
+            sim_rows++;
+            sim_col = 0;
+          }
+          sim_col += cw;
+          width += cw;
+          c += cw;
+        }
+      }
+      new_height = sim_rows;
+    }
+    else {
+      width = line_popcount(old_buffer, old_row_start, old_rows, old_cols);
+      new_height = 1;
     }
 
     if(final_blank_row == (new_row + 1) && width == 0)
       final_blank_row = new_row;
-
-    int new_height = REFLOW
-      ? width ? (width + new_cols - 1) / new_cols : 1
-      : 1;
 
     int new_row_end = new_row;
     int new_row_start = new_row - new_height + 1;
@@ -586,7 +655,7 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
     int spare_rows = new_rows - final_blank_row;
 
     if(new_row_start < 0 && /* we'd fall off the top */
-        spare_rows >= 0 && /* we actually have spare rows */
+        spare_rows > 0 && /* we actually have spare rows */
         (!track_cursor || new_cursor.row == -1 || (new_cursor.row - new_row_start) < new_rows))
     {
       /* Attempt to scroll content down into the blank rows at the bottom to
@@ -620,55 +689,214 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 #endif
 
     if(new_row_start < 0) {
-      if(old_row_start <= old_cursor.row && old_cursor.row <= old_row_end) {
-        new_cursor.row = 0;
-        new_cursor.col = old_cursor.col;
-        if(new_cursor.col >= new_cols)
-          new_cursor.col = new_cols-1;
+      if(!REFLOW || new_row_end < 0) {
+        if(old_row_start <= old_cursor.row && old_cursor.row <= old_row_end) {
+          new_cursor.row = 0;
+          new_cursor.col = old_cursor.col;
+          if(new_cursor.col >= new_cols)
+            new_cursor.col = new_cols-1;
+        }
+        old_row = old_row_end;
+        break;
       }
+
+      /* REFLOW && new_row_end >= 0 && new_row_start < 0:
+       * The logical line [old_row_start..old_row_end] overflows the top of the
+       * new viewport. Push earlier old rows [0..old_row_start-1] to scrollback
+       * first, stream virtual rows [new_row_start..-1] to scrollback, and keep
+       * virtual rows [0..new_row_end] on screen with continuation=1.
+       */
+      if(bufidx == BUFIDX_PRIMARY) {
+        for(int row = 0; row < old_row_start; row++) {
+          bool cont = old_lineinfo && old_lineinfo[row].continuation != 0;
+          sb_pushline_from_cells(screen, &old_buffer[row * old_cols], old_cols, cont);
+        }
+      }
+
+      for(int nr = 0; nr <= new_row_end; nr++) {
+        for(int nc = 0; nc < new_cols; nc++)
+          clearcell(screen, &new_buffer[nr * new_cols + nc]);
+        new_lineinfo[nr] = (VTermLineInfo){ 0 };
+        new_lineinfo[nr].continuation = 1;
+      }
+
+      ScreenCell *overflow_row = vterm_allocator_malloc(screen->vt, sizeof(ScreenCell) * new_cols);
+      for(int nc = 0; nc < new_cols; nc++)
+        clearcell(screen, &overflow_row[nc]);
+
+      int dst_row = new_row_start;
+      int dst_col = 0;
+      for(int r = old_row_start; r <= old_row_end; r++) {
+        int r_end = (r < old_row_end)
+            ? old_cols
+            : line_popcount(old_buffer, r, old_rows, old_cols);
+        if(r < old_row_end && r_end == old_cols && old_cols >= 2 &&
+           old_buffer[r * old_cols + old_cols - 1].chars[0] == 0 &&
+           old_buffer[(r + 1) * old_cols + 1].chars[0] == (uint32_t)-1) {
+          r_end--;
+        }
+        for(int c = 0; c < r_end; ) {
+          int cw = (c + 1 < r_end && old_buffer[r * old_cols + c + 1].chars[0] == (uint32_t)-1) ? 2 : 1;
+          if(cw > new_cols) cw = 1;
+          if(dst_col > 0 && dst_col + cw > new_cols) {
+            if(dst_row < 0) {
+              bool ov_cont = (dst_row > new_row_start) ||
+                  (old_row_start == 0 && old_lineinfo && old_lineinfo[0].continuation != 0);
+              if(bufidx == BUFIDX_PRIMARY)
+                sb_pushline_from_cells(screen, overflow_row, new_cols, ov_cont);
+              for(int nc = 0; nc < new_cols; nc++)
+                clearcell(screen, &overflow_row[nc]);
+            }
+            dst_row++;
+            dst_col = 0;
+          }
+          if(dst_row < 0) {
+            overflow_row[dst_col] = old_buffer[r * old_cols + c];
+            if(cw == 2 && dst_col + 1 < new_cols)
+              overflow_row[dst_col + 1] = old_buffer[r * old_cols + c + 1];
+            if(old_cursor.row == r && old_cursor.col >= c && old_cursor.col < c + cw) {
+              new_cursor.row = 0;
+              new_cursor.col = 0;
+            }
+          } else if(dst_row <= new_row_end) {
+            new_buffer[dst_row * new_cols + dst_col] = old_buffer[r * old_cols + c];
+            if(cw == 2 && dst_col + 1 < new_cols)
+              new_buffer[dst_row * new_cols + dst_col + 1] = old_buffer[r * old_cols + c + 1];
+            if(old_cursor.row == r && old_cursor.col >= c && old_cursor.col < c + cw) {
+              new_cursor.row = dst_row;
+              new_cursor.col = dst_col;
+            }
+          }
+          dst_col += cw;
+          c += cw;
+        }
+        if(old_cursor.row == r && old_cursor.col >= r_end) {
+          if(dst_row < 0) {
+            new_cursor.row = 0;
+            new_cursor.col = 0;
+          } else {
+            int target_row = dst_row <= new_row_end ? dst_row : new_row_end;
+            int target_col = dst_col + (old_cursor.col - r_end);
+            if(target_col >= new_cols) {
+              if(target_row < new_row_end) {
+                target_row++;
+                target_col = 0;
+              } else {
+                target_col = new_cols - 1;
+              }
+            }
+            new_cursor.row = target_row;
+            new_cursor.col = target_col;
+          }
+        }
+      }
+      if(dst_row < 0 && bufidx == BUFIDX_PRIMARY) {
+        bool ov_cont = (dst_row > new_row_start) ||
+            (old_row_start == 0 && old_lineinfo && old_lineinfo[0].continuation != 0);
+        sb_pushline_from_cells(screen, overflow_row, new_cols, ov_cont);
+      }
+      vterm_allocator_free(screen->vt, overflow_row);
+      old_row = -1;
+      new_row = -1;
       break;
     }
 
-    for(new_row = new_row_start, old_row = old_row_start; new_row <= new_row_end; new_row++) {
-      int count = width >= new_cols ? new_cols : width;
-      width -= count;
+    if(REFLOW) {
+      for(int nr = new_row_start; nr <= new_row_end; nr++) {
+        for(int nc = 0; nc < new_cols; nc++)
+          clearcell(screen, &new_buffer[nr * new_cols + nc]);
+        new_lineinfo[nr] = (VTermLineInfo){ 0 };
+        if(nr > new_row_start)
+          new_lineinfo[nr].continuation = 1;
+        else if(old_row_start == 0 && old_lineinfo && old_lineinfo[0].continuation)
+          new_lineinfo[nr].continuation = 1;
+      }
 
-      int new_col = 0;
+      int dst_row = new_row_start;
+      int dst_col = 0;
+      for(int r = old_row_start; r <= old_row_end; r++) {
+        int r_end = (r < old_row_end)
+            ? old_cols
+            : line_popcount(old_buffer, r, old_rows, old_cols);
+        if(r < old_row_end && r_end == old_cols && old_cols >= 2 &&
+           old_buffer[r * old_cols + old_cols - 1].chars[0] == 0 &&
+           old_buffer[(r + 1) * old_cols + 1].chars[0] == (uint32_t)-1) {
+          r_end--;
+        }
+        for(int c = 0; c < r_end; ) {
+          int cw = (c + 1 < r_end && old_buffer[r * old_cols + c + 1].chars[0] == (uint32_t)-1) ? 2 : 1;
+          if(cw > new_cols) cw = 1;
+          if(dst_col > 0 && dst_col + cw > new_cols) {
+            dst_row++;
+            dst_col = 0;
+          }
+          if(dst_row <= new_row_end) {
+            new_buffer[dst_row * new_cols + dst_col] = old_buffer[r * old_cols + c];
+            if(cw == 2 && dst_col + 1 < new_cols)
+              new_buffer[dst_row * new_cols + dst_col + 1] = old_buffer[r * old_cols + c + 1];
+            if(old_cursor.row == r && old_cursor.col >= c && old_cursor.col < c + cw) {
+              new_cursor.row = dst_row;
+              new_cursor.col = dst_col;
+            }
+          }
+          dst_col += cw;
+          c += cw;
+        }
+        if(old_cursor.row == r && old_cursor.col >= r_end) {
+          int target_row = dst_row <= new_row_end ? dst_row : new_row_end;
+          int target_col = dst_col + (old_cursor.col - r_end);
+          if(target_col >= new_cols) {
+            if(target_row < new_row_end) {
+              target_row++;
+              target_col = 0;
+            } else {
+              target_col = new_cols - 1;
+            }
+          }
+          new_cursor.row = target_row;
+          new_cursor.col = target_col;
+        }
+      }
+    }
+    else {
+      for(new_row = new_row_start, old_row = old_row_start; new_row <= new_row_end; new_row++) {
+        int count = width >= new_cols ? new_cols : width;
+        width -= count;
 
-      while(count) {
-        /* TODO: This could surely be done a lot faster by memcpy()'ing the entire range */
-        new_buffer[new_row * new_cols + new_col] = old_buffer[old_row * old_cols + old_col];
+        int new_col = 0;
 
-        if(old_cursor.row == old_row && old_cursor.col == old_col)
-          new_cursor.row = new_row, new_cursor.col = new_col;
+        while(count) {
+          new_buffer[new_row * new_cols + new_col] = old_buffer[old_row * old_cols + old_col];
 
-        old_col++;
-        if(old_col == old_cols) {
-          old_row++;
+          if(old_cursor.row == old_row && old_cursor.col == old_col)
+            new_cursor.row = new_row, new_cursor.col = new_col;
 
-          if(!REFLOW) {
+          old_col++;
+          if(old_col == old_cols) {
+            old_row++;
             new_col++;
             break;
           }
-          old_col = 0;
+
+          new_col++;
+          count--;
         }
 
-        new_col++;
-        count--;
-      }
+        if(old_cursor.row == old_row && old_cursor.col >= old_col) {
+          new_cursor.row = new_row, new_cursor.col = (old_cursor.col - old_col + new_col);
+          if(new_cursor.col >= new_cols)
+            new_cursor.col = new_cols-1;
+        }
 
-      if(old_cursor.row == old_row && old_cursor.col >= old_col) {
-        new_cursor.row = new_row, new_cursor.col = (old_cursor.col - old_col + new_col);
-        if(new_cursor.col >= new_cols)
-          new_cursor.col = new_cols-1;
-      }
+        while(new_col < new_cols) {
+          clearcell(screen, &new_buffer[new_row * new_cols + new_col]);
+          new_col++;
+        }
 
-      while(new_col < new_cols) {
-        clearcell(screen, &new_buffer[new_row * new_cols + new_col]);
-        new_col++;
+        new_lineinfo[new_row] = (VTermLineInfo){ 0 };
+        if(new_cols == old_cols && old_lineinfo)
+          new_lineinfo[new_row].continuation = old_lineinfo[old_row_start].continuation;
       }
-
-      new_lineinfo[new_row].continuation = (new_row > new_row_start);
     }
 
     old_row = old_row_start - 1;
@@ -695,18 +923,24 @@ static void resize_buffer(VTermScreen *screen, int bufidx, int new_rows, int new
 
   if(old_row >= 0 && bufidx == BUFIDX_PRIMARY) {
     /* Push spare lines to scrollback buffer */
-    if(screen->callbacks && screen->callbacks->sb_pushline)
-      for(int row = 0; row <= old_row; row++)
-        sb_pushline_from_row(screen, row);
+    for(int row = 0; row <= old_row; row++) {
+      bool cont = old_lineinfo && old_lineinfo[row].continuation != 0;
+      sb_pushline_from_cells(screen, &old_buffer[row * old_cols], old_cols, cont);
+    }
     if(active)
       statefields->pos.row -= (old_row + 1);
   }
   if(new_row >= 0 && bufidx == BUFIDX_PRIMARY &&
-      screen->callbacks && screen->callbacks->sb_popline) {
+      screen->callbacks && (screen->callbacks->sb_popline4 || screen->callbacks->sb_popline)) {
     /* Try to backfill rows by popping scrollback buffer */
     while(new_row >= 0) {
-      if(!(screen->callbacks->sb_popline(old_cols, screen->sb_buffer, screen->cbdata)))
+      bool pop_cont = false;
+      int popped = screen->callbacks->sb_popline4
+          ? screen->callbacks->sb_popline4(old_cols, screen->sb_buffer, &pop_cont, screen->cbdata)
+          : screen->callbacks->sb_popline(old_cols, screen->sb_buffer, screen->cbdata);
+      if(!popped)
         break;
+      new_lineinfo[new_row].continuation = pop_cont ? 1 : 0;
 
       VTermPos pos = { .row = new_row };
       for(pos.col = 0; pos.col < old_cols && pos.col < new_cols; pos.col += screen->sb_buffer[pos.col].width) {
@@ -1017,37 +1251,7 @@ int vterm_screen_get_cell(const VTermScreen *screen, VTermPos pos, VTermScreenCe
   if(!intcell)
     return 0;
 
-  for(int i = 0; i < VTERM_MAX_CHARS_PER_CELL; i++) {
-    cell->chars[i] = intcell->chars[i];
-    if(!intcell->chars[i])
-      break;
-  }
-
-  cell->attrs.bold      = intcell->pen.bold;
-  cell->attrs.underline = intcell->pen.underline;
-  cell->attrs.italic    = intcell->pen.italic;
-  cell->attrs.blink     = intcell->pen.blink;
-  cell->attrs.reverse   = intcell->pen.reverse ^ screen->global_reverse;
-  cell->attrs.conceal   = intcell->pen.conceal;
-  cell->attrs.strike    = intcell->pen.strike;
-  cell->attrs.font      = intcell->pen.font;
-  cell->attrs.small     = intcell->pen.small;
-  cell->attrs.baseline  = intcell->pen.baseline;
-  cell->attrs.faint     = intcell->pen.faint;
-
-  cell->attrs.dwl = intcell->pen.dwl;
-  cell->attrs.dhl = intcell->pen.dhl;
-
-  cell->fg = intcell->pen.fg;
-  cell->bg = intcell->pen.bg;
-  cell->link_id = intcell->pen.link_id;
-
-  if(pos.col < (screen->cols - 1) &&
-     getcell(screen, pos.row, pos.col + 1)->chars[0] == (uint32_t)-1)
-    cell->width = 2;
-  else
-    cell->width = 1;
-
+  convert_screen_cell(screen, intcell, pos.col, screen->cols, cell);
   return 1;
 }
 

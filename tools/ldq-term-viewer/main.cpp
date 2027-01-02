@@ -1391,6 +1391,9 @@ private:
   void activateTab(uint32_t localId) {
     auto* t = getTab(localId);
     if (!t) return;
+    if (pasteModal_.open && pasteModal_.tabId != localId) {
+      closePasteConfirmModal();
+    }
     t->hasNotification = false;
     if (trayNotifyTabId_ == localId) removeTrayNotifyIcon();
     activeTabId_ = localId;
@@ -1426,6 +1429,7 @@ private:
     }
     if (idx >= tabs_.size()) return;
     if (editingTabId_ == localId) closeRenameEdit(false);
+    if (pasteModal_.open && pasteModal_.tabId == localId) closePasteConfirmModal();
     if (trayNotifyTabId_ == localId) removeTrayNotifyIcon();
     tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(idx));
     if (tabs_.empty()) {
@@ -2083,10 +2087,160 @@ private:
     pipe_.sendJson(kMsgStagePaste, ldq::json::stringify(req));
   }
 
+  static bool hasPasteLineBreak(const std::string& s) {
+    return s.find('\n') != std::string::npos || s.find('\r') != std::string::npos;
+  }
+
+  static std::string collapseMultilineToSingleLine(const std::string& raw) {
+    std::string norm;
+    norm.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+      if (raw[i] == '\r') {
+        norm.push_back('\n');
+        if (i + 1 < raw.size() && raw[i + 1] == '\n') ++i;
+      } else {
+        norm.push_back(raw[i]);
+      }
+    }
+    while (!norm.empty() && norm.back() == '\n') norm.pop_back();
+    std::string out;
+    out.reserve(norm.size());
+    size_t pos = 0;
+    while (pos < norm.size()) {
+      size_t nl = norm.find('\n', pos);
+      std::string seg = (nl == std::string::npos) ? norm.substr(pos) : norm.substr(pos, nl - pos);
+      bool hasMore = (nl != std::string::npos);
+      if (!out.empty()) {
+        size_t lead = 0;
+        while (lead < seg.size() && (seg[lead] == ' ' || seg[lead] == '\t')) ++lead;
+        seg.erase(0, lead);
+      }
+      if (hasMore && !seg.empty() && seg.back() == '\\') {
+        seg.pop_back();
+        while (!seg.empty() && (seg.back() == ' ' || seg.back() == '\t')) seg.pop_back();
+      }
+      if (!seg.empty()) {
+        if (!out.empty() && out.back() != ' ' && out.back() != '\t') {
+          out.push_back(' ');
+        }
+        out += seg;
+      }
+      if (!hasMore) break;
+      pos = nl + 1;
+    }
+    return out;
+  }
+
+  void closePasteConfirmModal() {
+    if (!pasteModal_.open) return;
+    pasteModal_ = {};
+    if (hoveredKind_ == HitKind::PasteModalBackdrop || hoveredKind_ == HitKind::PasteModalSurface ||
+        hoveredKind_ == HitKind::PasteModalCancel || hoveredKind_ == HitKind::PasteModalRaw ||
+        hoveredKind_ == HitKind::PasteModalSingleLine) {
+      hoveredKind_ = HitKind::None;
+      hoveredData_.clear();
+    }
+  }
+
+  void openPasteConfirmModal(TabState* t, std::string rawText) {
+    if (!t || !t->buf || rawText.empty()) return;
+    if (panelOpen_) closePanel();
+    updateHoverUrl(-1, 0, 0);
+
+    PendingPasteModal m{};
+    m.open = true;
+    m.tabId = t->localId;
+    m.rawText = std::move(rawText);
+
+    // Count line breaks, UTF-8 codepoints, and split into display preview lines (up to 4 lines).
+    const std::string& src = m.rawText;
+    int breaks = 0;
+    int totalChars = 0;
+    for (size_t i = 0; i < src.size(); ++i) {
+      unsigned char b = static_cast<unsigned char>(src[i]);
+      if ((b & 0xC0u) != 0x80u) ++totalChars;
+      if (src[i] == '\r') {
+        ++breaks;
+        if (i + 1 < src.size() && src[i + 1] == '\n') ++i;
+      } else if (src[i] == '\n') {
+        ++breaks;
+      }
+    }
+    m.breaks = breaks;
+    m.charCount = totalChars;
+
+    int totalLines = 0;
+    size_t pos = 0;
+    while (pos <= src.size()) {
+      size_t end = pos;
+      while (end < src.size() && src[end] != '\r' && src[end] != '\n') ++end;
+      ++totalLines;
+      if (m.previewLines.size() < 4) {
+        std::string seg = src.substr(pos, end - pos);
+        // Expand tabs for tidy monospace alignment and cap excessively long preview lines.
+        std::string clean;
+        clean.reserve(std::min<size_t>(seg.size(), 256));
+        for (size_t k = 0; k < seg.size() && clean.size() < 240; ++k) {
+          unsigned char ch = static_cast<unsigned char>(seg[k]);
+          if (ch == '\t') {
+            clean += "    ";
+          } else if (ch >= 0x20u || ch >= 0x80u) {
+            clean.push_back(static_cast<char>(ch));
+          }
+        }
+        std::wstring wline = utf8ToWideStr(clean);
+        if (wline.size() > 140) {
+          wline.resize(140);
+          wline += L"…";
+        }
+        m.previewLines.push_back(std::move(wline));
+      }
+      if (end >= src.size()) break;
+      if (src[end] == '\r' && end + 1 < src.size() && src[end + 1] == '\n') {
+        pos = end + 2;
+      } else {
+        pos = end + 1;
+      }
+      if (pos == src.size()) {
+        // Trailing newline creates an empty final line only if user pasted trailing newline;
+        // do not inflate visual preview with an extra empty row beyond the actual line break.
+        break;
+      }
+    }
+    m.lineCount = std::max(1, totalLines);
+    m.hiddenLines = std::max(0, m.lineCount - static_cast<int>(m.previewLines.size()));
+
+    pasteModal_ = std::move(m);
+    repaint();
+  }
+
+  void resolvePasteConfirmModal(int action) {
+    if (!pasteModal_.open) return;
+    uint32_t tabId = pasteModal_.tabId;
+    std::string raw = std::move(pasteModal_.rawText);
+    closePasteConfirmModal();
+    if (action == 1 || action == 2) {
+      std::string toSend = (action == 1) ? collapseMultilineToSingleLine(raw) : raw;
+      if (!toSend.empty()) {
+        if (auto* t = getTab(tabId); t && t->buf && t->status == TabStatus::Connected) {
+          t->buf->clearGhostSuggestion();
+          resetCursorBlink();
+          t->buf->scrollToBottom();
+          t->buf->sendPaste(toSend);
+        }
+      }
+    }
+    repaint();
+  }
+
   bool handlePasteIntoTab(TabState* t, bool allowRawCtrlVFallback) {
     if (!t || !t->buf || t->status != TabStatus::Connected) return false;
     std::string clip = getClipboardUtf8(hwnd_);
     if (!clip.empty()) {
+      if (!t->buf->bracketedPaste() && hasPasteLineBreak(clip)) {
+        openPasteConfirmModal(t, std::move(clip));
+        return true;
+      }
       t->buf->clearGhostSuggestion();
       resetCursorBlink();
       t->buf->scrollToBottom();
@@ -2993,6 +3147,17 @@ private:
   }
 
   bool handleKeyDown(WPARAM vk) {
+    if (pasteModal_.open) {
+      bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+      if (alt && (vk == VK_F4 || vk == VK_SPACE)) return false;
+      if (vk == VK_ESCAPE) {
+        resolvePasteConfirmModal(0);
+      } else if (vk == VK_RETURN) {
+        resolvePasteConfirmModal(1);
+      }
+      return true;
+    }
+
     bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
     bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
     bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
@@ -3054,6 +3219,15 @@ private:
       t->buf->selectAll();
       repaint();
       return true;
+    }
+    if (alt && shift && !ctrl && vk == 'C') {
+      if (t->buf->hasSelection()) {
+        setClipboardUtf8(hwnd_, t->buf->getSelectedTextUtf8(true));
+        t->buf->clearSelection();
+        showToast(L"已单行复制到剪贴板");
+        repaint();
+        return true;
+      }
     }
     if ((ctrl && !alt && !shift && vk == 'C') || (ctrl && shift && vk == 'C') || (ctrl && vk == VK_INSERT)) {
       if (t->buf->hasSelection()) {
@@ -3497,6 +3671,12 @@ private:
         st.panelPage = panelPage_;
         st.panelScrollY = panelScrollY_;
         st.panelScrollDragging = panelScrollDragging_;
+        st.pasteModalOpen = pasteModal_.open;
+        st.pasteModalBreaks = pasteModal_.breaks;
+        st.pasteModalLineCount = pasteModal_.lineCount;
+        st.pasteModalCharCount = pasteModal_.charCount;
+        st.pasteModalPreviewLines = pasteModal_.previewLines;
+        st.pasteModalHiddenLines = pasteModal_.hiddenLines;
         st.termTileOrder = termTileOrder_;
         st.dragTermTileKey = termTileDragging_ ? termTilePressedKey_ : std::string{};
         st.dragTermTileOffsetX = termTileDragging_ ? termTileOffsetX_ : 0.0f;
@@ -3632,6 +3812,10 @@ private:
         if (msg == WM_SYSKEYDOWN) {
           // Keep system window shortcuts (Alt+F4, Alt+Space) and AltGr (Ctrl+Alt) intact.
           if (wp == VK_F4 || wp == VK_SPACE) break;
+          if (pasteModal_.open) {
+            suppressNextChar_ = true;
+            return 0;
+          }
           if (!imeCompStr_.empty()) break;
           bool ctrlHeld = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
           if (ctrlHeld) break;
@@ -3674,6 +3858,7 @@ private:
           suppressNextChar_ = false;
           return 0;
         }
+        if (pasteModal_.open) return 0;
         auto* t = getActiveTab();
         if (!t || t->status != TabStatus::Connected || !t->buf) return 0;
         wchar_t wc = static_cast<wchar_t>(wp);
@@ -3723,7 +3908,12 @@ private:
           float dx = pt.x / s, dy = pt.y / s;
           HitRegion hr = renderer_.hitTest(dx, dy);
           LPCWSTR cur = IDC_ARROW;
-          if (hr.kind == HitKind::FontSearchBox) {
+          if (pasteModal_.open) {
+            if (hr.kind == HitKind::PasteModalCancel || hr.kind == HitKind::PasteModalRaw ||
+                hr.kind == HitKind::PasteModalSingleLine) {
+              cur = IDC_HAND;
+            }
+          } else if (hr.kind == HitKind::FontSearchBox) {
             cur = IDC_IBEAM;
           } else if (hr.kind == HitKind::FloatOrb || hr.kind == HitKind::RetryBtn ||
                      (panelOpen_ && hr.kind != HitKind::None && hr.kind != HitKind::PanelBackdrop &&
@@ -3760,7 +3950,7 @@ private:
         if (himc) {
           if (lp & GCS_RESULTSTR) {
             LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, nullptr, 0);
-            if (bytes > 0) {
+            if (bytes > 0 && !pasteModal_.open) {
               std::wstring res(static_cast<size_t>(bytes / sizeof(wchar_t)), L'\0');
               ImmGetCompositionStringW(himc, GCS_RESULTSTR, res.data(), static_cast<DWORD>(bytes));
               if (auto* t = getActiveTab(); t && t->status == TabStatus::Connected && t->buf) {
@@ -3945,10 +4135,10 @@ private:
             }
           }
         }
-        scrollbarHovered_ = (dx >= renderer_.viewWidthDip() - 16.0f && dy >= TermRenderer::kTitlebarDip);
+        scrollbarHovered_ = (!pasteModal_.open && dx >= renderer_.viewWidthDip() - 16.0f && dy >= TermRenderer::kTitlebarDip);
         if (scrollbarHovered_) scrollbarAlpha_ = 1.0f;
 
-        if (auto* t = getActiveTab(); t && t->buf && !panelOpen_ && dy >= TermRenderer::kTitlebarDip && hr.kind == HitKind::None &&
+        if (auto* t = getActiveTab(); t && t->buf && !panelOpen_ && !pasteModal_.open && dy >= TermRenderer::kTitlebarDip && hr.kind == HitKind::None &&
             (GetKeyState(VK_CONTROL) & 0x8000)) {
           int ur = 0, uc = 0, usc = 0, uec = 0;
           std::string url;
@@ -3960,7 +4150,7 @@ private:
         } else {
           updateHoverUrl(-1, 0, 0);
         }
-        if (auto* t = getActiveTab(); t && t->buf && !panelOpen_ && t->buf->mouseMode() != VTERM_PROP_MOUSE_NONE &&
+        if (auto* t = getActiveTab(); t && t->buf && !panelOpen_ && !pasteModal_.open && t->buf->mouseMode() != VTERM_PROP_MOUSE_NONE &&
             !(GetKeyState(VK_SHIFT) & 0x8000)) {
           int r = 0, c = 0;
           if (renderer_.pointToCell(dx, dy, r, c)) {
@@ -3997,6 +4187,26 @@ private:
           SetFocus(hwnd);
         }
 
+        if (hr.kind == HitKind::CaptionMin || hr.kind == HitKind::CaptionMax || hr.kind == HitKind::CaptionClose) {
+          pressedTitleBtnKind_ = hr.kind;
+          pressedTabCloseId_ = 0;
+          SetCapture(hwnd);
+          return 0;
+        }
+        if (pasteModal_.open) {
+          if (hr.kind == HitKind::PasteModalSingleLine) {
+            resolvePasteConfirmModal(1);
+          } else if (hr.kind == HitKind::PasteModalRaw) {
+            resolvePasteConfirmModal(2);
+          } else if (hr.kind == HitKind::PasteModalCancel || hr.kind == HitKind::PasteModalBackdrop) {
+            resolvePasteConfirmModal(0);
+          } else if (hr.kind == HitKind::PasteModalSurface) {
+            return 0;
+          } else {
+            resolvePasteConfirmModal(0);
+          }
+          return 0;
+        }
         if (hr.kind == HitKind::FloatOrb) {
           auto r = renderer_.floatOrbRect(prefs_);
           orbPressed_ = true;
@@ -4007,12 +4217,6 @@ private:
           orbOrigY_ = r.top;
           orbDragCurX_ = r.left;
           orbDragCurY_ = r.top;
-          SetCapture(hwnd);
-          return 0;
-        }
-        if (hr.kind == HitKind::CaptionMin || hr.kind == HitKind::CaptionMax || hr.kind == HitKind::CaptionClose) {
-          pressedTitleBtnKind_ = hr.kind;
-          pressedTabCloseId_ = 0;
           SetCapture(hwnd);
           return 0;
         }
@@ -4271,6 +4475,7 @@ private:
 
       case WM_LBUTTONDBLCLK: {
         SetFocus(hwnd);
+        if (pasteModal_.open) return 0;
         int px = GET_X_LPARAM(lp);
         int py = GET_Y_LPARAM(lp);
         float s = renderer_.dpiScale();
@@ -4328,6 +4533,7 @@ private:
       }
 
       case WM_RBUTTONUP: {
+        if (pasteModal_.open) return 0;
         auto* t = getActiveTab();
         if (!t || !t->buf) return 0;
         float s = renderer_.dpiScale();
@@ -4351,6 +4557,7 @@ private:
       }
 
       case WM_MBUTTONUP: {
+        if (pasteModal_.open) return 0;
         float s = renderer_.dpiScale();
         HitRegion hr = renderer_.hitTest(GET_X_LPARAM(lp) / s, GET_Y_LPARAM(lp) / s);
         if (hr.kind == HitKind::TabItem) {
@@ -4361,6 +4568,7 @@ private:
       }
 
       case WM_MOUSEWHEEL: {
+        if (pasteModal_.open) return 0;
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd, &pt);
@@ -4555,6 +4763,17 @@ private:
   bool panelOpen_ = false;
   PanelPage panelPage_ = PanelPage::Home;
   float panelScrollY_ = 0.0f;
+  struct PendingPasteModal {
+    bool open = false;
+    uint32_t tabId = 0;
+    std::string rawText;
+    int breaks = 0;
+    int lineCount = 0;
+    int charCount = 0;
+    std::vector<std::wstring> previewLines;
+    int hiddenLines = 0;
+  };
+  PendingPasteModal pasteModal_;
   bool orbPressed_ = false;
   bool orbDragging_ = false;
   float orbDownX_ = 0, orbDownY_ = 0;

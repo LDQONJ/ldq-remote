@@ -608,3 +608,88 @@ func TestTrackedDECModesWin32InputSnapshot(t *testing.T) {
 		t.Fatalf("expected matched snapshot to reset ?9001l, ?2004l, and ?1004l, got %q", snapOff)
 	}
 }
+
+func TestMatchedSnapshotPreservesSoftWrapAcrossScreenAndScrollback(t *testing.T) {
+	// Width 10, Height 4:
+	// Row 0..1 (scrollback): "echo abcd " + "efgh" -> wraps at explicit trailing space (col 9)
+	// Row 2 (scrollback): "0123456789" + "\r\n" -> exact full width, HARD newline (must NOT wrap!)
+	// Row 3..4 (screen): "abcdefghi中" -> '中' (width 2) wraps from col 9 to next row col 0!
+	// Row 5 (screen): "done"
+	const w, h = 10, 4
+	emu := cvt.NewEmulator(w, h)
+	defer emu.Close()
+	emu.SetScrollbackSize(100)
+	wraps := newSoftWrapTracker(w, h, 100)
+	modes := newTrackedDECModes()
+
+	feed := func(s string) {
+		b := []byte(s)
+		_, _ = emu.Write(b)
+		wraps.Feed(b, emu.ScrollbackLen())
+	}
+
+	feed("echo abcd efgh\r\n")
+	feed("0123456789\r\n")
+	feed("abcdefghi中\r\n")
+	feed("done")
+
+	sbLen := emu.ScrollbackLen()
+	if sbLen < 2 {
+		t.Fatalf("expected at least 2 scrollback lines, got %d", sbLen)
+	}
+	if !wraps.RowWraps(0, sbLen) {
+		t.Fatalf("expected row 0 ('echo abcd ') to soft-wrap onto row 1 ('efgh')")
+	}
+	if wraps.RowWraps(1, sbLen) {
+		t.Fatalf("expected row 1 ('efgh') to end with hard break")
+	}
+	if wraps.RowWraps(2, sbLen) {
+		t.Fatalf("expected exact-width row 2 ('0123456789') to end with hard break")
+	}
+	if !wraps.RowWraps(3, sbLen) {
+		t.Fatalf("expected row 3 ('abcdefghi' + wide wrap) to soft-wrap onto row 4 ('中')")
+	}
+	if wraps.RowWraps(4, sbLen) {
+		t.Fatalf("expected row 4 ('中') to end with hard break")
+	}
+
+	snap := renderMatchedSnapshotWithWraps(emu, modes, wraps)
+
+	// Replay snapshot into a fresh emulator + fresh wrap tracker (simulating a reconnecting client).
+	emu2 := cvt.NewEmulator(w, h)
+	defer emu2.Close()
+	emu2.SetScrollbackSize(100)
+	wraps2 := newSoftWrapTracker(w, h, 100)
+	_, _ = emu2.Write(snap)
+	wraps2.Feed(snap, emu2.ScrollbackLen())
+
+	sbLen2 := emu2.ScrollbackLen()
+	if sbLen2 != sbLen {
+		t.Fatalf("scrollback len mismatch after snapshot replay: got %d want %d (snap=%q)", sbLen2, sbLen, string(snap))
+	}
+	for i := 0; i < sbLen+h; i++ {
+		if wraps2.RowWraps(i, sbLen2) != wraps.RowWraps(i, sbLen) {
+			t.Fatalf("row %d wrap mismatch after replay: got %v want %v (snap=%q)",
+				i, wraps2.RowWraps(i, sbLen2), wraps.RowWraps(i, sbLen), string(snap))
+		}
+	}
+	// Verify cell contents match row-for-row, including '中' at col 0 of the wrapped row.
+	rowStr := func(e *cvt.Emulator, y int) string {
+		var b strings.Builder
+		for x := 0; x < w; x++ {
+			if c := e.CellAt(x, y); c != nil && c.Content != "" {
+				b.WriteString(c.Content)
+			} else if c != nil && c.Width == 0 {
+				continue
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+		return strings.TrimRight(b.String(), " ")
+	}
+	for y := 0; y < h; y++ {
+		if got, want := rowStr(emu2, y), rowStr(emu, y); got != want {
+			t.Fatalf("screen row %d mismatch after replay: got %q want %q", y, got, want)
+		}
+	}
+}

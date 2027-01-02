@@ -93,6 +93,7 @@ type sessionDaemon struct {
 	proc          daemonPTYProc
 	ring          *termhostproto.RingBuffer
 	emu           *cvt.Emulator
+	wraps         *softWrapTracker
 	modes         trackedDECModes
 	suggest       *inlineSuggestEngine
 	queryStripper vtQueryStripper
@@ -143,6 +144,7 @@ func newSessionDaemon(id, goos string, proc daemonPTYProc, titleFlag, ownerFP, o
 		proc:         proc,
 		ring:         termhostproto.NewRingBuffer(termhostproto.RingBufferBytes),
 		emu:          emu,
+		wraps:        newSoftWrapTracker(int(cols), int(rows), cvt.DefaultScrollbackSize),
 		modes:        newTrackedDECModes(),
 		suggest:      newInlineSuggestEngine(meta),
 		title:        title,
@@ -348,6 +350,7 @@ func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserve
 		d.cols = c
 		d.rows = r
 		d.emu.Resize(int(c), int(r))
+		d.wraps.Resize(int(c), int(r))
 		needResize = true
 		resizeW = c
 		resizeH = r
@@ -384,7 +387,7 @@ func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserve
 			other.framedPrev = nil
 			other.needsPrimarySync = inAlt
 			if matchedSnap == nil {
-				matchedSnap = renderMatchedSnapshot(d.emu, d.modes)
+				matchedSnap = renderMatchedSnapshotWithWraps(d.emu, d.modes, d.wraps)
 				if osc := d.suggest.CurrentOSCBytes(); len(osc) > 0 {
 					matchedSnap = append(matchedSnap, osc...)
 				}
@@ -593,6 +596,7 @@ func (d *sessionDaemon) readLoop() {
 			d.pendingTitle = ""
 			d.pendingCursorHeal = false
 			_, _ = d.emu.Write(chunk)
+			d.wraps.Feed(chunk, d.emu.ScrollbackLen())
 			nowAlt := d.emu.IsAltScreen()
 			healCursor := d.pendingCursorHeal && !nowAlt && !d.modes.cursorVisible
 			d.pendingCursorHeal = false
@@ -631,7 +635,7 @@ func (d *sessionDaemon) readLoop() {
 				} else if exitedAlt && sub.vtMode && sub.needsPrimarySync {
 					sub.needsPrimarySync = false
 					if primarySyncSnap == nil {
-						primarySyncSnap = renderMatchedSnapshot(d.emu, d.modes)
+						primarySyncSnap = renderMatchedSnapshotWithWraps(d.emu, d.modes, d.wraps)
 						if osc := d.suggest.CurrentOSCBytes(); len(osc) > 0 {
 							primarySyncSnap = append(primarySyncSnap, osc...)
 						} else {
@@ -819,7 +823,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 
 	case "snapshot":
 		d.mu.Lock()
-		snap := renderMatchedSnapshot(d.emu, d.modes)
+		snap := renderMatchedSnapshotWithWraps(d.emu, d.modes, d.wraps)
 		endSeq := d.ring.EndSeq()
 		meta := d.metaLocked()
 		d.mu.Unlock()
@@ -890,7 +894,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 					}
 				}
 			}
-			replay = renderMatchedSnapshot(d.emu, d.modes)
+			replay = renderMatchedSnapshotWithWraps(d.emu, d.modes, d.wraps)
 			if sub != nil && d.emu.IsAltScreen() {
 				sub.needsPrimarySync = true
 			}
@@ -981,6 +985,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 				d.cols = c
 				d.rows = r
 				d.emu.Resize(int(c), int(r))
+		d.wraps.Resize(int(c), int(r))
 				d.lastActiveMs = time.Now().UnixMilli()
 			}
 			d.mu.Unlock()
@@ -1099,6 +1104,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 							d.cols = c
 							d.rows = r
 							d.emu.Resize(int(c), int(r))
+		d.wraps.Resize(int(c), int(r))
 							d.lastActiveMs = time.Now().UnixMilli()
 						}
 						d.mu.Unlock()

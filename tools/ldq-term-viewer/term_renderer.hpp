@@ -186,6 +186,11 @@ enum class HitKind {
   ForceLogon,
   SessionSync,
   ScrollbarTrack,
+  PasteModalBackdrop,
+  PasteModalSurface,
+  PasteModalCancel,
+  PasteModalRaw,
+  PasteModalSingleLine,
 };
 
 struct HitRegion {
@@ -235,6 +240,12 @@ struct RenderFrameState {
   PanelPage panelPage = PanelPage::Home;
   float panelScrollY = 0.0f;
   bool panelScrollDragging = false;
+  bool pasteModalOpen = false;
+  int pasteModalBreaks = 0;
+  int pasteModalLineCount = 0;
+  int pasteModalCharCount = 0;
+  std::vector<std::wstring> pasteModalPreviewLines;
+  int pasteModalHiddenLines = 0;
   std::vector<std::string> termTileOrder;
   std::string dragTermTileKey;
   float dragTermTileOffsetX = 0.0f;
@@ -328,6 +339,10 @@ private:
                 float alpha = 1.0f, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT valign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 bool ellipsis = true);
+  float measureTextWidth(const std::wstring& txt, IDWriteTextFormat* fmt) const;
+  float measureWrappedTextHeight(const std::wstring& txt, float maxW, IDWriteTextFormat* fmt) const;
+  void drawWrappedText(const std::wstring& txt, const D2D1_RECT_F& r, IDWriteTextFormat* fmt, uint32_t c,
+                       float alpha = 1.0f);
   bool drawBoxOrBlockGlyph(uint32_t cp, float x, float y, float w, float h, uint32_t fg);
   bool drawBrailleGlyph(uint32_t cp, float x, float y, float w, float h, uint32_t fg);
   void drawSvgIcon(int iconIdx, float cx, float cy, float size, uint32_t color, float alpha = 1.0f);
@@ -341,6 +356,7 @@ private:
   void drawEmptyCard(const RenderFrameState& st);
   void drawFloatOrb(const RenderFrameState& st);
   void drawControlPanel(const RenderFrameState& st, const D2D1_RECT_F& orbRect);
+  void drawPasteConfirmModal(const RenderFrameState& st);
   void drawToast(const RenderFrameState& st);
 
   HWND hwnd_ = nullptr;
@@ -400,9 +416,11 @@ private:
   ComRef<IDWriteTextFormat> uiTabSemiFmt_;
   ComRef<IDWriteTextFormat> uiSmallFmt_;
   ComRef<IDWriteTextFormat> uiTitleFmt_;
+  ComRef<IDWriteTextFormat> uiModalTitleFmt_;
   ComRef<IDWriteTextFormat> uiSemiFmt_;
   ComRef<IDWriteTextFormat> uiTinyFmt_;
   ComRef<IDWriteTextFormat> uiMonoFmt_;
+  ComRef<IDWriteTextFormat> uiPreviewMonoFmt_;
   ComRef<IDWriteTextFormat> uiCaptionIconFmt_;
 
   std::vector<HitRegion> hits_;

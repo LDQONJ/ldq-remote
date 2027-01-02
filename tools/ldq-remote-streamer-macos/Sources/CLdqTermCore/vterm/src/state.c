@@ -126,11 +126,19 @@ static void scroll(VTermState *state, VTermRect rect, int downward, int rightwar
   else if(rightward < -cols)
     rightward = -cols;
 
+  state->scrolloff_rows = 0;
+
   // Update lineinfo if full line
   if(rect.start_col == 0 && rect.end_col == state->cols && rightward == 0) {
     int height = rect.end_row - rect.start_row - abs(downward);
 
     if(downward > 0) {
+      if(rect.start_row == 0) {
+        int cap = downward < VTERM_MAX_SCROLLOFF_CONT ? downward : VTERM_MAX_SCROLLOFF_CONT;
+        for(int row = 0; row < cap; row++)
+          state->scrolloff_cont[row] = state->lineinfo[row].continuation ? 1 : 0;
+        state->scrolloff_rows = cap;
+      }
       memmove(state->lineinfo + rect.start_row,
               state->lineinfo + rect.start_row + downward,
               height * sizeof(state->lineinfo[0]));
@@ -146,13 +154,17 @@ static void scroll(VTermState *state, VTermRect rect, int downward, int rightwar
     }
   }
 
-  if(state->callbacks && state->callbacks->scrollrect)
-    if((*state->callbacks->scrollrect)(rect, downward, rightward, state->cbdata))
+  if(state->callbacks && state->callbacks->scrollrect) {
+    if((*state->callbacks->scrollrect)(rect, downward, rightward, state->cbdata)) {
+      state->scrolloff_rows = 0;
       return;
+    }
+  }
 
   if(state->callbacks)
     vterm_scroll_rect(rect, downward, rightward,
         state->callbacks->moverect, state->callbacks->erase, state->cbdata);
+  state->scrolloff_rows = 0;
 }
 
 static void linefeed(VTermState *state)

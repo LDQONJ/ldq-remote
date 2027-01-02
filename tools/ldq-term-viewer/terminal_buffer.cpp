@@ -32,9 +32,11 @@ TerminalBuffer::TerminalBuffer(int cols, int rows, const ColorScheme& scheme)
   cbs_.bell = &TerminalBuffer::cbBell;
   cbs_.resize = &TerminalBuffer::cbResize;
   cbs_.sb_pushline = &TerminalBuffer::cbSbPushLine;
+  cbs_.sb_pushline4 = &TerminalBuffer::cbSbPushLine4;
   // Windows ConPTY anchors viewport repaints at row 1 (CSI H) on grow rather than popping scrollback.
   // Leaving sb_popline unset keeps scrollback history intact and prevents duplicate/flashing lines.
   cbs_.sb_popline = nullptr;
+  cbs_.sb_popline4 = nullptr;
   cbs_.sb_clear = &TerminalBuffer::cbSbClear;
 
   vterm_screen_set_callbacks(screen_, &cbs_, this);
@@ -44,9 +46,11 @@ TerminalBuffer::TerminalBuffer(int cols, int rows, const ColorScheme& scheme)
   selCbs_.query = nullptr; // Write-only OSC 52 so remote programs cannot silently read host clipboard.
   vterm_state_set_selection_callbacks(state_, &selCbs_, this, selDecodeBuf_, sizeof(selDecodeBuf_));
   vterm_screen_enable_altscreen(screen_, 1);
-  // Authoritative host emulator (charm.land/cvt) does not reflow lines on resize;
-  // disable client-side reflow so cursor rows stay aligned across window resizes.
-  vterm_screen_enable_reflow(screen_, false);
+  // Reflow primary screen on resize (matching Windows Terminal, OpenConsole ConPTY
+  // passthrough, and Android Termux) so wrapped lines neither lose characters nor lose
+  // their soft-wrap continuation flags; alt-screen reflow stays disabled in libvterm
+  // and exiting alt-screen triggers needsPrimarySync from ldq-term-host.
+  vterm_screen_enable_reflow(screen_, true);
   vterm_screen_set_damage_merge(screen_, VTERM_DAMAGE_SCROLL);
   vterm_screen_reset(screen_, 1);
   applyColorScheme(scheme);
@@ -105,6 +109,7 @@ void TerminalBuffer::resize(int cols, int rows) {
   int nc = std::clamp(cols, 2, 500);
   int nr = std::clamp(rows, 1, 200);
   if (nc == cols_ && nr == rows_) return;
+  int oldCols = cols_;
   cols_ = nc;
   rows_ = nr;
   // Clear stale selection coordinates on grid resize so highlights never detach from reflowed text.
@@ -112,10 +117,143 @@ void TerminalBuffer::resize(int cols, int rows) {
   ghost_ = {};
   ghostOptimisticCols_ = 0;
   vterm_set_size(vt_, rows_, cols_);
+  if (nc != oldCols && !scrollback_.empty()) {
+    reflowScrollback(nc);
+  }
   vterm_screen_flush_damage(screen_);
   vterm_state_get_cursorpos(state_, &cursorPos_);
   scrollOffset_ = std::clamp(scrollOffset_, 0, scrollbackSize());
   dirty_ = true;
+}
+
+void TerminalBuffer::reflowScrollback(int newCols) {
+  if (newCols < 2 || scrollback_.empty()) return;
+
+  auto isCellBlank = [](const VTermScreenCell& c) -> bool {
+    if (c.chars[0] == 0) return true;
+    if (c.chars[0] == ' ' && c.chars[1] == 0 &&
+        VTERM_COLOR_IS_DEFAULT_BG(&c.bg) && !c.attrs.reverse) {
+      return true;
+    }
+    return false;
+  };
+  auto isWideHeadAt = [](const std::vector<VTermScreenCell>& cells, size_t idx, size_t end) -> bool {
+    if (idx + 1 >= end) return false;
+    return cells[idx + 1].chars[0] == kWideTailSentinel;
+  };
+  auto rowPopcount = [&](const std::vector<VTermScreenCell>& cells) -> size_t {
+    size_t n = cells.size();
+    while (n > 0) {
+      if (cells[n - 1].chars[0] == kWideTailSentinel) {
+        if (n >= 2 && isCellBlank(cells[n - 2])) {
+          n -= 2;
+          continue;
+        }
+        break;
+      }
+      if (isCellBlank(cells[n - 1])) {
+        --n;
+        continue;
+      }
+      break;
+    }
+    return n;
+  };
+  auto rowWrittenEnd = [](const std::vector<VTermScreenCell>& cells) -> size_t {
+    size_t n = cells.size();
+    while (n > 0 && cells[n - 1].chars[0] == 0) {
+      --n;
+    }
+    return n;
+  };
+  auto makeBlankCell = []() -> VTermScreenCell {
+    VTermScreenCell c{};
+    c.width = 1;
+    c.fg.type = VTERM_COLOR_DEFAULT_FG;
+    c.bg.type = VTERM_COLOR_DEFAULT_BG;
+    return c;
+  };
+
+  bool continuesIntoScreen = false;
+  if (!altScreen_ && rows_ > 0 && state_) {
+    const VTermLineInfo* li = vterm_state_get_lineinfo(state_, 0);
+    continuesIntoScreen = (li && li->continuation != 0);
+  }
+
+  std::deque<SbRow> out;
+  const size_t total = scrollback_.size();
+  size_t i = 0;
+  while (i < total) {
+    size_t j = i;
+    while (j + 1 < total && scrollback_[j + 1].continuation) {
+      ++j;
+    }
+    const bool groupContinuesToScreen = (j + 1 == total) && continuesIntoScreen;
+
+    // Fast path: single non-wrapped row that already fits within newCols (zero copy / zero alloc).
+    if (i == j && !groupContinuesToScreen) {
+      size_t used = rowPopcount(scrollback_[i].cells);
+      if (used <= static_cast<size_t>(newCols)) {
+        out.push_back(std::move(scrollback_[i]));
+        i = j + 1;
+        continue;
+      }
+    }
+
+    bool firstRowCont = scrollback_[i].continuation;
+    SbRow cur;
+    cur.continuation = firstRowCont;
+    cur.cells.reserve(static_cast<size_t>(newCols));
+
+    auto flushRow = [&]() {
+      if (static_cast<int>(cur.cells.size()) < newCols) {
+        cur.cells.resize(static_cast<size_t>(newCols), makeBlankCell());
+      }
+      out.push_back(std::move(cur));
+      cur = SbRow{};
+      cur.continuation = true;
+      cur.cells.reserve(static_cast<size_t>(newCols));
+    };
+
+    for (size_t r = i; r <= j; ++r) {
+      const auto& cells = scrollback_[r].cells;
+      const bool isLastRowOfLogical = (r == j) && !groupContinuesToScreen;
+      size_t rEnd = isLastRowOfLogical ? rowPopcount(cells) : rowWrittenEnd(cells);
+      for (size_t c = 0; c < rEnd; ) {
+        int cw = isWideHeadAt(cells, c, rEnd) ? 2 : 1;
+        if (cw > newCols) cw = 1;
+        if (!cur.cells.empty() && static_cast<int>(cur.cells.size()) + cw > newCols) {
+          flushRow();
+        }
+        VTermScreenCell head = cells[c];
+        head.width = static_cast<char>(cw);
+        cur.cells.push_back(head);
+        if (cw == 2) {
+          VTermScreenCell tail = cells[c + 1];
+          tail.chars[0] = kWideTailSentinel;
+          tail.width = 1;
+          cur.cells.push_back(tail);
+        }
+        c += static_cast<size_t>(cw);
+      }
+    }
+    if (static_cast<int>(cur.cells.size()) < newCols) {
+      cur.cells.resize(static_cast<size_t>(newCols), makeBlankCell());
+    }
+    out.push_back(std::move(cur));
+
+    i = j + 1;
+  }
+
+  bool trimmed = false;
+  while (out.size() > kMaxScrollback) {
+    out.pop_front();
+    trimmed = true;
+  }
+  if (trimmed && !out.empty()) {
+    out.front().continuation = false;
+  }
+  scrollback_ = std::move(out);
 }
 
 void TerminalBuffer::sendUnichar(uint32_t cp, int vtermMod) {
@@ -368,7 +506,9 @@ bool TerminalBuffer::isLineContinuation(int absLine) const {
     return scrollback_[static_cast<size_t>(absLine)].continuation;
   }
   int screenRow = altScreen_ ? absLine : (absLine - sb);
-  if (screenRow > 0 && screenRow < rows_) {
+  // Note: when primary scrollback is non-empty, screenRow == 0 can be the soft-wrapped
+  // continuation of scrollback_.back(); libvterm keeps that bit on state->lineinfo[0].
+  if ((!altScreen_ ? screenRow >= 0 : screenRow > 0) && screenRow < rows_) {
     const VTermLineInfo* info = vterm_state_get_lineinfo(state_, screenRow);
     return info && info->continuation != 0;
   }
@@ -584,6 +724,7 @@ void TerminalBuffer::scanWin32InputMode(const uint8_t* data, size_t len) {
           win32ModeScanBuf_.clear();
         } else if (b == 'c') {
           win32InputMode_ = false;
+          bracketedPaste_ = false;
           if (screen_) vterm_screen_set_active_link(screen_, 0);
           win32ModeScanState_ = 0;
         } else if (b == 0x1Bu) {
@@ -619,6 +760,8 @@ void TerminalBuffer::scanWin32InputMode(const uint8_t* data, size_t len) {
           auto flush = [&]() {
             if (hasDigit && val == 9001) {
               win32InputMode_ = enable;
+            } else if (hasDigit && val == 2004) {
+              bracketedPaste_ = enable;
             }
             val = 0;
             hasDigit = false;
@@ -1110,20 +1253,49 @@ bool TerminalBuffer::getViewportCell(int viewRow, int col, RenderCell& out) cons
   return true;
 }
 
-std::string TerminalBuffer::getSelectedTextUtf8() const {
+std::string TerminalBuffer::getSelectedTextUtf8(bool singleLine) const {
   if (!hasSelection_) return {};
   TermPos a = selAnchor_;
   TermPos b = selActive_;
   if (b < a) std::swap(a, b);
   std::string out;
+  bool prevWrapped = false;
+  bool prevHitEdge = false;
   for (int line = a.line; line <= b.line; ++line) {
     int cStart = 0, cEnd = 0;
     if (!getSelectedRangeOnLine(line, cStart, cEnd)) {
-      if (line < b.line) out += "\r\n";
+      if (line < b.line && !singleLine) out += "\r\n";
+      prevWrapped = false;
+      prevHitEdge = false;
       continue;
     }
-    std::string lineStr;
+    const bool wrappedToNext = (line < b.line) && (cEnd == cols_) && isLineContinuation(line + 1);
+    int lastWrittenCol = cStart - 1;
+    int lastNonSpaceCol = cStart - 1;
     for (int col = cStart; col < cEnd; ++col) {
+      VTermScreenCell c{};
+      getRawCell(line, col, c);
+      if (isWideTail(c)) continue;
+      if (c.chars[0] != 0) {
+        lastWrittenCol = col;
+        if (c.chars[0] != ' ') lastNonSpaceCol = col;
+      }
+    }
+    const bool hitEdge = (cEnd == cols_) && (lastWrittenCol >= cols_ - 2) && (lastNonSpaceCol >= cols_ - 2);
+    int effectiveEnd = cEnd;
+    if (wrappedToNext || (singleLine && hitEdge)) {
+      // Preserve explicit trailing spaces (chars[0] == ' ') on soft-wrapped lines while skipping
+      // unwritten trailing cells (chars[0] == 0, e.g. the 1-col phantom gap left when a 2-col
+      // CJK glyph wraps at col == cols_-1).
+      effectiveEnd = std::max(cStart, lastWrittenCol + 1);
+      if (effectiveEnd < cEnd && lastWrittenCol >= cStart) {
+        VTermScreenCell lc{};
+        getRawCell(line, lastWrittenCol, lc);
+        if (lc.width > 1) effectiveEnd = std::min(cEnd, lastWrittenCol + lc.width);
+      }
+    }
+    std::string lineStr;
+    for (int col = cStart; col < effectiveEnd; ++col) {
       VTermScreenCell c{};
       getRawCell(line, col, c);
       if (isWideTail(c)) continue;
@@ -1135,11 +1307,28 @@ std::string TerminalBuffer::getSelectedTextUtf8() const {
         }
       }
     }
-    while (!lineStr.empty() && lineStr.back() == ' ') lineStr.pop_back();
+    if (!wrappedToNext && !(singleLine && hitEdge)) {
+      while (!lineStr.empty() && lineStr.back() == ' ') lineStr.pop_back();
+    }
+
+    if (singleLine && !out.empty() && !prevWrapped) {
+      const bool nextStartsWithSpace = !lineStr.empty() && (lineStr[0] == ' ' || lineStr[0] == '\t');
+      if (!prevHitEdge || nextStartsWithSpace) {
+        size_t lead = 0;
+        while (lead < lineStr.size() && (lineStr[lead] == ' ' || lineStr[lead] == '\t')) ++lead;
+        if (lead > 0) lineStr.erase(0, lead);
+        if (!lineStr.empty() && out.back() != ' ' && out.back() != '\t') {
+          out.push_back(' ');
+        }
+      }
+    }
+
     out += lineStr;
-    if (line < b.line) {
+    if (line < b.line && !wrappedToNext && !singleLine) {
       out += "\r\n";
     }
+    prevWrapped = wrappedToNext;
+    prevHitEdge = hitEdge;
   }
   return out;
 }
@@ -1248,10 +1437,15 @@ int TerminalBuffer::cbResize(int rows, int cols, void* user) {
 }
 
 int TerminalBuffer::cbSbPushLine(int cols, const VTermScreenCell* cells, void* user) {
+  return cbSbPushLine4(cols, cells, false, user);
+}
+
+int TerminalBuffer::cbSbPushLine4(int cols, const VTermScreenCell* cells, bool continuation, void* user) {
   auto* self = static_cast<TerminalBuffer*>(user);
   if (!self || !cells || cols <= 0) return 0;
   SbRow row;
   row.cells.assign(cells, cells + cols);
+  row.continuation = continuation;
   self->scrollback_.push_back(std::move(row));
   if (self->scrollback_.size() > kMaxScrollback) {
     self->scrollback_.pop_front();
@@ -1266,9 +1460,15 @@ int TerminalBuffer::cbSbPushLine(int cols, const VTermScreenCell* cells, void* u
 }
 
 int TerminalBuffer::cbSbPopLine(int cols, VTermScreenCell* cells, void* user) {
+  bool cont = false;
+  return cbSbPopLine4(cols, cells, &cont, user);
+}
+
+int TerminalBuffer::cbSbPopLine4(int cols, VTermScreenCell* cells, bool* continuation, void* user) {
   auto* self = static_cast<TerminalBuffer*>(user);
   if (!self || self->scrollback_.empty() || !cells || cols <= 0) return 0;
   const SbRow& row = self->scrollback_.back();
+  if (continuation) *continuation = row.continuation;
   int copyN = std::min(cols, static_cast<int>(row.cells.size()));
   for (int i = 0; i < copyN; ++i) cells[i] = row.cells[static_cast<size_t>(i)];
   for (int i = copyN; i < cols; ++i) {
