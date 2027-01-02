@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"strings"
 	"testing"
@@ -116,13 +117,23 @@ func TestMatchedSnapshotIncludesScrollbackAndModes(t *testing.T) {
 	}
 }
 
+func drainSubPendingForTest(sub *daemonSub) string {
+	sub.qMu.Lock()
+	defer sub.qMu.Unlock()
+	out := string(sub.pendingData)
+	sub.pendingData = nil
+	return out
+}
+
 func TestActivateSubResizePreservesAlreadyMatchedClient(t *testing.T) {
 	emu := cvt.NewEmulator(120, 30)
 	defer emu.Close()
 	_, _ = emu.Write([]byte("prompt>"))
 
-	active := &daemonSub{id: 1, ch: make(chan daemonOutMsg, 64), vtMode: true, viewCols: 120, viewRows: 30, isFramed: false}
-	passive := &daemonSub{id: 2, ch: make(chan daemonOutMsg, 64), vtMode: true, viewCols: 100, viewRows: 25, isFramed: true}
+	active := newDaemonSub(1, true)
+	active.viewCols, active.viewRows, active.isFramed = 120, 30, false
+	passive := newDaemonSub(2, true)
+	passive.viewCols, passive.viewRows, passive.isFramed = 100, 25, true
 	d := &sessionDaemon{
 		ring:        termhostproto.NewRingBuffer(4096),
 		emu:         emu,
@@ -143,13 +154,13 @@ func TestActivateSubResizePreservesAlreadyMatchedClient(t *testing.T) {
 	if !needResize || rw != 140 || rh != 40 || len(dropped) != 0 {
 		t.Fatalf("unexpected resize result: need=%v w=%d h=%d dropped=%d", needResize, rw, rh, len(dropped))
 	}
-	if len(active.ch) != 0 {
-		t.Fatalf("expected active matched client not to receive synthetic snapshot on self-resize, got %d msgs", len(active.ch))
+	if got := drainSubPendingForTest(active); len(got) != 0 {
+		t.Fatalf("expected active matched client not to receive synthetic snapshot on self-resize, got %d bytes", len(got))
 	}
 	if !active.needsPrimarySync {
 		t.Fatalf("expected self-resize to queue needsPrimarySync for next alt-screen exit")
 	}
-	if len(passive.ch) == 0 {
+	if got := drainSubPendingForTest(passive); len(got) == 0 {
 		t.Fatalf("expected passive framed client to receive refreshed frame")
 	}
 }
@@ -175,7 +186,8 @@ func TestAltScreenExitAfterSelfResizeResyncsCursorAndClearsGhost(t *testing.T) {
 	pty.readCh <- []byte(fill.String())
 	time.Sleep(40 * time.Millisecond)
 
-	sub := &daemonSub{id: 1, ch: make(chan daemonOutMsg, 64), vtMode: true, viewCols: 80, viewRows: 24}
+	sub := newDaemonSub(1, true)
+	sub.viewCols, sub.viewRows = 80, 24
 	d.mu.Lock()
 	d.subs[1] = sub
 	d.activeSubID = 1
@@ -193,17 +205,7 @@ func TestAltScreenExitAfterSelfResizeResyncsCursorAndClearsGhost(t *testing.T) {
 	pty.readCh <- []byte("\x1b[2J\x1b[0;0f\x1b[?1049l\x1b[?25h")
 	time.Sleep(40 * time.Millisecond)
 
-	var subOut bytes.Buffer
-	for {
-		select {
-		case m := <-sub.ch:
-			subOut.Write(m.data)
-		default:
-			goto drained
-		}
-	}
-drained:
-	got := subOut.String()
+	got := drainSubPendingForTest(sub)
 	// Authoritative cvt cursor row is 23 (1-based row 24), col 0 (1-based col 1).
 	if !strings.Contains(got, "\x1b[24;1H") || !strings.Contains(got, "\x1b]7771;c\x1b\\") {
 		t.Fatalf("expected authoritative cursor resync and ghost clear on btop exit, got %q", got)
@@ -290,7 +292,8 @@ func TestOSC133PromptHealsHiddenCursorAndStripsQueries(t *testing.T) {
 		writeCh: make(chan []byte, 64),
 	}
 	d := newSessionDaemon("term-osc133-query-test", "linux", pty, "", "", "", 80, 24)
-	sub := &daemonSub{id: 1, ch: make(chan daemonOutMsg, 64), vtMode: true, viewCols: 80, viewRows: 24}
+	sub := newDaemonSub(1, true)
+	sub.viewCols, sub.viewRows = 80, 24
 	d.mu.Lock()
 	d.subs[1] = sub
 	d.activeSubID = 1
@@ -323,21 +326,12 @@ donePty:
 	}
 
 	// 2. Subscriber stream must NOT contain raw queries, and MUST contain healed ?25h.
-	var subOut bytes.Buffer
-	for {
-		select {
-		case m := <-sub.ch:
-			subOut.Write(m.data)
-		default:
-			goto doneSub
-		}
+	subOut := []byte(drainSubPendingForTest(sub))
+	if bytes.Contains(subOut, []byte("\x1b[6n")) || bytes.Contains(subOut, []byte("\x1b[c")) {
+		t.Fatalf("subscriber received raw terminal query bytes: %q", string(subOut))
 	}
-doneSub:
-	if bytes.Contains(subOut.Bytes(), []byte("\x1b[6n")) || bytes.Contains(subOut.Bytes(), []byte("\x1b[c")) {
-		t.Fatalf("subscriber received raw terminal query bytes: %q", subOut.String())
-	}
-	if !bytes.Contains(subOut.Bytes(), []byte("\x1b[?25h")) {
-		t.Fatalf("expected OSC 133;A to heal hidden cursor with ?25h, got %q", subOut.String())
+	if !bytes.Contains(subOut, []byte("\x1b[?25h")) {
+		t.Fatalf("expected OSC 133;A to heal hidden cursor with ?25h, got %q", string(subOut))
 	}
 
 	d.mu.Lock()
@@ -368,7 +362,8 @@ func TestAltScreenExitSyncsPrimaryForAttachedSub(t *testing.T) {
 	time.Sleep(40 * time.Millisecond)
 
 	// Attach a new vtMode client while alt screen is active.
-	sub := &daemonSub{id: 1, ch: make(chan daemonOutMsg, 64), vtMode: true, viewCols: 80, viewRows: 24}
+	sub := newDaemonSub(1, true)
+	sub.viewCols, sub.viewRows = 80, 24
 	d.mu.Lock()
 	d.subs[1] = sub
 	d.activeSubID = 1
@@ -381,17 +376,7 @@ func TestAltScreenExitSyncsPrimaryForAttachedSub(t *testing.T) {
 	pty.readCh <- []byte("\x1b[?1049lnewprompt$ ")
 	time.Sleep(40 * time.Millisecond)
 
-	var subOut bytes.Buffer
-	for {
-		select {
-		case m := <-sub.ch:
-			subOut.Write(m.data)
-		default:
-			goto drained
-		}
-	}
-drained:
-	got := subOut.String()
+	got := drainSubPendingForTest(sub)
 	if !strings.Contains(got, "line1") || !strings.Contains(got, "prompt$ nano") || !strings.Contains(got, "newprompt$") || !strings.Contains(got, "\x1b[5;12H") {
 		t.Fatalf("expected authoritative primary snapshot on alt-screen exit, got %q", got)
 	}
@@ -692,4 +677,131 @@ func TestMatchedSnapshotPreservesSoftWrapAcrossScreenAndScrollback(t *testing.T)
 			t.Fatalf("screen row %d mismatch after replay: got %q want %q", y, got, want)
 		}
 	}
+}
+
+func TestResizeEmulatorWithReflowHeightShrinkAndGrowMatchesConPTY(t *testing.T) {
+	emu := cvt.NewEmulator(80, 20)
+	defer emu.Close()
+	emu.SetScrollbackSize(1000)
+	wraps := newSoftWrapTracker(80, 20, 1000)
+
+	var sb strings.Builder
+	for i := 1; i <= 30; i++ {
+		sb.WriteString(fmt.Sprintf("LINE-%02d\r\n", i))
+	}
+	sb.WriteString("PS C:\\> ")
+	raw := []byte(sb.String())
+	_, _ = emu.Write(raw)
+	wraps.Feed(raw, emu.ScrollbackLen())
+
+	rowText := func(e *cvt.Emulator, y int) string {
+		var b strings.Builder
+		for x := 0; x < e.Width(); x++ {
+			if c := e.CellAt(x, y); c != nil && c.Width > 0 && c.Content != "" {
+				b.WriteString(c.Content)
+			} else if c == nil || c.Width != 0 {
+				b.WriteByte(' ')
+			}
+		}
+		return strings.TrimRight(b.String(), " ")
+	}
+
+	if cur := emu.CursorPosition(); cur.X != 8 || cur.Y != 19 {
+		t.Fatalf("initial cursor want (8,19) got (%d,%d)", cur.X, cur.Y)
+	}
+	if emu.ScrollbackLen() != 11 {
+		t.Fatalf("initial scrollback want 11 got %d", emu.ScrollbackLen())
+	}
+
+	// Shrink 80x20 -> 80x10: top 10 screen rows (LINE-12..LINE-21) must push to scrollback,
+	// keeping LINE-22..LINE-30 + "PS C:\> " on screen and cursor at (8,9).
+	resizeEmulatorWithReflow(emu, wraps, 80, 10)
+	if emu.ScrollbackLen() != 21 {
+		t.Fatalf("after shrink scrollback want 21 got %d", emu.ScrollbackLen())
+	}
+	if cur := emu.CursorPosition(); cur.X != 8 || cur.Y != 9 {
+		t.Fatalf("after shrink cursor want (8,9) got (%d,%d)", cur.X, cur.Y)
+	}
+	if got := rowText(emu, 0); got != "LINE-22" {
+		t.Fatalf("after shrink row 0 want LINE-22 got %q", got)
+	}
+	if got := rowText(emu, 9); got != "PS C:\\>" {
+		t.Fatalf("after shrink row 9 want 'PS C:\\>' got %q", got)
+	}
+
+	// Grow 80x10 -> 80x20: LINE-22..PS C:\> stays at rows 0..9, rows 10..19 stay blank,
+	// cursor stays at (8,9) — matching OpenConsole ConPTY so reconnect snapshots never
+	// place old history under the live prompt cursor.
+	resizeEmulatorWithReflow(emu, wraps, 80, 20)
+	if cur := emu.CursorPosition(); cur.X != 8 || cur.Y != 9 {
+		t.Fatalf("after grow cursor want (8,9) got (%d,%d)", cur.X, cur.Y)
+	}
+	if got := rowText(emu, 0); got != "LINE-22" || rowText(emu, 9) != "PS C:\\>" || rowText(emu, 10) != "" {
+		t.Fatalf("after grow unexpected screen rows: r0=%q r9=%q r10=%q", rowText(emu, 0), rowText(emu, 9), rowText(emu, 10))
+	}
+}
+
+func TestResizeEmulatorWithReflowWidthCJKAndSoftWrap(t *testing.T) {
+	emu := cvt.NewEmulator(12, 8)
+	defer emu.Close()
+	emu.SetScrollbackSize(100)
+	wraps := newSoftWrapTracker(12, 8, 100)
+
+	raw := []byte("echo abcd efgh\r\nabcdefghi中文字end")
+	_, _ = emu.Write(raw)
+	wraps.Feed(raw, emu.ScrollbackLen())
+
+	// Narrow 12x8 -> 7x8 -> widen 7x8 -> 24x8 and verify full logical reconstruction + cursor.
+	resizeEmulatorWithReflow(emu, wraps, 7, 8)
+	resizeEmulatorWithReflow(emu, wraps, 24, 8)
+
+	rowText := func(e *cvt.Emulator, y int) string {
+		var b strings.Builder
+		for x := 0; x < e.Width(); x++ {
+			if c := e.CellAt(x, y); c != nil && c.Width > 0 && c.Content != "" {
+				b.WriteString(c.Content)
+			} else if c == nil || c.Width != 0 {
+				b.WriteByte(' ')
+			}
+		}
+		return strings.TrimRight(b.String(), " ")
+	}
+	if got := rowText(emu, 0); got != "echo abcd efgh" {
+		t.Fatalf("row 0 after reflow want 'echo abcd efgh' got %q", got)
+	}
+	if got := rowText(emu, 1); got != "abcdefghi中文字end" {
+		t.Fatalf("row 1 after reflow want 'abcdefghi中文字end' got %q", got)
+	}
+	// Display width of "abcdefghi中文字end" = 9 + 6 + 3 = 18.
+	if cur := emu.CursorPosition(); cur.X != 18 || cur.Y != 1 {
+		t.Fatalf("cursor after reflow want (18,1) got (%d,%d)", cur.X, cur.Y)
+	}
+}
+
+func TestDaemonSubBurstCoalescesAndResyncsInsteadOfDropping(t *testing.T) {
+	sub := newDaemonSub(1, true)
+	chunk := bytes.Repeat([]byte("A"), 64*1024)
+	// Push 8 MiB (> maxSubPendingBytes = 4 MiB) without draining.
+	for i := 0; i < 128; i++ {
+		if !sub.enqueueData(uint64(i+1), chunk) {
+			t.Fatalf("vtMode subscriber must not be dropped on burst overflow (iter %d)", i)
+		}
+	}
+	sub.qMu.Lock()
+	resync := sub.needsResync
+	pend := len(sub.pendingData)
+	sub.qMu.Unlock()
+	if !resync || pend != 0 {
+		t.Fatalf("expected vtMode burst overflow to clear pendingData and set needsResync=true, got resync=%v pend=%d", resync, pend)
+	}
+	// A full snapshot supersedes needsResync cleanly.
+	if !sub.enqueueSnapshot(999, []byte("\x1b[2J\x1b[Hok")) {
+		t.Fatalf("expected enqueueSnapshot to succeed")
+	}
+	sub.qMu.Lock()
+	if sub.needsResync || string(sub.pendingData) != "\x1b[2J\x1b[Hok" {
+		sub.qMu.Unlock()
+		t.Fatalf("expected snapshot to clear needsResync and set pendingData")
+	}
+	sub.qMu.Unlock()
 }

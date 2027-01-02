@@ -103,6 +103,42 @@ func (t *softWrapTracker) Resize(w, h int) {
 	t.atPhantom = false
 }
 
+func (t *softWrapTracker) ResetFromReflow(w, h, curX, curY int, screenWrap, screenNonEmpty, sbWrap []bool) {
+	if t == nil {
+		return
+	}
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	t.w = w
+	t.h = h
+	t.scrollTop = 0
+	t.scrollBot = h - 1
+	t.curX = curX
+	t.curY = curY
+	if t.curX < 0 {
+		t.curX = 0
+	} else if t.curX >= w {
+		t.curX = w - 1
+	}
+	if t.curY < 0 {
+		t.curY = 0
+	} else if t.curY >= h {
+		t.curY = h - 1
+	}
+	t.atPhantom = false
+	t.screenWrap = make([]bool, h)
+	copy(t.screenWrap, screenWrap)
+	t.screenNonEmpty = make([]bool, h)
+	copy(t.screenNonEmpty, screenNonEmpty)
+	t.sbWrap = make([]bool, len(sbWrap))
+	copy(t.sbWrap, sbWrap)
+	t.sbHead = 0
+}
+
 // Feed advances the wrap tracker with raw PTY output and aligns scrollback length
 // with emu.ScrollbackLen() as a self-healing safeguard.
 func (t *softWrapTracker) Feed(data []byte, actualScrollbackLen int) {

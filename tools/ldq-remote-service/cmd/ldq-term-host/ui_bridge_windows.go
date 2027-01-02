@@ -7,6 +7,7 @@ import (
 	"flag"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 	"unsafe"
@@ -84,9 +85,14 @@ func waitSinglePipeClient(h windows.Handle, timeout time.Duration) error {
 	}
 	defer windows.CloseHandle(ev)
 
-	var ov windows.Overlapped
-	ov.HEvent = ev
-	cErr := windows.ConnectNamedPipe(h, &ov)
+	ov := &windows.Overlapped{HEvent: ev}
+	dummy := new(uint32)
+	var pinner runtime.Pinner
+	pinner.Pin(ov)
+	pinner.Pin(dummy)
+	defer pinner.Unpin()
+
+	cErr := windows.ConnectNamedPipe(h, ov)
 	if cErr == nil || errors.Is(cErr, windows.ERROR_PIPE_CONNECTED) {
 		return nil
 	}
@@ -99,15 +105,16 @@ func waitSinglePipeClient(h windows.Handle, timeout time.Duration) error {
 	}
 	res, wErr := windows.WaitForSingleObject(ev, ms)
 	if wErr != nil {
-		_, _, _ = procCancelIoEx.Call(uintptr(h), 0)
+		_, _, _ = procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(ov)))
+		_ = windows.GetOverlappedResult(h, ov, dummy, true)
 		return wErr
 	}
 	if res == uint32(windows.WAIT_TIMEOUT) {
-		_, _, _ = procCancelIoEx.Call(uintptr(h), 0)
+		_, _, _ = procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(ov)))
+		_ = windows.GetOverlappedResult(h, ov, dummy, true)
 		return errors.New("等待本机终端窗口连接超时")
 	}
-	var dummy uint32
-	if err := windows.GetOverlappedResult(h, &ov, &dummy, false); err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
+	if err := windows.GetOverlappedResult(h, ov, dummy, true); err != nil && !errors.Is(err, windows.ERROR_PIPE_CONNECTED) {
 		return err
 	}
 	return nil

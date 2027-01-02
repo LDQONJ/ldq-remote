@@ -1481,8 +1481,71 @@ private:
     repaint();
   }
 
+  void scheduleLocalBridgeReconnect() {
+    if (!localMode_ || !pipeDisconnected_) return;
+    static constexpr uint64_t kBridgeBackoffMs[] = {300, 800, 1500, 2500, 4000};
+    if (localBridgeRetryAttempt_ >= 10) {
+      localBridgeRetryAtMs_ = 0;
+      repaint();
+      return;
+    }
+    int idx = std::clamp(localBridgeRetryAttempt_, 0,
+                         static_cast<int>(sizeof(kBridgeBackoffMs) / sizeof(kBridgeBackoffMs[0])) - 1);
+    localBridgeRetryAtMs_ = nowMs() + kBridgeBackoffMs[idx];
+    localBridgeRetryAttempt_++;
+    repaint();
+  }
+
+  bool reconnectLocalBridge() {
+    if (!localMode_ || !pipeDisconnected_) return false;
+    std::wstring hostExe = findLocalTermHostExe();
+    if (hostExe.empty()) {
+      termLog("[pipe] local bridge recovery failed: ldq-term-host.exe not found");
+      scheduleLocalBridgeReconnect();
+      return false;
+    }
+    std::wstring newPipe = makeLocalPipeName();
+    if (!spawnLocalTermHostBridge(hostExe, newPipe, appTheme_, "")) {
+      termLog("[pipe] local bridge recovery failed: spawn serve-ui failed");
+      scheduleLocalBridgeReconnect();
+      return false;
+    }
+    pipe_.close();
+    if (!pipe_.connect(newPipe, hwnd_, 2500)) {
+      termLog("[pipe] local bridge recovery failed: connect timeout");
+      scheduleLocalBridgeReconnect();
+      return false;
+    }
+    pipeName_ = newPipe;
+    pipeDisconnected_ = false;
+    tunnelConnected_ = true;
+    routeBadge_ = L"本机";
+    localBridgeRetryAtMs_ = 0;
+    localBridgeRetryAttempt_ = 0;
+    termLog("[pipe] local bridge recovered");
+    for (auto& t : tabs_) {
+      if (!t->sessionId.empty() && t->status != TabStatus::Exited && t->status != TabStatus::Error) {
+        t->retryAttempt = 0;
+        t->retryAtMs = 0;
+        t->status = TabStatus::Connecting;
+        t->pendingAction = "attach";
+        sendOpenTab(t.get());
+      }
+    }
+    showToast(L"已恢复本机终端连接");
+    repaint();
+    return true;
+  }
+
   void retryNow() {
-    if (pipeDisconnected_) return;
+    if (pipeDisconnected_) {
+      if (localMode_) {
+        localBridgeRetryAttempt_ = 0;
+        localBridgeRetryAtMs_ = 0;
+        reconnectLocalBridge();
+      }
+      return;
+    }
     bool didAny = false;
     for (auto& t : tabs_) {
       if (t->status == TabStatus::Reconnecting && !t->sessionId.empty()) {
@@ -1641,7 +1704,7 @@ private:
         defaultUser_ = v.getString("defaultUsername");
         applyThemeAndScheme();
         updateWindowTitle();
-        requestSyncSessions(false);
+        requestSyncSessions(initSyncDone_);
         break;
       }
       case kMsgRouteStatus: {
@@ -3637,10 +3700,16 @@ private:
         st.showReconnectBanner = pipeDisconnected_ ||
                                  (act && act->status == TabStatus::Reconnecting) ||
                                  (!tabs_.empty() && initSyncDone_ && !tunnelConnected_);
-        st.reconnectShowRetry = !pipeDisconnected_;
+        st.reconnectShowRetry = !pipeDisconnected_ || localMode_;
         if (st.showReconnectBanner) {
           if (pipeDisconnected_) {
-            st.reconnectText = L"与 LDQ 远程主进程的终端通道已断开，请从主界面重新打开";
+            if (localMode_) {
+              st.reconnectText = (localBridgeRetryAtMs_ > 0)
+                                     ? L"本机终端宿主通道已断开，正在自动恢复..."
+                                     : L"本机终端宿主通道已断开，点击重试恢复";
+            } else {
+              st.reconnectText = L"与 LDQ 远程主进程的终端通道已断开，请从主界面重新打开";
+            }
           } else {
             std::string err = (act && act->status == TabStatus::Reconnecting) ? act->lastError : "";
             st.reconnectText = err.empty()
@@ -3706,8 +3775,9 @@ private:
         } else if (wp == kTimerAnim) {
           bool need = false;
           auto* act = getActiveTab();
-          if (!pipeDisconnected_ &&
-              ((act && act->status == TabStatus::Reconnecting) || (!tabs_.empty() && initSyncDone_ && !tunnelConnected_))) {
+          if ((!pipeDisconnected_ &&
+               ((act && act->status == TabStatus::Reconnecting) || (!tabs_.empty() && initSyncDone_ && !tunnelConnected_))) ||
+              (pipeDisconnected_ && localMode_ && localBridgeRetryAtMs_ > 0)) {
             spinnerAngle_ += 0.35f;
             need = true;
           }
@@ -3719,7 +3789,12 @@ private:
         } else if (wp == kTimerBgSync) {
           if (!pipeDisconnected_ && initSyncDone_ && !IsIconic(hwnd)) requestSyncSessions(true);
         } else if (wp == kTimerReconnect) {
-          if (!pipeDisconnected_) {
+          if (pipeDisconnected_) {
+            if (localMode_ && localBridgeRetryAtMs_ > 0 && nowMs() >= localBridgeRetryAtMs_) {
+              localBridgeRetryAtMs_ = 0;
+              reconnectLocalBridge();
+            }
+          } else {
             uint64_t now = nowMs();
             for (auto& t : tabs_) {
               if (t->status == TabStatus::Reconnecting && t->retryAtMs > 0 && now >= t->retryAtMs) {
@@ -3778,8 +3853,21 @@ private:
         routeBadge_.clear();
         termLog("[pipe] EOF reason=" + pipe_.lastFailReason() +
                 " err=" + std::to_string(static_cast<unsigned long>(wp)));
-        showToast(localMode_ ? L"与本机终端宿主的连接已断开" : L"与主进程的终端通道已断开");
-        repaint();
+        if (localMode_) {
+          for (auto& t : tabs_) {
+            if (!t->sessionId.empty() &&
+                (t->status == TabStatus::Connected || t->status == TabStatus::Connecting)) {
+              t->status = TabStatus::Reconnecting;
+              t->retryAttempt = 0;
+              t->retryAtMs = 0;
+            }
+          }
+          localBridgeRetryAttempt_ = 0;
+          scheduleLocalBridgeReconnect();
+        } else {
+          showToast(L"与主进程的终端通道已断开");
+          repaint();
+        }
         return 0;
 
       case WM_COPYDATA: {
@@ -4709,6 +4797,8 @@ private:
   std::wstring routeBadge_;
   bool tunnelConnected_ = false;
   bool pipeDisconnected_ = false;
+  uint64_t localBridgeRetryAtMs_ = 0;
+  int localBridgeRetryAttempt_ = 0;
   bool hasSavedCreds_ = false;
   std::string savedUser_;
   std::string savedDomain_;

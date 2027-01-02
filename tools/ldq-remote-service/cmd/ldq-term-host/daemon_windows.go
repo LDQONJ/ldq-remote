@@ -79,28 +79,34 @@ func (d *winSessionDaemon) serve() {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		var ov windows.Overlapped
-		ov.HEvent = ev
-		cErr := windows.ConnectNamedPipe(h, &ov)
+		ov := &windows.Overlapped{HEvent: ev}
+		dummy := new(uint32)
+		var pinner runtime.Pinner
+		pinner.Pin(ov)
+		pinner.Pin(dummy)
+		cErr := windows.ConnectNamedPipe(h, ov)
 		connected := false
 		if cErr == nil || errors.Is(cErr, windows.ERROR_PIPE_CONNECTED) {
 			connected = true
 		} else if errors.Is(cErr, windows.ERROR_IO_PENDING) {
 			stopHandle := make(chan struct{})
+			cancelDone := make(chan struct{})
 			go func() {
+				defer close(cancelDone)
 				select {
 				case <-d.stopCh:
-					_, _, _ = procCancelIoEx.Call(uintptr(h), 0)
+					_, _, _ = procCancelIoEx.Call(uintptr(h), uintptr(unsafe.Pointer(ov)))
 				case <-stopHandle:
 				}
 			}()
-			var dummy uint32
-			gErr := windows.GetOverlappedResult(h, &ov, &dummy, true)
+			gErr := windows.GetOverlappedResult(h, ov, dummy, true)
 			close(stopHandle)
-			if gErr == nil {
+			<-cancelDone
+			if gErr == nil || errors.Is(gErr, windows.ERROR_PIPE_CONNECTED) {
 				connected = true
 			}
 		}
+		pinner.Unpin()
 		_ = windows.CloseHandle(ev)
 		if !connected {
 			_ = windows.CloseHandle(h)

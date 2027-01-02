@@ -16,7 +16,11 @@ import (
 	"github.com/charmbracelet/x/ansi"
 )
 
-const vtSnapshotChunkBytes = 32 * 1024
+const (
+	vtSnapshotChunkBytes = 32 * 1024
+	maxSubPendingBytes   = 4 * 1024 * 1024
+	maxSubSnapshotBytes  = 16 * 1024 * 1024
+)
 
 type daemonPTYMeta struct {
 	ShellID        string
@@ -41,17 +45,8 @@ type daemonPTYProc interface {
 	Meta() daemonPTYMeta
 }
 
-type daemonOutMsg struct {
-	msgType  byte
-	seqEnd   uint64
-	data     []byte
-	title    string
-	exitCode int
-}
-
 type daemonSub struct {
 	id               uint64
-	ch               chan daemonOutMsg
 	closed           atomic.Bool
 	onDetach         atomic.Pointer[func()]
 	vtMode           bool
@@ -61,6 +56,31 @@ type daemonSub struct {
 	framedPrev       *framedScreenState
 	framedDirty      bool
 	needsPrimarySync bool
+
+	qMu          sync.Mutex
+	wakeCh       chan struct{}
+	pendingData  []byte
+	pendingSeq   uint64
+	needsResync  bool
+	hasTitle     bool
+	pendingTitle string
+	hasExit      bool
+	exitCode     int
+}
+
+func newDaemonSub(id uint64, vtMode bool) *daemonSub {
+	return &daemonSub{
+		id:     id,
+		vtMode: vtMode,
+		wakeCh: make(chan struct{}, 1),
+	}
+}
+
+func (s *daemonSub) signalWake() {
+	select {
+	case s.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 func (s *daemonSub) setOnDetach(fn func()) {
@@ -75,16 +95,93 @@ func (s *daemonSub) setOnDetach(fn func()) {
 	}
 }
 
-func (s *daemonSub) trySend(msg daemonOutMsg) bool {
-	if s == nil || s.closed.Load() {
-		return false
-	}
-	select {
-	case s.ch <- msg:
+func (s *daemonSub) enqueueData(seqEnd uint64, data []byte) bool {
+	if s == nil || len(data) == 0 {
 		return true
-	default:
+	}
+	s.qMu.Lock()
+	if s.closed.Load() {
+		s.qMu.Unlock()
 		return false
 	}
+	if s.needsResync {
+		s.pendingSeq = seqEnd
+		s.qMu.Unlock()
+		s.signalWake()
+		return true
+	}
+	if len(s.pendingData)+len(data) > maxSubPendingBytes {
+		if s.vtMode {
+			// Instead of kicking a live vtMode subscriber off with EOF during bursty output,
+			// coalesce by dropping stale bytes and scheduling a clean full VT resync.
+			s.pendingData = s.pendingData[:0]
+			s.pendingSeq = seqEnd
+			s.needsResync = true
+			s.qMu.Unlock()
+			s.signalWake()
+			return true
+		}
+		s.qMu.Unlock()
+		return false
+	}
+	s.pendingData = append(s.pendingData, data...)
+	s.pendingSeq = seqEnd
+	s.qMu.Unlock()
+	s.signalWake()
+	return true
+}
+
+func (s *daemonSub) enqueueSnapshot(seqEnd uint64, data []byte) bool {
+	if s == nil || len(data) == 0 {
+		return true
+	}
+	if len(data) > maxSubSnapshotBytes {
+		return false
+	}
+	s.qMu.Lock()
+	if s.closed.Load() {
+		s.qMu.Unlock()
+		return false
+	}
+	// A full VT snapshot supersedes any queued incremental output.
+	if cap(s.pendingData) >= len(data) {
+		s.pendingData = s.pendingData[:len(data)]
+		copy(s.pendingData, data)
+	} else {
+		s.pendingData = make([]byte, len(data))
+		copy(s.pendingData, data)
+	}
+	s.pendingSeq = seqEnd
+	s.needsResync = false
+	s.qMu.Unlock()
+	s.signalWake()
+	return true
+}
+
+func (s *daemonSub) enqueueTitle(title string) {
+	if s == nil || s.closed.Load() {
+		return
+	}
+	s.qMu.Lock()
+	if !s.closed.Load() {
+		s.hasTitle = true
+		s.pendingTitle = title
+	}
+	s.qMu.Unlock()
+	s.signalWake()
+}
+
+func (s *daemonSub) enqueueExit(code int) {
+	if s == nil {
+		return
+	}
+	s.qMu.Lock()
+	if !s.closed.Load() {
+		s.hasExit = true
+		s.exitCode = code
+	}
+	s.qMu.Unlock()
+	s.signalWake()
 }
 
 type sessionDaemon struct {
@@ -269,7 +366,7 @@ func (d *sessionDaemon) setCustomTitle(raw string) termhostproto.SessionMeta {
 	d.mu.Unlock()
 
 	for _, sub := range subs {
-		sub.trySend(daemonOutMsg{msgType: termhostproto.MsgTitle, title: nextTitle})
+		sub.enqueueTitle(nextTitle)
 	}
 	return meta
 }
@@ -278,18 +375,7 @@ func (d *sessionDaemon) enqueueBytesLocked(sub *daemonSub, data []byte, baseSeq 
 	if len(data) == 0 {
 		return true
 	}
-	for off := 0; off < len(data); off += vtSnapshotChunkBytes {
-		end := off + vtSnapshotChunkBytes
-		if end > len(data) {
-			end = len(data)
-		}
-		chunk := make([]byte, end-off)
-		copy(chunk, data[off:end])
-		if !sub.trySend(daemonOutMsg{msgType: termhostproto.MsgData, seqEnd: baseSeq, data: chunk}) {
-			return false
-		}
-	}
-	return true
+	return sub.enqueueSnapshot(baseSeq, data)
 }
 
 func (d *sessionDaemon) notifyDirty() {
@@ -349,8 +435,7 @@ func (d *sessionDaemon) activateSubLocked(sub *daemonSub, skipSelfSend, preserve
 	if dimChanged {
 		d.cols = c
 		d.rows = r
-		d.emu.Resize(int(c), int(r))
-		d.wraps.Resize(int(c), int(r))
+		resizeEmulatorWithReflow(d.emu, d.wraps, int(c), int(r))
 		needResize = true
 		resizeW = c
 		resizeH = r
@@ -441,7 +526,7 @@ func (d *sessionDaemon) detachSub(sub *daemonSub) {
 	d.mu.Unlock()
 
 	if sub.closed.CompareAndSwap(false, true) {
-		close(sub.ch)
+		sub.signalWake()
 		if p := sub.onDetach.Swap(nil); p != nil {
 			(*p)()
 		}
@@ -503,7 +588,7 @@ func (d *sessionDaemon) flushFramedSubs() {
 		sub.framedDirty = false
 		frame, next := renderFramedFrame(d.emu, int(sub.viewCols), int(sub.viewRows), sub.framedPrev, d.modes)
 		sub.framedPrev = next
-		if len(frame) > 0 && !d.enqueueBytesLocked(sub, frame, seqNow) {
+		if len(frame) > 0 && !sub.enqueueData(seqNow, frame) {
 			dropped = append(dropped, sub)
 		}
 	}
@@ -647,7 +732,7 @@ func (d *sessionDaemon) readLoop() {
 						continue
 					}
 				} else if len(outChunk) > 0 {
-					if !sub.trySend(daemonOutMsg{msgType: termhostproto.MsgData, seqEnd: seqEnd, data: outChunk}) {
+					if !sub.enqueueData(seqEnd, outChunk) {
 						dropped = append(dropped, sub)
 						continue
 					}
@@ -662,7 +747,7 @@ func (d *sessionDaemon) readLoop() {
 				d.detachSub(ds)
 			}
 			for _, sub := range titleSubs {
-				sub.trySend(daemonOutMsg{msgType: termhostproto.MsgTitle, title: newTitle})
+				sub.enqueueTitle(newTitle)
 			}
 			if needFramedFlush {
 				d.notifyDirty()
@@ -689,7 +774,7 @@ func (d *sessionDaemon) readLoop() {
 	d.mu.Unlock()
 
 	for _, sub := range subs {
-		sub.trySend(daemonOutMsg{msgType: termhostproto.MsgExit, exitCode: code})
+		sub.enqueueExit(code)
 	}
 	if len(subs) == 0 {
 		d.requestStop()
@@ -856,10 +941,6 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 
 	case "attach":
 		vtMode := strings.EqualFold(strings.TrimSpace(req.RenderMode), "vt")
-		chCap := 256
-		if vtMode {
-			chCap = 2048
-		}
 
 		d.mu.Lock()
 		exited := d.state != "running"
@@ -877,11 +958,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 			replayBase = endSeq
 			if !exited {
 				d.subSeq++
-				sub = &daemonSub{
-					id:     d.subSeq,
-					ch:     make(chan daemonOutMsg, chCap),
-					vtMode: true,
-				}
+				sub = newDaemonSub(d.subSeq, true)
 				d.subs[sub.id] = sub
 				if req.Cols > 0 && req.Rows > 0 {
 					sub.viewCols, sub.viewRows = termhostproto.ClampSize(req.Cols, req.Rows)
@@ -905,7 +982,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 			replay, replayBase, endSeq = d.ring.SnapshotFrom(req.LastSeq)
 			if !exited {
 				d.subSeq++
-				sub = &daemonSub{id: d.subSeq, ch: make(chan daemonOutMsg, chCap)}
+				sub = newDaemonSub(d.subSeq, false)
 				d.subs[sub.id] = sub
 			}
 		}
@@ -984,8 +1061,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 			if changed {
 				d.cols = c
 				d.rows = r
-				d.emu.Resize(int(c), int(r))
-		d.wraps.Resize(int(c), int(r))
+				resizeEmulatorWithReflow(d.emu, d.wraps, int(c), int(r))
 				d.lastActiveMs = time.Now().UnixMilli()
 			}
 			d.mu.Unlock()
@@ -998,30 +1074,93 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			// Always close pipe when writer exits (including slow-subscriber detach closing
-			// sub.ch) so ReadFrame unblocks and clients reconnect instead of hanging silently.
 			defer func() {
 				_ = pipe.Close()
 			}()
-			for msg := range sub.ch {
-				switch msg.msgType {
-				case termhostproto.MsgData:
-					frame := make([]byte, 8+len(msg.data))
-					binary.BigEndian.PutUint64(frame[:8], msg.seqEnd)
-					copy(frame[8:], msg.data)
+			writeDataChunks := func(seqEnd uint64, data []byte) error {
+				for off := 0; off < len(data); off += vtSnapshotChunkBytes {
+					end := off + vtSnapshotChunkBytes
+					if end > len(data) {
+						end = len(data)
+					}
+					chunk := data[off:end]
+					frame := make([]byte, 8+len(chunk))
+					binary.BigEndian.PutUint64(frame[:8], seqEnd)
+					copy(frame[8:], chunk)
 					if err := writeOut(termhostproto.MsgData, frame); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			for {
+				sub.qMu.Lock()
+				resync := sub.needsResync
+				if resync {
+					sub.needsResync = false
+					sub.pendingData = sub.pendingData[:0]
+				}
+				var data []byte
+				var dataSeq uint64
+				if !resync && len(sub.pendingData) > 0 {
+					data = sub.pendingData
+					dataSeq = sub.pendingSeq
+					sub.pendingData = nil
+				}
+				hasTitle := sub.hasTitle
+				title := sub.pendingTitle
+				sub.hasTitle = false
+				hasExit := sub.hasExit
+				exitCode := sub.exitCode
+				closed := sub.closed.Load()
+				sub.qMu.Unlock()
+
+				if resync {
+					d.mu.Lock()
+					var snap []byte
+					snapSeq := d.ring.EndSeq()
+					if d.state == "running" && !sub.closed.Load() {
+						if sub.isFramed {
+							sub.framedPrev = nil
+							frame, next := renderFramedFrame(d.emu, int(sub.viewCols), int(sub.viewRows), nil, d.modes)
+							sub.framedPrev = next
+							snap = frame
+						} else {
+							snap = renderMatchedSnapshotWithWraps(d.emu, d.modes, d.wraps)
+							if osc := d.suggest.CurrentOSCBytes(); len(osc) > 0 {
+								snap = append(snap, osc...)
+							}
+						}
+					}
+					d.mu.Unlock()
+					if len(snap) > 0 {
+						if err := writeDataChunks(snapSeq, snap); err != nil {
+							return
+						}
+					}
+				} else if len(data) > 0 {
+					if err := writeDataChunks(dataSeq, data); err != nil {
 						return
 					}
-				case termhostproto.MsgTitle:
-					if err := writeOut(termhostproto.MsgTitle, []byte(msg.title)); err != nil {
+				}
+				if hasTitle {
+					if err := writeOut(termhostproto.MsgTitle, []byte(title)); err != nil {
 						return
 					}
-				case termhostproto.MsgExit:
+				}
+				if hasExit {
 					var codeBuf [4]byte
-					binary.BigEndian.PutUint32(codeBuf[:], uint32(int32(msg.exitCode)))
+					binary.BigEndian.PutUint32(codeBuf[:], uint32(int32(exitCode)))
 					_ = writeOut(termhostproto.MsgExit, codeBuf[:])
 					return
 				}
+				if closed {
+					return
+				}
+				if resync || len(data) > 0 || hasTitle {
+					continue
+				}
+				<-sub.wakeCh
 			}
 		}()
 
@@ -1062,7 +1201,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 						d.detachSub(ds)
 					}
 					for _, cs := range clearSubs {
-						cs.trySend(daemonOutMsg{msgType: termhostproto.MsgData, seqEnd: clearSeq, data: clearOSC})
+						cs.enqueueData(clearSeq, clearOSC)
 					}
 					if claimResize {
 						if d.syncPTYSize() {
@@ -1103,8 +1242,7 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 						if changed {
 							d.cols = c
 							d.rows = r
-							d.emu.Resize(int(c), int(r))
-		d.wraps.Resize(int(c), int(r))
+							resizeEmulatorWithReflow(d.emu, d.wraps, int(c), int(r))
 							d.lastActiveMs = time.Now().UnixMilli()
 						}
 						d.mu.Unlock()

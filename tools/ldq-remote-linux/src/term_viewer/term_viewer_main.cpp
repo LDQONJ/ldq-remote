@@ -1391,6 +1391,8 @@ class TermViewerApp {
 
   UnixSocketClient client_;
   pid_t local_bridge_pid_ = -1;
+  bool backend_disconnected_ = false;
+  int local_bridge_retry_attempt_ = 0;
   std::string local_bridge_sock_;
   int local_ctl_fd_ = -1;
   std::string local_ctl_sock_;
@@ -5057,6 +5059,11 @@ class TermViewerApp {
   }
 
   void retryActiveTab() {
+    if (backend_disconnected_ && local_mode) {
+      local_bridge_retry_attempt_ = 0;
+      reconnectLocalBridge();
+      return;
+    }
     auto* t = activeTab();
     if (!t) return;
     t->status = TabStatus::Connecting;
@@ -5064,6 +5071,42 @@ class TermViewerApp {
     t->last_error.clear();
     updateBanner();
     sendOpenTabReq(t, t->session_id.empty() ? "create" : "attach");
+  }
+
+  void reconnectLocalBridge() {
+    if (!local_mode || !backend_disconnected_ || shutting_down_) return;
+    client_.stop();
+    if (local_bridge_pid_ > 0) {
+      kill(local_bridge_pid_, SIGTERM);
+      int status = 0;
+      waitpid(local_bridge_pid_, &status, WNOHANG);
+      local_bridge_pid_ = -1;
+    }
+    if (!local_bridge_sock_.empty()) {
+      unlink(local_bridge_sock_.c_str());
+      local_bridge_sock_.clear();
+    }
+    if (!spawnLocalHostBridge()) {
+      ++local_bridge_retry_attempt_;
+      updateBanner();
+      return;
+    }
+    backend_disconnected_ = false;
+    local_bridge_retry_attempt_ = 0;
+    client_.start(
+        sock_path,
+        [this](uint8_t mt, std::vector<uint8_t> payload) {
+          InboundMsg m;
+          m.msg_type = mt;
+          m.payload = std::move(payload);
+          enqueueInbound(std::move(m));
+        },
+        [this](std::string reason) {
+          InboundMsg m;
+          m.disconnected = true;
+          m.reason = std::move(reason);
+          enqueueInbound(std::move(m));
+        });
   }
 
   void updateWindowTitle() {
@@ -5577,13 +5620,19 @@ class TermViewerApp {
   }
 
   void handleBackendDisconnected(const std::string& reason) {
+    backend_disconnected_ = true;
     route_connected_ = false;
     route_label_ = "已断开";
     updateStatusPill();
     for (auto& t : tabs_) {
       if (t->status == TabStatus::Connected || t->status == TabStatus::Connecting) {
-        t->status = TabStatus::Error;
-        t->last_error = reason.empty() ? "终端后端已断开" : reason;
+        if (local_mode) {
+          t->status = TabStatus::Reconnecting;
+          t->last_error = "本机终端宿主通道已断开";
+        } else {
+          t->status = TabStatus::Error;
+          t->last_error = reason.empty() ? "终端后端已断开" : reason;
+        }
       }
     }
     updateBanner();
@@ -5671,7 +5720,17 @@ class TermViewerApp {
         }
         updateWindowTitle();
         updateStatusPill();
-        client_.send_json(kMsgSyncSessions, "{\"passive\":false}");
+        client_.send_json(kMsgSyncSessions, tabs_.empty() ? "{\"passive\":false}" : "{\"passive\":true}");
+        if (!tabs_.empty()) {
+          for (auto& t : tabs_) {
+            if (!t->session_id.empty() && t->status == TabStatus::Reconnecting) {
+              t->status = TabStatus::Connecting;
+              t->last_error.clear();
+              sendOpenTabReq(t.get(), "attach");
+            }
+          }
+          updateBanner();
+        }
         break;
       }
 
@@ -6892,6 +6951,10 @@ class TermViewerApp {
   static gboolean onReconnectTimer(gpointer data) {
     auto* self = static_cast<TermViewerApp*>(data);
     if (self->shutting_down_) return G_SOURCE_REMOVE;
+    if (self->backend_disconnected_ && self->local_mode && self->local_bridge_retry_attempt_ < 8) {
+      self->reconnectLocalBridge();
+      return G_SOURCE_CONTINUE;
+    }
     if (self->client_.is_connected()) {
       for (auto& t : self->tabs_) {
         if (t->status == TabStatus::Reconnecting) {

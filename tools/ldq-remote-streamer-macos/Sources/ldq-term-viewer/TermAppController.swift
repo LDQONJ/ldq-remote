@@ -270,6 +270,8 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var routeBadge: String = ""
     private var tunnelConnected = false
     private var pipeDisconnected = false
+    private var localBridgeRetryAt: Date?
+    private var localBridgeRetryAttempt = 0
     private var initSyncDone = false
 
     private var hasSavedCreds = false
@@ -522,6 +524,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         animTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
             guard let self else { return }
             let needsSpin = (!self.pipeDisconnected && !self.tunnelConnected)
+                || (self.pipeDisconnected && self.localMode && self.localBridgeRetryAt != nil)
                 || self.tabs.contains(where: { $0.status == .connecting || $0.status == .reconnecting })
             if needsSpin {
                 self.spinnerAngle += 0.28
@@ -662,7 +665,14 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         canvas.delegate = self
         hud.delegate = self
         banner.onRetry = { [weak self] in
-            self?.requestSyncSessions(passive: false)
+            guard let self else { return }
+            if self.pipeDisconnected && self.localMode {
+                self.localBridgeRetryAttempt = 0
+                self.localBridgeRetryAt = nil
+                self.reconnectLocalBridge()
+                return
+            }
+            self.requestSyncSessions(passive: false)
         }
         banner.isHidden = true
         toastView.isHidden = true
@@ -880,8 +890,15 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private func refreshBanner() {
         if pipeDisconnected {
             banner.isHidden = false
-            banner.update(text: "与 LDQ 远程主进程的终端通道已断开，请从主界面重新打开",
-                          showRetry: false, isLight: appTheme == "light", spinnerAngle: spinnerAngle)
+            if localMode {
+                let txt = (localBridgeRetryAt != nil)
+                    ? "本机终端宿主通道已断开，正在自动恢复..."
+                    : "本机终端宿主通道已断开，点击重试恢复"
+                banner.update(text: txt, showRetry: true, isLight: appTheme == "light", spinnerAngle: spinnerAngle)
+            } else {
+                banner.update(text: "与 LDQ 远程主进程的终端通道已断开，请从主界面重新打开",
+                              showRetry: false, isLight: appTheme == "light", spinnerAngle: spinnerAngle)
+            }
             return
         }
         if !tunnelConnected && initSyncDone {
@@ -995,7 +1012,7 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         savedDomain = (v["savedDomain"] as? String) ?? ""
         defaultUsername = (v["defaultUsername"] as? String) ?? ""
         refreshUI()
-        requestSyncSessions(passive: false)
+        requestSyncSessions(passive: initSyncDone)
     }
 
     private func handleRouteStatus(_ v: [String: Any]) {
@@ -1548,8 +1565,59 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         refreshBanner()
     }
 
+    private func scheduleLocalBridgeReconnect() {
+        guard localMode && pipeDisconnected else { return }
+        let backoffs: [TimeInterval] = [0.35, 0.8, 1.5, 2.5, 4.0]
+        if localBridgeRetryAttempt >= 10 {
+            localBridgeRetryAt = nil
+            refreshBanner()
+            return
+        }
+        let idx = min(localBridgeRetryAttempt, backoffs.count - 1)
+        localBridgeRetryAt = Date().addingTimeInterval(backoffs[idx])
+        localBridgeRetryAttempt += 1
+        refreshBanner()
+    }
+
+    private func reconnectLocalBridge() {
+        guard localMode && pipeDisconnected else { return }
+        if let proc = localBridgeProcess, proc.isRunning {
+            proc.terminate()
+        }
+        localBridgeProcess = nil
+        if !localBridgeSocketPath.isEmpty {
+            _ = unlink(localBridgeSocketPath)
+            localBridgeSocketPath = ""
+        }
+        socketPath = ""
+        guard spawnLocalHostBridgeIfNeeded(), socket.connect(socketPath: socketPath, timeoutMs: 2500) else {
+            TermLog.write("[pipe] local bridge recovery failed reason=\(socket.lastFailReason) err=\(socket.lastErrno)")
+            scheduleLocalBridgeReconnect()
+            return
+        }
+        pipeDisconnected = false
+        tunnelConnected = true
+        routeBadge = "本机"
+        localBridgeRetryAt = nil
+        localBridgeRetryAttempt = 0
+        TermLog.write("[pipe] local bridge recovered socket=\(socketPath)")
+        for tab in tabs where !tab.sessionId.isEmpty && tab.status != .exited && tab.status != .error {
+            tab.reconnectAttempt = 0
+            tab.nextRetryAt = nil
+            attachTab(tab)
+        }
+        showToast("已恢复本机终端连接")
+        refreshUI()
+    }
+
     private func tickReconnect() {
-        guard !pipeDisconnected else { return }
+        if pipeDisconnected {
+            if localMode, let retryAt = localBridgeRetryAt, Date() >= retryAt {
+                localBridgeRetryAt = nil
+                reconnectLocalBridge()
+            }
+            return
+        }
         let now = Date()
         for tab in tabs where tab.status == .reconnecting && !tab.sessionId.isEmpty {
             if let retryAt = tab.nextRetryAt, now >= retryAt {
@@ -1564,6 +1632,19 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         pipeDisconnected = true
         tunnelConnected = false
         routeBadge = ""
+        if localMode {
+            for tab in tabs {
+                tab.nextRetryAt = nil
+                if !tab.sessionId.isEmpty && (tab.status == .connecting || tab.status == .connected) {
+                    tab.status = .reconnecting
+                    tab.reconnectAttempt = 0
+                }
+            }
+            localBridgeRetryAttempt = 0
+            scheduleLocalBridgeReconnect()
+            refreshUI()
+            return
+        }
         reconnectTimer?.invalidate()
         bgSyncTimer?.invalidate()
         animTimer?.invalidate()
