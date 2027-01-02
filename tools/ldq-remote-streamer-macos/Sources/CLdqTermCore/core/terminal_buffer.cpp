@@ -142,6 +142,32 @@ void TerminalBuffer::sendUnichar(uint32_t cp, int vtermMod) {
       if (n > 0 && onOutput_) onOutput_(seq, static_cast<size_t>(n));
       return;
     }
+    if ((vtermMod & VTERM_MOD_ALT) && !(vtermMod & VTERM_MOD_CTRL)) {
+      // Once ConPTY has seen any win32-input-mode sequence, its InputStateMachineEngine
+      // disables the 2-byte ESC+<char> flush heuristic. Raw ESC followed by a VT sequence
+      // introducer (CSI '[', OSC ']', SS3 'O', DCS 'P', SOS 'X', PM '^', APC '_') would
+      // leave ConPTY's parser stuck outside Ground, stalling or swallowing subsequent keys.
+      int vk = 0;
+      int sc = 0;
+      switch (cp) {
+        case '[': vk = 0xDB; sc = 26; break; // VK_OEM_4
+        case ']': vk = 0xDD; sc = 27; break; // VK_OEM_6
+        case 'O': vk = 'O';  sc = 24; break;
+        case 'P': vk = 'P';  sc = 25; break;
+        case 'X': vk = 'X';  sc = 45; break;
+        case '^': vk = '6';  sc = 7;  break;
+        case '_': vk = 0xBD; sc = 12; break; // VK_OEM_MINUS
+        default: break;
+      }
+      if (vk != 0) {
+        char seq[64];
+        int n = std::snprintf(seq, sizeof(seq), "\x1b[%d;%d;%u;1;%d;1_\x1b[%d;%d;%u;0;%d;1_",
+                              vk, sc, static_cast<unsigned>(cp), cs,
+                              vk, sc, static_cast<unsigned>(cp), cs);
+        if (n > 0 && onOutput_) onOutput_(seq, static_cast<size_t>(n));
+        return;
+      }
+    }
   }
   vterm_keyboard_unichar(vt_, cp, static_cast<VTermModifier>(vtermMod));
 }
@@ -175,7 +201,10 @@ void TerminalBuffer::sendKey(int vtermKey, int vtermMod) {
       }
       return;
     }
-    if (vtermKey == VTERM_KEY_BACKSPACE && (vtermMod & VTERM_MOD_SHIFT)) {
+    if (vtermKey == VTERM_KEY_BACKSPACE && (vtermMod & (VTERM_MOD_SHIFT | VTERM_MOD_ALT))) {
+      // Once ConPTY has seen any win32-input-mode sequence, raw ESC+DEL (\x1b\x7f) for
+      // Alt+Backspace hits StateMachine::_EventEscape(DEL)->_ActionIgnore() without returning
+      // to Ground and stays cached until the next keystroke. Encode via win32-input-mode.
       int uc = (vtermMod & VTERM_MOD_CTRL) ? 127 : 8;
       char seq[64];
       int n = std::snprintf(seq, sizeof(seq), "\x1b[8;14;%d;1;%d;1_\x1b[8;14;%d;0;%d;1_", uc, cs, uc, cs);

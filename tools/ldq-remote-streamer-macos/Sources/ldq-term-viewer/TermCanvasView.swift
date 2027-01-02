@@ -930,7 +930,7 @@ final class TermCanvasView: NSView, NSTextInputClient {
 
         // Intercept Backspace directly to match Windows Terminal & pwsh (`Ctrl+Backspace` -> 0x08).
         if event.keyCode == 51 {
-            if hasShift && !hasOpt && st.win32InputMode {
+            if (hasShift || hasOpt) && st.win32InputMode {
                 buffer.sendKey(LDQ_TERM_KEY_BACKSPACE, mod: mod)
             } else if hasCtrl && hasOpt {
                 delegate?.canvasDidSendBytes(Data([0x1B, 0x08]))
@@ -1038,9 +1038,13 @@ final class TermCanvasView: NSView, NSTextInputClient {
         if hasOpt && !hasCtrl && !hasCmd,
            let ch = event.charactersIgnoringModifiers?.unicodeScalars.first,
            ch.value >= 0x20 && ch.value <= 0x7E {
-            var bytes = Data([0x1B])
-            bytes.append(UInt8(ch.value))
-            delegate?.canvasDidSendBytes(bytes)
+            if st.win32InputMode {
+                buffer.sendUnichar(ch, mod: mod)
+            } else {
+                var bytes = Data([0x1B])
+                bytes.append(UInt8(ch.value))
+                delegate?.canvasDidSendBytes(bytes)
+            }
             return
         }
 

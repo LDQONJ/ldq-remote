@@ -1446,9 +1446,40 @@ public final class TerminalView extends View {
                 }
             }
 
+            // Once ConPTY has seen any win32-input-mode sequence, raw ESC followed by a VT
+            // sequence introducer ('[', ']', 'O', 'P', 'X', '^', '_') leaves ConPTY's parser
+            // stuck outside Ground, stalling or swallowing subsequent keys.
+            TerminalEmulator term = mTermSession.getEmulator();
+            if (term != null && term.isWin32InputMode() && altDown && !controlDown) {
+                String w32 = encodeWin32AltIntroducer(codePoint, mClient.readShiftKey());
+                if (w32 != null) {
+                    mTermSession.write(w32);
+                    return;
+                }
+            }
+
             // If left alt, send escape before the code point to make e.g. Alt+B and Alt+F work in readline:
             mTermSession.writeCodePoint(altDown, codePoint);
         }
+    }
+
+    private static String encodeWin32AltIntroducer(int codePoint, boolean shiftHeld) {
+        final int vk;
+        final int sc;
+        final boolean impliedShift;
+        switch (codePoint) {
+            case '[': vk = 0xDB; sc = 26; impliedShift = false; break;
+            case ']': vk = 0xDD; sc = 27; impliedShift = false; break;
+            case 'O': vk = 'O';  sc = 24; impliedShift = true;  break;
+            case 'P': vk = 'P';  sc = 25; impliedShift = true;  break;
+            case 'X': vk = 'X';  sc = 45; impliedShift = true;  break;
+            case '^': vk = '6';  sc = 7;  impliedShift = true;  break;
+            case '_': vk = 0xBD; sc = 12; impliedShift = true;  break;
+            default: return null;
+        }
+        int cs = 0x0002 | ((shiftHeld || impliedShift) ? 0x0010 : 0);
+        return "\u001b[" + vk + ";" + sc + ";" + codePoint + ";1;" + cs + ";1_"
+            + "\u001b[" + vk + ";" + sc + ";" + codePoint + ";0;" + cs + ";1_";
     }
 
     /** Input the specified keyCode if applicable and return if the input was consumed. */
@@ -1497,7 +1528,7 @@ public final class TerminalView extends View {
                 mTermSession.write("\u001b[27;1;27;1;0;1_\u001b[27;1;27;0;0;1_");
                 return true;
             }
-            if (keyCode == KeyEvent.KEYCODE_DEL && shift) {
+            if (keyCode == KeyEvent.KEYCODE_DEL && (shift || alt)) {
                 int uc = ctrl ? 127 : 8;
                 mTermSession.write("\u001b[8;14;" + uc + ";1;" + cs + ";1_\u001b[8;14;" + uc + ";0;" + cs + ";1_");
                 return true;

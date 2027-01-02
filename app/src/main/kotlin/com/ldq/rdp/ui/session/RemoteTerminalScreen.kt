@@ -1606,6 +1606,13 @@ internal fun RemoteTerminalScreen(
         termViewRef?.invalidate()
         return raw
       }
+    } else if (raw.size >= 6 && raw[0] == 0x1b.toByte() && raw[1] == '['.code.toByte() && raw[raw.lastIndex] == '_'.code.toByte()) {
+      val s = String(raw, StandardCharsets.UTF_8)
+      if (s.startsWith("\u001B[27;") || s.startsWith("\u001B[13;") || s.startsWith("\u001B[9;")) {
+        emu.clearGhostSuggestion()
+        termViewRef?.invalidate()
+        return raw
+      }
     }
     if (suggestOn && (raw[0].toInt() and 0xFF) >= 0x20 && (raw[0].toInt() and 0xFF) != 0x7F &&
       emu.canAcceptGhostAtCursor()
@@ -1764,11 +1771,18 @@ internal fun RemoteTerminalScreen(
 
   val finishEditTabTitleRef = remember { arrayOf<((Boolean) -> Unit)?>(null) }
 
+  fun syncTranslatorModesForTab(localId: String? = latestActiveTabId) {
+    val emu = localId?.let { sessionMap[it]?.emulator } ?: termViewRef?.mEmulator
+    scancodeTranslator.applicationCursorKeys = emu?.isCursorKeysApplicationMode == true
+    scancodeTranslator.win32InputMode = emu?.isWin32InputMode == true
+  }
+
   fun dispatchHardwareScancode(
     sc: com.ldq.rdp.input.RdpScancode,
     isDown: Boolean,
     numLockOverride: Boolean? = null,
   ) {
+    syncTranslatorModesForTab()
     val isModOrLock = RimeKeysym.isShiftScancode(sc) ||
       RimeKeysym.isCtrlScancode(sc) ||
       RimeKeysym.isAltScancode(sc) ||
@@ -1831,6 +1845,7 @@ internal fun RemoteTerminalScreen(
   val accessoryKeyController = remember {
     AccessoryKeyController(
       sendKey = { sc, isDown ->
+        syncTranslatorModesForTab()
         val bytes = scancodeTranslator.onScancodeEvent(sc, isDown = isDown)
         if (bytes.isNotEmpty()) sendBytesToActive(bytes)
       },
@@ -2672,6 +2687,7 @@ internal fun RemoteTerminalScreen(
               preOpenDirtyRef.set(true)
             }
             scancodeTranslator.applicationCursorKeys = changedSession.emulator?.isCursorKeysApplicationMode == true
+            scancodeTranslator.win32InputMode = changedSession.emulator?.isWin32InputMode == true
             termViewRef?.onScreenUpdated()
           }
         }
@@ -2738,6 +2754,7 @@ internal fun RemoteTerminalScreen(
           if (tab.termHandle <= 0L || count <= 0) return
           val slice = if (offset == 0 && count == data.size) data.copyOf() else data.copyOfRange(offset, offset + count)
           accessoryKeyController.flushPendingModifiers()
+          syncTranslatorModesForTab(localId)
           val finalBytes = scancodeTranslator.applyModifiersToBytes(
             raw = slice,
             extraHeld = accessoryKeyController.currentHeldModifiers(),
@@ -2776,6 +2793,7 @@ internal fun RemoteTerminalScreen(
     tv.setCursorStyleCode(cursorStyleToTermuxInt(latestSettings.cursorStyle))
     tv.setTerminalCursorBlinkerState(true, true)
     scancodeTranslator.applicationCursorKeys = session.emulator?.isCursorKeysApplicationMode == true
+    scancodeTranslator.win32InputMode = session.emulator?.isWin32InputMode == true
   }
 
   fun claimActiveTabSize(force: Boolean = false) {
@@ -4069,6 +4087,7 @@ internal fun RemoteTerminalScreen(
                     cur.setCursorStyle(cursorStyleToTermuxInt(latestSettings.cursorStyle))
                     setTerminalCursorBlinkerState(true, true)
                     scancodeTranslator.applicationCursorKeys = cur.isCursorKeysApplicationMode
+                    scancodeTranslator.win32InputMode = cur.isWin32InputMode
                   }
 
                   override fun logError(tag: String?, message: String?) = Unit
@@ -4214,7 +4233,13 @@ internal fun RemoteTerminalScreen(
                   }
 
                   override fun onEmptyBackspace() {
-                    sendBytesToActive(byteArrayOf(0x7F))
+                    syncTranslatorModesForTab()
+                    accessoryKeyController.flushPendingModifiers()
+                    val finalBytes = scancodeTranslator.applyModifiersToBytes(
+                      raw = byteArrayOf(0x7F),
+                      extraHeld = accessoryKeyController.currentHeldModifiers(),
+                    )
+                    sendBytesToActive(finalBytes)
                   }
 
                   override fun shouldHideSystemPointer(event: MotionEvent): Boolean {

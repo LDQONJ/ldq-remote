@@ -3080,7 +3080,7 @@ private:
     if (vk == VK_BACK) {
       resetCursorBlink();
       t->buf->scrollToBottom();
-      if (shift && !alt && t->buf->win32InputMode()) {
+      if ((shift || alt) && t->buf->win32InputMode()) {
         t->buf->sendKey(VTERM_KEY_BACKSPACE, currentVTermMod());
         return true;
       }
@@ -3641,8 +3641,12 @@ private:
                 t->buf->clearGhostSuggestion();
                 resetCursorBlink();
                 t->buf->scrollToBottom();
-                char seq[2] = {0x1B, static_cast<char>(uni[0])};
-                pipe_.sendTabInput(t->localId, seq, 2);
+                if (t->buf->win32InputMode()) {
+                  t->buf->sendUnichar(static_cast<uint32_t>(uni[0]), currentVTermMod() | VTERM_MOD_ALT);
+                } else {
+                  char seq[2] = {0x1B, static_cast<char>(uni[0])};
+                  pipe_.sendTabInput(t->localId, seq, 2);
+                }
                 suppressNextChar_ = true;
                 return 0;
               }

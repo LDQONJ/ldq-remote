@@ -76,6 +76,115 @@ class TerminalInputTranslatorTest {
       TerminalScancodeTranslator.applyHeldModifiers("b".toByteArray(StandardCharsets.UTF_8), heldAlt)
         .toString(StandardCharsets.UTF_8),
     )
+    assertArrayEquals(
+      byteArrayOf(0x1B, 0x7F),
+      TerminalScancodeTranslator.applyHeldModifiers(byteArrayOf(0x7F), heldAlt, win32InputMode = false),
+    )
+    assertEquals(
+      "\u001B[8;14;8;1;2;1_\u001B[8;14;8;0;2;1_",
+      TerminalScancodeTranslator.applyHeldModifiers(byteArrayOf(0x7F), heldAlt, win32InputMode = true)
+        .toString(StandardCharsets.UTF_8),
+    )
+    assertEquals(
+      "\u001B[8;14;127;1;10;1_\u001B[8;14;127;0;10;1_",
+      TerminalScancodeTranslator.applyHeldModifiers(
+        byteArrayOf(0x7F),
+        SoftKeyboardHeldModifiers(ctrl = true, alt = true),
+        win32InputMode = true,
+      ).toString(StandardCharsets.UTF_8),
+    )
+    assertEquals(
+      "\u001B[221;27;93;1;2;1_\u001B[221;27;93;0;2;1_",
+      TerminalScancodeTranslator.applyHeldModifiers("]".toByteArray(StandardCharsets.UTF_8), heldAlt, win32InputMode = true)
+        .toString(StandardCharsets.UTF_8),
+    )
+  }
+
+  @Test
+  fun win32InputModeEncodesAltBackspaceAndVtIntroducersLosslessly() {
+    val tr = TerminalScancodeTranslator()
+    tr.win32InputMode = true
+
+    // Esc & Ctrl+[
+    assertEquals(
+      "\u001B[27;1;27;1;0;1_\u001B[27;1;27;0;0;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_ESCAPE, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    tr.onKeyEvent(KeyEvent.KEYCODE_CTRL_LEFT, isDown = true)
+    assertEquals(
+      "\u001B[27;1;27;1;0;1_\u001B[27;1;27;0;0;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_LEFT_BRACKET, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    assertEquals(
+      "\u001B[13;28;10;1;8;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_ENTER, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    assertEquals(
+      "\u001B[9;15;9;1;8;1_\u001B[9;15;9;0;8;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_TAB, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    tr.onKeyEvent(KeyEvent.KEYCODE_CTRL_LEFT, isDown = false)
+
+    // Alt+Backspace, Ctrl+Alt+Backspace, Shift+Alt+Backspace, Shift+Backspace
+    tr.onKeyEvent(KeyEvent.KEYCODE_ALT_LEFT, isDown = true)
+    assertEquals(
+      "\u001B[8;14;8;1;2;1_\u001B[8;14;8;0;2;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_DEL, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    // Alt+[ and Alt+]
+    assertEquals(
+      "\u001B[219;26;91;1;2;1_\u001B[219;26;91;0;2;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_LEFT_BRACKET, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    assertEquals(
+      "\u001B[221;27;93;1;2;1_\u001B[221;27;93;0;2;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_RIGHT_BRACKET, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    // Non-introducer Alt+f stays ESC+f
+    assertEquals(
+      "\u001Bf",
+      tr.onKeyEvent(KeyEvent.KEYCODE_F, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+
+    // Shift+Alt+O/P/X/^/_ and Shift+Alt+Backspace
+    tr.onKeyEvent(KeyEvent.KEYCODE_SHIFT_LEFT, isDown = true)
+    assertEquals(
+      "\u001B[8;14;8;1;18;1_\u001B[8;14;8;0;18;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_DEL, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    assertEquals(
+      "\u001B[79;24;79;1;18;1_\u001B[79;24;79;0;18;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_O, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    assertEquals(
+      "\u001B[80;25;80;1;18;1_\u001B[80;25;80;0;18;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_P, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    assertEquals(
+      "\u001B[88;45;88;1;18;1_\u001B[88;45;88;0;18;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_X, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    assertEquals(
+      "\u001B[54;7;94;1;18;1_\u001B[54;7;94;0;18;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_6, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    assertEquals(
+      "\u001B[189;12;95;1;18;1_\u001B[189;12;95;0;18;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_MINUS, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    tr.onKeyEvent(KeyEvent.KEYCODE_SHIFT_LEFT, isDown = false)
+
+    // Ctrl+Alt+Backspace
+    tr.onKeyEvent(KeyEvent.KEYCODE_CTRL_LEFT, isDown = true)
+    assertEquals(
+      "\u001B[8;14;127;1;10;1_\u001B[8;14;127;0;10;1_",
+      tr.onKeyEvent(KeyEvent.KEYCODE_DEL, isDown = true).toString(StandardCharsets.UTF_8),
+    )
+    tr.onKeyEvent(KeyEvent.KEYCODE_CTRL_LEFT, isDown = false)
+    tr.onKeyEvent(KeyEvent.KEYCODE_ALT_LEFT, isDown = false)
+
+    // Plain Backspace stays 0x7F
+    assertArrayEquals(byteArrayOf(0x7F), tr.onKeyEvent(KeyEvent.KEYCODE_DEL, isDown = true))
   }
 
   @Test

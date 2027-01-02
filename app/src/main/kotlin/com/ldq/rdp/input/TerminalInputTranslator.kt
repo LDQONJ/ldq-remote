@@ -26,6 +26,9 @@ class TerminalScancodeTranslator {
   @Volatile
   var applicationCursorKeys: Boolean = false
 
+  @Volatile
+  var win32InputMode: Boolean = false
+
   fun resetModifiers() {
     synchronized(lock) {
       leftCtrlHeld = false
@@ -130,7 +133,7 @@ class TerminalScancodeTranslator {
         win = leftWinHeld || rightWinHeld || extraHeld.win,
       )
     }
-    return applyHeldModifiers(raw, mod)
+    return applyHeldModifiers(raw, mod, win32InputMode = win32InputMode)
   }
 
   private fun updateModifierStateLocked(scancode: RdpScancode, isDown: Boolean): Boolean {
@@ -157,11 +160,15 @@ class TerminalScancodeTranslator {
     numLock: Boolean,
   ): String? {
     val modParam = 1 + (if (shift) 1 else 0) + (if (alt) 2 else 0) + (if (ctrl) 4 else 0)
+    val cs = win32ControlState(ctrl = ctrl, alt = alt, shift = shift)
 
     if (scancode.extended) {
       return when (scancode.code) {
-        0x1C -> if (alt) "\u001B\r" else "\r" // NumEnter
-        0x1F, 0x35 -> emitChar('/', ctrl = ctrl, alt = alt) // Num /
+        0x1C -> if (win32InputMode && cs != 0) {
+          val uc = if (ctrl) 10 else 13
+          "\u001B[13;28;$uc;1;$cs;1_"
+        } else if (alt) "\u001B\r" else "\r" // NumEnter
+        0x1F, 0x35 -> emitChar('/', ctrl = ctrl, alt = alt, shift = shift) // Num /
         0x48 -> encodeCursorKey('A', modParam) // Up
         0x50 -> encodeCursorKey('B', modParam) // Down
         0x4D -> encodeCursorKey('C', modParam) // Right
@@ -178,20 +185,37 @@ class TerminalScancodeTranslator {
 
     // Non-extended keys
     return when (scancode.code) {
-      0x01 -> "\u001B" // Esc
-      0x0E -> when {
+      0x01 -> if (win32InputMode) {
+        "\u001B[27;1;27;1;$cs;1_\u001B[27;1;27;0;$cs;1_"
+      } else {
+        "\u001B"
+      } // Esc
+      0x0E -> if (win32InputMode && (shift || alt)) {
+        // Once ConPTY has seen any win32-input-mode sequence, raw ESC+DEL (\x1b\x7f) stalls
+        // inside StateMachine::_EventEscape(DEL)->_ActionIgnore() until the next keystroke.
+        val uc = if (ctrl) 127 else 8
+        "\u001B[8;14;$uc;1;$cs;1_\u001B[8;14;$uc;0;$cs;1_"
+      } else when {
         ctrl && alt -> "\u001B\u0008"
         ctrl -> "\u0008"
         alt -> "\u001B\u007F"
         else -> "\u007F"
       } // Backspace
-      0x0F -> when {
+      0x0F -> if (win32InputMode && ctrl) {
+        "\u001B[9;15;9;1;$cs;1_\u001B[9;15;9;0;$cs;1_"
+      } else when {
         shift -> "\u001B[Z"
         alt -> "\u001B\t"
         else -> "\t"
       } // Tab
-      0x1C -> if (alt) "\u001B\r" else "\r" // Enter
-      0x39 -> when {
+      0x1C -> if (win32InputMode && cs != 0) {
+        val uc = if (ctrl) 10 else 13
+        "\u001B[13;28;$uc;1;$cs;1_"
+      } else if (alt) "\u001B\r" else "\r" // Enter
+      0x39 -> if (win32InputMode && shift) {
+        val uc = if (ctrl) 0 else 32
+        "\u001B[32;57;$uc;1;$cs;1_\u001B[32;57;$uc;0;$cs;1_"
+      } else when {
         ctrl -> "\u0000"
         alt -> "\u001B "
         else -> " "
@@ -212,35 +236,40 @@ class TerminalScancodeTranslator {
       0x58 -> encodeTildeKey(24, modParam)
 
       // Numpad cluster (non-extended)
-      0x37 -> emitChar('*', ctrl = ctrl, alt = alt)
-      0x4A -> emitChar('-', ctrl = ctrl, alt = alt)
-      0x4E -> emitChar('+', ctrl = ctrl, alt = alt)
-      0x59 -> emitChar('=', ctrl = ctrl, alt = alt)
-      0x47 -> if (numLock) emitChar('7', ctrl = ctrl, alt = alt) else encodeCursorKey('H', modParam)
-      0x48 -> if (numLock) emitChar('8', ctrl = ctrl, alt = alt) else encodeCursorKey('A', modParam)
-      0x49 -> if (numLock) emitChar('9', ctrl = ctrl, alt = alt) else encodeTildeKey(5, modParam)
-      0x4B -> if (numLock) emitChar('4', ctrl = ctrl, alt = alt) else encodeCursorKey('D', modParam)
-      0x4C -> if (numLock) emitChar('5', ctrl = ctrl, alt = alt) else null
-      0x4D -> if (numLock) emitChar('6', ctrl = ctrl, alt = alt) else encodeCursorKey('C', modParam)
-      0x4F -> if (numLock) emitChar('1', ctrl = ctrl, alt = alt) else encodeCursorKey('F', modParam)
-      0x50 -> if (numLock) emitChar('2', ctrl = ctrl, alt = alt) else encodeCursorKey('B', modParam)
-      0x51 -> if (numLock) emitChar('3', ctrl = ctrl, alt = alt) else encodeTildeKey(6, modParam)
-      0x52 -> if (numLock) emitChar('0', ctrl = ctrl, alt = alt) else encodeTildeKey(2, modParam)
-      0x53 -> if (numLock) emitChar('.', ctrl = ctrl, alt = alt) else encodeTildeKey(3, modParam)
+      0x37 -> emitChar('*', ctrl = ctrl, alt = alt, shift = shift)
+      0x4A -> emitChar('-', ctrl = ctrl, alt = alt, shift = shift)
+      0x4E -> emitChar('+', ctrl = ctrl, alt = alt, shift = shift)
+      0x59 -> emitChar('=', ctrl = ctrl, alt = alt, shift = shift)
+      0x47 -> if (numLock) emitChar('7', ctrl = ctrl, alt = alt, shift = shift) else encodeCursorKey('H', modParam)
+      0x48 -> if (numLock) emitChar('8', ctrl = ctrl, alt = alt, shift = shift) else encodeCursorKey('A', modParam)
+      0x49 -> if (numLock) emitChar('9', ctrl = ctrl, alt = alt, shift = shift) else encodeTildeKey(5, modParam)
+      0x4B -> if (numLock) emitChar('4', ctrl = ctrl, alt = alt, shift = shift) else encodeCursorKey('D', modParam)
+      0x4C -> if (numLock) emitChar('5', ctrl = ctrl, alt = alt, shift = shift) else null
+      0x4D -> if (numLock) emitChar('6', ctrl = ctrl, alt = alt, shift = shift) else encodeCursorKey('C', modParam)
+      0x4F -> if (numLock) emitChar('1', ctrl = ctrl, alt = alt, shift = shift) else encodeCursorKey('F', modParam)
+      0x50 -> if (numLock) emitChar('2', ctrl = ctrl, alt = alt, shift = shift) else encodeCursorKey('B', modParam)
+      0x51 -> if (numLock) emitChar('3', ctrl = ctrl, alt = alt, shift = shift) else encodeTildeKey(6, modParam)
+      0x52 -> if (numLock) emitChar('0', ctrl = ctrl, alt = alt, shift = shift) else encodeTildeKey(2, modParam)
+      0x53 -> if (numLock) emitChar('.', ctrl = ctrl, alt = alt, shift = shift) else encodeTildeKey(3, modParam)
 
       // Letters A..Z
       in LETTER_SCANCODES -> {
         val base = LETTER_SCANCODES.getValue(scancode.code)
+        if (win32InputMode && ctrl && shift && !alt) {
+          val vk = base.uppercaseChar().code
+          val uc = vk - 'A'.code + 1
+          return "\u001B[$vk;0;$uc;1;$cs;1_\u001B[$vk;0;$uc;0;$cs;1_"
+        }
         val upper = shift xor caps
         val ch = if (upper) base.uppercaseChar() else base
-        emitChar(ch, ctrl = ctrl, alt = alt)
+        emitChar(ch, ctrl = ctrl, alt = alt, shift = shift)
       }
 
       // Digits and punctuation
       in SYMBOL_SCANCODES -> {
         val (unshifted, shifted) = SYMBOL_SCANCODES.getValue(scancode.code)
         val ch = if (shift) shifted else unshifted
-        emitChar(ch, ctrl = ctrl, alt = alt)
+        emitChar(ch, ctrl = ctrl, alt = alt, shift = shift)
       }
 
       else -> null
@@ -271,7 +300,15 @@ class TerminalScancodeTranslator {
     }
   }
 
-  private fun emitChar(ch: Char, ctrl: Boolean, alt: Boolean): String {
+  private fun emitChar(ch: Char, ctrl: Boolean, alt: Boolean, shift: Boolean = false): String {
+    if (win32InputMode) {
+      if (ctrl && !alt && !shift && ch == '[') {
+        return "\u001B[27;1;27;1;0;1_\u001B[27;1;27;0;0;1_"
+      }
+      if (alt && !ctrl) {
+        encodeWin32AltIntroducer(ch, shift)?.let { return it }
+      }
+    }
     val resolved: Char = if (ctrl) {
       ctrlCharFor(ch) ?: ch
     } else {
@@ -281,6 +318,32 @@ class TerminalScancodeTranslator {
   }
 
   companion object {
+    internal fun win32ControlState(ctrl: Boolean, alt: Boolean, shift: Boolean): Int {
+      var cs = 0
+      if (alt) cs = cs or 0x0002
+      if (ctrl) cs = cs or 0x0008
+      if (shift) cs = cs or 0x0010
+      return cs
+    }
+
+    internal fun encodeWin32AltIntroducer(ch: Char, shift: Boolean): String? {
+      val vk: Int
+      val sc: Int
+      val impliedShift: Boolean
+      when (ch) {
+        '[' -> { vk = 0xDB; sc = 26; impliedShift = false }
+        ']' -> { vk = 0xDD; sc = 27; impliedShift = false }
+        'O' -> { vk = 'O'.code; sc = 24; impliedShift = true }
+        'P' -> { vk = 'P'.code; sc = 25; impliedShift = true }
+        'X' -> { vk = 'X'.code; sc = 45; impliedShift = true }
+        '^' -> { vk = '6'.code; sc = 7; impliedShift = true }
+        '_' -> { vk = 0xBD; sc = 12; impliedShift = true }
+        else -> return null
+      }
+      val cs = win32ControlState(ctrl = false, alt = true, shift = shift || impliedShift)
+      return "\u001B[$vk;$sc;${ch.code};1;$cs;1_\u001B[$vk;$sc;${ch.code};0;$cs;1_"
+    }
+
     fun ctrlCharFor(ch: Char): Char? = when (ch) {
       in 'a'..'z' -> (ch.code - 'a'.code + 1).toChar()
       in 'A'..'Z' -> (ch.code - 'A'.code + 1).toChar()
@@ -294,17 +357,44 @@ class TerminalScancodeTranslator {
       else -> null
     }
 
-    fun applyHeldModifiers(raw: ByteArray, held: SoftKeyboardHeldModifiers): ByteArray {
-      if (raw.isEmpty() || (!held.ctrl && !held.alt)) return raw
+    fun applyHeldModifiers(
+      raw: ByteArray,
+      held: SoftKeyboardHeldModifiers,
+      win32InputMode: Boolean = false,
+    ): ByteArray {
+      if (raw.isEmpty()) return raw
+      val isSingleDel = raw.size == 1 && (raw[0].toInt() and 0xFF) == 0x7F
+      if (!held.ctrl && !held.alt && !(isSingleDel && held.shift && win32InputMode)) return raw
       if (raw.size == 1) {
         val byteVal = raw[0].toInt() and 0xFF
+        if (byteVal == 0x7F) {
+          if (win32InputMode && (held.shift || held.alt)) {
+            val uc = if (held.ctrl) 127 else 8
+            val cs = win32ControlState(ctrl = held.ctrl, alt = held.alt, shift = held.shift)
+            return "\u001B[8;14;$uc;1;$cs;1_\u001B[8;14;$uc;0;$cs;1_".toByteArray(StandardCharsets.UTF_8)
+          }
+          return when {
+            held.ctrl && held.alt -> byteArrayOf(0x1B, 0x08)
+            held.ctrl -> byteArrayOf(0x08)
+            held.alt -> byteArrayOf(0x1B, 0x7F)
+            else -> raw
+          }
+        }
         val ch = byteVal.toChar()
+        if (win32InputMode && held.alt && !held.ctrl) {
+          encodeWin32AltIntroducer(ch, held.shift)?.let {
+            return it.toByteArray(StandardCharsets.UTF_8)
+          }
+        }
         var outByte = byteVal
         if (held.ctrl) {
           val ctrlCh = ctrlCharFor(ch)
           if (ctrlCh != null) {
             outByte = ctrlCh.code
           }
+        }
+        if (win32InputMode && held.ctrl && !held.alt && !held.shift && outByte == 0x1B) {
+          return "\u001B[27;1;27;1;0;1_\u001B[27;1;27;0;0;1_".toByteArray(StandardCharsets.UTF_8)
         }
         return if (held.alt) {
           byteArrayOf(0x1B, outByte.toByte())

@@ -6997,7 +6997,7 @@ class TermViewerApp {
     int vmod = gdkStateToVtermMod(ev->state);
     if (kv == GDK_KEY_BackSpace) {
       t->buffer->scrollToBottom();
-      if (shift && !alt && t->buffer->win32InputMode()) {
+      if ((shift || alt) && t->buffer->win32InputMode()) {
         t->buffer->sendKey(VTERM_KEY_BACKSPACE, vmod);
       } else if (ctrl && alt) {
         self->sendTabInput(t->local_id, "\x1b\x08", 2);
