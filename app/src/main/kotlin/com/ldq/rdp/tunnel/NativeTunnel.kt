@@ -133,6 +133,8 @@ object NativeTunnel {
 
   @JvmStatic external fun nativeTerminalClose(termHandle: Long, kill: Boolean)
 
+  @JvmStatic external fun nativeTerminalStagePasteJson(handle: Long, sessionId: String, localPath: String, kind: String): String
+
   @JvmStatic external fun nativeHostUnpinClientOfflineJson(stateDir: String, fp: String): String
 
   @JvmStatic external fun nativeHostUnpinClientPassiveOfflineJson(stateDir: String, fp: String): String

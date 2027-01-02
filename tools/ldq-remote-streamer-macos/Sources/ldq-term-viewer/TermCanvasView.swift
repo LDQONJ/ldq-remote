@@ -8,6 +8,7 @@ protocol TermCanvasDelegate: AnyObject {
     func canvasDidRequestGridResize(cols: Int, rows: Int)
     func canvasDidRequestCopy(_ text: String)
     func canvasDidRequestPaste()
+    func canvasDidDropFilePaths(_ paths: [String])
     func canvasDidRequestNewTab()
     func canvasDidRequestCloseActiveTab()
     func canvasDidChangeFontSize(delta: Int)
@@ -89,6 +90,34 @@ final class TermCanvasView: NSView, NSTextInputClient {
         self.latinBoldItalicFont = def
         super.init(frame: frameRect)
         rebuildFonts()
+        registerForDraggedTypes([.fileURL])
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let pb = sender.draggingPasteboard
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            return .copy
+        }
+        return []
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        return true
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let pb = sender.draggingPasteboard
+        guard let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              !urls.isEmpty else {
+            return false
+        }
+        let paths = urls.prefix(16).map { $0.path }.filter { !$0.isEmpty }
+        guard !paths.isEmpty else { return false }
+        window?.makeKeyAndOrderFront(nil)
+        window?.makeFirstResponder(self)
+        delegate?.canvasDidDropFilePaths(paths)
+        return true
     }
 
     required init?(coder: NSCoder) {

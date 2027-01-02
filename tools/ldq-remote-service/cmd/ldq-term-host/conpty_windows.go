@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -315,7 +317,7 @@ func (w handleRW) Write(p []byte) (int, error) {
 
 type conptyProc struct {
 	mu         sync.Mutex
-	hpc        windows.Handle
+	hpc        *termhostproto.PseudoConsole
 	inWrite    windows.Handle
 	outRead    windows.Handle
 	procHandle windows.Handle
@@ -328,6 +330,7 @@ type conptyProc struct {
 	homeDir        string
 	suggestEnabled bool
 	suggestStandby bool
+	da1Replied     atomic.Bool
 	waitOnce       sync.Once
 	exitCode   int
 	closed     bool
@@ -349,9 +352,8 @@ func startConPTY(shell shellOption, args []string, cwd, sessionID string, cols, 
 		return nil, fmt.Errorf("create stdout pipe: %w", err)
 	}
 
-	var hpc windows.Handle
-	coord := windows.Coord{X: int16(cols), Y: int16(rows)}
-	if err := windows.CreatePseudoConsole(coord, inRead, outWrite, 0, &hpc); err != nil {
+	hpc, err := termhostproto.CreatePseudoConsole(cols, rows, inRead, outWrite)
+	if err != nil {
 		_ = windows.CloseHandle(inRead)
 		_ = windows.CloseHandle(inWrite)
 		_ = windows.CloseHandle(outRead)
@@ -363,24 +365,25 @@ func startConPTY(shell shellOption, args []string, cwd, sessionID string, cols, 
 
 	attrList, err := windows.NewProcThreadAttributeList(1)
 	if err != nil {
-		windows.ClosePseudoConsole(hpc)
+		hpc.Close()
 		_ = windows.CloseHandle(inWrite)
 		_ = windows.CloseHandle(outRead)
 		return nil, err
 	}
 	defer attrList.Delete()
 
+	hpcHandle := hpc.Handle()
 	r1, _, callErr := procUpdateProcThreadAttribute.Call(
 		uintptr(unsafe.Pointer(attrList.List())),
 		0,
 		windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-		uintptr(hpc),
-		unsafe.Sizeof(hpc),
+		hpcHandle,
+		unsafe.Sizeof(hpcHandle),
 		0,
 		0,
 	)
 	if r1 == 0 {
-		windows.ClosePseudoConsole(hpc)
+		hpc.Close()
 		_ = windows.CloseHandle(inWrite)
 		_ = windows.CloseHandle(outRead)
 		return nil, fmt.Errorf("UpdateProcThreadAttribute: %w", callErr)
@@ -393,7 +396,7 @@ func startConPTY(shell shellOption, args []string, cwd, sessionID string, cols, 
 	})
 	cmdPtr, err := windows.UTF16PtrFromString(buildCmdLine(shell.Path, args))
 	if err != nil {
-		windows.ClosePseudoConsole(hpc)
+		hpc.Close()
 		_ = windows.CloseHandle(inWrite)
 		_ = windows.CloseHandle(outRead)
 		return nil, err
@@ -418,7 +421,7 @@ func startConPTY(shell shellOption, args []string, cwd, sessionID string, cols, 
 	var pi windows.ProcessInformation
 	flags := uint32(windows.EXTENDED_STARTUPINFO_PRESENT | windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_SUSPENDED)
 	if err := windows.CreateProcess(nil, cmdPtr, nil, nil, false, flags, envPtr, cwdPtr, &si.StartupInfo, &pi); err != nil {
-		windows.ClosePseudoConsole(hpc)
+		hpc.Close()
 		_ = windows.CloseHandle(inWrite)
 		_ = windows.CloseHandle(outRead)
 		return nil, fmt.Errorf("CreateProcess shell: %w", err)
@@ -450,22 +453,43 @@ func startConPTY(shell shellOption, args []string, cwd, sessionID string, cols, 
 		suggestEnabled: suggestEnabled,
 		suggestStandby: suggestStandby,
 	}
+	if hpc.Backend() != "openconsole" {
+		p.da1Replied.Store(true)
+	}
 	go func() {
 		p.Wait()
 		time.Sleep(80 * time.Millisecond)
 		p.mu.Lock()
 		h := p.hpc
-		p.hpc = 0
+		p.hpc = nil
 		p.mu.Unlock()
-		if h != 0 {
-			windows.ClosePseudoConsole(h)
+		if h != nil {
+			h.Close()
 		}
 	}()
 	return p, nil
 }
 
 func (p *conptyProc) Read(buf []byte) (int, error) {
-	return handleRW{h: p.outRead}.Read(buf)
+	for {
+		n, err := handleRW{h: p.outRead}.Read(buf)
+		if n > 0 && !p.da1Replied.Load() {
+			if idx := bytes.Index(buf[:n], []byte("\x1b[c")); idx >= 0 {
+				if p.da1Replied.CompareAndSwap(false, true) {
+					// OpenConsole.exe 1.23/1.24 emits DA1 (\x1b[c) on startup and blocks console
+					// attachment up to 3s waiting for a response. Reply immediately and strip this
+					// host handshake probe so cvt does not emit a second duplicate DA1 response.
+					_, _ = p.Write([]byte("\x1b[?62;1;6;22c"))
+					copy(buf[idx:n-3], buf[idx+3:n])
+					n -= 3
+					if n == 0 && err == nil {
+						continue
+					}
+				}
+			}
+		}
+		return n, err
+	}
 }
 
 func (p *conptyProc) Write(buf []byte) (int, error) {
@@ -482,10 +506,10 @@ func (p *conptyProc) Resize(cols, rows uint16) error {
 	p.mu.Lock()
 	hpc := p.hpc
 	p.mu.Unlock()
-	if hpc == 0 {
+	if hpc == nil {
 		return nil
 	}
-	return windows.ResizePseudoConsole(hpc, windows.Coord{X: int16(cols), Y: int16(rows)})
+	return hpc.Resize(cols, rows)
 }
 
 func (p *conptyProc) Kill() {
@@ -495,7 +519,7 @@ func (p *conptyProc) Kill() {
 	inH := p.inWrite
 	p.inWrite = 0
 	hpc := p.hpc
-	p.hpc = 0
+	p.hpc = nil
 	p.mu.Unlock()
 
 	if inH != 0 {
@@ -506,8 +530,8 @@ func (p *conptyProc) Kill() {
 	} else if proc != 0 {
 		_ = windows.TerminateProcess(proc, 1)
 	}
-	if hpc != 0 {
-		go windows.ClosePseudoConsole(hpc)
+	if hpc != nil {
+		go hpc.Close()
 	}
 }
 
@@ -532,7 +556,7 @@ func (p *conptyProc) Close() {
 	}
 	p.closed = true
 	hpc := p.hpc
-	p.hpc = 0
+	p.hpc = nil
 	inH := p.inWrite
 	p.inWrite = 0
 	outH := p.outRead
@@ -546,7 +570,7 @@ func (p *conptyProc) Close() {
 	if inH != 0 {
 		_ = windows.CloseHandle(inH)
 	}
-	if hpc != 0 {
+	if hpc != nil {
 		if outH != 0 {
 			go func(h windows.Handle) {
 				var sink [4096]byte
@@ -560,7 +584,7 @@ func (p *conptyProc) Close() {
 			}(outH)
 			outH = 0
 		}
-		windows.ClosePseudoConsole(hpc)
+		hpc.Close()
 	}
 	if outH != 0 {
 		_, _, _ = procCancelIoEx.Call(uintptr(outH), 0)

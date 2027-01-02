@@ -153,6 +153,44 @@ func jniTerminalReorder(tunnelHandle int64, sessionIDsJSON string) tunnel.Termin
 	return resp
 }
 
+type jniTerminalStagePasteResult struct {
+	Ok            bool   `json:"ok"`
+	StagedPath    string `json:"stagedPath,omitempty"`
+	PasteText     string `json:"pasteText,omitempty"`
+	AlreadyExists bool   `json:"alreadyExists,omitempty"`
+	Error         string `json:"error,omitempty"`
+	ErrorCode     string `json:"errorCode,omitempty"`
+}
+
+func jniTerminalStagePaste(tunnelHandle int64, sessionID, localPath, kind string) jniTerminalStagePasteResult {
+	sess := lookupSessionByHandle(tunnelHandle)
+	if sess == nil {
+		return jniTerminalStagePasteResult{Ok: false, Error: "隧道未连接"}
+	}
+	conn := sess.QUICConn()
+	if conn == nil {
+		return jniTerminalStagePasteResult{Ok: false, Error: "隧道尚未就绪"}
+	}
+	resp, err := tunnel.StageRemoteTerminalPaste(context.Background(), conn, sessionID, localPath, kind)
+	if err != nil {
+		msg := resp.Error
+		if msg == "" {
+			msg = err.Error()
+		}
+		return jniTerminalStagePasteResult{
+			Ok:        false,
+			Error:     msg,
+			ErrorCode: resp.ErrorCode,
+		}
+	}
+	return jniTerminalStagePasteResult{
+		Ok:            true,
+		StagedPath:    resp.StagedPath,
+		PasteText:     tunnel.FormatStagedPathsForShell([]string{resp.StagedPath}, resp.HostOS),
+		AlreadyExists: resp.AlreadyExists,
+	}
+}
+
 func jniTerminalOpen(tunnelHandle int64, reqJSON string) jniTerminalOpenResult {
 	sess := lookupSessionByHandle(tunnelHandle)
 	if sess == nil {

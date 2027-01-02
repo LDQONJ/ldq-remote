@@ -4089,11 +4089,14 @@ public final class TerminalEmulator {
         // Second: Replace all newlines (\n) or CRLF (\r\n) with carriage returns (\r).
         text = text.replaceAll("\r?\n", "\r");
 
-        // Then: Implement bracketed paste mode if enabled:
+        // Then: Implement bracketed paste mode as ONE atomic write so remote TUIs receive
+        // \x1b[200~<text>\x1b[201~ in a single PTY read without network packet splitting:
         boolean bracketed = isDecsetInternalBitSet(DECSET_BIT_BRACKETED_PASTE_MODE);
-        if (bracketed) mSession.write("\033[200~");
-        mSession.write(text);
-        if (bracketed) mSession.write("\033[201~");
+        if (bracketed) {
+            mSession.write("\033[200~" + text + "\033[201~");
+        } else {
+            mSession.write(text);
+        }
     }
 
     /** http://www.vt100.net/docs/vt510-rm/DECSC */

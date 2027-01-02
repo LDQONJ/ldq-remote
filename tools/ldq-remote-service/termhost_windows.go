@@ -93,6 +93,21 @@ func stageTermHostBinary() (string, error) {
 		}
 	}
 
+	// If an explicit side-by-side OpenConsole.exe exists next to ldq-term-host.exe,
+	// stage it into verDir too so ResolveOpenConsolePath finds it beside the staged daemon.
+	ocSrc := filepath.Join(filepath.Dir(src), "OpenConsole.exe")
+	if ocRaw, ocErr := os.ReadFile(ocSrc); ocErr == nil && len(ocRaw) >= 64*1024 {
+		ocDst := filepath.Join(verDir, "OpenConsole.exe")
+		if st, sErr := os.Stat(ocDst); sErr != nil || st.Size() != int64(len(ocRaw)) {
+			ocTmp := ocDst + ".tmp"
+			if wErr := os.WriteFile(ocTmp, ocRaw, 0755); wErr == nil {
+				if rErr := os.Rename(ocTmp, ocDst); rErr != nil {
+					_ = os.Remove(ocTmp)
+				}
+			}
+		}
+	}
+
 	// Best-effort prune of old inactive version directories (Windows blocks deleting running binaries).
 	if entries, err := os.ReadDir(root); err == nil {
 		for _, e := range entries {
@@ -239,6 +254,10 @@ func dialTermHostPipe(sessionID string, timeout time.Duration) (*thOverlappedPip
 			time.Sleep(40 * time.Millisecond)
 		}
 	}
+}
+
+func dialTermHostConn(sessionID string, timeout time.Duration) (io.ReadWriteCloser, error) {
+	return dialTermHostPipe(sessionID, timeout)
 }
 
 func callTermHostRPC(sessionID string, req termhostproto.HelloRequest, timeout time.Duration) (termhostproto.HelloResponse, error) {

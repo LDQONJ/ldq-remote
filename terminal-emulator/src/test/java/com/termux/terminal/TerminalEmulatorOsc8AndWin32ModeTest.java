@@ -122,4 +122,46 @@ public class TerminalEmulatorOsc8AndWin32ModeTest {
         assertEquals('h', line.charAt(charPos));
         assertTrue(line.startsWith("https://example.com/docs", charPos));
     }
+
+    @Test
+    public void bracketedPasteWritesSingleAtomicChunk() {
+        java.util.List<String> writes = new java.util.ArrayList<>();
+        TerminalOutput output = new TerminalOutput() {
+            @Override public void write(byte[] data, int offset, int count) {
+                writes.add(new String(data, offset, count, StandardCharsets.UTF_8));
+            }
+            @Override public void titleChanged(String oldTitle, String newTitle) {}
+            @Override public void onCopyTextToClipboard(String text) {}
+            @Override public void onPasteTextFromClipboard() {}
+            @Override public void onBell() {}
+            @Override public void onTerminalNotification(String title, String body) {}
+            @Override public void onColorsChanged() {}
+        };
+        TerminalSessionClient client = new TerminalSessionClient() {
+            @Override public void onTextChanged(TerminalSession changedSession) {}
+            @Override public void onTitleChanged(TerminalSession changedSession) {}
+            @Override public void onSessionFinished(TerminalSession finishedSession) {}
+            @Override public void onCopyTextToClipboard(TerminalSession session, String text) {}
+            @Override public void onPasteTextFromClipboard(TerminalSession session) {}
+            @Override public void onBell(TerminalSession session) {}
+            @Override public void onColorsChanged(TerminalSession session) {}
+            @Override public void onTerminalCursorStateChange(boolean state) {}
+            @Override public void setTerminalShellPid(TerminalSession session, int pid) {}
+            @Override public Integer getTerminalCursorStyle() { return TerminalEmulator.TERMINAL_CURSOR_STYLE_BAR; }
+            @Override public void logError(String tag, String message) {}
+            @Override public void logWarn(String tag, String message) {}
+            @Override public void logInfo(String tag, String message) {}
+            @Override public void logDebug(String tag, String message) {}
+            @Override public void logVerbose(String tag, String message) {}
+            @Override public void logStackTraceWithMessage(String tag, String message, Exception e) {}
+            @Override public void logStackTrace(String tag, Exception e) {}
+            @Override public boolean hasLogLevelDebug() { return false; }
+            @Override public boolean hasLogLevelVerbose() { return false; }
+        };
+        TerminalEmulator emu = new TerminalEmulator(output, 80, 10, 8, 16, 200, client);
+        feed(emu, "\u001B[?2004h");
+        emu.paste("/tmp/ldq-paste-1000/img-1.png");
+        assertEquals(1, writes.size());
+        assertEquals("\u001B[200~/tmp/ldq-paste-1000/img-1.png\u001B[201~", writes.get(0));
+    }
 }

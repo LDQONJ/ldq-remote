@@ -56,13 +56,17 @@ type SessionMeta struct {
 }
 
 type HelloRequest struct {
-	Action     string `json:"action"` // "info" | "attach" | "rename" | "set_order" | "kill"
-	RenderMode string `json:"renderMode,omitempty"` // "" (raw legacy) | "vt" (authoritative virtual screen)
-	Title      string `json:"title,omitempty"`
-	SortOrder  int64  `json:"sortOrder,omitempty"`
-	Cols       uint16 `json:"cols,omitempty"`
-	Rows       uint16 `json:"rows,omitempty"`
-	LastSeq    uint64 `json:"lastSeq,omitempty"`
+	Action      string `json:"action"` // "info" | "attach" | "rename" | "set_order" | "kill" | "stage_paste"
+	RenderMode  string `json:"renderMode,omitempty"` // "" (raw legacy) | "vt" (authoritative virtual screen)
+	Title       string `json:"title,omitempty"`
+	SortOrder   int64  `json:"sortOrder,omitempty"`
+	Cols        uint16 `json:"cols,omitempty"`
+	Rows        uint16 `json:"rows,omitempty"`
+	LastSeq     uint64 `json:"lastSeq,omitempty"`
+	PasteExt    string `json:"pasteExt,omitempty"`
+	PasteKind   string `json:"pasteKind,omitempty"`
+	PasteSize   int64  `json:"pasteSize,omitempty"`
+	PasteSHA256 string `json:"pasteSha256,omitempty"`
 }
 
 type HelloResponse struct {
@@ -74,6 +78,9 @@ type HelloResponse struct {
 	Info          *SessionMeta `json:"info,omitempty"`
 	ReplayBaseSeq uint64       `json:"replayBaseSeq,omitempty"`
 	CurrentSeq    uint64       `json:"currentSeq,omitempty"`
+	StagedPath    string       `json:"stagedPath,omitempty"`
+	PasteNeedData bool         `json:"pasteNeedData,omitempty"`
+	AlreadyExists bool         `json:"alreadyExists,omitempty"`
 }
 
 func ClampSize(cols, rows uint16) (uint16, uint16) {

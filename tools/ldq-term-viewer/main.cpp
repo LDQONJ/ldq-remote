@@ -9,6 +9,8 @@
 #include <dwmapi.h>
 #include <imm.h>
 #include <shellapi.h>
+#include <wincodec.h>
+#pragma comment(lib, "windowscodecs.lib")
 
 #include <algorithm>
 #include <chrono>
@@ -246,6 +248,187 @@ static bool setClipboardUtf8(HWND hwnd, const std::string& utf8) {
   }
   CloseClipboard();
   return true;
+}
+
+static bool isImageExtUtf8(const std::string& path) {
+  size_t dot = path.find_last_of('.');
+  if (dot == std::string::npos || dot + 1 >= path.size()) return false;
+  std::string ext = path.substr(dot);
+  for (char& ch : ext) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" ||
+         ext == ".gif" || ext == ".bmp" || ext == ".svg" || ext == ".avif" ||
+         ext == ".heic" || ext == ".tif" || ext == ".tiff" || ext == ".ico";
+}
+
+static bool areAllImagePaths(const std::vector<std::string>& paths) {
+  if (paths.empty()) return false;
+  for (const auto& p : paths) {
+    if (!isImageExtUtf8(p)) return false;
+  }
+  return true;
+}
+
+static std::vector<std::string> collectDropFiles(HDROP hDrop, bool allowDirs) {
+  std::vector<std::string> out;
+  if (!hDrop) return out;
+  UINT count = DragQueryFileW(hDrop, 0xFFFFFFFFu, nullptr, 0);
+  if (count > 16) count = 16;
+  for (UINT i = 0; i < count; ++i) {
+    UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+    if (len == 0 || len > 32767) continue;
+    std::wstring buf(len + 1, L'\0');
+    if (DragQueryFileW(hDrop, i, buf.data(), len + 1) == 0) continue;
+    buf.resize(len);
+    DWORD attrs = GetFileAttributesW(buf.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) continue;
+    if (!allowDirs && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+    std::string u8 = wideToUtf8(buf);
+    if (!u8.empty()) out.push_back(std::move(u8));
+  }
+  return out;
+}
+
+static std::vector<std::string> getClipboardDroppedFiles(HWND hwnd, bool allowDirs) {
+  std::vector<std::string> out;
+  if (!IsClipboardFormatAvailable(CF_HDROP)) return out;
+  if (!OpenClipboard(hwnd)) return out;
+  HANDLE h = GetClipboardData(CF_HDROP);
+  if (h) {
+    out = collectDropFiles(static_cast<HDROP>(h), allowDirs);
+  }
+  CloseClipboard();
+  return out;
+}
+
+static bool saveHBitmapToPngWic(HBITMAP hbmp, const std::wstring& outPath) {
+  if (!hbmp || outPath.empty()) return false;
+  IWICImagingFactory* factory = nullptr;
+  HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&factory));
+  if (FAILED(hr) || !factory) return false;
+
+  IWICBitmap* wicBmp = nullptr;
+  IWICStream* stream = nullptr;
+  IWICBitmapEncoder* encoder = nullptr;
+  IWICBitmapFrameEncode* frame = nullptr;
+  bool ok = false;
+
+  // Clipboard CF_BITMAP screenshots typically carry 0 in the alpha channel; ignore alpha so
+  // encoded PNG stays opaque.
+  hr = factory->CreateBitmapFromHBITMAP(hbmp, nullptr, WICBitmapIgnoreAlpha, &wicBmp);
+  if (SUCCEEDED(hr) && wicBmp) {
+    hr = factory->CreateStream(&stream);
+  }
+  if (SUCCEEDED(hr) && stream) {
+    hr = stream->InitializeFromFilename(outPath.c_str(), GENERIC_WRITE);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder);
+  }
+  if (SUCCEEDED(hr) && encoder) {
+    hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
+  }
+  if (SUCCEEDED(hr)) {
+    hr = encoder->CreateNewFrame(&frame, nullptr);
+  }
+  if (SUCCEEDED(hr) && frame) {
+    hr = frame->Initialize(nullptr);
+  }
+  if (SUCCEEDED(hr)) {
+    UINT w = 0, h = 0;
+    wicBmp->GetSize(&w, &h);
+    if (w > 0 && h > 0) {
+      frame->SetSize(w, h);
+      WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+      frame->SetPixelFormat(&fmt);
+      hr = frame->WriteSource(wicBmp, nullptr);
+      if (SUCCEEDED(hr)) hr = frame->Commit();
+      if (SUCCEEDED(hr)) hr = encoder->Commit();
+      ok = SUCCEEDED(hr);
+    }
+  }
+  if (frame) frame->Release();
+  if (encoder) encoder->Release();
+  if (stream) stream->Release();
+  if (wicBmp) wicBmp->Release();
+  factory->Release();
+  if (!ok) DeleteFileW(outPath.c_str());
+  return ok;
+}
+
+static bool extractClipboardImageToTempPng(HWND hwnd, std::string& outUtf8Path, uint64_t& outBytes) {
+  outUtf8Path.clear();
+  outBytes = 0;
+  static const UINT cfPng = RegisterClipboardFormatW(L"PNG");
+  bool hasPng = (cfPng != 0 && IsClipboardFormatAvailable(cfPng));
+  bool hasBmp = (IsClipboardFormatAvailable(CF_BITMAP) || IsClipboardFormatAvailable(CF_DIB) ||
+                 IsClipboardFormatAvailable(CF_DIBV5));
+  if (!hasPng && !hasBmp) return false;
+
+  wchar_t tmpDir[MAX_PATH]{};
+  DWORD dLen = GetTempPathW(MAX_PATH, tmpDir);
+  if (dLen == 0 || dLen >= MAX_PATH) return false;
+  static uint32_t sClipSeq = 0;
+  std::wstring tmpPath = std::wstring(tmpDir) + L"ldq-term-clip-" +
+                         std::to_wstring(GetCurrentProcessId()) + L"-" +
+                         std::to_wstring(++sClipSeq) + L".png";
+
+  if (!OpenClipboard(hwnd)) return false;
+  bool ok = false;
+  if (hasPng) {
+    HANDLE h = GetClipboardData(cfPng);
+    if (h) {
+      SIZE_T sz = GlobalSize(h);
+      const void* ptr = GlobalLock(h);
+      if (ptr && sz >= 8 && sz <= 20u * 1024u * 1024u) {
+        const auto* b = static_cast<const uint8_t*>(ptr);
+        if (b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') {
+          HANDLE hf = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                  FILE_ATTRIBUTE_TEMPORARY, nullptr);
+          if (hf != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            if (WriteFile(hf, ptr, static_cast<DWORD>(sz), &written, nullptr) && written == sz) {
+              ok = true;
+              outBytes = static_cast<uint64_t>(sz);
+            }
+            CloseHandle(hf);
+          }
+        }
+      }
+      if (ptr) GlobalUnlock(h);
+    }
+  }
+  if (!ok && hasBmp) {
+    HBITMAP hbmp = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP));
+    if (hbmp && saveHBitmapToPngWic(hbmp, tmpPath)) {
+      WIN32_FILE_ATTRIBUTE_DATA fad{};
+      if (GetFileAttributesExW(tmpPath.c_str(), GetFileExInfoStandard, &fad)) {
+        outBytes = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        ok = outBytes > 0;
+      }
+    }
+  }
+  CloseClipboard();
+  if (!ok) {
+    DeleteFileW(tmpPath.c_str());
+    return false;
+  }
+  outUtf8Path = wideToUtf8(tmpPath);
+  return !outUtf8Path.empty();
+}
+
+static std::wstring formatByteSizeW(uint64_t bytes) {
+  wchar_t buf[64]{};
+  if (bytes >= 1024u * 1024u) {
+    std::swprintf(buf, 64, L"%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+  } else if (bytes >= 1024u) {
+    std::swprintf(buf, 64, L"%.0f KB", static_cast<double>(bytes) / 1024.0);
+  } else {
+    std::swprintf(buf, 64, L"%llu B", static_cast<unsigned long long>(bytes));
+  }
+  return buf;
 }
 
 static bool asciiStartsWithCI(const std::string& s, const char* prefix) {
@@ -517,6 +700,9 @@ public:
 
     renderer_.init(hwnd_);
     renderer_.updateDpi(dpi ? dpi : 96);
+    DragAcceptFiles(hwnd_, TRUE);
+    ChangeWindowMessageFilterEx(hwnd_, WM_DROPFILES, MSGFLT_ALLOW, nullptr);
+    ChangeWindowMessageFilterEx(hwnd_, 0x0049 /* WM_COPYGLOBALDATA */, MSGFLT_ALLOW, nullptr);
     renderer_.updateFonts(prefs_.fontSizePt, prefs_.termFontLatin, prefs_.termFontCjk,
                           prefs_.lineHeight, prefs_.cellWidth);
     RECT rc{};
@@ -1800,9 +1986,114 @@ private:
         }
         break;
       }
+      case kMsgStagePasteResult: {
+        ldq::json::Value v;
+        if (!ldq::json::parse(std::string(payload.begin(), payload.end()), v)) break;
+        uint32_t lid = static_cast<uint32_t>(v.getInt("localId"));
+        if (v.getBool("ok", false)) {
+          std::string pasteText = v.getString("pasteText");
+          if (auto* t = getTab(lid); t && t->buf && t->status == TabStatus::Connected && !pasteText.empty()) {
+            t->buf->clearGhostSuggestion();
+            resetCursorBlink();
+            t->buf->scrollToBottom();
+            t->buf->sendPaste(pasteText);
+            if (!localMode_) {
+              int cnt = static_cast<int>(v.getInt("count", 1));
+              showToast(cnt > 1 ? (L"已上传并粘贴 " + std::to_wstring(cnt) + L" 个文件路径")
+                                : L"已上传并粘贴路径");
+            } else {
+              toastText_.clear();
+            }
+            repaint();
+          }
+        } else {
+          showToast(utf8ToWideStr(v.getString("error", "粘贴图片/文件失败")));
+        }
+        break;
+      }
       default:
         break;
     }
+  }
+
+  void triggerStagePasteFiles(TabState* t, const std::vector<std::string>& paths,
+                              const std::string& kind, bool deleteAfterSend) {
+    if (!t || t->status != TabStatus::Connected || paths.empty()) {
+      if (deleteAfterSend) {
+        for (const auto& p : paths) DeleteFileW(utf8ToWideStr(p).c_str());
+      }
+      return;
+    }
+    constexpr uint64_t kMaxPasteBytes = 20ull * 1024ull * 1024ull;
+    uint64_t totalBytes = 0;
+    std::vector<std::string> valid;
+    for (const auto& p : paths) {
+      std::wstring wp = utf8ToWideStr(p);
+      WIN32_FILE_ATTRIBUTE_DATA fad{};
+      if (!GetFileAttributesExW(wp.c_str(), GetFileExInfoStandard, &fad)) continue;
+      bool isDir = (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+      if (isDir) {
+        if (localMode_) valid.push_back(p);
+        continue;
+      }
+      uint64_t sz = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+      if (!localMode_ && (sz == 0 || sz > kMaxPasteBytes)) {
+        if (deleteAfterSend) DeleteFileW(wp.c_str());
+        showToast(sz == 0 ? L"粘贴文件为空" : L"单个文件超过 20 MB 上限");
+        return;
+      }
+      totalBytes += sz;
+      valid.push_back(p);
+      if (valid.size() >= 16) break;
+    }
+    if (valid.empty()) {
+      if (deleteAfterSend) {
+        for (const auto& p : paths) DeleteFileW(utf8ToWideStr(p).c_str());
+      }
+      showToast(L"仅支持拖入/粘贴本地文件");
+      return;
+    }
+    ldq::json::Value req = ldq::json::Value::object();
+    req.objVal["reqId"] = ldq::json::Value::number(++nextStagePasteReqId_);
+    req.objVal["localId"] = ldq::json::Value::number(t->localId);
+    req.objVal["kind"] = ldq::json::Value::string(kind);
+    req.objVal["deleteAfterSend"] = ldq::json::Value::boolean(deleteAfterSend);
+    ldq::json::Value arr = ldq::json::Value::array();
+    for (const auto& p : valid) arr.arrVal.push_back(ldq::json::Value::string(p));
+    req.objVal["paths"] = std::move(arr);
+    if (!localMode_) {
+      std::wstring label = (kind == "image") ? L"图片" : L"文件";
+      if (valid.size() > 1) {
+        showToast(L"正在上传 " + std::to_wstring(valid.size()) + L" 个" + label + L" (" + formatByteSizeW(totalBytes) + L")...");
+      } else {
+        showToast(L"正在上传" + label + L" (" + formatByteSizeW(totalBytes) + L")...");
+      }
+    }
+    pipe_.sendJson(kMsgStagePaste, ldq::json::stringify(req));
+  }
+
+  bool handlePasteIntoTab(TabState* t, bool allowRawCtrlVFallback) {
+    if (!t || !t->buf || t->status != TabStatus::Connected) return false;
+    std::string clip = getClipboardUtf8(hwnd_);
+    if (!clip.empty()) {
+      t->buf->clearGhostSuggestion();
+      resetCursorBlink();
+      t->buf->scrollToBottom();
+      t->buf->sendPaste(clip);
+      return true;
+    }
+    auto files = getClipboardDroppedFiles(hwnd_, localMode_);
+    if (!files.empty()) {
+      triggerStagePasteFiles(t, files, areAllImagePaths(files) ? "image" : "file", false);
+      return true;
+    }
+    std::string tmpPng;
+    uint64_t imgBytes = 0;
+    if (extractClipboardImageToTempPng(hwnd_, tmpPng, imgBytes)) {
+      triggerStagePasteFiles(t, {tmpPng}, "image", true);
+      return true;
+    }
+    return !allowRawCtrlVFallback;
   }
 
   std::wstring formatRouteBadge(const std::string& label, double rttMs, bool connected) {
@@ -2383,7 +2674,7 @@ private:
       case HitKind::ChipPaste:
         closePanel();
         if (auto* t = getActiveTab(); t && t->buf && t->status == TabStatus::Connected) {
-          t->buf->sendPaste(getClipboardUtf8(hwnd_));
+          handlePasteIntoTab(t, false);
         }
         repaint();
         break;
@@ -2766,23 +3057,16 @@ private:
     }
     if ((ctrl && shift && vk == 'V') || (shift && vk == VK_INSERT)) {
       if (t->status == TabStatus::Connected) {
-        t->buf->clearGhostSuggestion();
-        resetCursorBlink();
-        t->buf->scrollToBottom();
-        t->buf->sendPaste(getClipboardUtf8(hwnd_));
+        handlePasteIntoTab(t, false);
       }
       return true;
     }
     if (ctrl && !alt && !shift && vk == 'V') {
       if (t->status == TabStatus::Connected) {
-        // Match Windows Terminal (and fix Win+V clipboard history): paste controller clipboard text;
-        // if clipboard holds no text (e.g. image or empty), fall through to send raw 0x16 (^V).
-        std::string clip = getClipboardUtf8(hwnd_);
-        if (!clip.empty()) {
-          t->buf->clearGhostSuggestion();
-          resetCursorBlink();
-          t->buf->scrollToBottom();
-          t->buf->sendPaste(clip);
+        // Match Windows Terminal (and fix Win+V clipboard history): paste controller text,
+        // or upload clipboard image/file and bracketed-paste its remote path; only fall
+        // through to raw 0x16 (^V) when the clipboard holds neither text nor image/files.
+        if (handlePasteIntoTab(t, true)) {
           return true;
         }
       }
@@ -4024,6 +4308,22 @@ private:
         return 0;
       }
 
+      case WM_DROPFILES: {
+        HDROP hDrop = reinterpret_cast<HDROP>(wp);
+        auto files = collectDropFiles(hDrop, localMode_);
+        DragFinish(hDrop);
+        if (!files.empty()) {
+          SetForegroundWindow(hwnd);
+          SetFocus(hwnd);
+          if (auto* t = getActiveTab(); t && t->status == TabStatus::Connected) {
+            triggerStagePasteFiles(t, files, areAllImagePaths(files) ? "image" : "file", false);
+          } else {
+            showToast(L"当前终端尚未连接");
+          }
+        }
+        return 0;
+      }
+
       case WM_RBUTTONUP: {
         auto* t = getActiveTab();
         if (!t || !t->buf) return 0;
@@ -4042,8 +4342,7 @@ private:
           showToast(L"已复制到剪贴板");
           repaint();
         } else if (t->status == TabStatus::Connected) {
-          t->buf->scrollToBottom();
-          t->buf->sendPaste(getClipboardUtf8(hwnd));
+          handlePasteIntoTab(t, false);
         }
         return 0;
       }
@@ -4214,6 +4513,7 @@ private:
   std::vector<std::unique_ptr<TabState>> tabs_;
   std::set<std::string> recentlyKilled_;
   uint32_t nextLocalId_ = 1;
+  uint32_t nextStagePasteReqId_ = 0;
   uint32_t activeTabId_ = 0;
   uint32_t editingTabId_ = 0;
   bool initSyncDone_ = false;

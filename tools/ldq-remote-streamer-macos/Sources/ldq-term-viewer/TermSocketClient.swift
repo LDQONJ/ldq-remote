@@ -16,8 +16,9 @@ enum TermUIMsg {
     static let tabError: UInt8     = 0x09
     static let focus: UInt8        = 0x0A
     static let close: UInt8         = 0x0B
-    static let credsResult: UInt8   = 0x0C
-    static let networkStatus: UInt8 = 0x0D
+    static let credsResult: UInt8      = 0x0C
+    static let networkStatus: UInt8    = 0x0D
+    static let stagePasteResult: UInt8 = 0x0E
 
     // Client -> Server
     static let openTab: UInt8       = 0x11
@@ -32,6 +33,7 @@ enum TermUIMsg {
     static let switchRoute: UInt8   = 0x1A
     static let reconnect: UInt8     = 0x1B
     static let applyNetCfg: UInt8   = 0x1C
+    static let stagePaste: UInt8    = 0x1D
 }
 
 struct TermSocketFrame {

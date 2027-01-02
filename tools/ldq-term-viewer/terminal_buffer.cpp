@@ -225,9 +225,18 @@ void TerminalBuffer::sendPaste(const std::string& utf8) {
     clean.push_back(static_cast<char>(b));
   }
   if (clean.empty()) return;
+  // Emit bracketed-paste framing and body as ONE atomic buffer (matching Windows Terminal)
+  // so remote TUIs over high-RTT links receive \x1b[200~<text>\x1b[201~ in a single PTY read.
+  std::string packet;
+  packet.reserve(clean.size() + 16);
+  pasteCapture_ = &packet;
   vterm_keyboard_start_paste(vt_);
-  if (onOutput_) onOutput_(clean.data(), clean.size());
+  packet.append(clean);
   vterm_keyboard_end_paste(vt_);
+  pasteCapture_ = nullptr;
+  if (onOutput_ && !packet.empty()) {
+    onOutput_(packet.data(), packet.size());
+  }
 }
 
 void TerminalBuffer::sendMouseMove(int row, int col, int vtermMod) {
@@ -1095,7 +1104,12 @@ void TerminalBuffer::syncTitleFromBuffer(const char* data, size_t len, bool init
 
 void TerminalBuffer::cbOutput(const char* s, size_t len, void* user) {
   auto* self = static_cast<TerminalBuffer*>(user);
-  if (!self || !self->onOutput_ || !s || len == 0) return;
+  if (!self || !s || len == 0) return;
+  if (self->pasteCapture_) {
+    self->pasteCapture_->append(s, len);
+    return;
+  }
+  if (!self->onOutput_) return;
   // Suppress libvterm's automatic terminal query replies (CPR/DA/DECRQM/XTVERSION/etc.)
   // while feeding PTY output: ldq-term-host's server emulator already answers queries
   // authoritatively, so client replies arrive late and inject stray chars into the shell.

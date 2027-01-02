@@ -286,6 +286,15 @@ data class RemoteTerminalEvent(
   val error: String = "",
 )
 
+data class RemoteTerminalStagePasteResult(
+  val ok: Boolean = false,
+  val stagedPath: String = "",
+  val pasteText: String = "",
+  val alreadyExists: Boolean = false,
+  val error: String = "",
+  val errorCode: String = "",
+)
+
 data class HostStatusSnapshot(
   val running: Boolean = false,
   val room: String = "",
@@ -558,6 +567,9 @@ interface TunnelBridge {
 
   fun terminalClose(termHandle: Long, kill: Boolean) {}
 
+  fun terminalStagePasteJson(handle: Long, sessionId: String, localPath: String, kind: String): String =
+    """{"ok":false,"error":"bridge does not support terminal paste upload"}"""
+
   fun hostUnpinClientOfflineJson(stateDir: String, fp: String): String =
     """{"ok":false,"error":"bridge does not support android host"}"""
 
@@ -811,6 +823,12 @@ object JniTunnelBridge : TunnelBridge {
 
   override fun terminalClose(termHandle: Long, kill: Boolean) {
     runCatching { NativeTunnel.nativeTerminalClose(termHandle, kill) }
+  }
+
+  override fun terminalStagePasteJson(handle: Long, sessionId: String, localPath: String, kind: String): String = runCatching {
+    NativeTunnel.nativeTerminalStagePasteJson(handle, sessionId, localPath, kind)
+  }.getOrElse { err ->
+    """{"ok":false,"error":${TunnelClientManager.quoteJson(err.message ?: "上传终端粘贴图片失败")}}"""
   }
 
   override fun hostUnpinClientOfflineJson(stateDir: String, fp: String): String = runCatching {
@@ -1676,6 +1694,18 @@ class TunnelClientManager(
   fun terminalClose(termHandle: Long, kill: Boolean) {
     if (termHandle <= 0L || !bridge.isAvailable()) return
     bridge.terminalClose(termHandle, kill)
+  }
+
+  fun terminalStagePaste(
+    tunnelHandle: Long,
+    sessionId: String,
+    localPath: String,
+    kind: String = "image",
+  ): RemoteTerminalStagePasteResult {
+    if (tunnelHandle <= 0L || !bridge.isAvailable()) {
+      return RemoteTerminalStagePasteResult(ok = false, error = "隧道未连接")
+    }
+    return parseTerminalStagePasteResult(bridge.terminalStagePasteJson(tunnelHandle, sessionId, localPath, kind))
   }
 
   fun hostUnpinClientOffline(stateDir: String, fp: String, passive: Boolean = false): Result<HostClientActionResult> {
@@ -2976,6 +3006,20 @@ class TunnelClientManager(
         error = asJsonString(parsed["error"]).ifBlank { resp.error },
         termHandle = asJsonLong(parsed["termHandle"]),
         resp = resp,
+      )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun parseTerminalStagePasteResult(raw: String): RemoteTerminalStagePasteResult {
+      val m = parseJsonObject(raw) as? Map<String, Any?>
+        ?: return RemoteTerminalStagePasteResult(ok = false, error = "解析粘贴上传响应失败")
+      return RemoteTerminalStagePasteResult(
+        ok = asJsonBool(m["ok"]),
+        stagedPath = asJsonString(m["stagedPath"]),
+        pasteText = asJsonString(m["pasteText"]),
+        alreadyExists = asJsonBool(m["alreadyExists"]),
+        error = asJsonString(m["error"]),
+        errorCode = asJsonString(m["errorCode"]),
       )
     }
 

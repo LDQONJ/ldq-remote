@@ -510,6 +510,16 @@ func renderFramedFrame(emu *cvt.Emulator, viewW, viewH int, prev *framedScreenSt
 	fmt.Fprintf(&buf, "\x1b[%d;%dH", next.curY+1, next.curX+1)
 	buf.WriteString("\x1b[?7h")
 	buf.WriteString(cursorStyleSeq(next.cursorStyle, next.cursorBlink, next.cursorStyleExplicit))
+	// Preserve viewport-independent input modes (?2004 bracketed paste and ?9001 win32-input)
+	// even on framed full paints so a passive viewer's very first paste or shortcut works.
+	if fullPaint {
+		if modes.bracketedPaste {
+			buf.WriteString(ansi.SetModeBracketedPaste)
+		}
+		if modes.win32Input {
+			buf.WriteString(ansi.SetModeWin32Input)
+		}
+	}
 	if next.curVisible {
 		buf.WriteString("\x1b[?25h")
 	}

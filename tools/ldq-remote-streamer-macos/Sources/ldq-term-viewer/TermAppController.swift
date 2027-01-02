@@ -196,6 +196,8 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var tabs: [TermTabState] = []
     private var activeLocalId: UInt32 = 0
     private var nextLocalId: UInt32 = 1
+    private var nextStagePasteReqId: UInt32 = 0
+    private var clipTempSeq: UInt32 = 0
     private var shells: [TermShellOption] = []
     private var hostOs: String = ""
     private var netState = TermNetState()
@@ -956,6 +958,8 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
                 handleTabError(json)
             case TermUIMsg.credsResult:
                 handleCredsResult(json)
+            case TermUIMsg.stagePasteResult:
+                handleStagePasteResult(json)
             default:
                 break
             }
@@ -1761,9 +1765,134 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         showToast("已复制到剪贴板")
     }
 
+    private func isImagePath(_ path: String) -> Bool {
+        let ext = (path as NSString).pathExtension.lowercased()
+        return ["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "avif", "heic", "tif", "tiff", "ico"].contains(ext)
+    }
+
+    private func formatByteSize(_ bytes: UInt64) -> String {
+        if bytes >= 1024 * 1024 {
+            return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+        }
+        if bytes >= 1024 {
+            return String(format: "%.0f KB", Double(bytes) / 1024.0)
+        }
+        return "\(bytes) B"
+    }
+
+    private func handleStagePasteResult(_ v: [String: Any]) {
+        let lid = UInt32((v["localId"] as? Int) ?? 0)
+        if (v["ok"] as? Bool) == true {
+            let pasteText = (v["pasteText"] as? String) ?? ""
+            if let tab = tabs.first(where: { $0.localId == lid }), tab.status == .connected, !pasteText.isEmpty {
+                tab.buffer.clearGhostSuggestion()
+                tab.buffer.scrollToBottom()
+                tab.buffer.sendPaste(pasteText)
+                if !localMode {
+                    let cnt = (v["count"] as? Int) ?? 1
+                    showToast(cnt > 1 ? "已上传并粘贴 \(cnt) 个文件路径" : "已上传并粘贴路径")
+                }
+                canvas.needsDisplay = true
+            }
+        } else {
+            showToast((v["error"] as? String) ?? "粘贴图片/文件失败")
+        }
+    }
+
+    private func triggerStagePasteFiles(_ paths: [String], kind: String, deleteAfterSend: Bool) {
+        guard let tab = activeTab(), tab.status == .connected else {
+            if deleteAfterSend {
+                for p in paths { try? FileManager.default.removeItem(atPath: p) }
+            }
+            showToast("当前终端尚未连接")
+            return
+        }
+        let maxBytes: UInt64 = 20 * 1024 * 1024
+        var valid: [String] = []
+        var totalBytes: UInt64 = 0
+        for p in paths {
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: p, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                if localMode { valid.append(p) }
+                continue
+            }
+            let attrs = try? FileManager.default.attributesOfItem(atPath: p)
+            let sz = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+            if !localMode && (sz == 0 || sz > maxBytes) {
+                if deleteAfterSend { try? FileManager.default.removeItem(atPath: p) }
+                showToast(sz == 0 ? "粘贴文件为空" : "单个文件超过 20 MB 上限")
+                return
+            }
+            totalBytes += sz
+            valid.append(p)
+            if valid.count >= 16 { break }
+        }
+        guard !valid.isEmpty else {
+            if deleteAfterSend {
+                for p in paths { try? FileManager.default.removeItem(atPath: p) }
+            }
+            showToast("仅支持粘贴/拖入本地文件")
+            return
+        }
+        nextStagePasteReqId &+= 1
+        if !localMode {
+            let label = (kind == "image") ? "图片" : "文件"
+            if valid.count > 1 {
+                showToast("正在上传 \(valid.count) 个\(label) (\(formatByteSize(totalBytes)))...")
+            } else {
+                showToast("正在上传\(label) (\(formatByteSize(totalBytes)))...")
+            }
+        }
+        socket.sendJSON(TermUIMsg.stagePaste, object: [
+            "reqId": Int(nextStagePasteReqId),
+            "localId": Int(tab.localId),
+            "paths": valid,
+            "kind": kind,
+            "deleteAfterSend": deleteAfterSend
+        ])
+    }
+
     func canvasDidRequestPaste() {
-        guard let str = NSPasteboard.general.string(forType: .string), !str.isEmpty else { return }
-        activeTab()?.buffer.sendPaste(str)
+        guard let tab = activeTab(), tab.status == .connected else { return }
+        let pb = NSPasteboard.general
+        // Check Finder file URLs before plain text (Finder puts bare filename into .string alongside .fileURL).
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            let paths = urls.prefix(16).map { $0.path }.filter { !$0.isEmpty }
+            if !paths.isEmpty {
+                let allImg = paths.allSatisfy { isImagePath($0) }
+                triggerStagePasteFiles(paths, kind: allImg ? "image" : "file", deleteAfterSend: false)
+                return
+            }
+        }
+        if let str = pb.string(forType: .string), !str.isEmpty {
+            tab.buffer.clearGhostSuggestion()
+            tab.buffer.scrollToBottom()
+            tab.buffer.sendPaste(str)
+            return
+        }
+        var pngData = pb.data(forType: .png)
+        if pngData == nil, let tiff = pb.data(forType: .tiff), let rep = NSBitmapImageRep(data: tiff) {
+            pngData = rep.representation(using: .png, properties: [:])
+        }
+        if let data = pngData, !data.isEmpty {
+            clipTempSeq &+= 1
+            let tmpPath = (NSTemporaryDirectory() as NSString).appendingPathComponent("ldq-term-clip-\(getpid())-\(clipTempSeq).png")
+            do {
+                try data.write(to: URL(fileURLWithPath: tmpPath), options: .atomic)
+                chmod(tmpPath, 0o600)
+                triggerStagePasteFiles([tmpPath], kind: "image", deleteAfterSend: true)
+            } catch {
+                showToast("读取剪贴板图片失败")
+            }
+        }
+    }
+
+    func canvasDidDropFilePaths(_ paths: [String]) {
+        guard !paths.isEmpty else { return }
+        let allImg = paths.allSatisfy { isImagePath($0) }
+        triggerStagePasteFiles(paths, kind: allImg ? "image" : "file", deleteAfterSend: false)
     }
 
     func canvasDidRequestNewTab() {

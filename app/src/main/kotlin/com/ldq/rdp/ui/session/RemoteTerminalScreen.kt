@@ -1648,8 +1648,33 @@ internal fun RemoteTerminalScreen(
   }
 
   fun readClipboardText(): String {
-    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-    return cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+    val cd = cm.primaryClip ?: return ""
+    if (cd.itemCount <= 0) return ""
+    val item = cd.getItemAt(0)
+    val direct = item.text
+    if (!direct.isNullOrEmpty()) return direct.toString()
+    val uri = item.uri
+    if (uri != null) {
+      val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+      if ((mime != null && mime.startsWith("image/")) || cd.description?.hasMimeType("image/*") == true) {
+        return ""
+      }
+    }
+    return item.coerceToText(context)?.toString().orEmpty()
+  }
+
+  fun readClipboardImageUri(): Uri? {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
+    val cd = cm.primaryClip ?: return null
+    if (cd.itemCount <= 0) return null
+    val uri = cd.getItemAt(0).uri ?: return null
+    val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+    return if ((mime != null && mime.startsWith("image/")) || cd.description?.hasMimeType("image/*") == true) {
+      uri
+    } else {
+      null
+    }
   }
 
   fun writeClipboardText(txt: String) {
@@ -2277,9 +2302,102 @@ internal fun RemoteTerminalScreen(
     }
   }
 
+  fun stageAndPasteImageUriToActive(uri: Uri, onDone: Runnable? = null) {
+    val th = tunnelHandle
+    val targetTabId = activeTabId
+    val targetTab = tabs.firstOrNull { it.localId == targetTabId }
+    if (th <= 0L || targetTab == null || targetTab.status != "connected") {
+      onDone?.run()
+      Toast.makeText(context, "当前终端尚未连接", Toast.LENGTH_SHORT).show()
+      return
+    }
+    val sid = targetTab.sessionId
+    Toast.makeText(context, "正在上传粘贴图片...", Toast.LENGTH_SHORT).show()
+    fontImportScope.launch {
+      var tmpFile: File? = null
+      try {
+        val prepared = withContext(Dispatchers.IO) {
+          try {
+            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()?.lowercase().orEmpty()
+            val ext = when {
+              mime.contains("jpeg") || mime.contains("jpg") -> ".jpg"
+              mime.contains("webp") -> ".webp"
+              mime.contains("gif") -> ".gif"
+              mime.contains("png") -> ".png"
+              else -> ".png"
+            }
+            val needsPngConvert = mime.isNotEmpty() &&
+              !mime.contains("png") && !mime.contains("jpeg") && !mime.contains("jpg") &&
+              !mime.contains("webp") && !mime.contains("gif")
+            val out = File(context.cacheDir, "ldq-term-paste-${System.currentTimeMillis()}$ext")
+            val maxBytes = 20L * 1024L * 1024L
+            context.contentResolver.openInputStream(uri)?.use { ins ->
+              if (needsPngConvert) {
+                val bmp = android.graphics.BitmapFactory.decodeStream(ins)
+                  ?: error("无法解码剪贴板图片")
+                try {
+                  out.outputStream().use { fos ->
+                    if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)) {
+                      error("图片编码 PNG 失败")
+                    }
+                  }
+                } finally {
+                  bmp.recycle()
+                }
+              } else {
+                var total = 0L
+                val buf = ByteArray(64 * 1024)
+                out.outputStream().use { fos ->
+                  while (true) {
+                    val n = ins.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) error("图片超过 20 MB 上限")
+                    fos.write(buf, 0, n)
+                  }
+                }
+              }
+            } ?: error("无法读取剪贴板图片")
+            if (out.length() <= 0L) error("剪贴板图片为空")
+            if (out.length() > maxBytes) error("图片超过 20 MB 上限")
+            out
+          } finally {
+            onDone?.run()
+          }
+        }
+        tmpFile = prepared
+        val res = withContext(Dispatchers.IO) {
+          tunnelManager.terminalStagePaste(th, sid, prepared.absolutePath, "image")
+        }
+        if (res.ok && res.pasteText.isNotEmpty()) {
+          val targetSession = sessionMap[targetTabId]
+          if (targetSession?.emulator != null) {
+            targetSession.emulator.clearGhostSuggestion()
+            targetSession.emulator.paste(res.pasteText)
+            termViewRef?.invalidate()
+          } else {
+            sendUtf8ToActive(res.pasteText)
+          }
+          Toast.makeText(context, "已上传并粘贴图片路径", Toast.LENGTH_SHORT).show()
+        } else {
+          Toast.makeText(context, res.error.ifBlank { "上传粘贴图片失败" }, Toast.LENGTH_SHORT).show()
+        }
+      } catch (e: Exception) {
+        Toast.makeText(context, e.message ?: "粘贴图片失败", Toast.LENGTH_SHORT).show()
+      } finally {
+        runCatching { tmpFile?.delete() }
+      }
+    }
+  }
+
   fun pasteClipboardToActive() {
     val txt = readClipboardText()
     if (txt.isEmpty()) {
+      val imgUri = readClipboardImageUri()
+      if (imgUri != null && !latestIsUnifiedInlineTitleEditing) {
+        stageAndPasteImageUriToActive(imgUri, null)
+        return
+      }
       Toast.makeText(context, "剪贴板为空", Toast.LENGTH_SHORT).show()
       return
     }
@@ -4011,6 +4129,10 @@ internal fun RemoteTerminalScreen(
 
                   override fun onRequestPaste() {
                     post { pasteClipboardToActive() }
+                  }
+
+                  override fun onPasteImageUri(uri: Uri, onDone: Runnable?) {
+                    post { stageAndPasteImageUriToActive(uri, onDone) }
                   }
 
                   override fun onPointerClickNonTracked() {

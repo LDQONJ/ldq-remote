@@ -30,8 +30,9 @@ const (
 	uiMsgTabClosed   byte = 0x08
 	uiMsgTabError    byte = 0x09
 	uiMsgFocus       byte = 0x0A
-	uiMsgClose       byte = 0x0B
-	uiMsgCredsResult byte = 0x0C
+	uiMsgClose            byte = 0x0B
+	uiMsgCredsResult      byte = 0x0C
+	uiMsgStagePasteResult byte = 0x0E
 
 	uiMsgOpenTab      byte = 0x11
 	uiMsgTabInput     byte = 0x12
@@ -42,6 +43,7 @@ const (
 	uiMsgSyncSessions byte = 0x17
 	uiMsgSaveCreds    byte = 0x18
 	uiMsgTabReorder   byte = 0x19
+	uiMsgStagePaste   byte = 0x1D
 )
 
 type uiShellOption struct {
@@ -496,8 +498,85 @@ func serveLocalTermUIConn(rw io.ReadWriteCloser, hostOS string, opts uiBridgeOpt
 				"ok":    false,
 				"error": "本机模式无需保存登录凭据",
 			})
+
+		case uiMsgStagePaste:
+			var req struct {
+				ReqID           uint32   `json:"reqId"`
+				LocalID         uint32   `json:"localId"`
+				Paths           []string `json:"paths"`
+				Kind            string   `json:"kind"`
+				DeleteAfterSend bool     `json:"deleteAfterSend"`
+			}
+			if json.Unmarshal(payload, &req) == nil && len(req.Paths) > 0 {
+				go b.handleStagePaste(c, req.ReqID, req.LocalID, req.Paths, req.Kind, req.DeleteAfterSend)
+			}
 		}
 	}
+}
+
+func (b *localUIBridge) handleStagePaste(c *uiFrameConn, reqID, localID uint32, paths []string, kind string, deleteAfterSend bool) {
+	if deleteAfterSend {
+		defer func() {
+			for _, p := range paths {
+				if strings.TrimSpace(p) != "" {
+					_ = os.Remove(p)
+				}
+			}
+		}()
+	}
+	const maxFilesPerDrop = 16
+	if len(paths) > maxFilesPerDrop {
+		paths = paths[:maxFilesPerDrop]
+	}
+	pasteDir := termhostproto.ResolvePasteDir(b.hostOS, -1)
+	staged := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		lp := strings.TrimSpace(raw)
+		if lp == "" {
+			continue
+		}
+		if deleteAfterSend {
+			dst, err := termhostproto.StagePasteFromLocalFile(pasteDir, lp, kind, -1, -1)
+			if err != nil {
+				_ = c.writeJSON(uiMsgStagePasteResult, map[string]any{
+					"reqId":   reqID,
+					"localId": localID,
+					"ok":      false,
+					"error":   err.Error(),
+				})
+				return
+			}
+			staged = append(staged, dst)
+		} else {
+			if _, err := os.Stat(lp); err != nil {
+				_ = c.writeJSON(uiMsgStagePasteResult, map[string]any{
+					"reqId":   reqID,
+					"localId": localID,
+					"ok":      false,
+					"error":   "文件不存在: " + lp,
+				})
+				return
+			}
+			staged = append(staged, lp)
+		}
+	}
+	if len(staged) == 0 {
+		_ = c.writeJSON(uiMsgStagePasteResult, map[string]any{
+			"reqId":   reqID,
+			"localId": localID,
+			"ok":      false,
+			"error":   "没有可粘贴的有效文件",
+		})
+		return
+	}
+	_ = c.writeJSON(uiMsgStagePasteResult, map[string]any{
+		"reqId":       reqID,
+		"localId":     localID,
+		"ok":          true,
+		"pasteText":   termhostproto.FormatStagedPathsForShell(staged, b.hostOS),
+		"stagedPaths": staged,
+		"count":       len(staged),
+	})
 }
 
 func (b *localUIBridge) handleSyncSessions(c *uiFrameConn, passive bool) {

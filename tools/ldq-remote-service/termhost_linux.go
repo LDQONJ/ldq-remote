@@ -121,6 +121,10 @@ func dialTermHostSocket(sessionID string, timeout time.Duration) (net.Conn, erro
 	}
 }
 
+func dialTermHostConn(sessionID string, timeout time.Duration) (io.ReadWriteCloser, error) {
+	return dialTermHostSocket(sessionID, timeout)
+}
+
 func callTermHostRPC(sessionID string, req termhostproto.HelloRequest, timeout time.Duration) (termhostproto.HelloResponse, error) {
 	conn, err := dialTermHostSocket(sessionID, timeout)
 	if err != nil {

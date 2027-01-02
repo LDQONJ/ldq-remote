@@ -20,8 +20,9 @@ constexpr uint8_t kMsgTabClosed    = 0x08; // JSON
 constexpr uint8_t kMsgTabError     = 0x09; // JSON
 constexpr uint8_t kMsgFocus        = 0x0A; // empty / JSON
 constexpr uint8_t kMsgClose        = 0x0B; // empty / JSON
-constexpr uint8_t kMsgCredsResult   = 0x0C; // JSON
-constexpr uint8_t kMsgNetworkStatus = 0x0D; // JSON
+constexpr uint8_t kMsgCredsResult      = 0x0C; // JSON
+constexpr uint8_t kMsgNetworkStatus    = 0x0D; // JSON
+constexpr uint8_t kMsgStagePasteResult = 0x0E; // JSON {reqId, localId, ok, pasteText, stagedPaths, count, error, unsupported}
 
 // Client (C++ ldq-term-viewer.exe) -> Server (Go ldq-remote.exe)
 constexpr uint8_t kMsgOpenTab       = 0x11; // JSON
@@ -36,5 +37,6 @@ constexpr uint8_t kMsgTabReorder    = 0x19; // JSON {sessionIds: [...]}
 constexpr uint8_t kMsgSwitchRoute   = 0x1A; // JSON {kind, addr}
 constexpr uint8_t kMsgReconnect     = 0x1B; // JSON {}
 constexpr uint8_t kMsgApplyNetCfg   = 0x1C; // JSON {transportMode?, autoSwitchRelay?, relayPoolIds?, reconnectNow}
+constexpr uint8_t kMsgStagePaste    = 0x1D; // JSON {reqId, localId, paths: [...], kind, deleteAfterSend}
 
 } // namespace ldq::termui

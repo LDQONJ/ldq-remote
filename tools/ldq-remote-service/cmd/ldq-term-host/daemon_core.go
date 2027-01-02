@@ -763,6 +763,60 @@ func (d *sessionDaemon) handleClient(pipe io.ReadWriteCloser) {
 		})
 		return
 
+	case "stage_paste":
+		meta := d.proc.Meta()
+		ext := termhostproto.SanitizePasteExt(req.PasteExt, req.PasteKind)
+		shaHex := termhostproto.NormalizePasteSHA256(req.PasteSHA256)
+		if req.PasteSize <= 0 || req.PasteSize > termhostproto.StagePasteMaxBytes {
+			_ = termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+				OK:    false,
+				Error: "粘贴文件大小超出限制（最大 20 MB）",
+			})
+			return
+		}
+		dir := termhostproto.ResolvePasteDir(d.goos, meta.UID)
+		if err := termhostproto.EnsurePasteDir(dir, meta.UID, meta.GID); err != nil {
+			_ = termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+				OK:    false,
+				Error: "创建临时目录失败: " + err.Error(),
+			})
+			return
+		}
+		if existing := termhostproto.FindExistingStagedPaste(dir, ext, shaHex, req.PasteSize); existing != "" {
+			_ = termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+				OK:            true,
+				ProtoVersion:  termhostproto.ProtoVersion,
+				DaemonVersion: daemonVersion,
+				StagedPath:    existing,
+				AlreadyExists: true,
+			})
+			return
+		}
+		if err := termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+			OK:            true,
+			ProtoVersion:  termhostproto.ProtoVersion,
+			DaemonVersion: daemonVersion,
+			PasteNeedData: true,
+		}); err != nil {
+			return
+		}
+		frameReader := termhostproto.NewDataFrameReader(pipe, termhostproto.MsgData, req.PasteSize)
+		stagedPath, _, err := termhostproto.StagePasteFromReader(dir, ext, req.PasteKind, shaHex, req.PasteSize, meta.UID, meta.GID, frameReader)
+		if err != nil {
+			_ = termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+				OK:    false,
+				Error: err.Error(),
+			})
+			return
+		}
+		_ = termhostproto.WriteJSONFrame(pipe, termhostproto.MsgHelloResp, termhostproto.HelloResponse{
+			OK:            true,
+			ProtoVersion:  termhostproto.ProtoVersion,
+			DaemonVersion: daemonVersion,
+			StagedPath:    stagedPath,
+		})
+		return
+
 	case "snapshot":
 		d.mu.Lock()
 		snap := renderMatchedSnapshot(d.emu, d.modes)

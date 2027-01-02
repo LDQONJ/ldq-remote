@@ -84,20 +84,24 @@ type TerminalSessionInfo struct {
 }
 
 type TerminalOpenRequest struct {
-	Action     string   `json:"action"` // "list" | "create" | "attach" | "kill" | "rename" | "reorder"
-	SessionID  string   `json:"sessionId,omitempty"`
-	SessionIDs []string `json:"sessionIds,omitempty"`
-	Shell      string   `json:"shell,omitempty"` // "" (auto: pwsh->powershell->cmd) | "pwsh" | "powershell" | "cmd"
-	Title      string `json:"title,omitempty"`
-	Cols       uint16 `json:"cols,omitempty"`
-	Rows       uint16 `json:"rows,omitempty"`
-	Elevated   *bool  `json:"elevated,omitempty"` // nil -> default true
-	Username   string `json:"username,omitempty"`
-	Password   string `json:"password,omitempty"`
-	Domain     string `json:"domain,omitempty"`
-	ForceLogon bool   `json:"forceLogon,omitempty"`
-	LastSeq    uint64 `json:"lastSeq,omitempty"`
-	ClientName string `json:"clientName,omitempty"`
+	Action      string   `json:"action"` // "list" | "create" | "attach" | "kill" | "rename" | "reorder" | "stage_paste"
+	SessionID   string   `json:"sessionId,omitempty"`
+	SessionIDs  []string `json:"sessionIds,omitempty"`
+	Shell       string   `json:"shell,omitempty"` // "" (auto: pwsh->powershell->cmd) | "pwsh" | "powershell" | "cmd"
+	Title       string   `json:"title,omitempty"`
+	Cols        uint16   `json:"cols,omitempty"`
+	Rows        uint16   `json:"rows,omitempty"`
+	Elevated    *bool    `json:"elevated,omitempty"` // nil -> default true
+	Username    string   `json:"username,omitempty"`
+	Password    string   `json:"password,omitempty"`
+	Domain      string   `json:"domain,omitempty"`
+	ForceLogon  bool     `json:"forceLogon,omitempty"`
+	LastSeq     uint64   `json:"lastSeq,omitempty"`
+	ClientName  string   `json:"clientName,omitempty"`
+	PasteExt    string   `json:"pasteExt,omitempty"`
+	PasteKind   string   `json:"pasteKind,omitempty"`
+	PasteSize   int64    `json:"pasteSize,omitempty"`
+	PasteSHA256 string   `json:"pasteSha256,omitempty"`
 }
 
 type TerminalOpenResponse struct {
@@ -112,6 +116,9 @@ type TerminalOpenResponse struct {
 	CurrentSeq      uint64                `json:"currentSeq,omitempty"`
 	NeedsLogon      bool                  `json:"needsLogon,omitempty"`
 	DefaultUser     string                `json:"defaultUser,omitempty"`
+	StagedPath      string                `json:"stagedPath,omitempty"`
+	PasteNeedData   bool                  `json:"pasteNeedData,omitempty"`
+	AlreadyExists   bool                  `json:"alreadyExists,omitempty"`
 }
 
 type terminalSpawnSpec struct {
@@ -1594,6 +1601,10 @@ func (h *TerminalHub) HandleStream(rw io.ReadWriter, clientFP, clientName string
 		h.serveAttachedSession(rw, sess, req)
 		return
 
+	case "stage_paste":
+		h.serveStagePaste(rw, req)
+		return
+
 	default:
 		_ = writeTermJSONFrame(rw, termMsgHelloResp, TerminalOpenResponse{
 			OK:        false,
@@ -1766,4 +1777,165 @@ func (h *TerminalHub) serveAttachedSession(rw io.ReadWriter, sess *TerminalSessi
 			return
 		}
 	}
+}
+
+func (h *TerminalHub) serveStagePaste(rw io.ReadWriter, req TerminalOpenRequest) {
+	ext := termhostproto.SanitizePasteExt(req.PasteExt, req.PasteKind)
+	shaHex := termhostproto.NormalizePasteSHA256(req.PasteSHA256)
+	if req.PasteSize <= 0 || req.PasteSize > termhostproto.StagePasteMaxBytes {
+		_ = writeTermJSONFrame(rw, termMsgHelloResp, TerminalOpenResponse{
+			OK:        false,
+			HostOS:    runtime.GOOS,
+			ErrorCode: "paste_too_large",
+			Error:     fmt.Sprintf("粘贴文件大小超出限制（最大 %d MB）", termhostproto.StagePasteMaxBytes/(1024*1024)),
+		})
+		return
+	}
+
+	// Prefer delegating to the session's ldq-term-host daemon so the staged file lives inside
+	// the exact target user's %TEMP% / /tmp/ldq-paste-<uid> with matching ownership and ACLs.
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		if dConn, err := dialTermHostConn(sid, 2*time.Second); err == nil {
+			delegated, handled := forwardStagePasteToDaemon(rw, dConn, ext, req.PasteKind, shaHex, req.PasteSize)
+			_ = dConn.Close()
+			if delegated || handled {
+				return
+			}
+		}
+	}
+
+	// Fallback: stage directly in ldq-remote-service (e.g. in-process session or legacy daemon).
+	dir := termhostproto.ResolvePasteDir(runtime.GOOS, -1)
+	if err := termhostproto.EnsurePasteDir(dir, -1, -1); err != nil {
+		_ = writeTermJSONFrame(rw, termMsgHelloResp, TerminalOpenResponse{
+			OK:        false,
+			HostOS:    runtime.GOOS,
+			ErrorCode: "stage_failed",
+			Error:     "创建临时目录失败: " + err.Error(),
+		})
+		return
+	}
+	if existing := termhostproto.FindExistingStagedPaste(dir, ext, shaHex, req.PasteSize); existing != "" {
+		_ = writeTermJSONFrame(rw, termMsgHelloResp, TerminalOpenResponse{
+			OK:            true,
+			HostOS:        runtime.GOOS,
+			StagedPath:    existing,
+			AlreadyExists: true,
+		})
+		return
+	}
+	if err := writeTermJSONFrame(rw, termMsgHelloResp, TerminalOpenResponse{
+		OK:            true,
+		HostOS:        runtime.GOOS,
+		PasteNeedData: true,
+	}); err != nil {
+		return
+	}
+	reader := termhostproto.NewDataFrameReader(rw, termMsgData, req.PasteSize)
+	stagedPath, _, err := termhostproto.StagePasteFromReader(dir, ext, req.PasteKind, shaHex, req.PasteSize, -1, -1, reader)
+	if err != nil {
+		_ = writeTermJSONFrame(rw, termMsgHelloResp, TerminalOpenResponse{
+			OK:        false,
+			HostOS:    runtime.GOOS,
+			ErrorCode: "stage_failed",
+			Error:     err.Error(),
+		})
+		return
+	}
+	_ = writeTermJSONFrame(rw, termMsgHelloResp, TerminalOpenResponse{
+		OK:         true,
+		HostOS:     runtime.GOOS,
+		StagedPath: stagedPath,
+	})
+}
+
+// forwardStagePasteToDaemon proxies a stage_paste handshake and data frames to ldq-term-host.
+// Returns (false, false) only when the daemon closed before answering (legacy daemon) so caller
+// can cleanly fall back to local staging.
+func forwardStagePasteToDaemon(clientRW io.ReadWriter, daemonRW io.ReadWriter, ext, kind, shaHex string, size int64) (bool, bool) {
+	if err := termhostproto.WriteJSONFrame(daemonRW, termhostproto.MsgHello, termhostproto.HelloRequest{
+		Action:      "stage_paste",
+		PasteExt:    ext,
+		PasteKind:   kind,
+		PasteSize:   size,
+		PasteSHA256: shaHex,
+	}); err != nil {
+		return false, false
+	}
+	var dResp termhostproto.HelloResponse
+	if err := termhostproto.ReadJSONFrame(daemonRW, termhostproto.MsgHelloResp, &dResp); err != nil {
+		return false, false
+	}
+	if !dResp.OK {
+		_ = writeTermJSONFrame(clientRW, termMsgHelloResp, TerminalOpenResponse{
+			OK:        false,
+			HostOS:    runtime.GOOS,
+			ErrorCode: "stage_failed",
+			Error:     dResp.Error,
+		})
+		return true, true
+	}
+	if !dResp.PasteNeedData && dResp.StagedPath != "" {
+		_ = writeTermJSONFrame(clientRW, termMsgHelloResp, TerminalOpenResponse{
+			OK:            true,
+			HostOS:        runtime.GOOS,
+			StagedPath:    dResp.StagedPath,
+			AlreadyExists: dResp.AlreadyExists,
+		})
+		return true, true
+	}
+	if err := writeTermJSONFrame(clientRW, termMsgHelloResp, TerminalOpenResponse{
+		OK:            true,
+		HostOS:        runtime.GOOS,
+		PasteNeedData: true,
+	}); err != nil {
+		return true, true
+	}
+	var remaining int64 = size
+	for remaining > 0 {
+		mt, payload, err := readTermFrame(clientRW)
+		if err != nil {
+			return true, true
+		}
+		if mt != termMsgData || len(payload) == 0 {
+			_ = writeTermJSONFrame(clientRW, termMsgHelloResp, TerminalOpenResponse{
+				OK:        false,
+				HostOS:    runtime.GOOS,
+				ErrorCode: "stage_failed",
+				Error:     "粘贴数据流中断",
+			})
+			return true, true
+		}
+		if int64(len(payload)) > remaining {
+			payload = payload[:remaining]
+		}
+		if err := termhostproto.WriteFrame(daemonRW, termhostproto.MsgData, payload); err != nil {
+			_ = writeTermJSONFrame(clientRW, termMsgHelloResp, TerminalOpenResponse{
+				OK:        false,
+				HostOS:    runtime.GOOS,
+				ErrorCode: "stage_failed",
+				Error:     "写入终端宿主进程失败: " + err.Error(),
+			})
+			return true, true
+		}
+		remaining -= int64(len(payload))
+	}
+	var finalResp termhostproto.HelloResponse
+	if err := termhostproto.ReadJSONFrame(daemonRW, termhostproto.MsgHelloResp, &finalResp); err != nil {
+		_ = writeTermJSONFrame(clientRW, termMsgHelloResp, TerminalOpenResponse{
+			OK:        false,
+			HostOS:    runtime.GOOS,
+			ErrorCode: "stage_failed",
+			Error:     "读取终端宿主响应失败: " + err.Error(),
+		})
+		return true, true
+	}
+	_ = writeTermJSONFrame(clientRW, termMsgHelloResp, TerminalOpenResponse{
+		OK:            finalResp.OK,
+		HostOS:        runtime.GOOS,
+		Error:         finalResp.Error,
+		StagedPath:    finalResp.StagedPath,
+		AlreadyExists: finalResp.AlreadyExists,
+	})
+	return true, true
 }

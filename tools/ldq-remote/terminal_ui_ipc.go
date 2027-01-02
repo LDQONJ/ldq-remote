@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -17,19 +18,20 @@ import (
 const (
 	termUIMaxFramePayload = 16 * 1024 * 1024
 
-	termUIMsgInit        byte = 0x01
-	termUIMsgRouteStatus byte = 0x02
-	termUIMsgSessions    byte = 0x03
-	termUIMsgTabOpened   byte = 0x04
-	termUIMsgTabData     byte = 0x05
-	termUIMsgTabTitle    byte = 0x06
-	termUIMsgTabExit     byte = 0x07
-	termUIMsgTabClosed   byte = 0x08
-	termUIMsgTabError    byte = 0x09
-	termUIMsgFocus       byte = 0x0A
-	termUIMsgClose       byte = 0x0B
-	termUIMsgCredsResult   byte = 0x0C
-	termUIMsgNetworkStatus byte = 0x0D
+	termUIMsgInit             byte = 0x01
+	termUIMsgRouteStatus      byte = 0x02
+	termUIMsgSessions         byte = 0x03
+	termUIMsgTabOpened        byte = 0x04
+	termUIMsgTabData          byte = 0x05
+	termUIMsgTabTitle         byte = 0x06
+	termUIMsgTabExit          byte = 0x07
+	termUIMsgTabClosed        byte = 0x08
+	termUIMsgTabError         byte = 0x09
+	termUIMsgFocus            byte = 0x0A
+	termUIMsgClose            byte = 0x0B
+	termUIMsgCredsResult      byte = 0x0C
+	termUIMsgNetworkStatus    byte = 0x0D
+	termUIMsgStagePasteResult byte = 0x0E
 
 	termUIMsgOpenTab      byte = 0x11
 	termUIMsgTabInput     byte = 0x12
@@ -43,6 +45,7 @@ const (
 	termUIMsgSwitchRoute  byte = 0x1A
 	termUIMsgReconnect    byte = 0x1B
 	termUIMsgApplyNetCfg  byte = 0x1C
+	termUIMsgStagePaste   byte = 0x1D
 )
 
 type termUIConn interface {
@@ -634,6 +637,18 @@ func (b *desktopTerminalBridge) serveNativeTermUI(n *nativeTermUIProc, p termUIC
 					_ = p.writeJSON(termUIMsgNetworkStatus, n.buildNetworkStatusPayload())
 				}(req)
 			}
+
+		case termUIMsgStagePaste:
+			var req struct {
+				ReqID           uint32   `json:"reqId"`
+				LocalID         uint32   `json:"localId"`
+				Paths           []string `json:"paths"`
+				Kind            string   `json:"kind"`
+				DeleteAfterSend bool     `json:"deleteAfterSend"`
+			}
+			if json.Unmarshal(payload, &req) == nil && len(req.Paths) > 0 {
+				go n.handleStagePaste(p, req.ReqID, req.LocalID, req.Paths, req.Kind, req.DeleteAfterSend)
+			}
 		}
 	}
 }
@@ -829,5 +844,82 @@ func (n *nativeTermUIProc) handleSaveCreds(p termUIConn, username, password, dom
 		"hasSavedCreds": hasSaved,
 		"savedUsername": savedUser,
 		"savedDomain":   savedDomain,
+	})
+}
+
+func (n *nativeTermUIProc) handleStagePaste(p termUIConn, reqID, localID uint32, paths []string, kind string, deleteAfterSend bool) {
+	if deleteAfterSend {
+		defer func() {
+			for _, fp := range paths {
+				if strings.TrimSpace(fp) != "" {
+					_ = os.Remove(fp)
+				}
+			}
+		}()
+	}
+	sendErr := func(msg string, unsupported bool) {
+		_ = p.writeJSON(termUIMsgStagePasteResult, map[string]any{
+			"reqId":       reqID,
+			"localId":     localID,
+			"ok":          false,
+			"error":       msg,
+			"unsupported": unsupported,
+		})
+	}
+	s, err := n.bridge.acquireOrReuseTunnel(n.profileID)
+	if err != nil {
+		sendErr("隧道未连接: "+err.Error(), false)
+		return
+	}
+	conn := s.QUICConn()
+	if conn == nil {
+		sendErr("隧道尚未就绪", false)
+		return
+	}
+	sessionID := ""
+	hostOS := ""
+	if cli := n.getTabClient(localID); cli != nil {
+		sessionID = cli.SessionInfo().SessionID
+		hostOS = tunnel.NormalizeHostOS(cli.InitResp.HostOS)
+	}
+	if hostOS == "" {
+		if prof, pErr := n.bridge.app.findRemoteProfileByID(n.profileID); pErr == nil {
+			hostOS = tunnel.NormalizeHostOS(prof.HostOS)
+		}
+	}
+
+	const maxFilesPerDrop = 16
+	if len(paths) > maxFilesPerDrop {
+		paths = paths[:maxFilesPerDrop]
+	}
+	stagedPaths := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		lp := strings.TrimSpace(raw)
+		if lp == "" {
+			continue
+		}
+		resp, sErr := tunnel.StageRemoteTerminalPaste(context.Background(), conn, sessionID, lp, kind)
+		if sErr != nil {
+			sendErr(sErr.Error(), resp.ErrorCode == "invalid_action")
+			return
+		}
+		if rOS := tunnel.NormalizeHostOS(resp.HostOS); rOS != "" {
+			hostOS = rOS
+		}
+		if resp.StagedPath != "" {
+			stagedPaths = append(stagedPaths, resp.StagedPath)
+		}
+	}
+	if len(stagedPaths) == 0 {
+		sendErr("没有可上传的有效文件", false)
+		return
+	}
+	_ = p.writeJSON(termUIMsgStagePasteResult, map[string]any{
+		"reqId":       reqID,
+		"localId":     localID,
+		"ok":          true,
+		"pasteText":   tunnel.FormatStagedPathsForShell(stagedPaths, hostOS),
+		"stagedPaths": stagedPaths,
+		"count":       len(stagedPaths),
 	})
 }

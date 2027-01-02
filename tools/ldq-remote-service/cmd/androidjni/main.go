@@ -1463,6 +1463,11 @@ func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalClose(env *C.JNIEnv, cls
 	jniTerminalClose(int64(jtermHandle), jkill != 0)
 }
 
+//export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalStagePasteJson
+func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeTerminalStagePasteJson(env *C.JNIEnv, cls C.jclass, jhandle C.jlong, jsessionId C.jstring, jlocalPath C.jstring, jkind C.jstring) C.jstring {
+	return toJSONCString(env, jniTerminalStagePaste(int64(jhandle), fromJString(env, jsessionId), fromJString(env, jlocalPath), fromJString(env, jkind)))
+}
+
 //export Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientOfflineJson
 func Java_com_ldq_rdp_tunnel_NativeTunnel_nativeHostUnpinClientOfflineJson(env *C.JNIEnv, cls C.jclass, jstateDir C.jstring, jfp C.jstring) C.jstring {
 	return toJSONCString(env, executeAndroidTrustedClientAction(0, fromJString(env, jstateDir), "unpin", fromJString(env, jfp), "", false))

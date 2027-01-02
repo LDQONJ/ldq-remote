@@ -1341,6 +1341,7 @@ class TermViewerApp {
   double fab_start_y_frac_ = 0.46;
 
   uint32_t next_local_id_ = 1;
+  uint32_t next_stage_paste_req_id_ = 0;
   std::vector<std::unique_ptr<TabState>> tabs_;
   uint32_t active_local_id_ = 0;
 
@@ -2132,6 +2133,35 @@ class TermViewerApp {
       static_cast<TermViewerApp*>(data)->updateHoverUrl(-1, 0, 0);
       return FALSE;
     }), this);
+    {
+      static GtkTargetEntry kDropTargets[] = {
+          {const_cast<gchar*>("text/uri-list"), 0, 1},
+      };
+      gtk_drag_dest_set(canvas_, GTK_DEST_DEFAULT_ALL, kDropTargets, 1, GDK_ACTION_COPY);
+      g_signal_connect(canvas_, "drag-data-received",
+                       G_CALLBACK(+[](GtkWidget*, GdkDragContext* ctx, gint, gint,
+                                      GtkSelectionData* sel_data, guint, guint time, gpointer data) {
+                         auto* self = static_cast<TermViewerApp*>(data);
+                         bool ok = false;
+                         if (sel_data) {
+                           gchar** uris = gtk_selection_data_get_uris(sel_data);
+                           if (uris) {
+                             auto paths = self->collectLocalPathsFromUris(uris);
+                             g_strfreev(uris);
+                             if (!paths.empty()) {
+                               if (auto* t = self->activeTab(); t && t->status == TabStatus::Connected) {
+                                 self->triggerStagePasteFiles(t, paths, isAllImagePathsLinux(paths) ? "image" : "file", false);
+                                 ok = true;
+                               } else {
+                                 self->showTempBanner("当前终端尚未连接");
+                               }
+                             }
+                           }
+                         }
+                         gtk_drag_finish(ctx, ok ? TRUE : FALSE, FALSE, time);
+                       }),
+                       this);
+    }
     g_signal_connect(canvas_, "scroll-event", G_CALLBACK(&TermViewerApp::onScrollEvent), this);
     g_signal_connect(canvas_, "focus-in-event", G_CALLBACK(&TermViewerApp::onFocusIn), this);
     g_signal_connect(canvas_, "focus-out-event", G_CALLBACK(&TermViewerApp::onFocusOut), this);
@@ -5869,6 +5899,26 @@ class TermViewerApp {
         break;
       }
 
+      case kMsgStagePasteResult: {
+        uint32_t lid = static_cast<uint32_t>(root.getInt("localId", 0));
+        if (root.getBool("ok", false)) {
+          std::string paste_text = root.getString("pasteText");
+          if (auto* t = findTab(lid); t && t->buffer && t->status == TabStatus::Connected && !paste_text.empty()) {
+            t->buffer->clearGhostSuggestion();
+            t->buffer->scrollToBottom();
+            t->buffer->sendPaste(paste_text);
+            if (!local_mode_) {
+              int cnt = static_cast<int>(root.getInt("count", 1));
+              showTempBanner(cnt > 1 ? ("已上传并粘贴 " + std::to_string(cnt) + " 个文件路径") : "已上传并粘贴路径");
+            }
+            if (canvas_) gtk_widget_queue_draw(canvas_);
+          }
+        } else {
+          showTempBanner(root.getString("error", "粘贴图片/文件失败"));
+        }
+        break;
+      }
+
       default:
         break;
     }
@@ -5960,14 +6010,149 @@ class TermViewerApp {
     return utf8;
   }
 
-  void pasteClipboard(GdkAtom selection = GDK_SELECTION_CLIPBOARD) {
+  static bool isAllImagePathsLinux(const std::vector<std::string>& paths) {
+    if (paths.empty()) return false;
+    for (const auto& p : paths) {
+      size_t dot = p.find_last_of('.');
+      if (dot == std::string::npos || dot + 1 >= p.size()) return false;
+      std::string ext = p.substr(dot);
+      for (char& ch : ext) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+      }
+      bool img = (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp" ||
+                  ext == ".gif" || ext == ".bmp" || ext == ".svg" || ext == ".avif" ||
+                  ext == ".heic" || ext == ".tif" || ext == ".tiff" || ext == ".ico");
+      if (!img) return false;
+    }
+    return true;
+  }
+
+  static std::string formatBytesLinux(uint64_t bytes) {
+    char buf[64]{};
+    if (bytes >= 1024u * 1024u) {
+      std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / (1024.0 * 1024.0));
+    } else if (bytes >= 1024u) {
+      std::snprintf(buf, sizeof(buf), "%.0f KB", static_cast<double>(bytes) / 1024.0);
+    } else {
+      std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(bytes));
+    }
+    return buf;
+  }
+
+  std::vector<std::string> collectLocalPathsFromUris(gchar** uris) {
+    std::vector<std::string> out;
+    if (!uris) return out;
+    for (int i = 0; uris[i] != nullptr && out.size() < 16; ++i) {
+      gchar* path = g_filename_from_uri(uris[i], nullptr, nullptr);
+      if (!path) continue;
+      struct stat st{};
+      if (stat(path, &st) == 0) {
+        if (S_ISREG(st.st_mode) || (local_mode_ && S_ISDIR(st.st_mode))) {
+          out.emplace_back(path);
+        }
+      }
+      g_free(path);
+    }
+    return out;
+  }
+
+  void triggerStagePasteFiles(TabState* t, const std::vector<std::string>& paths,
+                              const std::string& kind, bool delete_after_send) {
+    if (!t || t->status != TabStatus::Connected || paths.empty()) {
+      if (delete_after_send) {
+        for (const auto& p : paths) unlink(p.c_str());
+      }
+      return;
+    }
+    constexpr uint64_t kMaxPasteBytes = 20ull * 1024ull * 1024ull;
+    uint64_t total_bytes = 0;
+    std::vector<std::string> valid;
+    for (const auto& p : paths) {
+      struct stat st{};
+      if (stat(p.c_str(), &st) != 0) continue;
+      if (S_ISDIR(st.st_mode)) {
+        if (local_mode_) valid.push_back(p);
+        continue;
+      }
+      if (!S_ISREG(st.st_mode)) continue;
+      uint64_t sz = static_cast<uint64_t>(st.st_size);
+      if (!local_mode_ && (sz == 0 || sz > kMaxPasteBytes)) {
+        if (delete_after_send) unlink(p.c_str());
+        showTempBanner(sz == 0 ? "粘贴文件为空" : "单个文件超过 20 MB 上限");
+        return;
+      }
+      total_bytes += sz;
+      valid.push_back(p);
+      if (valid.size() >= 16) break;
+    }
+    if (valid.empty()) {
+      if (delete_after_send) {
+        for (const auto& p : paths) unlink(p.c_str());
+      }
+      showTempBanner("仅支持粘贴/拖入本地文件");
+      return;
+    }
+    auto req = ldq::json::Value::object();
+    req.objVal["reqId"] = ldq::json::Value::number(++next_stage_paste_req_id_);
+    req.objVal["localId"] = ldq::json::Value::number(t->local_id);
+    req.objVal["kind"] = ldq::json::Value::string(kind);
+    req.objVal["deleteAfterSend"] = ldq::json::Value::boolean(delete_after_send);
+    auto arr = ldq::json::Value::array();
+    for (const auto& p : valid) arr.arrVal.push_back(ldq::json::Value::string(p));
+    req.objVal["paths"] = std::move(arr);
+    if (!local_mode_) {
+      std::string label = (kind == "image") ? "图片" : "文件";
+      if (valid.size() > 1) {
+        showTempBanner("正在上传 " + std::to_string(valid.size()) + " 个" + label + " (" + formatBytesLinux(total_bytes) + ")...");
+      } else {
+        showTempBanner("正在上传" + label + " (" + formatBytesLinux(total_bytes) + ")...");
+      }
+    }
+    client_.send_json(kMsgStagePaste, ldq::json::stringify(req));
+  }
+
+  bool pasteClipboard(GdkAtom selection = GDK_SELECTION_CLIPBOARD, bool allow_raw_ctrl_v_fallback = false) {
+    auto* t = activeTab();
+    if (!t || !t->buffer || t->status != TabStatus::Connected) return false;
+    if (selection == GDK_SELECTION_CLIPBOARD) {
+      GtkClipboard* cb = gtk_clipboard_get(selection);
+      if (gchar** uris = gtk_clipboard_wait_for_uris(cb)) {
+        auto files = collectLocalPathsFromUris(uris);
+        g_strfreev(uris);
+        if (!files.empty()) {
+          triggerStagePasteFiles(t, files, isAllImagePathsLinux(files) ? "image" : "file", false);
+          return true;
+        }
+      }
+    }
     std::string utf8 = readClipboardText(selection);
-    if (utf8.empty()) return;
-    if (auto* t = activeTab(); t && t->buffer) {
+    if (!utf8.empty()) {
       t->buffer->clearGhostSuggestion();
       t->buffer->scrollToBottom();
       t->buffer->sendPaste(utf8);
+      return true;
     }
+    if (selection == GDK_SELECTION_CLIPBOARD) {
+      GtkClipboard* cb = gtk_clipboard_get(selection);
+      if (GdkPixbuf* pb = gtk_clipboard_wait_for_image(cb)) {
+        static uint32_t s_clip_seq = 0;
+        const char* tmp_dir = g_get_tmp_dir();
+        std::string tmp_path = std::string(tmp_dir ? tmp_dir : "/tmp") + "/ldq-term-clip-" +
+                               std::to_string(static_cast<long>(getpid())) + "-" +
+                               std::to_string(++s_clip_seq) + ".png";
+        GError* gerr = nullptr;
+        gboolean saved = gdk_pixbuf_save(pb, tmp_path.c_str(), "png", &gerr, nullptr);
+        if (gerr) g_error_free(gerr);
+        g_object_unref(pb);
+        if (saved) {
+          chmod(tmp_path.c_str(), 0600);
+          triggerStagePasteFiles(t, {tmp_path}, "image", true);
+          return true;
+        }
+        unlink(tmp_path.c_str());
+      }
+    }
+    return !allow_raw_ctrl_v_fallback;
   }
 
   void setCanvasCursorHand(bool hand) {
@@ -6768,11 +6953,7 @@ class TermViewerApp {
     }
     if (ctrl && !shift && !alt && (kv == GDK_KEY_v || kv == GDK_KEY_V)) {
       if (t->status == TabStatus::Connected) {
-        std::string clip = self->readClipboardText(GDK_SELECTION_CLIPBOARD);
-        if (!clip.empty()) {
-          t->buffer->clearGhostSuggestion();
-          t->buffer->scrollToBottom();
-          t->buffer->sendPaste(clip);
+        if (self->pasteClipboard(GDK_SELECTION_CLIPBOARD, true)) {
           gtk_widget_queue_draw(self->canvas_);
           return TRUE;
         }

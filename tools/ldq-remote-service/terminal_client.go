@@ -6,16 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"com.ldq/ldq-tunnel/termhostproto"
 	"github.com/quic-go/quic-go"
 )
 
 const (
-	termRPCTimeout  = 15 * time.Second
-	termOpenTimeout = 20 * time.Second
+	termRPCTimeout        = 15 * time.Second
+	termOpenTimeout       = 20 * time.Second
+	termStagePasteTimeout = 60 * time.Second
 )
 
 type RemoteTerminalEvent struct {
@@ -101,6 +105,109 @@ func ReorderRemoteTerminals(ctx context.Context, conn *quic.Conn, sessionIDs []s
 		Action:     "reorder",
 		SessionIDs: sessionIDs,
 	})
+}
+
+func FormatStagedPathsForShell(paths []string, hostOS string) string {
+	return termhostproto.FormatStagedPathsForShell(paths, hostOS)
+}
+
+// StageRemoteTerminalPaste streams a local image/file over an independent QUIC terminal stream
+// to the remote host's per-user paste temp directory and returns the remote path.
+// If the remote host already holds an identical (size, sha256) file, upload is skipped.
+func StageRemoteTerminalPaste(ctx context.Context, conn *quic.Conn, sessionID, localPath, kind string) (TerminalOpenResponse, error) {
+	size, shaHex, err := termhostproto.ComputeFileSHA256AndSize(localPath)
+	if err != nil {
+		return TerminalOpenResponse{}, err
+	}
+	if size <= 0 {
+		return TerminalOpenResponse{}, errors.New("粘贴文件为空")
+	}
+	if size > termhostproto.StagePasteMaxBytes {
+		return TerminalOpenResponse{}, fmt.Errorf("粘贴文件超过大小上限（最大 %d MB）", termhostproto.StagePasteMaxBytes/(1024*1024))
+	}
+	ext := termhostproto.SanitizePasteExt(filepath.Ext(localPath), kind)
+
+	stageCtx, cancel := context.WithTimeout(ctx, termStagePasteTimeout)
+	defer cancel()
+	st, err := openRawTerminalStream(stageCtx, conn)
+	if err != nil {
+		return TerminalOpenResponse{}, err
+	}
+	defer closeQUICStreamBothHalves(st)
+	if dl, ok := stageCtx.Deadline(); ok {
+		_ = st.SetDeadline(dl)
+	}
+	return stagePasteOverReadWriter(st, sessionID, localPath, ext, kind, shaHex, size)
+}
+
+func stagePasteOverReadWriter(rw io.ReadWriter, sessionID, localPath, ext, kind, shaHex string, size int64) (TerminalOpenResponse, error) {
+	if err := writeTermJSONFrame(rw, termMsgHello, TerminalOpenRequest{
+		Action:      "stage_paste",
+		SessionID:   sessionID,
+		PasteExt:    ext,
+		PasteKind:   kind,
+		PasteSize:   size,
+		PasteSHA256: shaHex,
+	}); err != nil {
+		return TerminalOpenResponse{}, fmt.Errorf("发送粘贴文件请求失败: %w", err)
+	}
+	var resp TerminalOpenResponse
+	if err := readTermJSONFrame(rw, termMsgHelloResp, &resp); err != nil {
+		return TerminalOpenResponse{}, fmt.Errorf("读取粘贴响应失败: %w", err)
+	}
+	if !resp.OK {
+		msg := resp.Error
+		if resp.ErrorCode == "invalid_action" {
+			msg = "被控端版本过旧，暂不支持远程终端粘贴图片/文件"
+		} else if msg == "" {
+			msg = "远程终端粘贴文件失败"
+		}
+		return resp, errors.New(msg)
+	}
+	if !resp.PasteNeedData && resp.StagedPath != "" {
+		return resp, nil
+	}
+
+	f, err := os.Open(localPath)
+	if err != nil {
+		return TerminalOpenResponse{}, err
+	}
+	defer f.Close()
+
+	buf := make([]byte, termhostproto.StagePasteChunkBytes)
+	var remaining int64 = size
+	for remaining > 0 {
+		chunkMax := len(buf)
+		if int64(chunkMax) > remaining {
+			chunkMax = int(remaining)
+		}
+		n, rErr := f.Read(buf[:chunkMax])
+		if n > 0 {
+			if err := writeTermFrame(rw, termMsgData, buf[:n]); err != nil {
+				return TerminalOpenResponse{}, fmt.Errorf("上传粘贴数据失败: %w", err)
+			}
+			remaining -= int64(n)
+		}
+		if rErr != nil {
+			if errors.Is(rErr, io.EOF) && remaining == 0 {
+				break
+			}
+			return TerminalOpenResponse{}, fmt.Errorf("读取本地粘贴文件失败: %w", rErr)
+		}
+	}
+
+	var finalResp TerminalOpenResponse
+	if err := readTermJSONFrame(rw, termMsgHelloResp, &finalResp); err != nil {
+		return TerminalOpenResponse{}, fmt.Errorf("读取粘贴完成响应失败: %w", err)
+	}
+	if !finalResp.OK {
+		msg := finalResp.Error
+		if msg == "" {
+			msg = "远程终端保存粘贴文件失败"
+		}
+		return finalResp, errors.New(msg)
+	}
+	return finalResp, nil
 }
 
 func OpenRemoteTerminal(ctx context.Context, conn *quic.Conn, req TerminalOpenRequest) (*RemoteTerminalClient, TerminalOpenResponse, error) {

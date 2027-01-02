@@ -3,6 +3,7 @@
 package tunnel
 
 import (
+	"io"
 	"time"
 
 	"com.ldq/ldq-tunnel/termhostproto"
@@ -22,6 +23,10 @@ func attachExternalTermHost(sessionID string) (terminalProcessBackend, termhostp
 
 func attachExternalTermHostSized(sessionID string, cols, rows uint16) (terminalProcessBackend, termhostproto.SessionMeta, error) {
 	return nil, termhostproto.SessionMeta{}, errTermHostUnavailable
+}
+
+func dialTermHostConn(sessionID string, timeout time.Duration) (io.ReadWriteCloser, error) {
+	return nil, errTermHostUnavailable
 }
 
 func callTermHostRPC(sessionID string, req termhostproto.HelloRequest, timeout time.Duration) (termhostproto.HelloResponse, error) {

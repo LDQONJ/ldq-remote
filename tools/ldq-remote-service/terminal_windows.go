@@ -3,6 +3,7 @@
 package tunnel
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
@@ -22,6 +23,7 @@ import (
 	"time"
 	"unsafe"
 
+	"com.ldq/ldq-tunnel/termhostproto"
 	"golang.org/x/sys/windows"
 )
 
@@ -453,7 +455,7 @@ func logonWindowsInteractiveUser(rawUser, rawDomain, password string) (windows.T
 
 type directConPTYBackend struct {
 	mu           sync.Mutex
-	hpc          windows.Handle
+	hpc          *termhostproto.PseudoConsole
 	ptyInWrite   windows.Handle
 	ptyOutRead   windows.Handle
 	procHandle   windows.Handle
@@ -464,6 +466,7 @@ type directConPTYBackend struct {
 	elevated     bool
 	username     string
 	closed       bool
+	da1Replied   atomic.Bool
 	waitOnce     sync.Once
 	exitCode     int
 }
@@ -485,9 +488,8 @@ func startDirectConPTY(shell TerminalShellOption, args []string, cwd string, col
 		return nil, fmt.Errorf("创建终端输出管道失败: %w", err)
 	}
 
-	var hpc windows.Handle
-	coord := windows.Coord{X: int16(cols), Y: int16(rows)}
-	if err := windows.CreatePseudoConsole(coord, ptyInRead, ptyOutWrite, 0, &hpc); err != nil {
+	hpc, err := termhostproto.CreatePseudoConsole(cols, rows, ptyInRead, ptyOutWrite)
+	if err != nil {
 		_ = windows.CloseHandle(ptyInRead)
 		_ = windows.CloseHandle(ptyInWrite)
 		_ = windows.CloseHandle(ptyOutRead)
@@ -500,24 +502,25 @@ func startDirectConPTY(shell TerminalShellOption, args []string, cwd string, col
 
 	attrList, err := windows.NewProcThreadAttributeList(1)
 	if err != nil {
-		windows.ClosePseudoConsole(hpc)
+		hpc.Close()
 		_ = windows.CloseHandle(ptyInWrite)
 		_ = windows.CloseHandle(ptyOutRead)
 		return nil, fmt.Errorf("初始化 ConPTY 属性列表失败: %w", err)
 	}
 	defer attrList.Delete()
 
+	hpcHandle := hpc.Handle()
 	r1, _, callErr := procUpdateProcThreadAttribute.Call(
 		uintptr(unsafe.Pointer(attrList.List())),
 		0,
 		windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
-		uintptr(hpc),
-		unsafe.Sizeof(hpc),
+		hpcHandle,
+		unsafe.Sizeof(hpcHandle),
 		0,
 		0,
 	)
 	if r1 == 0 {
-		windows.ClosePseudoConsole(hpc)
+		hpc.Close()
 		_ = windows.CloseHandle(ptyInWrite)
 		_ = windows.CloseHandle(ptyOutRead)
 		return nil, fmt.Errorf("绑定 ConPTY 属性失败: %w", callErr)
@@ -526,7 +529,7 @@ func startDirectConPTY(shell TerminalShellOption, args []string, cwd string, col
 	cmdLine := buildEscapedCommandLine(shell.Path, args)
 	cmdPtr, err := windows.UTF16PtrFromString(cmdLine)
 	if err != nil {
-		windows.ClosePseudoConsole(hpc)
+		hpc.Close()
 		_ = windows.CloseHandle(ptyInWrite)
 		_ = windows.CloseHandle(ptyOutRead)
 		return nil, err
@@ -568,7 +571,7 @@ func startDirectConPTY(shell TerminalShellOption, args []string, cwd string, col
 		&si.StartupInfo,
 		&pi,
 	); err != nil {
-		windows.ClosePseudoConsole(hpc)
+		hpc.Close()
 		_ = windows.CloseHandle(ptyInWrite)
 		_ = windows.CloseHandle(ptyOutRead)
 		return nil, fmt.Errorf("启动终端进程失败: %w", err)
@@ -601,6 +604,9 @@ func startDirectConPTY(shell TerminalShellOption, args []string, cwd string, col
 		elevated:   windows.GetCurrentProcessToken().IsElevated(),
 		username:   userName,
 	}
+	if hpc.Backend() != "openconsole" {
+		b.da1Replied.Store(true)
+	}
 	// Watch the root shell process: once it exits naturally (e.g. `exit`), wait briefly for final
 	// output flush and close ConPTY so ReadFile on ptyOutRead unblocks promptly.
 	go func() {
@@ -608,10 +614,10 @@ func startDirectConPTY(shell TerminalShellOption, args []string, cwd string, col
 		time.Sleep(80 * time.Millisecond)
 		b.mu.Lock()
 		h := b.hpc
-		b.hpc = 0
+		b.hpc = nil
 		b.mu.Unlock()
-		if h != 0 {
-			windows.ClosePseudoConsole(h)
+		if h != nil {
+			h.Close()
 		}
 	}()
 	return b, nil
@@ -621,15 +627,31 @@ func (b *directConPTYBackend) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	var n uint32
-	err := windows.ReadFile(b.ptyOutRead, p, &n, nil)
-	if n > 0 {
-		return int(n), nil
+	for {
+		var n uint32
+		err := windows.ReadFile(b.ptyOutRead, p, &n, nil)
+		if n > 0 {
+			// OpenConsole.exe 1.23/1.24 emits DA1 (\x1b[c) on startup and waits up to 3s for a reply.
+			// Answer once directly and strip the probe so startup is instant and no duplicate reply occurs.
+			if !b.da1Replied.Load() {
+				if idx := bytes.Index(p[:n], []byte("\x1b[c")); idx >= 0 {
+					if b.da1Replied.CompareAndSwap(false, true) {
+						_, _ = b.Write([]byte("\x1b[?62;1;6;22c"))
+						copy(p[idx:int(n)-3], p[idx+3:int(n)])
+						n -= 3
+						if n == 0 && err == nil {
+							continue
+						}
+					}
+				}
+			}
+			return int(n), nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
 	}
-	if err != nil {
-		return 0, err
-	}
-	return 0, io.EOF
 }
 
 func (b *directConPTYBackend) Write(p []byte) (int, error) {
@@ -658,10 +680,10 @@ func (b *directConPTYBackend) Resize(cols, rows uint16) error {
 	b.mu.Lock()
 	hpc := b.hpc
 	b.mu.Unlock()
-	if hpc == 0 {
+	if hpc == nil {
 		return nil
 	}
-	return windows.ResizePseudoConsole(hpc, windows.Coord{X: int16(cols), Y: int16(rows)})
+	return hpc.Resize(cols, rows)
 }
 
 func (b *directConPTYBackend) Kill() error {
@@ -671,7 +693,7 @@ func (b *directConPTYBackend) Kill() error {
 	inH := b.ptyInWrite
 	b.ptyInWrite = 0
 	hpc := b.hpc
-	b.hpc = 0
+	b.hpc = nil
 	b.mu.Unlock()
 
 	if inH != 0 {
@@ -682,10 +704,10 @@ func (b *directConPTYBackend) Kill() error {
 	} else if proc != 0 {
 		_ = windows.TerminateProcess(proc, 1)
 	}
-	if hpc != 0 {
+	if hpc != nil {
 		// readLoop is actively draining ptyOutRead, so closing ConPTY asynchronously
-		// cleanly signals conhost.exe to close ptyOutWrite without risking deadlock.
-		go windows.ClosePseudoConsole(hpc)
+		// cleanly signals OpenConsole/conhost to close ptyOutWrite without risking deadlock.
+		go hpc.Close()
 	}
 	return nil
 }
@@ -711,7 +733,7 @@ func (b *directConPTYBackend) Close() error {
 	}
 	b.closed = true
 	hpc := b.hpc
-	b.hpc = 0
+	b.hpc = nil
 	inH := b.ptyInWrite
 	b.ptyInWrite = 0
 	outH := b.ptyOutRead
@@ -726,7 +748,7 @@ func (b *directConPTYBackend) Close() error {
 		_ = windows.CloseHandle(inH)
 	}
 	// Drain ConPTY output concurrently while closing ConPTY to prevent ConPTY teardown deadlocks.
-	if hpc != 0 {
+	if hpc != nil {
 		if outH != 0 {
 			go func(h windows.Handle) {
 				var sink [4096]byte
@@ -740,7 +762,7 @@ func (b *directConPTYBackend) Close() error {
 			}(outH)
 			outH = 0
 		}
-		windows.ClosePseudoConsole(hpc)
+		hpc.Close()
 	}
 	if outH != 0 {
 		_, _, _ = procCancelIoExTerm.Call(uintptr(outH), 0)

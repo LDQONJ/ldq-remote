@@ -592,18 +592,19 @@ func TestTrackedDECModesWin32InputSnapshot(t *testing.T) {
 		EnableMode:  func(m ansi.Mode) { modes.set(m, true) },
 		DisableMode: func(m ansi.Mode) { modes.set(m, false) },
 	})
-	_, _ = emu.Write([]byte("\x1b[?9001h\x1b[?1004hhello"))
+	_, _ = emu.Write([]byte("\x1b[?9001h\x1b[?2004h\x1b[?1004hhello"))
 	snapOn := string(renderMatchedSnapshot(emu, modes))
-	if !strings.Contains(snapOn, "\x1b[?9001h") || !strings.Contains(snapOn, "\x1b[?1004h") {
-		t.Fatalf("expected matched snapshot to restore ?9001h and ?1004h, got %q", snapOn)
+	if !strings.Contains(snapOn, "\x1b[?9001h") || !strings.Contains(snapOn, "\x1b[?2004h") || !strings.Contains(snapOn, "\x1b[?1004h") {
+		t.Fatalf("expected matched snapshot to restore ?9001h, ?2004h, and ?1004h, got %q", snapOn)
 	}
 	framed, _ := renderFramedFrame(emu, 60, 20, nil, modes)
-	if !strings.Contains(string(framed), "\x1b[?9001l") || !strings.Contains(string(framed), "\x1b[?1004l") {
-		t.Fatalf("expected framed full paint to reset ?9001l and ?1004l, got %q", string(framed))
+	framedStr := string(framed)
+	if !strings.Contains(framedStr, "\x1b[?1004l") || !strings.Contains(framedStr, "\x1b[?2004h") || !strings.Contains(framedStr, "\x1b[?9001h") {
+		t.Fatalf("expected framed full paint to reset ?1004l while preserving ?2004h and ?9001h, got %q", framedStr)
 	}
-	_, _ = emu.Write([]byte("\x1b[?9001l\x1b[?1004l"))
+	_, _ = emu.Write([]byte("\x1b[?9001l\x1b[?2004l\x1b[?1004l"))
 	snapOff := string(renderMatchedSnapshot(emu, modes))
-	if !strings.Contains(snapOff, "\x1b[?9001l") || !strings.Contains(snapOff, "\x1b[?1004l") {
-		t.Fatalf("expected matched snapshot to reset ?9001l and ?1004l, got %q", snapOff)
+	if !strings.Contains(snapOff, "\x1b[?9001l") || !strings.Contains(snapOff, "\x1b[?2004l") || !strings.Contains(snapOff, "\x1b[?1004l") {
+		t.Fatalf("expected matched snapshot to reset ?9001l, ?2004l, and ?1004l, got %q", snapOff)
 	}
 }

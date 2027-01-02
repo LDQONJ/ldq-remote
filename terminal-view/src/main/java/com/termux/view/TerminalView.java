@@ -23,6 +23,7 @@ import android.text.TextUtils;
 import android.util.AttributeSet;
 import android.util.TypedValue;
 import android.view.ActionMode;
+import android.view.ContentInfo;
 import android.view.HapticFeedbackConstants;
 import android.view.InputDevice;
 import android.view.KeyCharacterMap;
@@ -39,6 +40,8 @@ import android.view.autofill.AutofillValue;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputContentInfo;
+import android.os.Bundle;
 import android.widget.Scroller;
 import android.widget.Toast;
 
@@ -105,6 +108,7 @@ public final class TerminalView extends View {
         default void onSelectionStateChanged(String selectedText, boolean isFinalSelection) {}
         default void onAutoCopySelection(String selectedText) {}
         default void onRequestPaste() {}
+        default void onPasteImageUri(Uri uri, @Nullable Runnable onDone) {}
         default void onPointerClickNonTracked() {}
         default void onNativeTap(boolean wasMouseTracked) {}
         default void onUserScroll() {}
@@ -513,6 +517,19 @@ public final class TerminalView extends View {
         mScroller = new Scroller(context);
         AccessibilityManager am = (AccessibilityManager) context.getSystemService(Context.ACCESSIBILITY_SERVICE);
         mAccessibilityEnabled = am.isEnabled();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            setOnReceiveContentListener(new String[]{"image/*"}, (view, payload) -> {
+                ClipData clip = payload.getClip();
+                if (clip != null && clip.getItemCount() > 0 && mLdqCallbacks != null) {
+                    Uri uri = clip.getItemAt(0).getUri();
+                    if (uri != null) {
+                        mLdqCallbacks.onPasteImageUri(uri, null);
+                        return null;
+                    }
+                }
+                return payload;
+            });
+        }
     }
 
 
@@ -581,8 +598,34 @@ public final class TerminalView extends View {
         }
 
         outAttrs.imeOptions = EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+        outAttrs.contentMimeTypes = new String[]{"image/*"};
 
         return new BaseInputConnection(this, true) {
+
+            @Override
+            public boolean commitContent(InputContentInfo inputContentInfo, int flags, Bundle opts) {
+                if (inputContentInfo == null || mLdqCallbacks == null) {
+                    return false;
+                }
+                Uri contentUri = inputContentInfo.getContentUri();
+                if (contentUri == null) return false;
+                final boolean needPerm = (flags & InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0;
+                if (needPerm) {
+                    try {
+                        inputContentInfo.requestPermission();
+                    } catch (Exception ignored) {
+                        return false;
+                    }
+                }
+                Runnable release = needPerm ? () -> {
+                    try {
+                        inputContentInfo.releasePermission();
+                    } catch (Exception ignored) {
+                    }
+                } : null;
+                mLdqCallbacks.onPasteImageUri(contentUri, release);
+                return true;
+            }
 
             @Override
             public boolean finishComposingText() {
@@ -1252,16 +1295,22 @@ public final class TerminalView extends View {
                 if (earlyShift) return true;
             } else {
                 String clip = readClipboardPlainText();
-                if (!clip.isEmpty() || earlyShift) {
-                    if (!clip.isEmpty()) {
-                        if (isSelectingText()) stopTextSelectionMode(true);
-                        mEmulator.clearGhostSuggestion();
-                        if (mTopRow != 0) setTopRow(0);
-                        mEmulator.paste(clip);
-                        invalidate();
-                    }
+                if (!clip.isEmpty()) {
+                    if (isSelectingText()) stopTextSelectionMode(true);
+                    mEmulator.clearGhostSuggestion();
+                    if (mTopRow != 0) setTopRow(0);
+                    mEmulator.paste(clip);
+                    invalidate();
                     return true;
                 }
+                Uri imgUri = readClipboardImageUri();
+                if (imgUri != null && mLdqCallbacks != null) {
+                    if (isSelectingText()) stopTextSelectionMode(true);
+                    mLdqCallbacks.onPasteImageUri(imgUri, null);
+                    invalidate();
+                    return true;
+                }
+                if (earlyShift) return true;
             }
         }
         if (isSelectingText() && !KeyEvent.isModifierKey(keyCode)) {
@@ -2727,10 +2776,41 @@ public final class TerminalView extends View {
             if (cm == null) return "";
             ClipData cd = cm.getPrimaryClip();
             if (cd == null || cd.getItemCount() == 0) return "";
-            CharSequence cs = cd.getItemAt(0).coerceToText(getContext());
+            ClipData.Item item = cd.getItemAt(0);
+            CharSequence direct = item.getText();
+            if (direct != null && direct.length() > 0) return direct.toString();
+            Uri uri = item.getUri();
+            if (uri != null) {
+                String mime = getContext().getContentResolver().getType(uri);
+                if ((mime != null && mime.startsWith("image/"))
+                    || (cd.getDescription() != null && cd.getDescription().hasMimeType("image/*"))) {
+                    return "";
+                }
+            }
+            CharSequence cs = item.coerceToText(getContext());
             return cs != null ? cs.toString() : "";
         } catch (Exception ignored) {
             return "";
+        }
+    }
+
+    @Nullable
+    private Uri readClipboardImageUri() {
+        try {
+            ClipboardManager cm = (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm == null) return null;
+            ClipData cd = cm.getPrimaryClip();
+            if (cd == null || cd.getItemCount() == 0) return null;
+            Uri uri = cd.getItemAt(0).getUri();
+            if (uri == null) return null;
+            String mime = getContext().getContentResolver().getType(uri);
+            if ((mime != null && mime.startsWith("image/"))
+                || (cd.getDescription() != null && cd.getDescription().hasMimeType("image/*"))) {
+                return uri;
+            }
+            return null;
+        } catch (Exception ignored) {
+            return null;
         }
     }
 

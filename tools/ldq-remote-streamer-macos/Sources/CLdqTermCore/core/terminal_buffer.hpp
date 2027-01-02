@@ -245,6 +245,7 @@ private:
   bool notificationsSuppressed_ = false;
   bool suppressQueryReplies_ = true;
   bool inWriteBytes_ = false;
+  std::string* pasteCapture_ = nullptr;
   bool healCursorAfterWrite_ = false;
   TermGhostSuggestion ghost_{};
   int ghostOptimisticCols_ = 0;
