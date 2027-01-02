@@ -950,11 +950,13 @@ private:
     const bool zoomed = (IsZoomed(hwnd_) != FALSE);
     const bool isLight = scheme_.isLight;
     const COLORREF captionCol = rgbToColorRef(scheme_.stripBg);
+    constexpr DWORD kDwmNcRenderingPolicy = 2;
     constexpr DWORD kDwmUseImmersiveDarkMode = 20;
     constexpr DWORD kDwmWindowCornerPref = 33;
     constexpr DWORD kDwmBorderColor = 34;
     constexpr DWORD kDwmCaptionColor = 35;
     constexpr DWORD kDwmTextColor = 36;
+    constexpr DWORD kDwmNcPolicyEnabled = 2;
     constexpr DWORD kDwmCornerDoNotRound = 1;
     constexpr DWORD kDwmCornerRound = 2;
     constexpr COLORREF kDwmColorNone = static_cast<COLORREF>(0xFFFFFFFEu);
@@ -971,6 +973,8 @@ private:
     lastDwmCaptionCol_ = captionCol;
     lastDwmBorderCol_ = borderCol;
 
+    DWORD ncPolicy = kDwmNcPolicyEnabled;
+    DwmSetWindowAttribute(hwnd_, kDwmNcRenderingPolicy, &ncPolicy, sizeof(ncPolicy));
     BOOL dark = isLight ? FALSE : TRUE;
     DwmSetWindowAttribute(hwnd_, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
     DWORD corner = zoomed ? kDwmCornerDoNotRound : kDwmCornerRound;
@@ -3244,22 +3248,10 @@ private:
         applyDwmTheme(true);
         return 0;
 
-      case WM_NCACTIVATE:
-        // Prevent DefWindowProc from drawing the classic Win32 caption bar on focus transitions.
-        if (!IsIconic(hwnd)) return TRUE;
-        break;
-
-      case WM_NCPAINT:
-        return 0;
-
-      case WM_SETTEXT: {
-        // Strip WS_CAPTION only around DefWindowProc(WM_SETTEXT) so the taskbar updates without painting a classic bar.
-        LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & ~static_cast<LONG_PTR>(WS_CAPTION));
-        LRESULT res = DefWindowProcW(hwnd, msg, wp, lp);
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style);
-        return res;
-      }
+      // Do NOT swallow WM_NCPAINT/WM_NCACTIVATE or strip WS_CAPTION around WM_SETTEXT:
+      // doing so triggers win32k's legacy custom-chrome fallback and permanently flips
+      // DWMWA_NCRENDERING_ENABLED to FALSE, causing DWM to ignore DWMWA_BORDER_COLOR and
+      // expose the maximized window's off-screen non-client overhang in taskbar previews.
 
       case WM_CAPTURECHANGED:
         if (reinterpret_cast<HWND>(lp) != hwnd) {
