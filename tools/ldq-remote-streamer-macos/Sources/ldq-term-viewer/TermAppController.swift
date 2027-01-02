@@ -817,8 +817,9 @@ final class TermAppController: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let win = window {
             applyWindowAppearance(win)
             let defaultTitle = localMode ? "LDQ 本机终端" : "LDQ 远程终端"
-            let titlePrefix = activeTab()?.title ?? defaultTitle
-            win.title = deviceName.isEmpty ? titlePrefix : "\(titlePrefix) - \(deviceName)"
+            let tabTitle = activeTab()?.title ?? ""
+            let suffix = tabTitle.isEmpty ? defaultTitle : tabTitle
+            win.title = deviceName.isEmpty ? suffix : "\(deviceName) - \(suffix)"
         }
         for t in tabs {
             if schemeChanged {

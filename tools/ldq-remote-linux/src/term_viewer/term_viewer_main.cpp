@@ -5068,11 +5068,12 @@ class TermViewerApp {
 
   void updateWindowTitle() {
     if (!window_) return;
-    std::string prefix = local_mode ? "本机终端" : ("LDQ远程终端 · " + device_name_);
+    std::string dev = local_mode ? "本机" : (device_name_.empty() ? "远程设备" : device_name_);
     if (auto* t = activeTab(); t && !t->title.empty()) {
-      gtk_window_set_title(GTK_WINDOW(window_), (t->title + " — " + prefix).c_str());
+      gtk_window_set_title(GTK_WINDOW(window_), (dev + " - " + t->title).c_str());
     } else {
-      gtk_window_set_title(GTK_WINDOW(window_), prefix.c_str());
+      std::string fallback = local_mode ? "LDQ 本机终端" : "LDQ 远程终端";
+      gtk_window_set_title(GTK_WINDOW(window_), (dev + " - " + fallback).c_str());
     }
   }
 

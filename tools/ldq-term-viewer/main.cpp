@@ -1251,9 +1251,16 @@ private:
     auto* act = getActiveTab();
     std::wstring wt = localMode_ ? L"LDQ 本机终端" : L"LDQ 远程终端";
     if (act) {
-      wt = utf8ToWideStr(act->title) + L" - " + deviceName_;
+      std::wstring tabTitle = utf8ToWideStr(act->title);
+      if (!deviceName_.empty() && !tabTitle.empty()) {
+        wt = deviceName_ + L" - " + tabTitle;
+      } else if (!deviceName_.empty()) {
+        wt = deviceName_;
+      } else if (!tabTitle.empty()) {
+        wt = tabTitle;
+      }
     } else if (!deviceName_.empty()) {
-      wt = (localMode_ ? L"LDQ 本机终端 - " : L"LDQ 远程终端 - ") + deviceName_;
+      wt = deviceName_ + (localMode_ ? L" - LDQ 本机终端" : L" - LDQ 远程终端");
     }
     if (wt != lastWindowTitle_) {
       lastWindowTitle_ = wt;
